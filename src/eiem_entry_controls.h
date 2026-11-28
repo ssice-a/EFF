@@ -41,6 +41,8 @@ std::map<std::string,uint64_t> stateRevisions,effectiveRevisions;
 std::map<std::string,const Package*> controlOwners;
 struct ExternalInvoke {
   std::string mod,binding,root;
+  double value=0;
+  bool valueWrite=false;
 };
 std::mutex externalInvokeMutex;
 std::deque<ExternalInvoke> externalInvokeQueue;
@@ -51,6 +53,15 @@ bool QueueExternalInvoke(const char* mod,const char* binding,const char* root) {
   std::lock_guard<std::mutex> lock(externalInvokeMutex);
   if(externalInvokeQueue.size()>=64)return false;
   externalInvokeQueue.push_back({mod,binding,root?root:""});
+  return true;
+}
+bool QueueExternalValue(const char* mod,const char* variable,double value,const char* root) {
+  if(!mod||!variable||!*mod||!*variable||!std::isfinite(value))return false;
+  size_t modLen=strnlen(mod,256),varLen=strnlen(variable,256),rootLen=root?strnlen(root,1024):0;
+  if(modLen>=256||varLen>=256||(root&&rootLen>=1024))return false;
+  std::lock_guard<std::mutex> lock(externalInvokeMutex);
+  if(externalInvokeQueue.size()>=64)return false;
+  externalInvokeQueue.push_back({mod,variable,root?root:"",value,true});
   return true;
 }
 std::deque<ExternalInvoke> DrainExternalInvokes() {
@@ -453,6 +464,13 @@ bool ApplyExternalInvokes(std::set<std::string>& changed) {
     }
     if(matches!=1) {
       Log("[CONTROL-EXTERNAL-INVOKE-GAP] mod=%s binding=%s matches=%zu",command.mod.c_str(),command.binding.c_str(),matches);
+      continue;
+    }
+    if(command.valueWrite) {
+      // Same submission shape as the control panel's slider action: validation of
+      // the declared domain, control range and computed parameters happens inside
+      // CommitValues/Validate, failures are reported as control action gaps.
+      publish=SubmitValues(*owner,{{command.binding,command.value}},{},changed,command.binding)||publish;
       continue;
     }
     auto& values=variables.at(owner->id);
