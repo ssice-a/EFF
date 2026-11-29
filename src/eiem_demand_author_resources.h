@@ -423,11 +423,26 @@ public:
           auto source=std::make_shared<EiemAnimationSamples::Source>();source->activity=animationActivity_;
           auto path=root_/std::filesystem::u8path(relative);std::string stamp;
           if(std::filesystem::is_regular_file(path))stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+          if(!stamp.empty()){
+            auto file=std::make_shared<R::File>(AssetPath(root_,relative),0,true);
+            Require(file->Size()<=64*1024*1024,"Animation sample file exceeds 64 MiB");
+            Bytes prefix(std::min(file->Size(),EiemAuthorControlsIni::AnimationBindingHeader));
+            file->ReadAt(0,prefix.data(),prefix.size());
+            if(EiemAuthorControlsIni::HasAnimationBindings(prefix)){
+              auto size=EiemAuthorControlsIni::AnimationBindingBytes(prefix);
+              Require(size<file->Size()-prefix.size(),"animation binding extent differs");
+              prefix.resize(EiemAuthorControlsIni::AnimationBindingHeader+size);
+              file->ReadAt(EiemAuthorControlsIni::AnimationBindingHeader,prefix.data()+EiemAuthorControlsIni::AnimationBindingHeader,size);
+              source->bindings=EiemAuthorControlsIni::DecodeAnimationBindings(prefix);
+            }
+            file->VerifyStable();
+          }
           source->identity=relative+"\n"+stamp;auto root=root_;
-          source->read=[root,relative,stamp](){auto current=AssetPath(root,relative);
+          source->read=[root,relative,stamp,bindings=source->bindings](){auto current=AssetPath(root,relative);
             Require(stamp.empty()||EiemDemandGenerationDiff::FileFingerprint(current)==stamp,"Animation samples changed before F10; reload the Mod generation");
             auto file=std::make_shared<R::File>(current,0,true);Require(file->Size()<=64*1024*1024,"Animation sample file exceeds 64 MiB");
-            Bytes bytes(file->Size());file->ReadAt(0,bytes.data(),bytes.size());file->VerifyStable();return EiemAuthorControlsIni::DecodeSamples(bytes);};
+            Bytes bytes(file->Size());file->ReadAt(0,bytes.data(),bytes.size());file->VerifyStable();auto decoded=EiemAuthorControlsIni::DecodeSamples(bytes);
+            Require(decoded.bindings==bindings,"animation binding metadata changed before F10");return decoded;};
           animationSamples_.emplace(relative,source);return std::shared_ptr<const EiemAnimationSamples::Source>(source);
         });
       for(const auto& row:directory_.runtime.animations){const auto& clip=row.second;
@@ -610,6 +625,8 @@ public:
     EiemAuthorBoneAnimation::SetRetargets(skeleton,retargets);
     for(const auto& animation:directory_.runtime.animations)for(const auto& track:animation.second.boneTracks)
       if(track.skeleton==id){
+        Require(track.node==SIZE_MAX||(track.node<skeleton.nodes.size()&&skeleton.nodes[track.node].path==track.path),
+          "author Animation Skeleton node identity differs: "+animation.first+"/"+track.path);
         Require(skeleton.paths.count(track.path),
           "author Animation bone path is absent from Skeleton: "+animation.first+"/"+track.path);
         Require(!retargets.count(track.path),"author Animation and retarget both drive bone: "+track.path);

@@ -523,6 +523,26 @@ int main(int argc,char** argv){
       held.reset();Require(samplesCatalog.OpenAnimationSamples()==0,"sample cache retained unused payload");SaveText(root/"mod.ini",editedIni);}
     {EiemAnimationSamples::Source broken;size_t attempts=0;broken.read=[&]()->EiemAnimationSamples::Data{++attempts;throw std::runtime_error("invalid fixture samples");};
       Require(Fails([&]{broken.Open();})&&Fails([&]{broken.Open();})&&attempts==1,"invalid animation payload was repeatedly read every frame");}
+    {
+      auto bindingIni=editedIni;
+      const std::string oldBinding="bone.0.skeleton=WeaponRig\nbone.0.path=FxAnchor\n";
+      auto position=bindingIni.find(oldBinding);Require(position!=bindingIni.npos,"animation binding fixture absent");
+      bindingIni.erase(position,oldBinding.size());
+      D::Writer bindings;bindings.N(1);bindings.N(0);bindings.N(1);bindings.S("WeaponRig");bindings.S("FxAnchor");
+      Bytes wrapped{'E','F','F','A','N','M','2',0};PutU32(wrapped,unsigned(bindings.b.size()));
+      wrapped.insert(wrapped.end(),bindings.b.begin(),bindings.b.end());wrapped.insert(wrapped.end(),samples.b.begin(),samples.b.end());
+      Save(root/"animations/shared.effanim",wrapped);SaveText(root/"mod.ini",bindingIni);
+      A::Catalog indexed(root);const auto& clip=indexed.Directory().runtime.animations.at("shared");
+      Require(clip.boneTracks.size()==1&&clip.boneTracks.front().node==1&&indexed.OpenAnimationSamples()==0,
+        "animation resource bindings were not read independently of samples");
+      Require(indexed.GetSkeleton("WeaponRig")->paths.count("FxAnchor"),"animation Skeleton binding did not resolve");
+      auto decoded=clip.sampleSource->Open();Require(decoded->bone.size()==1,"animation payload did not decode");
+      bindings.b[16]=0;Bytes wrong{'E','F','F','A','N','M','2',0};PutU32(wrong,unsigned(bindings.b.size()));
+      wrong.insert(wrong.end(),bindings.b.begin(),bindings.b.end());wrong.insert(wrong.end(),samples.b.begin(),samples.b.end());
+      Save(root/"animations/shared.effanim",wrong);A::Catalog mismatch(root);
+      Require(Fails([&]{mismatch.GetSkeleton("WeaponRig");}),"changed Skeleton node index silently bound to a different node");
+      Save(root/"animations/shared.effanim",samples.b);SaveText(root/"mod.ini",editedIni);
+    }
     {A::Catalog cache(root);auto kept=cache.GetMaterial("MaterialBody");auto idle=cache.GetMaterial("MaterialTwin");idle.reset();
       auto trimmed=cache.TrimUnusedAssetCaches();Require(trimmed.materials==1&&cache.OpenMaterials()==1&&cache.OpenTextures()==1,"retiring one target failed to trim only unleased assets");
       auto textureLease=kept->textureAssets.at("_BaseMap");kept.reset();trimmed=cache.TrimUnusedAssetCaches();

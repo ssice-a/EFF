@@ -12,9 +12,17 @@
 // bindings; a real game owner permits sampling. Neither declaration parsing
 // nor preparing an autoplay clock opens a sample file.
 namespace EiemAnimationSamples {
+struct BoneBinding {
+  size_t channel=0, node=0;
+  std::string skeleton, path;
+  bool operator==(const BoneBinding& other) const {
+    return channel==other.channel&&node==other.node&&skeleton==other.skeleton&&path==other.path;
+  }
+};
 struct Data {
   std::vector<std::vector<float>> scalar;
   std::vector<std::vector<std::array<float,10>>> bone;
+  std::vector<BoneBinding> bindings;
 };
 struct Activity { std::atomic<size_t> owners{0}; };
 struct Owner {
@@ -30,6 +38,7 @@ class Source {
   mutable std::exception_ptr failure_;
 public:
   std::string identity;
+  std::vector<BoneBinding> bindings;
   std::shared_ptr<Activity> activity;
   std::function<Data()> read;
   std::vector<std::function<void(const Data&)>> validate;

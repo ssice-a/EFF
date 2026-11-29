@@ -5,14 +5,39 @@
 #include "eiem_animation_acl.h"
 #endif
 
-// INI owns playback, bindings and attachment relationships. Sample files own
-// only numbered numeric channels, so the same samples can be rebound in INI.
+// INI owns playback and attachment relationships. Animation resources carry
+// their skeletal channel bindings alongside the sampled data.
 namespace EiemAuthorControlsIni {
 using namespace EiemDirectory;
 namespace C=EiemAuthorControlMetadata;
 namespace D=EiemRuntimeAuthorDirectory;
 using Samples=EiemAnimationSamples::Data;
+inline constexpr size_t AnimationBindingHeader=12;
+inline constexpr size_t AnimationBindingLimit=4*1024*1024;
+inline bool HasAnimationBindings(const Bytes& bytes){
+  return bytes.size()>=8&&memcmp(bytes.data(),"EFFANM2\0",8)==0;
+}
+inline size_t AnimationBindingBytes(const Bytes& header){
+  Require(header.size()>=AnimationBindingHeader&&HasAnimationBindings(header),"animation binding header truncated");
+  auto size=Le(header,8,4);Require(size<=AnimationBindingLimit,"animation binding metadata exceeds limit");return size_t(size);
+}
+inline std::vector<EiemAnimationSamples::BoneBinding> DecodeAnimationBindings(const Bytes& bytes){
+  auto size=AnimationBindingBytes(bytes);Require(size==bytes.size()-AnimationBindingHeader,"animation binding extent differs");
+  Bytes metadata(bytes.begin()+AnimationBindingHeader,bytes.end());D::Reader reader{metadata};
+  auto count=reader.Count();Require(count<=16384,"animation binding count exceeds limit");
+  std::vector<EiemAnimationSamples::BoneBinding> result;std::set<size_t> channels;std::set<std::pair<std::string,std::string>> targets;
+  for(size_t i=0;i<count;++i){EiemAnimationSamples::BoneBinding binding;binding.channel=reader.N();binding.node=reader.N();binding.skeleton=reader.S();binding.path=reader.S();
+    Require(binding.node<16384&&!binding.skeleton.empty()&&!binding.path.empty()&&channels.insert(binding.channel).second&&targets.emplace(binding.skeleton,binding.path).second,"animation bone binding differs");result.push_back(std::move(binding));}
+  Require(reader.p==metadata.size(),"animation binding trailing bytes");return result;
+}
 inline Samples DecodeSamples(const Bytes& bytes){
+  if(HasAnimationBindings(bytes)){
+    auto size=AnimationBindingBytes(bytes);Require(size<bytes.size()-AnimationBindingHeader,"animation binding extent differs");
+    Bytes header(bytes.begin(),bytes.begin()+AnimationBindingHeader+size);
+    auto bindings=DecodeAnimationBindings(header);
+    Bytes payload(bytes.begin()+AnimationBindingHeader+size,bytes.end());Require(!HasAnimationBindings(payload),"nested animation binding headers are invalid");auto result=DecodeSamples(payload);
+    result.bindings=std::move(bindings);return result;
+  }
   D::Reader r{bytes};auto format=r.S();
 #ifdef EIEM_ANIMATION_ACL
   if(format==EiemAnimationAcl::Format)return EiemAnimationAcl::Decode(r);
@@ -124,6 +149,10 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       if(v.count("samples")&&deferSamples){
         clip.sampleSource=deferSamples(v.at("samples"));Require(bool(clip.sampleSource),"animation sample source absent");
         std::map<size_t,std::map<std::string,std::string>> bone,transformTracks;
+        for(const auto& binding:clip.sampleSource->bindings){
+          Require(index.count("Skeleton"+binding.skeleton),"animation bone Skeleton is unresolved");
+          ShapeAnimation::BoneTrack track;track.skeleton=binding.skeleton;track.path=binding.path;track.channel=binding.channel;track.node=binding.node;clip.boneTracks.push_back(std::move(track));
+        }
         for(const auto& field:v){
           if(Begins(field.first,"track.")){auto channel=Integer(field.first.substr(6));
             Require(clip.scalarChannels.emplace(field.second,channel).second&&clip.tracks.emplace(field.second,std::vector<float>{}).second,"animation scalar binding duplicated");
@@ -137,18 +166,24 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
           }
         }
         for(const auto& row:bone){const auto& fields=row.second;Require(fields.count("skeleton")&&fields.count("path")&&index.count("Skeleton"+fields.at("skeleton"))&&!fields.at("path").empty(),"animation bone Skeleton/path is unresolved");
+          Require(std::none_of(clip.boneTracks.begin(),clip.boneTracks.end(),[&](const auto& track){return track.channel==row.first;}),"animation bone binding declared twice");
           ShapeAnimation::BoneTrack track;track.skeleton=fields.at("skeleton");track.path=fields.at("path");track.channel=row.first;clip.boneTracks.push_back(std::move(track));}
         for(const auto& row:transformTracks){const auto& fields=row.second;Require(fields.count("hierarchy")&&fields.count("path")&&hierarchies.count(fields.at("hierarchy")),"animation author Transform hierarchy/path is unresolved");
           const auto& graph=*hierarchies.at(fields.at("hierarchy"));Require(std::any_of(graph.nodes.begin(),graph.nodes.end(),[&](const auto& node){return node.path==fields.at("path");}),"animation author Transform path is unresolved");
           clip.transformTracks.push_back({fields.at("hierarchy"),fields.at("path"),{},row.first});}
       }else if(v.count("samples")){
       auto samples=readSamples(v.at("samples"));
+      std::map<size_t,EiemAnimationSamples::BoneBinding> resourceBones;
+      for(const auto& binding:samples.bindings)Require(resourceBones.emplace(binding.channel,binding).second,"duplicate animation bone binding");
       for(auto& face:clip.faceTracks){Require(face.channel<samples.scalar.size()&&!v.count("track."+std::to_string(face.channel)),"facial sample index differs");face.samples=std::move(samples.scalar[face.channel]);}
       for(size_t i=0;i<samples.scalar.size();++i){if(faces.count(i))continue;auto key="track."+std::to_string(i);Require(v.count(key),"animation scalar binding absent: "+key);
         Require(clip.tracks.emplace(v.at(key),std::move(samples.scalar[i])).second,"animation scalar binding duplicated");if(state.materialTracks.count(v.at(key)))state.materialAnimations.insert(clip.id);}
       for(size_t i=0;i<samples.bone.size();++i){auto prefix="bone."+std::to_string(i)+".";
         auto transformPrefix="transform."+std::to_string(i)+".";
-        if(v.count(prefix+"skeleton")||v.count(prefix+"path")){
+        if(resourceBones.count(i)){
+          const auto& binding=resourceBones.at(i);Require(!v.count(prefix+"skeleton")&&!v.count(prefix+"path")&&!v.count(transformPrefix+"hierarchy")&&!v.count(transformPrefix+"path")&&index.count("Skeleton"+binding.skeleton),"animation bone binding differs");
+          ShapeAnimation::BoneTrack track;track.skeleton=binding.skeleton;track.path=binding.path;track.channel=i;track.node=binding.node;track.samples=std::move(samples.bone[i]);clip.boneTracks.push_back(std::move(track));
+        }else if(v.count(prefix+"skeleton")||v.count(prefix+"path")){
           Require(v.count(prefix+"skeleton")&&v.count(prefix+"path")&&!v.count(transformPrefix+"hierarchy")&&!v.count(transformPrefix+"path")&&
                   index.count("Skeleton"+v.at(prefix+"skeleton"))&&!v.at(prefix+"path").empty(),"animation bone Skeleton/path is unresolved");
           clip.boneTracks.push_back({v.at(prefix+"skeleton"),v.at(prefix+"path"),std::move(samples.bone[i])});
@@ -157,6 +192,7 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
           auto graph=hierarchies.find(v.at(transformPrefix+"hierarchy"));Require(graph!=hierarchies.end()&&std::any_of(graph->second->nodes.begin(),graph->second->nodes.end(),[&](const auto& node){return node.path==v.at(transformPrefix+"path");}),"animation author Transform hierarchy/path is unresolved");
           clip.transformTracks.push_back({v.at(transformPrefix+"hierarchy"),v.at(transformPrefix+"path"),std::move(samples.bone[i])});
         }}
+      for(const auto& binding:resourceBones)Require(binding.first<samples.bone.size(),"animation bone index absent");
       for(const auto& row:v){if(Begins(row.first,"track."))Require(Integer(row.first.substr(6))<samples.scalar.size(),"animation scalar index absent");
         if(Begins(row.first,"bone.")){auto end=row.first.find('.',5);Require(end!=row.first.npos&&Integer(row.first.substr(5,end-5))<samples.bone.size(),"animation bone index absent");}
         if(Begins(row.first,"transform.")){auto end=row.first.find('.',10);Require(end!=row.first.npos&&Integer(row.first.substr(10,end-10))<samples.bone.size(),"animation Transform index absent");}}

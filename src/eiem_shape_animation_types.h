@@ -6,7 +6,7 @@ struct ShapeAnimation {
  std::string id,label,speedVariable;EiemKeyChord key{};double duration=0,speed=1;bool loop=true,autoplay=false,gameClock=false,clipClock=false;
  bool DrivesGameRig()const noexcept{return gameClock||clipClock;}
  std::map<std::string,std::vector<float>> tracks;
- struct BoneTrack {std::string skeleton,path;std::vector<std::array<float,10>> samples;size_t channel=0;};
+ struct BoneTrack {std::string skeleton,path;std::vector<std::array<float,10>> samples;size_t channel=0;size_t node=SIZE_MAX;};
  std::vector<BoneTrack> boneTracks;
  struct TransformTrack {std::string hierarchy,path;std::vector<std::array<float,10>> samples;size_t channel=0;};
  std::vector<TransformTrack> transformTracks;

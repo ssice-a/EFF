@@ -960,7 +960,36 @@ def _part_material_scope(values, section):
         seen.add(identity)
 
 
+_ANIMATION_BINDING_MAGIC = b'EFFANM2\0'
+_ANIMATION_BINDING_LIMIT = 4 * 1024 * 1024
+
+
+def _animation_bindings(data):
+    if not data.startswith(_ANIMATION_BINDING_MAGIC):
+        return {}, data
+    require(len(data) >= 12, 'animation binding header truncated')
+    size = struct.unpack_from('<I', data, 8)[0]
+    require(size <= _ANIMATION_BINDING_LIMIT and 12 + size < len(data),
+            'animation binding extent differs')
+    reader = _MetadataReader(data[12:12 + size])
+    count = reader.integer()
+    require(count <= 16384, 'animation binding count exceeds limit')
+    bindings = {}
+    targets = set()
+    for _ in range(count):
+        channel, node = reader.integer(), reader.integer()
+        skeleton, path = reader.string(), reader.string()
+        require(channel not in bindings and node < 16384 and skeleton and
+                _valid_bone_path(path) and (skeleton, path) not in targets,
+                'animation bone binding differs')
+        bindings[channel] = (skeleton, path, node)
+        targets.add((skeleton, path))
+    reader.end()
+    return bindings, data[12 + size:]
+
+
 def decode_animation_samples(data, native_library=None):
+    _, data = _animation_bindings(data)
     reader = _MetadataReader(data)
     structure = reader.string()
     number, width_bytes = 'd', 8
@@ -1016,6 +1045,7 @@ def read_controls_ini(root, ini, native_library=None):
         return str(value).lower() in ('1', 'true')
     defaults, persistent, controls, bindings = {}, set(), {}, []
     animations, material_tracks, effects, parts = {}, {}, {}, {}
+    skeleton_paths = {}
     hierarchies=read_hierarchies(ini)
     program = None
     for name, value in ini['Constants'].items() if 'Constants' in ini else ():
@@ -1086,8 +1116,10 @@ def read_controls_ini(root, ini, native_library=None):
             source=row.get('samples')
             if source:
                 require(source in ini and ini[source].get('type') == 'animation-samples', 'animation sample resource is unresolved')
-                scalar,bone=decode_animation_samples(file(ini[source]['path']).read_bytes(), native_library)
-            else:scalar,bone=[],[]
+                sample_data = file(ini[source]['path']).read_bytes()
+                resource_bindings, _ = _animation_bindings(sample_data)
+                scalar,bone=decode_animation_samples(sample_data, native_library)
+            else:scalar,bone,resource_bindings=[],[],{}
             outputs=[]
             indices={int(k.split('.')[1]) for k in row if k.startswith('native.')}
             require(indices==set(range(len(indices))), 'native Animation indices differ')
@@ -1129,13 +1161,13 @@ def read_controls_ini(root, ini, native_library=None):
             bones = []
             bone_targets = set()
             transforms = []
-            bone_indices = {int(k.split('.')[1]) for k in row if k.startswith('bone.')}
+            bone_indices = {int(k.split('.')[1]) for k in row if k.startswith('bone.')} | set(resource_bindings)
             transform_indices = {int(k.split('.')[1]) for k in row if k.startswith('transform.')}
             require(not (bone_indices & transform_indices) and
                     bone_indices | transform_indices == set(range(len(bone))),
                     'INI animation transform channel indices differ')
             require({k for k in row if k.startswith('bone.')} ==
-                    {'bone.' + str(i) + '.' + field for i in bone_indices for field in ('skeleton', 'path')},
+                    {'bone.' + str(i) + '.' + field for i in bone_indices - set(resource_bindings) for field in ('skeleton', 'path')},
                     'INI animation bone binding fields differ')
             require({k for k in row if k.startswith('transform.')} ==
                     {'transform.' + str(i) + '.' + field for i in transform_indices for field in ('hierarchy', 'path')},
@@ -1143,7 +1175,20 @@ def read_controls_ini(root, ini, native_library=None):
             for i, values in enumerate(bone):
                 if i in bone_indices:
                     prefix = 'bone.' + str(i) + '.'
-                    skeleton, path = row[prefix + 'skeleton'], row[prefix + 'path']
+                    if i in resource_bindings:
+                        require(prefix + 'skeleton' not in row and prefix + 'path' not in row,
+                                'animation bone binding declared twice')
+                        skeleton, path, node = resource_bindings[i]
+                        skeleton_section = 'Skeleton' + skeleton
+                        require(skeleton_section in ini, 'animation Skeleton is unresolved: ' + skeleton)
+                        if skeleton not in skeleton_paths:
+                            skeleton_paths[skeleton] = list(_decode_author_skeleton(read_skeleton_resource(
+                                root, ini[skeleton_section]['path'], skeleton_section), skeleton_section))
+                        paths = skeleton_paths[skeleton]
+                        require(node < len(paths) and paths[node] == path,
+                                'animation Skeleton node identity differs: ' + skeleton + '/' + path)
+                    else:
+                        skeleton, path = row[prefix + 'skeleton'], row[prefix + 'path']
                     require('Skeleton' + skeleton in ini and _valid_bone_path(path) and
                             (skeleton, path) not in bone_targets, 'INI bone track Skeleton/path is unresolved or duplicated')
                     bone_targets.add((skeleton, path))
@@ -1408,6 +1453,7 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
          (clip['label'] or identity)+'_'+hierarchy_labels[output['hierarchy']])
         for identity,clip in state['animations'].items() for output in clip.get('nativeOutputs',())],
         'animations','.ab')
+    skeleton_nodes = {}
     for identity, clip in sorted(state['animations'].items()):
         writer = _ControlWriter()
         writer.string('EFF_ANIMATION_SAMPLES/1')
@@ -1434,8 +1480,6 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
         writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())))
         for index, track in enumerate(clip['boneTracks']):
-            values['bone.' + str(index) + '.skeleton'] = track['skeleton']
-            values['bone.' + str(index) + '.path'] = track['path']
             writer.integer(len(track['samples']))
             for sample in track['samples']:
                 writer.data.extend(struct.pack('<10d', *sample))
@@ -1468,6 +1512,26 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             # UI rate may have been rounded up to an integer number of intervals.
             rate = max(1.0, (clip['sampleCount'] - 1) / clip['duration'])
             sample_bytes = animation_acl.encode(sample_bytes, rate, animation_library)
+        if clip['boneTracks']:
+            bindings = _ControlWriter()
+            bindings.integer(len(clip['boneTracks']))
+            for index, track in enumerate(clip['boneTracks']):
+                skeleton = track['skeleton']
+                section = 'Skeleton' + skeleton
+                require(section in ini, 'animation Skeleton is unresolved: ' + skeleton)
+                if skeleton not in skeleton_nodes:
+                    node_paths = _decode_author_skeleton(read_skeleton_resource(
+                        Path(root), ini[section]['path'], section), section)
+                    skeleton_nodes[skeleton] = {path: node for node, path in enumerate(node_paths)}
+                require(track['path'] in skeleton_nodes[skeleton],
+                        'animation bone is absent from Skeleton: ' + skeleton + '/' + track['path'])
+                bindings.integer(index)
+                bindings.integer(skeleton_nodes[skeleton][track['path']])
+                bindings.string(skeleton)
+                bindings.string(track['path'])
+            metadata = bindings.finish()
+            require(len(metadata) <= _ANIMATION_BINDING_LIMIT, 'animation binding metadata exceeds limit')
+            sample_bytes = _ANIMATION_BINDING_MAGIC + struct.pack('<I', len(metadata)) + metadata + sample_bytes
         require(len(sample_bytes) <= 64*1024*1024,
                 'Animation samples exceed 64 MiB; reduce the sample rate or frame range: ' + clip['label'])
         path.write_bytes(sample_bytes)
