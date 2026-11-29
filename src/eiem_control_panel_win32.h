@@ -54,6 +54,9 @@ class Window {
   std::exception_ptr pendingError;
   bool layoutsDrawn=false,regionApplied=false;
   bool english=false,showSettings=false;
+  std::string savedCharacter,selectedTab="appearance";
+  bool restoreCharacter=false,restoreTab=false;
+  ULONGLONG nextCharacterRestoreAt=0;
   UINT insWidth=604,insHeight=640;
   ULONGLONG saveLayoutAt=0;
   std::vector<RECT> appliedRegion;
@@ -83,11 +86,32 @@ class Window {
       }
       if(strcmp(line,"Language=en")==0)panel.english=true;
       if(strcmp(line,"Language=zh-CN")==0)panel.english=false;
+      if(strncmp(line,"CharacterHex=",13)==0){
+        std::string hex=line+13,decoded;
+        if(hex.size()<=8192&&hex.size()%2==0){
+          auto digit=[](char c)->int {if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;return -1;};
+          bool valid=true;
+          for(size_t i=0;i<hex.size();i+=2){int high=digit(hex[i]),low=digit(hex[i+1]);if(high<0||low<0){valid=false;break;}decoded.push_back(char(high*16+low));}
+          if(valid){panel.savedCharacter=std::move(decoded);panel.restoreCharacter=true;}
+        }
+      }
+      if(strncmp(line,"Tab=",4)==0){
+        const std::string tab=line+4;
+        if(tab=="appearance"||tab=="animation"||tab=="keys"||tab=="parameters"||tab=="author"){
+          panel.selectedTab=tab;panel.restoreTab=true;
+        }
+      }
+      if(strcmp(line,"Settings=1")==0)panel.showSettings=true;
+      if(strcmp(line,"Settings=0")==0)panel.showSettings=false;
     };
     handler.WriteAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings,ImGuiTextBuffer* output){
       const auto& panel=*static_cast<Window*>(settings->UserData);
-      output->appendf("[EFF][Ins]\nSize=%u,%u\nLanguage=%s\n\n",panel.insWidth,panel.insHeight,
-                      panel.english?"en":"zh-CN");
+      std::string hex;
+      constexpr char digits[]="0123456789abcdef";
+      for(unsigned char c:panel.savedCharacter){hex.push_back(digits[c>>4]);hex.push_back(digits[c&15]);}
+      output->appendf("[EFF][Ins]\nSize=%u,%u\nLanguage=%s\nCharacterHex=%s\nTab=%s\nSettings=%d\n\n",
+                      panel.insWidth,panel.insHeight,panel.english?"en":"zh-CN",hex.c_str(),
+                      panel.selectedTab.c_str(),int(panel.showSettings));
     };
     ImGui::AddSettingsHandler(&handler);
   }
@@ -584,7 +608,7 @@ class Window {
       Localized(u8"设置 / Settings###settings","Settings###settings");
     const float buttonWidth=ImGui::CalcTextSize(settingsButton,nullptr,true).x+2*ImGui::GetStyle().FramePadding.x;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-buttonWidth));
-    if(ImGui::Button(settingsButton))showSettings=!showSettings;
+    if(ImGui::Button(settingsButton)){showSettings=!showSettings;saveLayoutAt=GetTickCount64()+500;}
     Item(Action::BrowseCharacter,"settings");
     if(store.modsHidden.load())ImGui::TextUnformatted(Localized(u8"所有 Mod 已临时隐藏","All Mods are temporarily hidden"));
     std::pair<std::string,std::string> nextHold;
@@ -592,6 +616,14 @@ class Window {
     else if(view&&view->characters&&!view->characters->empty()){
       const auto& groups=*view->characters;
       const auto& character=view->character;
+      if(restoreCharacter){
+        if(!groups.count(savedCharacter)||character==savedCharacter)restoreCharacter=false;
+        else if(GetTickCount64()>=nextCharacterRestoreAt){
+          Send(Action::BrowseCharacter,{},savedCharacter);
+          nextCharacterRestoreAt=GetTickCount64()+500;
+        }
+      }
+      if(!restoreCharacter&&savedCharacter!=character){savedCharacter=character;saveLayoutAt=GetTickCount64()+500;}
       const auto groupLabel=[&](const std::string& id){
         return id.empty()?std::string(Localized(u8"武器与其它 Mod","Weapons and other Mods")):id;
       };
@@ -602,7 +634,7 @@ class Window {
         for(const auto& [id,group]:groups){
           ImGui::PushID(id.c_str());
           if(ImGui::Selectable(groupLabel(id).c_str(),id==character)&&id!=character){
-            StopHold();Send(Action::BrowseCharacter,{},id);
+            StopHold();restoreCharacter=false;Send(Action::BrowseCharacter,{},id);
           }
           Item(Action::BrowseCharacter,id);
           ImGui::PopID();
@@ -628,12 +660,20 @@ class Window {
         }
         if(!any)ImGui::TextDisabled("%s",Localized(u8"这个角色没有此类控件","No controls in this category for this character"));
       };
+      const auto hasPanel=[](const auto& p){return !p.customGui.script.empty()||(p.program&&!p.program->ui.empty());};
+      const bool hasAuthorPanel=std::any_of(group.members.begin(),group.members.end(),[&](const auto& member){return hasPanel(view->graph->at(member.package));});
+      const bool applyRestoredTab=restoreTab&&!restoreCharacter;
+      if(applyRestoredTab&&selectedTab=="author"&&!hasAuthorPanel){selectedTab="appearance";saveLayoutAt=GetTickCount64()+500;}
       if(ImGui::BeginTabBar("##character-tabs")){
         auto tab=[&](const char* label,const char* id,auto draw){
           const auto title=std::string(label)+"###"+id;
-          const auto show=ImGui::BeginTabItem(title.c_str());
+          const auto flags=applyRestoredTab&&selectedTab==id?ImGuiTabItemFlags_SetSelected:ImGuiTabItemFlags_None;
+          const auto show=ImGui::BeginTabItem(title.c_str(),nullptr,flags);
           Item(Action::BrowseCharacter,"tab",id);
-          if(show){draw();ImGui::EndTabItem();}
+          if(show){
+            if(!restoreTab&&selectedTab!=id){selectedTab=id;saveLayoutAt=GetTickCount64()+500;}
+            draw();ImGui::EndTabItem();
+          }
         };
         tab(Localized(u8"外观","Appearance"),"appearance",[&]{Appearance(group);});
         tab(Localized(u8"动画","Animations"),"animation",[&]{drawMembers([](const auto& p){return !p.shapeAnimations.empty();},[&](const auto& p){Animations(p);});});
@@ -643,13 +683,13 @@ class Window {
             p.program->actions.end(),[](const auto& action){return action.second.exposed;}));},[&](const auto& p){Keys(p,nextHold);});
         });
         tab(Localized(u8"参数","Parameters"),"parameters",[&]{drawMembers([](const auto& p){return p.program||!p.controls.empty();},[&](const auto& p){Parameters(p);});});
-        const auto hasPanel=[](const auto& p){return !p.customGui.script.empty()||(p.program&&!p.program->ui.empty());};
-        if(std::any_of(group.members.begin(),group.members.end(),[&](const auto& member){return hasPanel(view->graph->at(member.package));}))
+        if(hasAuthorPanel)
           tab(Localized(u8"作者面板","Author panels"),"author",[&]{drawMembers(hasPanel,[&](const auto& p){
             if(!p.customGui.script.empty())CustomSettings(p);
             if(p.program&&!p.program->ui.empty())Program(p,true,false);
           });});
         ImGui::EndTabBar();
+        if(applyRestoredTab)restoreTab=false;
       }
     }else if(!store.modsHidden.load())ImGui::TextUnformatted(Localized(u8"没有已启用的 Mod","No enabled Mods"));
     if(nextHold!=std::make_pair(holdPackage,holdName)){
@@ -674,7 +714,15 @@ class Window {
   }
 public:
   explicit Window(Store& store):store(store){}
-  ~Window(){Visible(false);store.window=nullptr;store.editingText=false;ReleaseGraphics();if(gui){if(win32Ready)ImGui_ImplWin32_Shutdown();ImGui::DestroyContext(gui);gui=nullptr;}if(hwnd)DestroyWindow(hwnd);}
+  ~Window(){
+    if(gui){
+      ImGui::SetCurrentContext(gui);
+      if(saveLayoutAt||(shown&&layoutsDrawn))SaveGuiSettings();
+    }
+    Visible(false);store.window=nullptr;store.editingText=false;ReleaseGraphics();
+    if(gui){if(win32Ready)ImGui_ImplWin32_Shutdown();ImGui::DestroyContext(gui);gui=nullptr;}
+    if(hwnd)DestroyWindow(hwnd);
+  }
   HWND Handle()const{return hwnd;}
 #ifdef EIEM_PANEL_TEST
   ID3D11Device* TestDevice()const{return device.Get();}

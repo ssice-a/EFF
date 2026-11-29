@@ -1283,6 +1283,34 @@ ui.type=slider
   Require(tabs&&std::any_of(tabs->Tabs.begin(),tabs->Tabs.end(),[&](auto& tab){
     return strcmp(ImGui::TabBarGetTabName(tabs,&tab),"Appearance###appearance")==0;
   }),"the Ins tabs did not switch to English");
+  Install({first,other,Make("unrelated")});Pump();
+  Click(window.TestRect(Action::BrowseCharacter,""));Click(window.TestRect(Action::BrowseCharacter,"unrelated"));
+  Tab("parameters");
+  auto savedSnapshot=std::make_shared<EiemControlPanel::Snapshot>(*panel.Read());
+  Require(savedSnapshot->character=="unrelated","persistence fixture selected the wrong character");
+  panel.open=false;Pump();
+  {
+    EiemControlPanel::Store fresh;fresh.guiSettingsPath=layoutPath;fresh.gameWindow=owner;fresh.open=true;
+    auto initial=std::make_shared<EiemControlPanel::Snapshot>(*savedSnapshot);initial->character="lizhiyan";
+    fresh.Publish(initial);
+    EiemControlPanel::Window restored(fresh);
+    Require(restored.Create(),"could not create panel for page persistence");
+    restored.Tick(owner);
+    auto commands=fresh.Drain();
+    Require(std::any_of(commands.begin(),commands.end(),[](const auto& command){
+      return command.action==Action::BrowseCharacter&&command.name=="unrelated";
+    }),"saved character was not requested after recreation");
+    fresh.Publish(savedSnapshot);
+    for(int i=0;i<4;++i)restored.Tick(owner);
+    auto* restoredMain=ImGui::FindWindowByName("EFF controls");
+    auto* restoredTabs=restoredMain?ImGui::TabBarFindByID(restoredMain->GetID("##character-tabs")):nullptr;
+    Require(restoredTabs&&std::any_of(restoredTabs->Tabs.begin(),restoredTabs->Tabs.end(),[&](auto& tab){
+      return tab.ID==restoredTabs->SelectedTabId&&strcmp(ImGui::TabBarGetTabName(restoredTabs,&tab),"Parameters###parameters")==0;
+    }),
+            "saved character tab was not restored after recreation");
+    fresh.open=false;restored.Tick(owner);
+  }
+  panel.open=true;Pump();
   const auto revision=panel.Read()->revision;
   Install({});
   Pump();
