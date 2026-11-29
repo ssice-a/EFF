@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 namespace DemandGenerationReload {
 using FullResourceReload::Owner;
@@ -11,6 +12,9 @@ constexpr ULONGLONG kPrefabHolderPollMs=500;
 struct Prepared {
   std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> generation;
   EiemGlobalConfig config;
+  bool modsHidden=false;
+  bool reloadConfig=false;
+  bool saveAppearance=false;
 };
 enum class OwnerPhase {AwaitExisting, Queued, Released, WaitingModel, WaitingUI, Done, Ended, Failed};
 struct OwnerReload {
@@ -38,12 +42,50 @@ struct PathReload {
 };
 std::mutex mutex;
 std::shared_ptr<Prepared> pending;
+bool modsHidden=false;
+struct Committing {
+  std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> generation;
+  bool modsHidden=false;
+};
+std::optional<Committing> committing;
+struct AppearanceRequest {std::string character,mod;bool automatic=false;};
+std::optional<AppearanceRequest> appearanceRequest;
+bool settlingAppearance=false;
+std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> appearanceToSave;
+struct HiddenControls {std::filesystem::path root;EiemVariables values;};
+std::map<std::string,HiddenControls> hiddenControls;
 std::vector<PathReload> reloads;
 std::set<std::string> pendingUIPaths;
 size_t cursor=0;
 size_t uncoveredHelpers=0;
 bool active=false;
 uint64_t committedGeneration=0;
+
+bool RequestAppearance(const std::string& character,const std::string& mod,bool automatic) {
+  if(!FullResourceReload::enabled||!DemandLoadingProbe::enabled.load()){
+    RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex);
+  if(RuntimeControls::panel.appearanceStatus==EiemControlPanel::AppearanceStatus::Pending)return false;
+  appearanceRequest=AppearanceRequest{character,mod,automatic};
+  RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Pending;
+  SetEvent(queueEvent);
+  return true;
+}
+void FlushAppearance() {
+  std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> saved;
+  {std::lock_guard<std::mutex> lock(mutex);saved.swap(appearanceToSave);}
+  if(!saved)return;
+  try{
+    EiemEntryPreferences::WriteText(gameDirectory/"plugin"/"eff_appearance.ini",
+      EiemCharacterMods::ChoiceText(saved->appearanceChoices));
+    RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Ready;
+  }catch(const std::exception& error){
+    Log("[EFF-APPEARANCE] save=%s",error.what());
+    RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
+  }
+}
 
 void EnsureOwnerPathHash(Owner& owner) {
   if(!owner.pathHash.Get()) {
@@ -116,6 +158,7 @@ bool Affected(void* root,const DemandLoadingProbe::InstalledGeneration& next,con
     auto mesh=RuntimeShapes::SourceMesh(renderer.Get());
     auto spec=RuntimeShapes::Match(renderer.Get(),mesh);
     if(spec&&next.delta.packages.count(spec->package)&&!next.delta.controlOnlyPackages.count(spec->package))return true;
+    if(spec&&changedTargets.count(spec->target))return true;
     if(!path.empty()&&RuntimeShapes::Alive(mesh)){
       const auto name=SourceMeshName(String(RuntimeShapes::Call(RuntimeShapes::api.name,mesh)));
       for(const auto& target:changedTargets)if(target.first.asset==name){
@@ -167,10 +210,14 @@ std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> ExcludeMods(
     const std::set<std::string>& excluded) {
   if(excluded.empty())return source;
   auto next=std::make_shared<DemandLoadingProbe::InstalledGeneration>(*source);
-  for(const auto& id:excluded){
-    next->authors.erase(id);next->snapshot.erase(id);
-    next->targets.erase(std::remove_if(next->targets.begin(),next->targets.end(),[&](const auto& target){return target.mod==id;}),next->targets.end());
-  }
+  for(const auto& id:excluded){next->authors.erase(id);next->snapshot.erase(id);}
+  auto removeExcluded=[&](auto& targets){
+    targets.erase(std::remove_if(targets.begin(),targets.end(),[&](const auto& target){
+      return excluded.count(target.mod)!=0;
+    }),targets.end());
+  };
+  removeExcluded(next->declaredTargets);
+  removeExcluded(next->targets);
   auto packages=std::make_shared<std::vector<Package>>();
   for(const auto& package:*source->packages)if(!excluded.count(package.id))packages->push_back(package);
   next->packages=packages;
@@ -178,8 +225,8 @@ std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> ExcludeMods(
   for(const auto& package:*source->standalone)if(!excluded.count(package.id))standalone->push_back(package);
   next->standalone=standalone;
   auto previous=DemandLoadingProbe::CurrentInstalledGeneration();
-  next->delta=EiemDemandGenerationDiff::Compare(previous?previous->snapshot:EiemDemandGenerationDiff::Snapshot{},next->snapshot);
-  DemandLoadingProbe::RetainRestorationTargets(*next,previous.get());
+  if(!next->appearanceChoices.empty())DemandLoadingProbe::ApplyAppearance(*next);
+  DemandLoadingProbe::RefreshGenerationDelta(*next,previous.get());
   return next;
 }
 
@@ -260,14 +307,52 @@ Owner MakeUIOwner(void* root,const FullResourceReload::LiveUIModel& live) {
   return owner;
 }
 
-void Prepare() {
+void Prepare(bool toggle=false,bool readConfig=true) {
+  std::optional<AppearanceRequest> requested;
   try {
     auto candidate=std::make_shared<Prepared>();
-    candidate->generation=DemandLoadingProbe::PrepareInstalledGeneration();
+    std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> previous;
+    bool useInstalledDeclarations=false;
+    {std::lock_guard<std::mutex> lock(mutex);
+      const bool current=committing?committing->modsHidden:modsHidden;
+      requested.swap(appearanceRequest);
+      candidate->modsHidden=pending?pending->modsHidden:current;
+      if(toggle)candidate->modsHidden=!candidate->modsHidden;
+      candidate->reloadConfig=readConfig||(pending&&pending->reloadConfig);
+      candidate->saveAppearance=bool(requested)||(pending&&pending->saveAppearance);
+      useInstalledDeclarations=requested&&!candidate->reloadConfig&&!candidate->modsHidden&&!pending&&!committing&&!modsHidden;
+      if(!candidate->modsHidden&&pending&&pending->saveAppearance)previous=pending->generation;
+      else if(committing)previous=committing->generation;
+      if(toggle&&!candidate->reloadConfig&&!candidate->saveAppearance&&candidate->modsHidden==current){
+        pending.reset();
+        return;
+      }
+    }
+    candidate->config=candidate->reloadConfig?EiemEntrySettings::Read(gameDirectory):settings.Get();
+    if(candidate->modsHidden&&candidate->saveAppearance){
+      candidate->saveAppearance=false;requested.reset();
+      RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
+    }
+    if(!previous)previous=DemandLoadingProbe::CurrentInstalledGeneration();
+    auto choices=previous?previous->appearanceChoices:EiemCharacterMods::Choices{};
+    if(candidate->modsHidden)candidate->generation=DemandLoadingProbe::PrepareHiddenGeneration(std::move(choices));
+    else {
+      if(requested){
+        if(requested->automatic)choices.erase(requested->character);
+        else choices.insert_or_assign(requested->character,requested->mod);
+      }
+      if(useInstalledDeclarations&&previous&&DemandLoadingProbe::InstalledGenerationFilesUnchanged(*previous)){
+        auto selected=std::make_shared<DemandLoadingProbe::InstalledGeneration>(*previous);
+        selected->serial=++DemandLoadingProbe::installedGenerationSerial;
+        selected->appearanceChoices=std::move(choices);
+        DemandLoadingProbe::ApplyAppearance(*selected);
+        DemandLoadingProbe::RefreshGenerationDelta(*selected,previous.get());
+        candidate->generation=std::move(selected);
+      }else candidate->generation=DemandLoadingProbe::BuildInstalledGeneration({},candidate->config.modTextureMaxSize,choices);
+    }
     Require(bool(candidate->generation),"Format 3 F10 candidate generation is absent");
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
       "Format 3 Mod files changed while F10 declarations were prepared");
-    candidate->config=EiemEntrySettings::Read(gameDirectory);
     std::set<std::string> excluded;auto expected=candidate->config.reload.vk,gui=candidate->config.gui.vk;
     for(const auto& package:*candidate->generation->packages){
       try{
@@ -279,6 +364,8 @@ void Prepare() {
       catch(const std::exception& error){excluded.insert(package.id);Log("[DEMAND-F10-MOD-SKIP] mod=%s reason=%s otherModsContinue=1",package.id.c_str(),error.what());}
     }
     candidate->generation=ExcludeMods(candidate->generation,excluded);
+    if(requested&&!requested->automatic)Require(candidate->generation->appearance.count(requested->character),
+      "requested appearance is no longer installed");
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
       "Format 3 Mod files changed while F10 declarations were validated");
     {std::lock_guard<std::mutex> lock(mutex);pending=candidate;}
@@ -287,9 +374,14 @@ void Prepare() {
       (unsigned long long)candidate->generation->serial,int(delta.changed),candidate->generation->packages->size(),
       delta.addedPackages.size(),delta.removedPackages.size(),delta.modifiedPackages.size(),delta.targets.size());
   } catch(const std::exception& error) {
-    {std::lock_guard<std::mutex> lock(mutex);pending.reset();}
+    if(requested)RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
     Log("[DEMAND-F10-REJECT] phase=prepare reason=%s previousGenerationRetained=1 resourcePayloadBytesRead=0",error.what());
   }
+}
+
+bool HasAppearanceRequest() {
+  std::lock_guard<std::mutex> lock(mutex);
+  return appearanceRequest.has_value();
 }
 
 void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate) {
@@ -426,17 +518,46 @@ void Commit(std::shared_ptr<Prepared> candidate) {
     "Format 3 Mod files changed before F10 publication");
   auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
   const bool reuseResources=installed&&!candidate->generation->delta.changed&&
-    installed->snapshot==candidate->generation->snapshot;
+    installed->snapshot==candidate->generation->snapshot&&
+    installed->appearanceChoices==candidate->generation->appearanceChoices;
   const auto& resources=reuseResources?installed:candidate->generation;
   RuntimeControls::State controls=RuntimeControls::PrepareInstalled(candidate->generation->packages,candidate->generation->standalone,candidate->config);
   RuntimeControls::MergeLive(controls);
+  std::map<std::string,HiddenControls> capture;
+  if(candidate->modsHidden&&!modsHidden&&RuntimeControls::controlGraph)
+    for(const auto& package:*RuntimeControls::controlGraph)
+      capture.emplace(package.id,HiddenControls{package.root,RuntimeControls::variables.at(package.id)});
+  if(!candidate->modsHidden&&modsHidden){
+    for(const auto& package:*controls.graph){
+      const auto saved=hiddenControls.find(package.id);
+      if(saved==hiddenControls.end()||saved->second.root!=package.root)continue;
+      for(const auto& value:saved->second.values){
+        if(!package.defaults.count(value.first))continue;
+        if(package.program){const auto parameter=package.program->parameters.find(value.first);
+          if(parameter!=package.program->parameters.end()&&parameter->second.computed)continue;}
+        try{EiemEntryPreferences::Validate(package,{{value.first,value.second}});controls.variables.at(package.id).at(value.first)=value.second;}
+        catch(const std::exception&){}
+      }
+    }
+    RuntimeControls::PreparePanel(controls);
+  }
+  const auto preparedSettings=EiemEntrySettings::Prepare(candidate->config);
+  const auto appearance=std::make_shared<const EiemCharacterMods::Choices>(resources->appearance);
   AddAffectedOwners(*candidate->generation);
   auto graph=candidate->generation->packages;RuntimeControls::Swap(controls);
-  std::atomic_store(&published,graph);settings.Publish(candidate->config);
+  std::atomic_store(&published,graph);settings.PublishPrepared(preparedSettings);
   RuntimeAttachments::CommitResourceGeneration(resources);
+  settlingAppearance=candidate->saveAppearance;
+  RuntimeControls::panel.PublishAppearance(appearance);
   RuntimeBones::RefreshControls(candidate->generation->delta.controlOnlyPackages);
   auto next=generation.load()+1;
   RuntimeShapes::packageGeneration=next;RuntimeShapes::checkedGeneration=next;generation.store(next);
+  if(candidate->modsHidden!=modsHidden){
+    hiddenControls.swap(capture);
+    {std::lock_guard<std::mutex> lock(mutex);modsHidden=candidate->modsHidden;}
+    RuntimeControls::panel.modsHidden=candidate->modsHidden;
+    Log("[ENTRY-MOD-VISIBILITY] hidden=%d generation=%llu",int(modsHidden),(unsigned long long)resources->serial);
+  }
   committedGeneration=resources->serial;active=true;
   size_t ownerCount=0;for(const auto& batch:reloads)ownerCount+=batch.owners.size();
   Log("[DEMAND-F10-COMMIT] generation=%llu mods=%zu targets=%zu changed=%d paths=%zu owners=%zu pendingUIPaths=%zu uncoveredHelpers=%zu payloadsPreloaded=0 ownerReload=game-lifecycle generationProxyNamespace=1 nativeGenerationIdentity=1 nativeGameBundlesRetained=1 oldBundleLeaseBarrier=0 resourceGenerationReused=%d",
@@ -740,9 +861,23 @@ void ResumeDeferredPrefabRetries() {
 
 void Frame() {
   std::shared_ptr<Prepared> candidate;
-  if(!active){std::lock_guard<std::mutex> lock(mutex);candidate.swap(pending);}
-  if(candidate)try{Commit(std::move(candidate));}
-    catch(const std::exception& error){Log("[DEMAND-F10-REJECT] phase=commit reason=%s previousGenerationRetained=1",error.what());return;}
+  if(!active){std::lock_guard<std::mutex> lock(mutex);candidate.swap(pending);
+    if(candidate)committing=Committing{candidate->generation,candidate->modsHidden};}
+  if(candidate){
+    try{
+      auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
+      if(candidate->generation->comparedWith!=(installed?installed->serial:0)){
+        auto resolved=std::make_shared<DemandLoadingProbe::InstalledGeneration>(*candidate->generation);
+        DemandLoadingProbe::RefreshGenerationDelta(*resolved,installed.get());
+        candidate->generation=std::move(resolved);
+      }
+      Commit(candidate);
+    }catch(const std::exception& error){
+      if(candidate->saveAppearance)RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
+      Log("[DEMAND-F10-REJECT] phase=commit reason=%s previousGenerationRetained=1",error.what());
+    }
+    std::lock_guard<std::mutex> lock(mutex);committing.reset();
+  }
   if(!RuntimeShapes::Main())return;
   ResumeDeferredPrefabRetries();
   if(!active)return;
@@ -791,6 +926,16 @@ void Frame() {
   }
   if(pendingUIPaths.empty()&&settledPaths==reloads.size()){
     active=false;
+    if(settlingAppearance){
+      settlingAppearance=false;
+      auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
+      if(failed||failedPaths||uncoveredHelpers)
+        RuntimeControls::panel.appearanceStatus=EiemControlPanel::AppearanceStatus::Failed;
+      else{
+        {std::lock_guard<std::mutex> lock(mutex);appearanceToSave=installed;}
+        SetEvent(queueEvent);
+      }
+    }
     size_t refreshed=0,ended=0;for(const auto& batch:reloads)for(const auto& item:batch.owners){
       if(item.phase==OwnerPhase::Done)++refreshed;if(item.phase==OwnerPhase::Ended)++ended;
     }

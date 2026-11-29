@@ -4,9 +4,13 @@
 #include "eiem_entry_controls.h"
 namespace RuntimeMaterials {void Register(void*,void*,const RuntimeControls::Spec&);void Frame();void Forget(void*);void Install(void**,size_t);}
 namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets();}
+namespace RuntimeGameBones {void Tail() noexcept;bool OwnsShape(void*,int);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
 namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);void OwnerReleasing(void*) noexcept;void Frame();}
 namespace RuntimeAnimations {void Frame(double,int);}
 namespace FullResourceReload {void HelperReady(void*);}
+#if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
+namespace GameAnimationOrderProbe {void Frame();}
+#endif
 #if defined(EIEM_MOD_ANIMATION_PROBE)
 namespace ModAnimationProbe {
  void BeginFrame();void Forget(void*);
@@ -49,6 +53,8 @@ struct Bound {
   std::map<std::string,int> indices;
   bool nativeEnabled = true;
   bool authorVisible = true;
+  bool animationCompanion = false;
+  bool animationVisible = false;
   bool tracksNativeEnabled = false;
   bool restoreNativeIntent = false;
   bool modelReady = false;
@@ -57,7 +63,7 @@ struct Bound {
   uint64_t visibilityRevision=~uint64_t(0);
   bool shapeCompatible = true;
 };
-struct RetiredNativeIntent {Ref renderer;bool nativeEnabled=true;};
+struct RetiredNativeIntent {Ref renderer;bool nativeEnabled=true;bool animationCompanion=false;};
 struct Snapshot { Ref mesh; };
 struct CaptureScope {
   CaptureScope* previous = nullptr;
@@ -87,6 +93,7 @@ struct Api {
   void *attributeCount = nullptr, *attributeDescriptor = nullptr, *bonesPerVertex = nullptr, *filterMesh = nullptr;
   void *getComponent = nullptr, *filterType = nullptr;
   void *rendererGameObject = nullptr;
+  void *activeInHierarchy = nullptr, *forceRenderingOff = nullptr;
 } api;
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> boundCount{0};
@@ -226,7 +233,8 @@ void RetireRenderer(void* renderer) {
   try {
     auto target=found->second.renderer.Get();
     if(target==renderer&&Alive(target)&&found->second.tracksNativeEnabled)
-      retiredNativeIntents[renderer]=RetiredNativeIntent{Ref::Make(target,true),found->second.nativeEnabled};
+      retiredNativeIntents[renderer]=RetiredNativeIntent{Ref::Make(target,true),found->second.nativeEnabled,
+                                                        found->second.animationCompanion};
   } catch(const std::exception& e) {Log("[CONTROL-RUNTIME-GAP] nativeIntentRetire=%s",e.what());}
   bound.erase(found);
   boundCount.store(unsigned(bound.size()));
@@ -305,7 +313,8 @@ const Spec* Match(void* renderer,void* mesh) {
     if(Alive(owner.Get())) {
       auto marker=EiemDirectory::RendererPartMarker(String(Call(api.name,owner.Get())));
       auto part=specs.find(marker);
-      if(part!=specs.end()&&(!meshSpec||part->second.meshResource==meshSpec->meshResource))return &part->second;
+      if(part!=specs.end()&&(!meshSpec||(part->second.package==meshSpec->package&&
+          part->second.meshResource==meshSpec->meshResource)))return &part->second;
     }
   }
   return meshSpec;
@@ -323,7 +332,8 @@ void Bind(void* renderer, void* mesh, const Spec& spec) {
   // uses the asset. Keep that wrapper until this Renderer binding retires;
   // native validity is still checked independently on the main thread.
   Bound b{Ref::Make(renderer,true),Ref::Make(mesh,false),spec.marker,{}};
-  b.tracksNativeEnabled=bool(spec.visible);
+  b.animationCompanion=spec.additive&&!spec.gameSkeleton.empty();
+  b.tracksNativeEnabled=bool(spec.visible)||b.animationCompanion;
   b.shapeCompatible=spec.channels.empty();
   if(!spec.channels.empty()) {
     auto rendererKind=RendererKind(renderer);
@@ -342,7 +352,7 @@ void Bind(void* renderer, void* mesh, const Spec& spec) {
   }
   if(RendererKind(renderer)==23)b.filter=Ref::Make(SourceFilter(renderer),false);
   bool restoredNativeIntent=TakeRetiredNativeIntent(renderer,b.nativeEnabled);
-  if (spec.visible) {
+  if (b.tracksNativeEnabled) {
     if(restoredNativeIntent)b.restoreNativeIntent=true;
     else b.nativeEnabled=ActualEnabled(renderer);
   }
@@ -603,7 +613,7 @@ void* GetMesh(void* renderer) {
   if (!enabled || !scope || building || !renderer || packageGeneration != generation.load()) return mesh;
   try {
     if (!Main()) return mesh;
-    const auto* spec = Match(mesh);
+    const auto* spec = Match(renderer,mesh);
     if (!spec || spec->channels.empty()) return mesh; // Uncontrolled/shape-free consumers retain native capture.
     struct Guard { Guard() { building=true; } ~Guard() { building=false; } } guard;
     return SnapshotFor(renderer,mesh,*spec);
@@ -674,6 +684,9 @@ void Reset(void* self, void* info) {
   if (retained) Log("[SHAPE-CAPTURE-RESET] controller=%p retained=%zu awaitingNativeRelease=1",self,retained);
   } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] reset=%s",e.what()); }
 }
+bool AllowsVisibility(const Bound& binding) {
+  return binding.authorVisible&&(!binding.animationCompanion||binding.animationVisible);
+}
 // Native intent and author visibility are separate. A game request to disable
 // a controlled Renderer remains disabled even when the author's part is shown.
 void SetEnabled(void* renderer,bool nativeRequest) {
@@ -688,13 +701,13 @@ void SetEnabled(void* renderer,bool nativeRequest) {
         if (binding.tracksNativeEnabled) binding.nativeEnabled=nativeRequest;
         if (spec==specs.end()) {
           // F10 may leave this model in use until its native owner can release it.
-          if (binding.tracksNativeEnabled && binding.modelReady)
-            output=nativeRequest && binding.authorVisible;
-        } else if (spec->second.visible) {
+          if (binding.tracksNativeEnabled && (binding.modelReady || binding.animationCompanion))
+            output=nativeRequest && AllowsVisibility(binding);
+        } else if (binding.tracksNativeEnabled) {
           binding.nativeEnabled=nativeRequest;
-          if (nativeRequest && binding.modelReady)
+          if (spec->second.visible && nativeRequest && binding.modelReady)
             binding.authorVisible=spec->second.visible->Evaluate(EffectiveValues(spec->second.package))!=0;
-          output=nativeRequest && (!binding.modelReady || binding.authorVisible);
+          output=nativeRequest && ((!binding.modelReady && !binding.animationCompanion) || AllowsVisibility(binding));
         }
       } else {
         auto retired=retiredNativeIntents.find(renderer);
@@ -702,6 +715,7 @@ void SetEnabled(void* renderer,bool nativeRequest) {
           auto target=retired->second.renderer.Get();
           if(target==renderer&&Alive(target)) {
             retired->second.nativeEnabled=nativeRequest;
+            if(retired->second.animationCompanion)output=false;
           }
           else retiredNativeIntents.erase(retired);
         }
@@ -710,18 +724,26 @@ void SetEnabled(void* renderer,bool nativeRequest) {
   } catch(const std::exception& e) {Log("[CONTROL-RUNTIME-GAP] nativeEnabled=%s",e.what());}
   originalEnabledSetter(renderer,output);
 }
+bool WriteVisibility(void* renderer,const Bound& binding) {
+  const bool target=binding.nativeEnabled && AllowsVisibility(binding);
+  const bool changed=ActualEnabled(renderer)!=target;
+  if(changed){
+    struct Guard {bool old=visibilityWriting;Guard(){visibilityWriting=true;}~Guard(){visibilityWriting=old;}} guard;
+    originalEnabledSetter(renderer,target);
+    Require(ActualEnabled(renderer)==target,"runtime visibility readback mismatch");
+  }
+  return changed;
+}
 void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfChanged=false) {
-  if (!spec.visible || !binding.modelReady) return;
+  if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion)) return;
   if(onlyIfChanged&&binding.visibilityRevision==RuntimeControls::valueRevision)return;
-  binding.authorVisible=spec.visible->Evaluate(EffectiveValues(spec.package))!=0;
-  bool target=binding.nativeEnabled && binding.authorVisible;
-  struct Guard {bool old=visibilityWriting;Guard(){visibilityWriting=true;}~Guard(){visibilityWriting=old;}} guard;
-  if (ActualEnabled(renderer)==target) {binding.visibilityRevision=RuntimeControls::valueRevision;return;}
-  originalEnabledSetter(renderer,target);
-  Require(ActualEnabled(renderer)==target,"runtime visibility readback mismatch");
+  const auto first=binding.visibilityRevision==~uint64_t(0);
+  binding.authorVisible=!spec.visible||spec.visible->Evaluate(EffectiveValues(spec.package))!=0;
+  const bool changed=WriteVisibility(renderer,binding);
   binding.visibilityRevision=RuntimeControls::valueRevision;
-  Log("[CONTROL-RUNTIME-VISIBILITY] package=%s part=%s renderer=%p authorVisible=%d nativeEnabled=%d enabled=%d",
-      spec.package.c_str(),spec.part.c_str(),renderer,int(binding.authorVisible),int(binding.nativeEnabled),int(target));
+  if(changed||(first&&binding.animationCompanion))
+    Log("[CONTROL-RUNTIME-VISIBILITY] package=%s part=%s renderer=%p authorVisible=%d nativeEnabled=%d enabled=%d",
+        spec.package.c_str(),spec.part.c_str(),renderer,int(binding.authorVisible),int(binding.nativeEnabled),int(ActualEnabled(renderer)));
 }
 void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
   if (registrationPaused) return;
@@ -729,17 +751,22 @@ void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
     Bind(renderer,mesh,*spec);
     auto& binding=bound.at(renderer);
     if(modelReady && !binding.modelReady) {
-      // Before first completion there is no author filtering. Reused instances
-      // retain their native intent independently of the rendered flag.
-      if(spec->visible&&!binding.restoreNativeIntent) binding.nativeEnabled=ActualEnabled(renderer);
+      // Companions are already hidden during initialization. Their actual flag
+      // no longer reflects the game's last enabled request.
+      if(binding.tracksNativeEnabled&&!binding.animationCompanion&&!binding.restoreNativeIntent)
+        binding.nativeEnabled=ActualEnabled(renderer);
       binding.restoreNativeIntent=false;
       binding.modelReady=true;
     }
     ApplyVisibility(renderer,binding,*spec);
-    if(modelReady&&!spec->skeleton.empty()&&!binding.bonesRegistered){
+    if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty())&&!binding.bonesRegistered){
       RuntimeBones::Register(renderer,*spec);binding.bonesRegistered=true;
     }
     if(modelReady)RuntimeMaterials::Register(renderer,mesh,*spec);
+  }
+  if(modelReady){
+    RuntimeGameBones::RegisterAnchors(renderer,mesh);
+    RuntimeGameBones::RegisterSkin(renderer);
   }
 }
 bool CurrentGeneration() {
@@ -923,6 +950,7 @@ void ApplyOutputs(int frame) {
       auto channel=it->second.indices.find(control.first);
       if(channel==it->second.indices.end())continue;
       int index=channel->second;
+      if(RuntimeGameBones::OwnsShape(renderer,index))continue;
       float target=float(ShapeValue(spec->package,control.second)*100.0);
       void* readArgs[]={&index};
       float before=Scalar<float>(api.getWeight,renderer,readArgs);
@@ -948,7 +976,11 @@ void FrameTick(void* self,void* info) {
   originalFrameTick(self,info);
   try {
     Update();
+    RuntimeGameBones::Tail();
     RuntimeBones::FrameRetargets();
+#if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
+    GameAnimationOrderProbe::Frame();
+#endif
   } catch(const std::exception& e) { Log("[SHAPE-RUNTIME-GAP] frameUpdate=%s",e.what()); }
 }
 void Init(void* self, void* renderers, void* configs, void* custom, bool skip, void* info) {
@@ -993,6 +1025,8 @@ void InstallOptional(void** assemblies,size_t count) {
     api.mesh=Exact(skin,"get_sharedMesh",{},"UnityEngine.Mesh",false);
     auto renderer=FindClass("UnityEngine","Renderer",assemblies,count);
     api.rendererGameObject=Exact(FindClass("UnityEngine","Component",assemblies,count),"get_gameObject",{},"UnityEngine.GameObject",false);
+    api.activeInHierarchy=Exact(FindClass("UnityEngine","GameObject",assemblies,count),"get_activeInHierarchy",{},"System.Boolean",false);
+    api.forceRenderingOff=Exact(FindClass("UnityEngine","Renderer",assemblies,count),"get_forceRenderingOff",{},"System.Boolean",false);
     Require(api.rendererGameObject,"runtime Renderer GameObject getter unavailable");
     api.getEnabled=Exact(renderer,"get_enabled",{},"System.Boolean",false);
     Require(api.getEnabled,"runtime Renderer enabled getter unavailable");

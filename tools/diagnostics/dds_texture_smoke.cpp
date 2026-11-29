@@ -17,7 +17,22 @@ int main(){try{
   volume=photoshop;volume[113]=2;Rejected([&]{D::Parse(volume,volume.size()+extent);});
   auto invalid=header;invalid[140]=2;Rejected([&]{D::Parse(invalid,invalid.size()+extent);});
   invalid=header;invalid[144]=5;Rejected([&]{D::Parse(invalid,invalid.size()+extent);});
+  for(auto limit:{0u,4u,2u,1u}){
+   const auto capped=D::LimitSize(layout,limit);
+   Require(capped.offset+capped.bytes==layout.offset+layout.bytes&&
+     capped.bytes==D::MipBytes(capped.width,capped.height,capped.mips,format)&&
+     capped.format==layout.format&&capped.linear==layout.linear,"DDS cap changed the mip tail or color space");
+   Require(limit?std::max(capped.width,capped.height)<=limit:capped.offset==layout.offset,"DDS cap chose the wrong mip");
+  }
  }
+ const auto header=D::Header(8192,8192,14,25,false);
+ const auto full=D::Parse(header,header.size()+D::MipBytes(8192,8192,14,25));
+ const auto capped=D::LimitSize(full,4096);
+ Require(capped.width==4096&&capped.height==4096&&capped.mips==13&&
+         capped.offset==148+64*1024*1024&&full.bytes-capped.bytes==64*1024*1024,"8K BC7 cap did not omit exactly the highest mip");
+ const auto shortHeader=D::Header(8192,4096,1,27,true);
+ const auto shortLayout=D::Parse(shortHeader,shortHeader.size()+D::MipBytes(8192,4096,1,27));
+ Require(D::LimitSize(shortLayout,4096).offset==shortLayout.offset,"DDS cap discarded the only mip");
  // Native metadata and editable DDS pixels are disjoint disk spans. A read
  // crossing both boundaries must have exactly the original native bytes.
  auto metadata=std::make_shared<const Bytes>(Bytes{1,2,3,4,5,6});auto dds=D::Header(4,4,1,25,false);dds.insert(dds.end(),16,0x51);size_t reads=0;

@@ -79,7 +79,9 @@ int main() {
     std::ifstream distributionText("config/eff.ini");EiemGlobalConfig distributionConfig;
     Require(distributionText&&EiemParseGlobalConfig(distributionText,&distributionConfig,configError)&&
             !distributionConfig.detailedDiagnostics&&distributionConfig.reload.vk==defaultConfig.reload.vk&&
-            distributionConfig.gui.vk==defaultConfig.gui.vk&&distributionConfig.disableCameraFade==defaultConfig.disableCameraFade,
+            distributionConfig.gui.vk==defaultConfig.gui.vk&&distributionConfig.disableCameraFade==defaultConfig.disableCameraFade&&
+            defaultConfig.toggleMods.vk==VK_F11&&distributionConfig.toggleMods==defaultConfig.toggleMods&&
+            distributionConfig.modTextureMaxSize==0&&defaultConfig.modTextureMaxSize==0,
             "distributed eff.ini disagrees with generated defaults");
     for(bool enabled : {true,false}) {
       std::istringstream text(std::string("[Diagnostics]\ndetailed=")+(enabled?"true\n":"false\n"));
@@ -93,10 +95,18 @@ int main() {
       std::istringstream input(text);EiemGlobalConfig parsed;
       Require(!EiemParseGlobalConfig(input,&parsed,configError),"invalid diagnostics setting accepted");
     }
+    std::istringstream capped("[Hotkeys]\ntoggle_mods=Ctrl+F11\n[Graphics]\nmod_texture_max_size=4096\n");
+    Require(EiemParseGlobalConfig(capped,&distributionConfig,configError)&&distributionConfig.modTextureMaxSize==4096&&
+            distributionConfig.toggleMods==EiemKeyChord{VK_F11,MOD_CONTROL},"Mod visibility or DDS cap setting was ignored");
+    for(const char* text : {"[Hotkeys]\ntoggle_mods=F10\n","[Graphics]\nmod_texture_max_size=4096x\n",
+                            "[Graphics]\nmod_texture_max_size=-1\n","[Graphics]\nmod_texture_max_size=16385\n"}){
+      std::istringstream input(text);
+      Require(!EiemParseGlobalConfig(input,&distributionConfig,configError),"invalid Mod visibility/graphics setting accepted");
+    }
     AP_HotkeyInfo hotkeys[3]{};
-    Require(AP_GetHotkeys(hotkeys,3)==2&&std::string(hotkeys[0].configKey)=="reload"&&
-            std::string(hotkeys[1].configKey)=="gui",
-            "plugin API still advertises a separate effects hotkey");
+    Require(AP_GetHotkeys(hotkeys,2)==2&&AP_GetHotkeys(hotkeys,3)==3&&std::string(hotkeys[0].configKey)=="reload"&&
+            std::string(hotkeys[1].configKey)=="gui"&&std::string(hotkeys[2].configKey)=="toggle_mods",
+            "plugin API did not advertise all current global hotkeys");
     auto mods = root / "plugin/mods";
     Require(DiscoverModRoots().empty()&&InstalledAuthorsMatch({}),"deleted/missing mods directory is not an empty set");
     std::filesystem::create_directories(mods);

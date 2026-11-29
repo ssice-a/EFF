@@ -5,7 +5,7 @@ using RuntimeShapes::Ref;using RuntimeShapes::Call;using RuntimeShapes::Scalar;
 using Components=std::array<float,4>;
 struct Api {void *blockClass=nullptr,*ctor=nullptr,*copy=nullptr,*getSlot=nullptr,*getGlobal=nullptr,*empty=nullptr,*propertyId=nullptr,*has=nullptr,*materials=nullptr,*setFloat=nullptr,*setVector=nullptr,*setColor=nullptr,*getVector=nullptr;
  void *clone=nullptr,*sharedMaterial=nullptr,*setSharedMaterial=nullptr,*materialFloat=nullptr,*materialVector=nullptr,*materialColor=nullptr,*getMaterialVector=nullptr;
- void *getMaterialColor=nullptr,*hasBlockVector=nullptr;
+ void *getMaterialColor=nullptr,*hasBlockVector=nullptr,*getTag=nullptr;
  bool(*emptyIcall)(void*)=nullptr;
  bool(*hasBlockVectorIcall)(void*,int)=nullptr;} api;
 using SlotSetter=void(*)(void*,void*,int);using GlobalSetter=void(*)(void*,void*);
@@ -94,12 +94,22 @@ void SetGlobal(void* renderer,void* block){originalGlobal(renderer,block);EiemLo
 void GetSlot(void* renderer,void* block,int slot){originalGetSlot(renderer,block,slot);EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRead);if(internalRead||slot||!hasBindings.load(std::memory_order_relaxed)||unityThread.load(std::memory_order_relaxed)!=GetCurrentThreadId())return;auto it=bound.find(renderer);if(it==bound.end()||!it->second.installed)return;performance.hit=true;
  try{void* args[]={it->second.baseline.Get()};Call(api.copy,block,args);}catch(const std::exception& e){Log("[MATERIAL-ANIMATION-GAP] gameRead=%s",e.what());}}
 void Forget(void* renderer){auto it=bound.find(renderer);if(it!=bound.end()){Restore(it->second);bound.erase(it);hasBindings.store(!bound.empty(),std::memory_order_relaxed);}}
-void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec){
+void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec) try {
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRegister);
  if(!enabled||bound.count(renderer))return;auto graph=RuntimeControls::controlGraph;if(!graph)return;const Package* owner=nullptr;for(const auto& p:*graph)if(p.id==spec.package)owner=&p;if(!owner)return;
  std::map<std::string,Property> properties;for(const auto& row:owner->materialTracks)if(row.second.material==spec.material){const auto& t=row.second;auto& property=properties[t.property];Require(property.kind.empty()||property.kind==t.kind,"material animated property type differs");property.kind=t.kind;property.name=t.property;Require(property.channels.emplace(t.component,row.first).second,"material animated component duplicate");}
  if(properties.empty())return;performance.hit=true;
- auto mats=Ref::Make(Call(api.materials,renderer),false);auto materials=FullResourceReload::ReferenceArray(mats.Get(),1);Require(RuntimeShapes::Alive(materials.front()),"material animation target material missing");
+ auto mats=Ref::Make(Call(api.materials,renderer),false);
+ Require(mats.Get(),"material animation target slots unavailable");
+ auto materials=FullResourceReload::ReferenceArray(mats.Get());
+ Require(materials.size()==1&&RuntimeShapes::Alive(materials.front()),"material animation requires one live material slot");
+ if(spec.scopedMaterial){
+   auto key=Ref::Make(il2cpp_string_new(EiemDemandMaterialAssembly::scopedMaterialTag),false);
+   auto fallback=Ref::Make(il2cpp_string_new(""),false);
+   bool searchFallbacks=false;
+   void* args[]={key.Get(),&searchFallbacks,fallback.Get()};
+   if(!api.getTag||String(Call(api.getTag,materials.front(),args))!="1")return;
+ }
  Bound b;b.renderer=Ref::Make(renderer,true);b.mesh=Ref::Make(mesh,false);b.package=spec.package;b.marker=spec.marker;b.baseline=Block();b.work=Block();b.observeAt=GetTickCount64()+1000;
  for(auto& row:properties){auto& property=row.second;auto key=Ref::Make(il2cpp_string_new(row.first.c_str()),false);void* args[]={key.Get()};
   if(!Scalar<unsigned char>(api.has,materials.front(),args)||
@@ -117,6 +127,10 @@ void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec){
   for(const auto& property:b.properties)for(const auto& channel:property.channels)consumes|=clip.second.tracks.count(channel.second)!=0;
   auto source=clip.second.sampleSource;if(consumes&&source&&source->activity&&activities.insert(source->activity.get()).second)b.sampleOwners.push_back(std::make_shared<EiemAnimationSamples::Owner>(source->activity));}
  bound.emplace(renderer,std::move(b));unityThread.store(GetCurrentThreadId(),std::memory_order_relaxed);hasBindings.store(true,std::memory_order_relaxed);Log("[MATERIAL-ANIMATION-BIND] package=%s part=%s properties=%zu rendererSlot=0 sharedMaterialUnchanged=1",spec.package.c_str(),spec.part.c_str(),properties.size());
+} catch(const std::exception& error) {
+ // Native model completion can visit a reused renderer whose material is
+ // unavailable. Keep its mesh controls and continue registering siblings.
+ Log("[MATERIAL-ANIMATION-GAP] package=%s part=%s renderer=%p registration=%s",spec.package.c_str(),spec.part.c_str(),renderer,error.what());
 }
 void Frame(){EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialFrame);if(!enabled)return;performance.hit=!bound.empty();if(revision!=RuntimeControls::revision){for(auto& row:bound)Restore(row.second);bound.clear();revision=RuntimeControls::revision;
   for(const auto& row:RuntimeShapes::bound){auto spec=RuntimeControls::specs.find(row.second.marker);if(spec!=RuntimeControls::specs.end()&&row.second.modelReady)Register(row.second.renderer.Get(),row.second.mesh.Get(),spec->second);}}
@@ -141,6 +155,7 @@ void Install(void** assemblies,size_t count){try{
  Require(api.empty||api.emptyIcall,"material block emptiness engine binding absent");
  api.getSlot=method(renderer,"GetPropertyBlock",{"UnityEngine.MaterialPropertyBlock","System.Int32"},"System.Void",false);api.getGlobal=method(renderer,"GetPropertyBlock",{"UnityEngine.MaterialPropertyBlock"},"System.Void",false);
  api.materials=method(renderer,"get_sharedMaterials",{},"UnityEngine.Material[]",false);api.has=method(material,"HasProperty",{"System.String"},"System.Boolean",false);
+ api.getTag=Exact(material,"GetTag",{"System.String","System.Boolean","System.String"},"System.String",false);
  api.sharedMaterial=method(renderer,"get_sharedMaterial",{},"UnityEngine.Material",false);api.setSharedMaterial=method(renderer,"set_sharedMaterial",{"UnityEngine.Material"},"System.Void",false);
  api.clone=method(FindClass("UnityEngine","Object",assemblies,count),"Instantiate",{"UnityEngine.Object"},"UnityEngine.Object",true);
  api.materialFloat=method(material,"SetFloat",{"System.Int32","System.Single"},"System.Void",false);api.materialVector=method(material,"SetVector",{"System.Int32","UnityEngine.Vector4"},"System.Void",false);api.materialColor=method(material,"SetColor",{"System.Int32","UnityEngine.Color"},"System.Void",false);

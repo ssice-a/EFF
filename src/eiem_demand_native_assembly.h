@@ -43,15 +43,28 @@ struct Author {
   std::map<std::string,std::string> markers;
   std::map<std::string,std::pair<std::shared_ptr<A::Catalog>,std::string>> meshSources;
   std::map<std::string,std::pair<std::shared_ptr<A::Catalog>,std::string>> materialSources;
+  EiemCharacterMods::Choices appearance;
   explicit Author(std::shared_ptr<A::Catalog> input):catalog(std::move(input)) {
     catalogs.push_back(catalog);const auto& directory=catalog->Directory();package.id=directory.mod;package.root=catalog->Root();
     for(const auto& asset:directory.meshes){
       package.parts[asset.part].mesh=asset.part;package.parts[asset.part].material=asset.material;
       package.parts[asset.part].materialSlot=asset.materialSlot;
-      package.parts[asset.part].afterimage=catalog->PartAfterimage(asset.part);
+      const auto& part=catalog->PartDeclaration(asset.part);
+      package.parts[asset.part].afterimage=part.afterimage;
+      package.parts[asset.part].additive=part.additive;
+      package.parts[asset.part].gameSkeleton=part.gameSkeleton;
+      package.parts[asset.part].sourceShapes=part.sourceShapes;
+      package.parts[asset.part].materialScope=part.materialScope;
+      package.parts[asset.part].materialBindings=part.materialBindings;
       package.meshes[asset.part]={asset.file,asset.vertices,asset.indices,asset.bones,asset.shapes,asset.skeleton};
       package.resources.emplace(asset.file,std::make_shared<const Resource>());
       meshSources.emplace(asset.part,std::make_pair(catalog,asset.part));
+    }
+    for(const auto& [id,part]:catalog->Parts())if(part.mesh.empty()){
+      auto& binding=package.parts[id];
+      binding.additive=true;
+      binding.gameSkeleton=part.gameSkeleton;
+      binding.sourceShapes=part.sourceShapes;
     }
     for(const auto& material:directory.materials){auto& value=package.materials[material.id];value.source=material.source;value.resource=material.file;
       package.resources.emplace(value.resource,std::make_shared<const Resource>());materialSources.emplace(material.id,std::make_pair(catalog,material.id));}
@@ -62,12 +75,14 @@ struct Author {
     catalogInstances[catalog->Root()]=package.id;
   }
   void InstallInstance(){EiemComposedPackage::AssignInstalledIdentity(package);catalogInstances[catalog->Root()]=package.id;}
-  static std::shared_ptr<Author> Compose(const std::vector<std::shared_ptr<Author>>& authors) {
+  static std::shared_ptr<Author> Compose(const std::vector<std::shared_ptr<Author>>& authors,
+                                         const EiemCharacterMods::Choices& appearance={}) {
     Require(!authors.empty(),"native author composition is empty");auto result=std::make_shared<Author>(*authors.front());
     std::vector<Package> packages;packages.reserve(authors.size());for(const auto& author:authors)packages.push_back(author->package);
     // Material payloads are immutable native assets. Their content-addressed
     // CABs can be shared while each Renderer/Part keeps its explicit mapping.
-    result->package=EiemComposedPackage::Compose(packages,true,false);result->catalog=authors.front()->catalog;result->catalogs.clear();
+    result->package=EiemComposedPackage::Compose(packages,true,false,appearance);result->catalog=authors.front()->catalog;result->catalogs.clear();
+    result->appearance=appearance;
     result->bindings.clear();result->markers.clear();result->meshSources.clear();result->materialSources.clear();result->catalogInstances.clear();
     for(const auto& author:authors){const auto& mod=author->package.id;const auto prefix=EiemComposedPackage::Prefix(mod);
       result->catalogs.push_back(author->catalog);
@@ -94,9 +109,25 @@ struct Author {
   }
   std::vector<EiemPhysicsInput::Document> PhysicsDocuments(const std::set<Identity>& relevant)const {
     std::vector<std::pair<std::string,EiemPhysicsInput::Document>> loaded;
-    for(const auto& source:catalogs){const auto& mod=catalogInstances.at(source->Root());for(const auto& input:source->GetPhysics(relevant)){
-      loaded.emplace_back(mod,input->document);
-    }}
+    for(const auto& source:catalogs){
+      const auto& mod=catalogInstances.at(source->Root());
+      std::set<Identity> filtered;
+      if(!appearance.empty())for(const auto& target:relevant){
+        if(EiemCharacterMods::AllowsBase(appearance,target,mod)){filtered.insert(target);continue;}
+        const auto& rule=package.rules.at(package.targetIndex.at(target));
+        if(std::any_of(rule.parts.begin(),rule.parts.end(),[&](const auto& part){
+          return package.parts.at(part).additive&&package.partOwners.at(part).first==mod;
+        }))filtered.insert(target);
+      }
+      const auto& selected=appearance.empty()?relevant:filtered;
+      for(const auto& input:source->GetPhysics(selected)){
+        auto document=input->document;
+        if(!appearance.empty())for(auto& group:document.groups)
+          for(auto it=group.targets.begin();it!=group.targets.end();)
+            if(!selected.count(*it))it=group.targets.erase(it);else ++it;
+        loaded.emplace_back(mod,std::move(document));
+      }
+    }
     return ComposePhysicsDocuments(loaded,relevant);
   }
 };
@@ -127,21 +158,41 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
   for(const auto& target:targets){auto selected=author.package.targetIndex.find(target.first);if(selected==author.package.targetIndex.end())continue;
     const auto& asset=target.second;if(asset.cab!=member.name||!layout.objects.count(asset.pathId))continue;
     const auto& object=layout.objects.at(asset.pathId);const auto& type=layout.types.at(object.type);Require(type.classId==43,"native carrier target class differs");
-    const auto& rule=author.package.rules.at(selected->second);if(rule.skip)continue;
+    const auto& rule=author.package.rules.at(selected->second);if(rule.parts.empty())continue;
+    const auto hasMesh=[&](const auto& part){return !author.package.parts.at(part).mesh.empty();};
+    if(std::none_of(rule.parts.begin(),rule.parts.end(),hasMesh))continue;
     std::vector<uint32_t> sourceHashes;
     if(std::any_of(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_BoneNameHashes";})){
       auto fields=reader.Fields(member,layout,asset.pathId,{"m_BoneNameHashes"});sourceHashes=BoneHashes(type,fields.at("m_BoneNameHashes"));}
-    bool first=true;
-    for(const auto& part:rule.parts){auto mesh=author.GetMesh(part);int64_t id=0;
-      {auto node=std::find_if(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_Name";});Require(node!=type.nodes[0].children.end(),"current Mesh name field absent");
-        auto marker=EmptyValue(type,*node);SetString(type,marker,RuntimePartName(author.package,part,target.first));
+    const auto replacement=std::find_if(rule.parts.begin(),rule.parts.end(),
+      [&](const auto& part){return !author.package.parts.at(part).additive;});
+    auto resourceOf=[&](const auto& part){return author.package.meshes.at(author.package.parts.at(part).mesh).resource;};
+    const auto sourceResource=replacement==rule.parts.end()?std::string():resourceOf(*replacement);
+    std::map<std::string,int64_t> meshIds;
+    for(const auto& part:rule.parts){
+      if(!hasMesh(part))continue;
+      auto mesh=author.GetMesh(part);
+      auto [entry,inserted]=meshIds.try_emplace(resourceOf(part),0);
+      auto& id=entry->second;
+      if(inserted){
+        const bool replacesSource=entry->first==sourceResource;
+        // The native Renderer has no Part tag. Its Mesh name identifies its
+        // Part even when an additive Part sharing the geometry comes first.
+        const auto& primary=replacesSource?*replacement:part;
+        auto node=std::find_if(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_Name";});
+        Require(node!=type.nodes[0].children.end(),"current Mesh name field absent");
+        auto marker=EmptyValue(type,*node);SetString(type,marker,RuntimePartName(author.package,primary,target.first));
         auto payload=G::Compose(reader,memberIndex,layout,asset.pathId,mesh->object,{mesh->declaration.fields.begin(),mesh->declaration.fields.end()},{{"m_Name",std::move(marker)}});
-        id=first?asset.pathId:AllocateMeshId(member.name,author.package,target.first,part);
-        if(first)Require(changed.emplace(id,std::move(payload)).second,"native Mesh replacement aliases another target");
-        else{Require(!transaction.Layout().objects.count(id),"native Mesh added identity collides");added.push_back({id,object.type,std::move(payload)});}
+        id=replacesSource?asset.pathId:AllocateMeshId(member.name,author.package,target.first,primary);
+        if(replacesSource){
+          Require(changed.emplace(id,std::move(payload)).second,"native Mesh replacement aliases another target");
+        }else{
+          Require(!transaction.Layout().objects.count(id),"native Mesh added identity collides");
+          added.push_back({id,object.type,std::move(payload)});
+          expansion[{member.name,asset.pathId}].push_back({member.name,id});
+        }
       }
-      if(id!=asset.pathId)expansion[{member.name,asset.pathId}].push_back({member.name,id});
-      result.parts.push_back({target.first,selected->second,part,member.name,asset.pathId,id,mesh->declaration.vertices,mesh->declaration.indices,sourceHashes});first=false;
+      result.parts.push_back({target.first,selected->second,part,member.name,asset.pathId,id,mesh->declaration.vertices,mesh->declaration.indices,sourceHashes});
     }
   }
   if(changed.empty()&&added.empty())return result;
@@ -183,18 +234,21 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
   for(const auto& consumer:consumers){
     const auto& target=identities.at(CanonicalSerializedAssetReference(consumer.mesh));
     const auto& rule=author.package.rules.at(author.package.targetIndex.at(target));
-    if(rule.skip||consumer.filter)continue;
+    if(consumer.filter)continue;
     for(const auto& part:rule.parts){
-      const auto& mesh=author.package.meshes.at(author.package.parts.at(part).mesh);
+      const auto& declaration=author.package.parts.at(part);
+      if(declaration.mesh.empty())continue;
+      const auto& mesh=author.package.meshes.at(declaration.mesh);
       if(mesh.skeleton.empty()||mesh.bones.empty())continue;
       const auto& source=author.meshSources.at(part);
       auto skeleton=source.first->GetSkeleton(mesh.skeleton);
       if(std::any_of(skeleton->nodes.begin(),skeleton->nodes.end(),[](const auto& node){return !node.source;}))
         skeletons[consumer.renderer].push_back({EiemComposedPackage::Prefix(author.catalogInstances.at(source.first->Root()))+mesh.skeleton,
-                                               part,std::move(skeleton),&mesh.bones});
+                                               part,std::move(skeleton),&mesh.bones,declaration.additive});
     }
   }
   AuthorBoneSlots authorBoneSlots;
+  AuthorRigRoots authorRigRoots;
   if(!documents.empty()||!skeletons.empty()){
     EiemPhysicsInput::MemberBuilder builder(transaction.Layout(),cab,author.package,targets,documents,
       [&](int64_t id,const std::set<std::string>& fields){return transaction.Project(id,fields);},[&](int64_t id){return transaction.Object(id);},&relevant);
@@ -202,6 +256,7 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     builder.SetRetargetPalettes(consumers,parts);
     Require(builder.Build(nullptr,nullptr,&consumers).empty(),"native skeleton assembly returned a complete member");
     authorBoneSlots=builder.TakeAuthorBoneSlots();
+    authorRigRoots=builder.TakeAuthorRigRoots();
     transaction.Stage(builder.OutputLayout(),builder.TakeChanges(),builder.TakeAdded(),builder.AddedTypes(),builder.AddedScripts());
   }
   RendererMemberBuilder builder(transaction.Layout(),cab,author.package,targets,parts,
@@ -209,6 +264,7 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     [&](int64_t id){return transaction.Object(id);});
   builder.SetAuthorMetadata(author.bindings);
   builder.SetAuthorBoneSlots(authorBoneSlots);
+  builder.SetAuthorRigRoots(authorRigRoots);
   if(materials)builder.SetMaterialReferences(*materials);else builder.UseSourceMaterials();
   if(materialClosures)builder.SetMaterialClosures(*materialClosures);
   // Physics adds auxiliary components and bones without changing consumer Mesh references.

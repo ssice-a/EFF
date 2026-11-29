@@ -29,7 +29,8 @@ inline void ResourceReferences(const Type& type,Value& value,const SerializedLay
 }
 inline S::Input Build(R::Reader& reader,size_t memberIndex,const SerializedLayout& layout,
     int64_t sourceId,const Identity& logical,const EiemAuthorMaterialEdits::Author& author,
-    const std::map<std::string,NativeReference>& textures,R::ReadRange lease) {
+    const std::map<std::string,NativeReference>& textures,R::ReadRange lease,
+    std::optional<int32_t> shadowQueue={},const char* scopeTag=nullptr) {
   const auto& member=reader.directory.members.at(memberIndex);
   auto sourceObject=layout.objects.find(sourceId);
   Require(sourceObject!=layout.objects.end()&&layout.types.at(sourceObject->second.type).classId==21,
@@ -41,6 +42,8 @@ inline S::Input Build(R::Reader& reader,size_t memberIndex,const SerializedLayou
   for(const auto& binding:author.textures)Require(textures.count(binding.first),
     "EFFMAT texture binding has no resolved author Texture: "+binding.first);
   value=EiemNativeMaterialOperations::Apply(type,std::move(value),author.edits,references,member.name,textures);
+  if(shadowQueue)SetInteger(type,Child(type,value,"m_CustomRenderQueue"),uint64_t(*shadowQueue));
+  if(scopeTag)SetString(type,EiemNativeMaterialOperations::Entry(type,Child(type,value,"stringTagMap"),scopeTag),"1");
   // Keep only the source-local resource closure actually used by this variant.
   // A local Texture must not depend on the donor PFB which consumes this new
   // Material. Selected pixel data remains lazy source spans, never literals.

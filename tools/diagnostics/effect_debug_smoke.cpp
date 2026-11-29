@@ -238,6 +238,7 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--native-mesh-proof-check"){EffectNativeMeshProofTest::Checks();return 0;}
   if(argc==2&&std::string(argv[1])=="--game-lease-check"){EffectTest::GameLeaseChecks();return 0;}
   if(argc==2&&std::string(argv[1])=="--lod-attachment-check"){EffectLodAttachmentTest::Checks();return 0;}
+  if(argc==2&&std::string(argv[1])=="--material-animation-check"){EffectTest::Setup();MaterialAnimationTest::Checks();EffectTest::Teardown();return 0;}
   if(argc==2&&std::string(argv[1])=="--attachment-match-only"){EffectAttachmentTest::RendererPathMatchingChecks();std::cout<<"PASS exact effect Renderer matching: 28 same-identity consumers reduced to the declared path\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--attachment-only"){EffectTest::Setup();EffectAttachmentTest::Checks();EffectTest::Teardown();return 0;}
   if(argc==2&&std::string(argv[1])=="--replacement-check"){EffectReplacementCacheTest::Checks();return 0;}

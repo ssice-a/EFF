@@ -162,7 +162,7 @@ void ForgetUIModel(void* root){
  EffectDebug::OwnerReleasing(root);
  RuntimeAttachments::OwnerReleasing(root);
  ForgetHelperModels(root);
- if(RuntimeShapes::Alive(root)&&!RuntimeShapes::bound.empty())for(const auto& renderer:Components(root))RuntimeShapes::bound.erase(renderer.Get());
+ if(RuntimeShapes::Alive(root)&&!RuntimeShapes::bound.empty())for(const auto& renderer:Components(root))RuntimeShapes::RetireRenderer(renderer.Get());
  RuntimeShapes::boundCount.store(unsigned(RuntimeShapes::bound.size()));liveUIModels.erase(root);++ownerRevision;
 }
 void UIUnload(void* self,void* root,void* info){

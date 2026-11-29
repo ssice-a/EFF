@@ -13,6 +13,12 @@ struct Spec {
   std::shared_ptr<EiemExpression> visible;
   std::string material, skeleton;
   bool afterimage = true;
+  std::string gameSkeleton;
+  std::map<std::string,std::string> sourceShapes;
+  bool additive = false;
+  bool scopedMaterial = false;
+  Identity target;
+  bool animationAnchor = false;
 };
 
 std::map<std::string,Spec> specs;
@@ -24,10 +30,13 @@ EiemEntryPreferences preferences;
 EiemModKeySettings keySettings;
 std::map<std::string,bool> held;
 EiemControlPanel::Store panel;
-struct AnimationKey {size_t package=0;std::string clip;};
+struct AnimationKey {size_t package=0;EiemKeyChord chord;std::vector<std::string> groups;bool held=false;};
 std::vector<AnimationKey> animationKeys;
 std::vector<size_t> animationPackages;
-std::string selected, uiHold;
+std::string selectedCharacter,uiHold;
+std::string uiHoldPackage;
+std::shared_ptr<const EiemCharacterMods::Groups> characterGroups;
+std::set<std::pair<std::string,std::string>> boundAnimations;
 std::map<std::string,bool> keySwitchEnabled;
 std::map<std::string,bool> customGuiEnabled;
 uint64_t revision=0, scopeRevision=0;
@@ -60,13 +69,13 @@ const EiemVariables& EffectiveValues(const std::string& package){
   auto found=effectiveValues.find(package);return found==effectiveValues.end()?variables.at(package):found->second;
 }
 struct State {
+  std::string character;
   std::map<std::string,Spec> specs;
   std::map<std::string,EiemVariables> variables;
   std::map<std::string,std::vector<Binding>> keys;
   std::map<std::string,EiemShapeAnimation::Player> animations;
   std::map<std::string,bool> held;
   std::shared_ptr<const std::vector<Package>> graph;
-  std::string selected;
   std::map<std::string,bool> keySwitchEnabled;
   std::map<std::string,bool> customGuiEnabled;
   std::shared_ptr<EiemControlPanel::Snapshot> panelSnapshot;
@@ -77,25 +86,42 @@ struct State {
   std::map<std::string,uint64_t> stateRevisions,effectiveRevisions;
   std::map<std::string,const Package*> owners;
 };
-bool Selectable(const Package& p) { return !p.customGui.script.empty()||bool(p.program)||!p.bindings.empty() || !p.controls.empty() || !p.shapeAnimations.empty(); }
-bool HasKeys(const Package& p){return p.customGui.key.vk||(p.program&&!p.program->events.empty())||!p.bindings.empty()||std::any_of(p.shapeAnimations.begin(),p.shapeAnimations.end(),[](const auto& row){return row.second.key.vk!=0;});}
-void AnimationSnapshot(EiemControlPanel::Snapshot& view,const std::map<std::string,EiemShapeAnimation::Player>& source){for(const auto& p:source)view.animations[p.first]=p.second.clips;}
+bool AnimationKeyDown(const EiemKeyChord& key,bool (*sample)(const EiemKeyChord&));
+bool Down(const EiemKeyChord& key);
+void AnimationSnapshot(EiemControlPanel::Snapshot& view,const std::map<std::string,EiemShapeAnimation::Player>& source){
+  for(const auto& p:source){
+    view.animations[p.first]=p.second.clips;
+    view.animationSelection[p.first]=p.second.selectedGroup;
+  }
+}
 void PreparePanel(State& state) {
   // Runs before property writes, preserving no-throw graph publication.
   state.panelSnapshot=std::make_shared<EiemControlPanel::Snapshot>();
   state.panelSnapshot->graph=state.graph;
+  if(auto previous=panel.Read();previous&&previous->graph==state.graph)
+    state.panelSnapshot->characters=previous->characters;
+  if(!state.panelSnapshot->characters)state.panelSnapshot->characters=
+    std::make_shared<const EiemCharacterMods::Groups>(EiemCharacterMods::Build(*state.graph));
   state.animationKeys.clear();state.animationPackages.clear();
   state.continuousChannels.clear();
   state.stateRevisions.clear();state.effectiveRevisions.clear();state.owners.clear();
   for(size_t i=0;i<state.graph->size();++i){const auto& p=state.graph->at(i);if(!p.shapeAnimations.empty())state.animationPackages.push_back(i);
     state.owners.emplace(p.id,&p);state.stateRevisions.emplace(p.id,0);state.effectiveRevisions.emplace(p.id,0);
     if(p.program)for(const auto& row:p.program->parameters)state.continuousChannels[p.id].insert(row.first);
-    for(const auto& row:p.shapeAnimations)if(row.second.key.vk)state.animationKeys.push_back({i,row.first});}
-  if (state.selected.empty()) {
-    for (const auto& p:*state.graph) if (!p.bindings.empty()) {state.selected=p.id;break;}
-    if (state.selected.empty()) for (const auto& p:*state.graph) if (Selectable(p)) {state.selected=p.id;break;}
+    std::map<std::pair<UINT,UINT>,size_t> shortcuts;
+    for(const auto& row:p.shapeAnimations){
+      const auto& chord=row.second.key;
+      if(!chord.vk)continue;
+      auto [entry,inserted]=shortcuts.emplace(std::make_pair(chord.vk,chord.modifiers),state.animationKeys.size());
+      if(inserted)state.animationKeys.push_back({i,chord,{},AnimationKeyDown(chord,Down)});
+      state.animationKeys[entry->second].groups.push_back(row.first);
+    }
   }
-  state.panelSnapshot->selected=state.selected;
+  const auto& groups=*state.panelSnapshot->characters;
+  state.character.clear();
+  if(groups.count(selectedCharacter)&&controlGraph&&!controlGraph->empty())state.character=selectedCharacter;
+  else if(auto first=groups.upper_bound("");first!=groups.end())state.character=first->first;
+  state.panelSnapshot->character=state.character;
   state.panelSnapshot->keySwitchEnabled=state.keySwitchEnabled;
   state.panelSnapshot->customGuiEnabled=state.customGuiEnabled;
   state.panelSnapshot->values=state.variables;
@@ -105,18 +131,30 @@ void PreparePanel(State& state) {
 }
 void PublishPanel() {
   auto view=std::make_shared<EiemControlPanel::Snapshot>();
-  view->revision=revision;view->scope=scopeRevision;view->selected=selected;
+  view->revision=revision;view->scope=scopeRevision;view->character=selectedCharacter;
   view->keySwitchEnabled=keySwitchEnabled;view->graph=controlGraph;view->values=variables;
+  view->characters=characterGroups;view->boundAnimations=boundAnimations;
   view->customGuiEnabled=customGuiEnabled;
   if(controlGraph)for(const auto& p:*controlGraph)view->effective[p.id]=EffectiveValues(p.id);view->errors=programErrors;for(const auto& error:effectiveErrors)view->errors[error.first]=error.second;for(const auto& error:animationErrors)view->errors[error.first]=error.second;
   AnimationSnapshot(*view,animations);
   panel.Publish(std::move(view));
 }
 bool Down(const EiemKeyChord& key) {
-  return (GetAsyncKeyState(key.vk)&0x8000) &&
+  return key.vk && (GetAsyncKeyState(key.vk)&0x8000) &&
     (!(key.modifiers&MOD_SHIFT) || (GetAsyncKeyState(VK_SHIFT)&0x8000)) &&
     (!(key.modifiers&MOD_CONTROL) || (GetAsyncKeyState(VK_CONTROL)&0x8000)) &&
     (!(key.modifiers&MOD_ALT) || (GetAsyncKeyState(VK_MENU)&0x8000));
+}
+bool ShortcutDown(const EiemKeyChord& key) {
+  if(!key.vk || !(GetAsyncKeyState(key.vk)&0x8000))return false;
+  UINT modifiers=0;
+  if(GetAsyncKeyState(VK_CONTROL)&0x8000)modifiers|=MOD_CONTROL;
+  if(GetAsyncKeyState(VK_SHIFT)&0x8000)modifiers|=MOD_SHIFT;
+  if(GetAsyncKeyState(VK_MENU)&0x8000)modifiers|=MOD_ALT;
+  return EiemKeyChordMatches(key,modifiers);
+}
+bool AnimationKeyDown(const EiemKeyChord& key,bool (*sample)(const EiemKeyChord&)){
+  return sample==Down?ShortcutDown(key):sample(key);
 }
 void PreviewPreferences(State& state) {
   auto live=controlGraph;
@@ -129,8 +167,6 @@ void PreviewPreferences(State& state) {
 }
 void PrepareAnimations(State& state,const Package& package) {
   auto& player=state.animations[package.id];player.Prepare(package);
-  for(const auto& clip:package.shapeAnimations)
-    player.clips.at(clip.first).held=clip.second.key.vk&&Down(clip.second.key);
 }
 State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const EiemGlobalConfig& config) {
   Require(bool(graph),"runtime control graph unavailable");
@@ -146,11 +182,27 @@ State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const Eie
     PrepareAnimations(state,package);
     for(const auto& rule:package.rules) if(!rule.second.skip)
       for(const auto& target:rule.second.targets) for(const auto& partId:rule.second.parts) {
-        const auto& part=package.parts.at(partId);const auto& mesh=package.meshes.at(part.mesh);
+        const auto& part=package.parts.at(partId);
+        if(part.mesh.empty()){
+          auto marker=RuntimePartName(package,partId,target.second);
+          Spec spec{package.id,partId,marker};
+          spec.gameSkeleton=part.gameSkeleton;
+          spec.sourceShapes=part.sourceShapes;
+          spec.target=target.second;
+          spec.animationAnchor=true;
+          Require(state.specs.emplace(marker,std::move(spec)).second,"animation binding provenance collision");
+          continue;
+        }
+        const auto& mesh=package.meshes.at(part.mesh);
         for(const auto& marker:{RuntimePartName(package,partId,target.second),LegacyRuntimePartName(package,partId,target.second)}) {
-          Spec spec{package.id,partId,marker,part.mesh,mesh.vertices,mesh.shapes,part.shapes,part.visible};
+          Spec spec{package.id,partId,marker,mesh.resource,mesh.vertices,mesh.shapes,part.shapes,part.visible};
           spec.material=part.material;spec.skeleton=mesh.skeleton;
           spec.afterimage=part.afterimage;
+          spec.gameSkeleton=part.gameSkeleton;
+          spec.sourceShapes=part.sourceShapes;
+          spec.additive=part.additive;
+          spec.target=target.second;
+          spec.scopedMaterial=part.materialScope==MaterialScope::Visible||part.materialScope==MaterialScope::Shadows;
           Require(state.specs.emplace(marker,std::move(spec)).second,"runtime part provenance collision");
         }
       }
@@ -176,13 +228,16 @@ void Swap(State& state) noexcept {
   held.swap(state.held);controlGraph.swap(state.graph);
   animationKeys.swap(state.animationKeys);animationPackages.swap(state.animationPackages);
   continuousChannels.swap(state.continuousChannels);
-  selected.swap(state.selected);keySwitchEnabled.swap(state.keySwitchEnabled);customGuiEnabled.swap(state.customGuiEnabled);uiHold.clear();
+  selectedCharacter.swap(state.character);
+  keySwitchEnabled.swap(state.keySwitchEnabled);customGuiEnabled.swap(state.customGuiEnabled);
+  uiHold.clear();uiHoldPackage.clear();boundAnimations.clear();
   ++revision;++scopeRevision;++valueRevision;
   effectiveValues.swap(state.effective);stateRevisions.swap(state.stateRevisions);effectiveRevisions.swap(state.effectiveRevisions);controlOwners.swap(state.owners);programErrors.clear();effectiveErrors.clear();animationErrors.clear();
 #if defined(EIEM_PANEL_TEST)
   effectiveEvaluations.clear();
 #endif
   if(state.panelSnapshot) {
+    characterGroups=state.panelSnapshot->characters;
     state.panelSnapshot->revision=revision;state.panelSnapshot->scope=scopeRevision;
     panel.Publish(std::move(state.panelSnapshot));
   }
@@ -223,16 +278,10 @@ void MergeLive(State& next,bool (*sample)(const EiemKeyChord&)=Down) {
     }
     for(const auto& key:p.bindings) next.held[p.id+"/"+key.id]=sample(key.key);
     if(previous&&animations.count(p.id))next.animations.at(p.id).RetainCompatible(p,*previous,animations.at(p.id));
-    for(const auto& clip:p.shapeAnimations)next.animations.at(p.id).clips.at(clip.first).held=clip.second.key.vk&&sample(clip.second.key);
     if(p.program)for(const auto& event:p.program->events)next.held[p.id+"/"+event.id]=sample(event.key);
   }
-  next.selected.clear();
-  for(const auto& p:*next.graph) if(p.id==selected && Selectable(p)) {
-    // A reused ID from another author directory is a different control owner.
-    if(controlGraph) for(const auto& old:*controlGraph)
-      if(old.id==p.id && old.root==p.root) next.selected=p.id;
-  }
   PreparePanel(next);
+  for(auto& binding:next.animationKeys)binding.held=AnimationKeyDown(binding.chord,sample);
 }
 double Advance(const Binding& key,double value,double elapsed) {
   if(key.type=="hold") return EiemShapeSnapshot::Advance(value,key.values.front(),key.speed,elapsed);
@@ -282,6 +331,27 @@ bool SubmitValues(const Package& p,const EiemVariables& updates,const std::vecto
   try{bool publish=CommitValues(p,updates,commands,changed);return programErrors.erase(p.id)!=0||publish;}
   catch(const std::exception& e){return ControlError(p,input,e);}
 }
+bool SwitchAnimationGroup(const Package& p,const ShapeAnimation& clip,std::set<std::string>& changed){
+  using Instruction=EiemControlProgram::Instruction;
+  std::vector<PlaybackCommand> commands;
+  for(const auto& row:animations.at(p.id).clips)
+    if(row.second.playing)commands.emplace_back(Instruction::Stop,row.first);
+  commands.emplace_back(Instruction::Play,clip.id);
+  return SubmitValues(p,{},commands,changed,clip.id);
+}
+bool SeekAnimation(const Package& p,const ShapeAnimation& clip,double seconds){
+  auto& player=animations.at(p.id);
+  if(clip.gameClock||!std::isfinite(seconds)||
+     (player.selectedGroup!=clip.id&&!(player.selectedGroup.empty()&&p.shapeAnimations.size()==1)))return false;
+  try{
+    auto next=player;
+    next.Seek(clip,seconds);
+    std::swap(player,next);
+    Changed(p.id);
+    programErrors.erase(p.id);
+    return true;
+  }catch(const std::exception& error){return ControlError(p,clip.id,error);}
+}
 bool RunAction(const Package& p,const std::string& id,double elapsed,std::set<std::string>& changed){
   if(!p.program)return false;
   try{
@@ -330,16 +400,58 @@ bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std
     return SubmitValues(p,updates,playback,changed,"custom GUI");
   } catch(const std::exception& e) {return ControlError(p,"custom GUI",e);}
 }
+bool QueueExternalControl(EiemControlPanel::Action action,const char* mod,const char* name,const char* root,double value) {
+  if(!mod||!*mod||!name||!*name||!std::isfinite(value))return false;
+  if(strnlen_s(mod,256)==256||strnlen_s(name,256)==256||strnlen_s(root,32768)==32768)return false;
+  auto view=panel.Read();
+  if(!view||!view->graph||panel.stopping||panel.modsHidden)return false;
+  const auto normalize=[](const std::filesystem::path& path){
+    std::error_code error;
+    auto canonical=std::filesystem::weakly_canonical(path,error);
+    if(error)throw std::filesystem::filesystem_error("normalize Mod root",path,error);
+    return canonical.make_preferred().native();
+  };
+  std::wstring requestedRoot;
+  if(root&&*root)requestedRoot=normalize(std::filesystem::u8path(root));
+  const Package* owner=nullptr;
+  for(const auto& package:*view->graph){
+    if(package.id!=mod&&DeclaredId(package)!=mod)continue;
+    if(!requestedRoot.empty()){
+      const auto candidate=normalize(package.root);
+      if(CompareStringOrdinal(candidate.c_str(),-1,requestedRoot.c_str(),-1,TRUE)!=CSTR_EQUAL)continue;
+    }
+    if(owner)return false;
+    owner=&package;
+  }
+  return owner&&panel.Submit({view->revision,0,action,owner->id,name,value});
+}
 void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
   bool publish=false;std::set<std::string> changed;
   for(const auto& command:panel.Drain()) {
     using EiemControlPanel::Action;
     const bool scripted=command.action==Action::GuiRequests;
+    const bool external=command.action==Action::ExternalInvoke||command.action==Action::ExternalValue;
     if(!focused || !controlGraph || command.revision!=revision ||
-       (!scripted&&!panel.open) ||
-       (!scripted&&command.action!=Action::Keyboard&&command.action!=Action::GuiEnabled&&command.scope!=scopeRevision)) continue;
-    const Package* owner=nullptr;
-    for(const auto& p:*controlGraph) if(p.id==command.package && Selectable(p)) owner=&p;
+       (external&&panel.modsHidden) ||
+       (!scripted&&!external&&!panel.open) ||
+       (!scripted&&!external&&command.action!=Action::Keyboard&&command.action!=Action::GuiEnabled&&command.scope!=scopeRevision)) continue;
+    if(command.action==Action::BrowseCharacter){
+      if(characterGroups&&characterGroups->count(command.name)&&command.name!=selectedCharacter){
+        selectedCharacter=command.name;
+        ++scopeRevision;uiHold.clear();uiHoldPackage.clear();publish=true;
+      }
+      continue;
+    }
+    if(command.action==Action::Appearance){
+      if(characterGroups&&panel.requestAppearance&&!panel.modsHidden&&
+          (command.value==0||command.value==1)){
+        if(EiemCharacterMods::Available(*characterGroups,*controlGraph,command.name,command.package))
+          panel.requestAppearance(command.name,command.package,command.value==1);
+      }
+      continue;
+    }
+    auto entry=controlOwners.find(command.package);
+    const Package* owner=entry==controlOwners.end()?nullptr:entry->second;
     if(!owner) continue;
     if(command.action==Action::GuiEnabled) {
       auto enabled=customGuiEnabled.find(owner->id);
@@ -358,31 +470,30 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       continue;
     }
     if(command.action==Action::Keyboard){
-      if(!HasKeys(*owner)||(command.value!=0&&command.value!=1))continue;
+      if(!EiemControlPanel::HasKeys(*owner)||(command.value!=0&&command.value!=1))continue;
       bool enabled=command.value!=0;if(keySwitchEnabled.at(owner->id)!=enabled){
         keySwitchEnabled.at(owner->id)=enabled;keySettings.Capture(*owner,enabled);publish=true;
         for(const auto& key:owner->bindings)held[owner->id+"/"+key.id]=sample(key.key);
-        for(const auto& clip:owner->shapeAnimations)animations.at(owner->id).clips.at(clip.first).held=clip.second.key.vk&&sample(clip.second.key);
+        for(auto& binding:animationKeys)if(controlGraph->at(binding.package).id==owner->id)
+          binding.held=AnimationKeyDown(binding.chord,sample);
          if(owner->program)for(const auto& event:owner->program->events)held[owner->id+"/"+event.id]=sample(event.key);
       }continue;
     }
-    if(command.action==Action::Select) {
-      selected=owner->id;
-      ++scopeRevision;uiHold.clear();
-      // Resample every binding so selecting a target with a held chord cannot
-      // turn it into a fresh cycle/press, even between polling frames.
-      for(const auto& p:keys) for(const auto& key:p.second) held[p.first+"/"+key.id]=sample(key.key);
-      for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events)held[p.id+"/"+event.id]=sample(event.key);
-      publish=true;continue;
-    }
-    if(owner->id!=selected) continue;
     if(command.action==Action::InvokeAction){auto a=owner->program?owner->program->actions.find(command.name):std::map<std::string,EiemControlProgram::Action>::const_iterator{};
       if(owner->program&&a!=owner->program->actions.end()&&a->second.exposed)publish=RunAction(*owner,command.name,0,changed)||publish;continue;}
     auto& values=variables.at(owner->id);
     auto animation=owner->shapeAnimations.find(command.name);
-    if(command.action==Action::AnimationPlay||command.action==Action::AnimationPause||command.action==Action::AnimationStop||command.action==Action::AnimationSpeed||command.action==Action::AnimationReset){
+    if(command.action==Action::AnimationSeek){
+      if(animation!=owner->shapeAnimations.end())
+        publish=SeekAnimation(*owner,animation->second,command.value)||publish;
+      continue;
+    }
+    if(command.action==Action::AnimationSelect||command.action==Action::AnimationPlay||command.action==Action::AnimationPause||command.action==Action::AnimationStop||command.action==Action::AnimationSpeed||command.action==Action::AnimationReset){
       if(animation==owner->shapeAnimations.end())continue;const auto& clip=animation->second;auto& player=animations.at(owner->id);auto& playback=player.clips.at(clip.id);
-      if(command.action==Action::AnimationSpeed||command.action==Action::AnimationReset){
+      if(command.action==Action::AnimationSelect){
+        if(player.selectedGroup!=clip.id||!playback.playing)
+          publish=SwitchAnimationGroup(*owner,clip,changed)||publish;
+      }else if(command.action==Action::AnimationSpeed||command.action==Action::AnimationReset){
         if(owner->program){auto d=owner->program->parameters.find(clip.speedVariable);if(d!=owner->program->parameters.end()&&(!d->second.exposed||d->second.computed))continue;}
         double speed=command.action==Action::AnimationReset?clip.speed:command.value;
         publish=SubmitValues(*owner,{{clip.speedVariable,speed}},{},changed,clip.id)||publish;
@@ -392,7 +503,7 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
         publish=SubmitValues(*owner,{},{{op,clip.id}},changed,clip.id)||publish;
       }continue;
     }
-    if(command.action==Action::Value) {
+    if(command.action==Action::Value||command.action==Action::ExternalValue) {
       auto control=owner->controls.find(command.name);const EiemControlProgram::Parameter* parameter=nullptr;
       if(owner->program){auto d=owner->program->parameters.find(command.name);if(d!=owner->program->parameters.end())parameter=&d->second;}
       if(parameter){if(!parameter->exposed||parameter->computed)continue;try{parameter->Validate(command.value);}catch(const std::exception&){continue;}}
@@ -402,21 +513,25 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       auto binding=std::find_if(owner->bindings.begin(),owner->bindings.end(),[&](const Binding& b){return b.id==command.name;});
       if(binding==owner->bindings.end()) continue;
       if(command.action==Action::Hold && binding->type=="hold" && (command.value==0 || command.value==1)) {
-        if(command.value==1) uiHold=binding->id;
-        else if(uiHold==binding->id) uiHold.clear();
+        if(command.value==1){uiHold=binding->id;uiHoldPackage=owner->id;}
+        else if(uiHoldPackage==owner->id&&uiHold==binding->id){uiHold.clear();uiHoldPackage.clear();}
       }
-      else if(command.action==Action::Invoke && binding->type!="hold") {
+      else if((command.action==Action::Invoke ||
+              (command.action==Action::ExternalInvoke&&keySwitchEnabled.at(owner->id))) && binding->type!="hold") {
         publish=SubmitValues(*owner,{{binding->variable,Advance(*binding,values.at(binding->variable),0)}},{},changed,binding->id)||publish;
       }
     }
   }
-  if(!focused || !panel.open) uiHold.clear();
+  if(!focused || !panel.open){uiHold.clear();uiHoldPackage.clear();}
   Capture(changed);if(publish || !changed.empty()) PublishPanel();
 }
 void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&)=Down) {
   Require(std::isfinite(elapsed) && elapsed>=0 && sample,"runtime input sample");
   std::set<std::string> changed;bool publish=false;
-  const bool panelVisible=panel.Visible();
+  const bool editingText=panel.editingText;
+  const bool panelVisible=panel.open||editingText;
+  const auto toggle=settings.Get().toggleMods;
+  const auto reserved=[&](const EiemKeyChord& chord){return chord==toggle;};
   for (const auto& package:keys){
     const Package* owner=nullptr;if(controlGraph)for(const auto& p:*controlGraph)if(p.id==package.first)owner=&p;
     if(!owner)continue;
@@ -424,9 +539,9 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     auto id=package.first+"/"+key.id;
     // Observe physical edges even while unfocused; returning to the game with
     // an already-held cycle key must not manufacture a new press.
-    bool physical=sample(key.key),previous=held[id];held[id]=physical;
+    bool physical=!reserved(key.key)&&sample(key.key),previous=held[id];held[id]=physical;
     bool down=focused && keySwitchEnabled.at(package.first) && !panelVisible && physical;
-    bool uiDown=focused && panel.open && package.first==selected && key.type=="hold" && key.id==uiHold;
+    bool uiDown=focused && panel.open && package.first==uiHoldPackage && key.type=="hold" && key.id==uiHold;
     double before=variables.at(package.first).at(key.variable);
     if (uiDown || down && (key.type=="hold" || !previous))
       publish=SubmitValues(*owner,{{key.variable,Advance(key,before,elapsed)}},{},changed,key.id)||publish;
@@ -434,8 +549,28 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     if (physical!=previous || before!=value && key.type!="hold")
       Log("[CONTROL-RUNTIME-KEY] package=%s binding=%s vk=%u down=%d focused=%d enabled=%d panel=%d value=%.6g",package.first.c_str(),key.id.c_str(),key.key.vk,int(physical),int(focused),int(keySwitchEnabled.at(package.first)),int(panel.open.load()),value);
   }}
-  if(controlGraph)for(const auto& binding:animationKeys){const auto& p=controlGraph->at(binding.package);const auto& clip=p.shapeAnimations.at(binding.clip);auto& player=animations.at(p.id);auto& state=player.clips.at(clip.id);bool physical=sample(clip.key),previous=state.held;state.held=physical;if(focused&&!panelVisible&&keySwitchEnabled.at(p.id)&&physical&&!previous){auto op=state.playing?EiemControlProgram::Instruction::Stop:EiemControlProgram::Instruction::Play;publish=SubmitValues(p,{},{{op,clip.id}},changed,clip.id)||publish;}}
-  if(controlGraph)for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events){auto& old=held[p.id+"/"+event.id];bool physical=sample(event.key),before=old;old=physical;
+  if(controlGraph)for(auto& binding:animationKeys){
+    const auto& p=controlGraph->at(binding.package);
+    const bool physical=!reserved(binding.chord)&&AnimationKeyDown(binding.chord,sample),pressed=physical&&!binding.held;
+    binding.held=physical;
+    if(!pressed||!focused||editingText||!keySwitchEnabled.at(p.id))continue;
+    const auto& player=animations.at(p.id);
+    if(binding.groups.size()==1){
+      const auto& id=binding.groups.front();
+      const auto& clip=p.shapeAnimations.at(id);
+      if(player.clips.at(id).playing)
+        publish=SubmitValues(p,{},{{EiemControlProgram::Instruction::Stop,id}},changed,id)||publish;
+      else if(clip.DrivesGameRig())
+        publish=SwitchAnimationGroup(p,clip,changed)||publish;
+      else publish=SubmitValues(p,{},{{EiemControlProgram::Instruction::Play,id}},changed,id)||publish;
+    }else{
+      auto current=std::find(binding.groups.begin(),binding.groups.end(),player.selectedGroup);
+      auto next=current==binding.groups.end()?binding.groups.begin():std::next(current);
+      if(next==binding.groups.end())next=binding.groups.begin();
+      publish=SwitchAnimationGroup(p,p.shapeAnimations.at(*next),changed)||publish;
+    }
+  }
+  if(controlGraph)for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events){auto& old=held[p.id+"/"+event.id];bool physical=!reserved(event.key)&&sample(event.key),before=old;old=physical;if(reserved(event.key))continue;
     bool fire=event.trigger=="hold"?physical:event.trigger=="release"?before&&!physical:!before&&physical;
     if(focused&&!panelVisible&&keySwitchEnabled.at(p.id)&&fire)publish=RunAction(p,event.action,event.trigger=="hold"?elapsed:0,changed)||publish;
   }

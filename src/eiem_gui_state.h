@@ -12,11 +12,13 @@
 static_assert(IMGUI_VERSION_NUM==19282,"Review author GUI frame-boundary cleanup after upgrading ImGui");
 class EiemGuiState {
   static constexpr int retainedRecords=512;
+  static constexpr size_t retainedWindowSettings=512;
   struct Header { uint64_t session; int frame; };
   std::unordered_map<ImGuiWindow*,uint64_t> windows;
   std::unordered_map<ImGuiID,uint64_t> tables,tabBars;
   std::unordered_map<ImGuiWindow*,std::unordered_map<ImGuiID,Header>> headers;
   std::unordered_set<uint64_t> trackedSessions;
+  std::unordered_set<ImGuiID> savedWindowIds;
 
   uint64_t Owner(ImGuiWindow* window) const {
     for(;window;window=window->ParentWindow) {
@@ -41,6 +43,37 @@ class EiemGuiState {
     if(removed)Erase(pool.Map.Data,[](const auto& pair){return pair.val_i==-1;});
   }
 public:
+  void RememberLoadedWindowSettings(){
+    auto* context=ImGui::GetCurrentContext();
+    if(!context)return;
+    for(auto* settings=context->SettingsWindows.begin();settings;settings=context->SettingsWindows.next_chunk(settings)){
+      if(!settings->WantDelete&&savedWindowIds.size()<retainedWindowSettings)
+        savedWindowIds.insert(settings->ID);
+    }
+  }
+  bool ShouldSaveWindow(ImGuiID id){
+    if(savedWindowIds.count(id))return true;
+    if(savedWindowIds.size()>=retainedWindowSettings)return false;
+    savedWindowIds.insert(id);return true;
+  }
+  static RECT ClippedRect(const ImGuiWindow& window){
+    const auto& rect=window.OuterRectClipped;
+    return {LONG(std::floor(rect.Min.x)),LONG(std::floor(rect.Min.y)),
+            LONG(std::ceil(rect.Max.x)),LONG(std::ceil(rect.Max.y))};
+  }
+  std::vector<RECT> ActiveCustomRects()const{
+    std::vector<RECT> result;
+    auto* context=ImGui::GetCurrentContext();
+    if(!context)return result;
+    for(auto* window:context->Windows){
+      if(!Owner(window)||window->LastFrameActive!=context->FrameCount||window->Hidden)continue;
+      RECT clipped=ClippedRect(*window);
+      if(!(window->Flags&(ImGuiWindowFlags_NoResize|ImGuiWindowFlags_ChildWindow|ImGuiWindowFlags_Popup))&&
+         clipped.right>clipped.left&&clipped.bottom>clipped.top)InflateRect(&clipped,4,4);
+      if(clipped.right>clipped.left&&clipped.bottom>clipped.top)result.push_back(clipped);
+    }
+    return result;
+  }
   void Window(ImGuiWindow* window,uint64_t session){
     auto [it,created]=windows.try_emplace(window,session);
     if(created||it->second!=session){it->second=session;trackedSessions.insert(session);}

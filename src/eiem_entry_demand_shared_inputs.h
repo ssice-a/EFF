@@ -1038,6 +1038,8 @@ struct DependencyGroup {
   std::set<uint64_t> incompleteNative;
   EiemBundleDependencies::Keys directNative;
   std::map<std::string,std::pair<std::shared_ptr<GroupSource>,size_t>> cabs;
+  std::map<std::pair<uint64_t,NativeReference>,std::string> materialSlotNames;
+  std::map<std::tuple<uint64_t,NativeReference,std::string>,bool> materialSlotPaths;
   Bytes schedulingPack;
   // Private native logic can bind different shared resources while retaining
   // byte-identical source archives. Its own members need a resource identity
@@ -1291,7 +1293,41 @@ struct DependencyGroup {
     auto lease=[file,extent](size_t at,unsigned char* output,size_t size){Require(at<=extent&&size<=extent-at,"current Texture source range exceeds Bundle");file->ReadAt(at,output,size);};
     return EiemDemandTextureBuild::Build(texture,reader,source->second.second,layout,binding.reference.second,std::move(lease));
   }
-  EiemNativeStandaloneInput::Input MaterialInput(const EiemDemandAuthorResources::Material& material){
+  bool MatchMaterialSlot(const NativeReference& slot,const std::set<Identity>& allowed){
+    if(!EiemDemandTargetLookup::Inspection::GameBundleSource(slot.first))return false;
+    auto name=materialSlotNames.find({consumer,slot});
+    auto [source,index]=DependencySource(slot.first,consumer);
+    if(name==materialSlotNames.end()){
+      auto& reader=*source->reader;const auto& member=reader.directory.members.at(index);
+      const auto& layout=targetInspection.Layout(reader,member);
+      auto object=layout.objects.find(slot.second);
+      if(object==layout.objects.end()||layout.types.at(object->second.type).classId!=21)return false;
+      auto fields=reader.Fields(member,layout,slot.second,{"m_Name"});
+      auto& field=fields.at("m_Name");
+      name=materialSlotNames.emplace(std::make_pair(consumer,slot),Text(field.raw.data(),field.raw.size())).first;
+    }
+    for(const auto& identity:allowed)if(identity.asset==name->second){
+      auto key=std::make_tuple(consumer,slot,identity.path);
+      auto cached=materialSlotPaths.find(key);
+      if(cached==materialSlotPaths.end()){
+        auto publishes=[&](uint64_t bundle){
+          auto current=sources.at(bundle);auto& reader=*current->reader;
+          for(const auto& member:reader.directory.members)if((member.flags&4)&&
+              targetInspection.Publishes(reader,member,identity.path,slot))return true;
+          return false;
+        };
+        // A Material may be published directly or as a subasset in the
+        // requested PFB's own preload interval.
+        const bool match=publishes(source->key)||(consumer!=source->key&&publishes(consumer))||
+          (root!=consumer&&root!=source->key&&publishes(root));
+        cached=materialSlotPaths.emplace(std::move(key),match).first;
+      }
+      if(cached->second)return true;
+    }
+    return false;
+  }
+  EiemNativeStandaloneInput::Input MaterialInput(const EiemDemandAuthorResources::Material& material,
+      const NativeReference& shadowSlot={},bool scoped=false){
     // Resolve the declared source Material in the current game's manifest,
     // then edit that serialized object before the game's normal creation.
     EiemRuntimeAuthorDirectory::NativeDependency logical;logical.logical=material.declaration.source;logical.classId=21;
@@ -1306,6 +1342,29 @@ struct DependencyGroup {
     auto cacheKey=material.ownerRoot.u8string()+"\n"+logical.logical.path+"\n"+logical.logical.asset+
       "\n"+binding.reference.first+"/"+std::to_string(binding.reference.second)+"\n"+material.declaration.hash;
     for(const auto& texture:material.textures)cacheKey+="\n"+texture.first+"="+texture.second.first+"/"+std::to_string(texture.second.second);
+    std::optional<int32_t> shadowQueue;
+    const auto queued=material.authored.edits.queue.value_or(-1);
+    if(scoped)cacheKey+="\nmaterial.scoped";
+    if(shadowSlot.second&&(queued<0||queued>M::geometryLastQueue)&&EiemDemandTargetLookup::Inspection::GameBundleSource(shadowSlot.first)){
+      // A different shader may represent a deliberate effect material. Use
+      // the compatibility queue only for the same native shader family.
+      Open(binding.bundle);
+      auto [donor,index]=DependencySource(binding.reference.first,binding.bundle);
+      auto [original,originalIndex]=DependencySource(shadowSlot.first,consumer);
+      auto inspect=[&](const std::shared_ptr<GroupSource>& bundle,size_t index,const NativeReference& reference){
+        auto& reader=*bundle->reader;const auto& member=reader.directory.members.at(index);
+        const auto& layout=targetInspection.Layout(reader,member);
+        const auto& type=layout.types.at(layout.objects.at(reference.second).type);
+        auto fields=reader.Fields(member,layout,reference.second,{"m_Shader","m_CustomRenderQueue"});
+        return std::make_pair(CanonicalSerializedAssetReference(NullableReference(type,fields.at("m_Shader"),layout,member.name)),
+          int32_t(Integer(fields.at("m_CustomRenderQueue"))));
+      };
+      const auto donorInfo=inspect(donor,index,binding.reference);
+      const auto slotInfo=inspect(original,originalIndex,shadowSlot);
+      if(donorInfo.first.second&&donorInfo.first==slotInfo.first)
+        shadowQueue=M::LegacyShadowQueue(queued,donorInfo.second,slotInfo.second);
+      if(shadowQueue)cacheKey+="\nshadow.queue="+std::to_string(*shadowQueue);
+    }
     usedMaterials.insert(cacheKey);auto prior=shared->materialVariants.find(cacheKey);
     if(prior!=shared->materialVariants.end()){
       materialSourceBundles.emplace(prior->second.cab,binding.bundle);return prior->second;
@@ -1316,12 +1375,12 @@ struct DependencyGroup {
     auto file=source->second.first->file;auto extent=size_t(source->second.first->length);
     auto lease=[file,extent](size_t at,unsigned char* output,size_t size){Require(at<=extent&&size<=extent-at,"current Material source range exceeds Bundle");file->ReadAt(at,output,size);};
     auto input=EiemDemandMaterialBuild::Build(*source->second.first->reader,source->second.second,layout,
-      binding.reference.second,logical.logical,material.authored,material.textures,std::move(lease));
+      binding.reference.second,logical.logical,material.authored,material.textures,std::move(lease),shadowQueue,
+      scoped?M::scopedMaterialTag:nullptr);
     input.origin=binding.reference;
     materialSourceBundles.emplace(input.cab,binding.bundle);
     shared->materialVariants.emplace(std::move(cacheKey),input);return input;
   }
-  EiemNativeStandaloneInput::Input MaterialInput(const EiemDemandAuthorResources::Material& material,const M::Use&){return MaterialInput(material);}
   uint64_t Key(const std::string& name){Bytes identity(name.begin(),name.end());auto digest=Sha(identity.data(),identity.size());uint64_t key=0;memcpy(&key,digest.data(),8);
     Require(key&&std::find(keys.begin(),keys.end(),key)==keys.end(),"shared native bundle key collides with requested game bundle");return key;}
   EiemDemandSharedGraph::Input Input(const std::string& cab,const std::shared_ptr<const EiemInputSpanView::View>& view){
@@ -1371,7 +1430,7 @@ struct DependencyGroup {
   M::Shared PrepareMaterials(const N::Author& author,const std::vector<M::Use>& uses){
     EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterials);
     Stage("open-authored-material-edits");auto result=M::PrepareShared(author,uses,
-      [&](const auto& material,const auto& use){return MaterialInput(material,use);},
+      [&](const auto& material,const auto& use){return MaterialInput(material,use.legacyShadowSlot,use.scoped);},
       [&](const auto& texture){return TextureInput(texture);});
     Stage("prepare-materials-for-matched-prefab");AddResourceInputs(result);return result;
   }
@@ -1410,7 +1469,8 @@ struct DependencyGroup {
     PreparedPublisher publish=[&](uint64_t token,std::shared_ptr<const EiemInputSpanView::View> view,bool blocked){Require(!blocked,"group preparation unexpectedly blocked");prepared.emplace(token,std::move(view));};
     Stage("rewrite-native-input",key);
     auto phaseChanged=[](void* context,const char* value){static_cast<DependencyGroup*>(context)->Stage(value);};
-    PrepareReplacement(record.token,record.scope,*source->reader,source->file,manifest,&material,&publish,scopeTransaction,&phase,phaseChanged,this,&usedMods,&targetInspection);
+    auto matchMaterial=[&](const NativeReference& slot,const std::set<Identity>& allowed){return MatchMaterialSlot(slot,allowed);};
+    PrepareReplacement(record.token,record.scope,*source->reader,source->file,manifest,&material,&publish,scopeTransaction,&phase,phaseChanged,this,&usedMods,&targetInspection,matchMaterial);
     {std::lock_guard<std::mutex> lock(mutex);auto& input=*preparedInputs.at(record.token);
       input.usedMods=usedMods;input.usedMaterials=usedMaterials;input.usedLogicalDependencies=usedLogicalDependencies;}
     source->reader->DiscardDecodedCache();return record;

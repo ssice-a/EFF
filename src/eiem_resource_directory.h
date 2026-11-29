@@ -396,12 +396,18 @@ struct Texture {
   bool linear = false;
   double bias = 0;
 };
+enum class MaterialScope { Legacy, Visible, Shadows, All };
 struct Part {
   std::string mesh, material;
   std::shared_ptr<EiemExpression> visible;
   std::map<std::string, std::string> shapes;
   unsigned materialSlot = 0;
   bool afterimage = true;
+  bool additive = false;
+  std::string gameSkeleton;
+  std::map<std::string,std::string> sourceShapes;
+  MaterialScope materialScope = MaterialScope::Legacy;
+  std::map<Identity, std::set<Identity>> materialBindings;
 };
 struct Rule {
   std::vector<std::string> parts;
@@ -470,29 +476,44 @@ inline void RestoreShapeAnimations(Package& p){
 }
 inline void ValidateShapeAnimationSamples(const ShapeAnimation& clip,const std::map<std::string,Control>& controls,
                                          const EiemAnimationSamples::Data* data=nullptr){
- if(data)Require(data->scalar.size()==clip.tracks.size()&&data->bone.size()==clip.boneTracks.size(),"animation sample channel count differs from INI bindings");
+ if(data)Require(data->scalar.size()==clip.tracks.size()+clip.faceTracks.size()&&data->bone.size()==clip.boneTracks.size()+clip.transformTracks.size(),"animation sample channel count differs from INI bindings");
  size_t sampleCount=0;
  for(const auto& track:clip.tracks){auto c=controls.find(track.first);Require(c!=controls.end(),"animation track absent");
   const auto& samples=clip.ScalarSamples(track.first,data);
   Require(samples.size()>=2&&(!sampleCount||sampleCount==samples.size()),"animation channels do not share one sample timeline");sampleCount=samples.size();
   Require(std::all_of(samples.begin(),samples.end(),[&](float v){return std::isfinite(v)&&v>=c->second.minimum-1e-6&&v<=c->second.maximum+1e-6;}),"animation weight exceeds shape range");}
+ for(const auto& track:clip.faceTracks){const auto& samples=clip.FaceSamples(track,data);
+  Require(samples.size()>=2&&(!sampleCount||sampleCount==samples.size()),"facial channels do not share the sample timeline");sampleCount=samples.size();
+  Require(std::all_of(samples.begin(),samples.end(),[](float weight){return std::isfinite(weight)&&weight>=0&&weight<=1;}),"native facial weight exceeds 0–1");}
  std::set<std::pair<std::string,std::string>> bones;
  for(const auto& track:clip.boneTracks){const auto& samples=clip.BoneSamples(track,data);
   Require(!track.skeleton.empty()&&!track.path.empty()&&bones.emplace(track.skeleton,track.path).second&&samples.size()>=2&&(!sampleCount||sampleCount==samples.size()),"animation Bone channels do not share one sample timeline or have duplicate targets");sampleCount=samples.size();
   for(const auto& sample:samples){double rotation=0;for(size_t i=0;i<sample.size();++i){Require(std::isfinite(sample[i]),"animation Bone sample is nonfinite");if(i>=3&&i<7)rotation+=double(sample[i])*sample[i];}Require(std::abs(rotation-1.0)<=.001,"animation Bone rotation is not normalized");}}
- Require(sampleCount>=2||!clip.nativeOutputs.empty(),"animation clip has no sampled channels or native outputs");
+  for(const auto& track:clip.transformTracks){const auto& samples=clip.TransformSamples(track,data);
+   Require(!track.hierarchy.empty()&&!track.path.empty()&&samples.size()>=2&&(!sampleCount||sampleCount==samples.size()),"animation Transform channels do not share one sample timeline");sampleCount=samples.size();
+   for(const auto& sample:samples){double rotation=0;for(size_t i=0;i<sample.size();++i){Require(std::isfinite(sample[i]),"animation Transform sample is nonfinite");if(i>=3&&i<7)rotation+=double(sample[i])*sample[i];}Require(std::abs(rotation-1.0)<=.001&&sample[7]>0&&sample[8]>0&&sample[9]>0,"animation Transform sample rotation/scale differs");}}
+  Require(sampleCount>=2||!clip.nativeOutputs.empty(),"animation clip has no sampled channels or native outputs");
 }
 inline void ValidateShapeAnimations(const Package& p){
  std::set<std::string> speeds;
  for(const auto& row:p.shapeAnimations){const auto& clip=row.second;
   Require(!p.controls.count(clip.speedVariable)&&speeds.insert(clip.speedVariable).second,"animation speed variable aliases a shape or another group");
   Require(p.defaults.count(clip.speedVariable)&&p.defaults.at(clip.speedVariable)==clip.speed&&p.persistent.count(clip.speedVariable),"animation speed default/persistence absent");
+  std::set<std::pair<std::string,std::string>> facial;
+  for(const auto& track:clip.faceTracks){
+   const auto& c=track.control;
+   Require(!track.skeleton.empty()&&c.size()<=128&&Identifier(c)&&
+           (Begins(c,"eye_")||Begins(c,"brow_")||Begins(c,"mouth_"))&&
+           facial.emplace(track.skeleton,c).second&&facial.size()<=128,"native facial channel binding differs");
+  }
   if(!clip.sampleSource){ValidateShapeAnimationSamples(clip,p.controls);continue;}
-  Require(clip.scalarChannels.size()==clip.tracks.size()&&(!clip.tracks.empty()||!clip.boneTracks.empty()),"animation lazy channel declaration differs");
-  std::set<size_t> scalar,bone;std::set<std::pair<std::string,std::string>> targets;
+   Require(clip.scalarChannels.size()==clip.tracks.size()&&(!clip.tracks.empty()||!clip.boneTracks.empty()||!clip.transformTracks.empty()||!clip.faceTracks.empty()),"animation lazy channel declaration differs");
+   std::set<size_t> scalar,bone;std::set<std::pair<std::string,std::string>> targets,transforms;
   for(const auto& track:clip.tracks)Require(p.controls.count(track.first)&&clip.scalarChannels.count(track.first)&&scalar.insert(clip.scalarChannels.at(track.first)).second,"animation lazy scalar binding differs");
+  for(const auto& track:clip.faceTracks)Require(scalar.insert(track.channel).second,"animation facial sample index is duplicated");
   for(size_t i=0;i<scalar.size();++i)Require(scalar.count(i),"animation scalar channel indices are not contiguous");
   for(const auto& track:clip.boneTracks)Require(!track.skeleton.empty()&&!track.path.empty()&&targets.emplace(track.skeleton,track.path).second&&bone.insert(track.channel).second,"animation lazy Bone binding differs");
+   for(const auto& track:clip.transformTracks)Require(!track.hierarchy.empty()&&!track.path.empty()&&transforms.emplace(track.hierarchy,track.path).second&&bone.insert(track.channel).second,"animation lazy Transform binding differs");
   for(size_t i=0;i<bone.size();++i)Require(bone.count(i),"animation Bone channel indices are not contiguous");
  }
 }

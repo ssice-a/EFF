@@ -30,7 +30,8 @@ inline bool RuntimeVisibility(const EiemExpression& expression) {
 }
 inline bool RuntimeControlled(const Part& part) { return !part.shapes.empty() || RuntimeVisibility(*part.visible); }
 inline std::string RuntimePartMarker(const Package& package,const std::string& partId,std::string name) {
-  if (!package.meshes.at(package.parts.at(partId).mesh).shapes.empty()) return name;
+  const auto& mesh=package.parts.at(partId).mesh;
+  if (!mesh.empty()&&!package.meshes.at(mesh).shapes.empty()) return name;
   auto start=name.find("__EFF_SHAPE_");Require(start!=std::string::npos,"runtime part provenance prefix");
   name.replace(start,12,"__EFF_PART_");return name;
 }

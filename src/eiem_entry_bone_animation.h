@@ -1,5 +1,13 @@
 #pragma once
 
+namespace RuntimeGameBones {
+void Register(void*,const RuntimeControls::Spec&,const EiemAuthorBoneAnimation::Skeleton&,
+              const std::vector<std::string>&,const std::set<std::string>&,bool,void* = nullptr);
+void RegisterAnchors(void*,void*);
+void RefreshAnchors(const std::set<std::string>&);
+void Forget(void*) noexcept;
+}
+
 namespace RuntimeBones {
 using RuntimeShapes::Call;
 using RuntimeShapes::Ref;
@@ -114,6 +122,7 @@ Ref ResolveSource(void* anchor, const EiemAuthorBoneAnimation::LocalBoneRoute& r
 }
 
 void Forget(void* renderer) noexcept {
+  RuntimeGameBones::Forget(renderer);
   auto found=renderers.find(renderer);
   if(found==renderers.end())return;
   for(auto key:found->second){
@@ -222,17 +231,35 @@ void Register(void* renderer,const RuntimeControls::Spec& spec) {
     auto author=resources->authors.find(spec.package);
     if(author==resources->authors.end())return;
     auto& catalog=*author->second->catalog;
-    auto skeleton=catalog.GetSkeleton(spec.skeleton);
+    const EiemAuthorBoneAnimation::Skeleton emptySkeleton;
+    auto skeleton=spec.skeleton.empty()?nullptr:catalog.GetSkeleton(spec.skeleton);
     const std::set<std::string> noPaths;
     const auto* paths = &noPaths;
+    const auto* gamePaths = &noPaths;
+    bool face=false;
     auto player = RuntimeControls::animations.find(spec.package);
     if (player != RuntimeControls::animations.end()) {
       auto found = player->second.bonePaths.find(spec.skeleton);
       if (found != player->second.bonePaths.end()) paths = &found->second;
+      auto game = player->second.gameBonePaths.find(spec.skeleton);
+      if (game != player->second.gameBonePaths.end()) gamePaths = &game->second;
+      face=player->second.faceSkeletons.count(spec.skeleton)!=0;
     }
-    if (paths->empty() && skeleton->retargets.empty()) return;
-    if(std::none_of(skeleton->nodes.begin(),skeleton->nodes.end(),[](const auto& node){return !node.source;}))return;
-    BindPalette(renderer,spec,*skeleton,catalog.BonePalette(spec.part),*paths);
+    const auto hasGameShapes=[&](const auto& controls){return player!=RuntimeControls::animations.end()&&
+      std::any_of(controls.begin(),controls.end(),[&](const auto& shape){
+        return player->second.gameShapeVariables.count(shape.second)!=0;
+      });};
+    const bool gameShapes=hasGameShapes(spec.controls)||hasGameShapes(spec.sourceShapes);
+    if(paths->empty()&&gamePaths->empty()&&!face&&!gameShapes&&spec.gameSkeleton.empty()&&
+       (!skeleton||skeleton->retargets.empty()))return;
+    const auto palette=skeleton?catalog.BonePalette(spec.part):std::vector<std::string>{};
+    if(!gamePaths->empty()||face||gameShapes||!spec.gameSkeleton.empty())try {
+      RuntimeGameBones::Register(renderer,spec,skeleton?*skeleton:emptySkeleton,palette,*gamePaths,face);
+    } catch(const std::exception& error) {
+      RuntimeGameBones::Forget(renderer);
+      Log("[GAME-ANIMATION-BIND-GAP] package=%s part=%s reason=%s",spec.package.c_str(),spec.part.c_str(),error.what());
+    }
+    if(skeleton&&(!paths->empty()||!skeleton->retargets.empty()))BindPalette(renderer,spec,*skeleton,palette,*paths);
   }catch(const std::exception& error){
     Forget(renderer);
     Log("[BONE-ANIMATION-BIND-GAP] package=%s part=%s reason=%s",spec.package.c_str(),spec.part.c_str(),error.what());
@@ -245,12 +272,13 @@ void RefreshControls(const std::set<std::string>& packages) {
     auto& binding=row.second;
     if(!binding.modelReady)continue;
     auto spec=RuntimeControls::specs.find(binding.marker);
-    if(spec==RuntimeControls::specs.end()||spec->second.skeleton.empty()||!packages.count(spec->second.package))continue;
+    if(spec==RuntimeControls::specs.end()||!packages.count(spec->second.package))continue;
     auto renderer=binding.renderer.Get();
     if(renderer!=row.first)continue;
     Forget(renderer);
     Register(renderer,spec->second);
   }
+  RuntimeGameBones::RefreshAnchors(packages);
 }
 
 void ApplyLiveRotation(Bone& bone) {

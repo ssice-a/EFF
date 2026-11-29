@@ -1,5 +1,6 @@
 #pragma once
 #include "eiem_resource_directory.h"
+#include "eiem_character_mods.h"
 #include "eiem_shape_animation_player.h"
 #include <atomic>
 #include <deque>
@@ -12,21 +13,60 @@ inline std::string ModLabel(const EiemDirectory::Package& p){
  auto folder=p.root.filename().u8string();const auto& author=EiemDirectory::DeclaredId(p);
  return folder.empty()?author:folder==author?folder:folder+"  ("+author+")";
 }
+inline bool HasKeys(const EiemDirectory::Package& p){
+  return p.customGui.key.vk||(p.program&&!p.program->events.empty())||!p.bindings.empty()||
+    std::any_of(p.shapeAnimations.begin(),p.shapeAnimations.end(),[](const auto& row){return row.second.key.vk!=0;});
+}
+inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){
+  std::set<std::string> shapes;
+  for(const auto& [id,part]:p.parts){
+    for(const auto& shape:part.shapes)shapes.insert(shape.second);
+    for(const auto& shape:part.sourceShapes)shapes.insert(shape.second);
+  }
+  if(p.program)for(const auto& binding:p.program->bindings)if(binding.target=="shape.weight"){
+    shapes.insert(binding.variable);
+    shapes.merge(EiemControlProgram::Dependencies(binding.value));
+  }
+  if(shapes.empty())return shapes;
+  for(const auto& binding:p.bindings)if(binding.key.vk)shapes.erase(binding.variable);
+  if(!p.program)return shapes;
+
+  using Instruction=EiemControlProgram::Instruction;
+  std::vector<std::string> pending;
+  std::set<std::string> seen;
+  for(const auto& event:p.program->events)if(event.key.vk)pending.push_back(event.action);
+  while(!pending.empty()&&!shapes.empty()){
+    auto name=std::move(pending.back());
+    pending.pop_back();
+    if(!seen.insert(name).second)continue;
+    auto action=p.program->actions.find(name);
+    if(action==p.program->actions.end())continue;
+    for(const auto& instruction:action->second.code){
+      if(instruction.op==Instruction::Assign)shapes.erase(instruction.target);
+      if(instruction.op==Instruction::Call)pending.push_back(instruction.target);
+    }
+  }
+  return shapes;
+}
 struct Snapshot {
   uint64_t revision=0, scope=0;
-  std::string selected;
+  std::string character;
   std::map<std::string,bool> keySwitchEnabled;
   std::map<std::string,bool> customGuiEnabled;
   std::shared_ptr<const std::vector<EiemDirectory::Package>> graph;
+  std::shared_ptr<const EiemCharacterMods::Groups> characters;
+  std::set<std::pair<std::string,std::string>> boundAnimations;
   std::map<std::string,EiemVariables> values;
   std::map<std::string,EiemVariables> effective;
   std::map<std::string,std::string> errors;
   std::map<std::string,std::map<std::string,EiemShapeAnimation::Playback>> animations;
+  std::map<std::string,std::string> animationSelection;
 };
-enum class Action { Select, Keyboard, Invoke, Hold, Value, AnimationPlay, AnimationPause, AnimationStop, AnimationSpeed, AnimationReset, InvokeAction, GuiEnabled, GuiRequests };
+enum class Action { BrowseCharacter, Appearance, Keyboard, Invoke, Hold, Value, AnimationSelect, AnimationPlay, AnimationPause, AnimationStop, AnimationSpeed, AnimationReset, AnimationSeek, InvokeAction, GuiEnabled, GuiRequests, ExternalInvoke, ExternalValue };
+enum class AppearanceStatus { Ready, Pending, Failed };
 struct Command {
   uint64_t revision=0, scope=0;
-  Action action=Action::Select;
+  Action action=Action::BrowseCharacter;
   std::string package, name;
   double value=0;
   EiemCustomGui::Requests requests;
@@ -45,6 +85,7 @@ class Store {
   static constexpr size_t maxBatchesPerGui=12;
   static constexpr size_t maxGuiBatches=maxOpenGuis*maxBatchesPerGui;
   std::shared_ptr<const Snapshot> snapshot;
+  std::shared_ptr<const EiemCharacterMods::Choices> appearance;
   std::mutex mutex;
   std::deque<Command> commands;
   std::map<std::string,uint64_t> customOpen;
@@ -52,7 +93,12 @@ class Store {
   uint64_t nextOpen=0;
 public:
   std::atomic_bool open{false}, stopping{false}, failed{false};
+  std::atomic_bool editingText{false};
+  std::atomic_bool modsHidden{false};
+  std::atomic<AppearanceStatus> appearanceStatus{AppearanceStatus::Ready};
+  std::function<bool(const std::string&,const std::string&,bool)> requestAppearance;
   std::atomic<HWND> window{nullptr}, gameWindow{nullptr};
+  std::filesystem::path guiSettingsPath;
   // Assigned before the UI worker starts; UI diagnostics never call Unity.
   std::function<void(const std::string&)> diagnostic;
 #ifdef EIEM_PANEL_TEST
@@ -61,6 +107,10 @@ public:
   void Report(const std::string& message) const {if(diagnostic)diagnostic(message);}
   std::shared_ptr<const Snapshot> Read() const { return std::atomic_load(&snapshot); }
   void Publish(std::shared_ptr<const Snapshot> next) noexcept { std::atomic_store(&snapshot,std::move(next)); }
+  auto Appearance() const {return std::atomic_load(&appearance);}
+  void PublishAppearance(std::shared_ptr<const EiemCharacterMods::Choices> choices) noexcept {
+    std::atomic_store(&appearance,std::move(choices));
+  }
   bool ToggleGui(const Snapshot& view,const std::string& id) {
     std::lock_guard<std::mutex> lock(mutex);
     auto current=Read();auto enabled=view.customGuiEnabled.find(id);
@@ -95,7 +145,7 @@ public:
     // crossing a selection command or another action.
     if (!commands.empty()) {
       auto& last=commands.back();
-      if ((command.action==Action::Value||command.action==Action::AnimationSpeed) && last.action==command.action &&
+      if ((command.action==Action::Value||command.action==Action::ExternalValue||command.action==Action::AnimationSpeed||command.action==Action::AnimationSeek) && last.action==command.action &&
           last.revision==command.revision && last.scope==command.scope &&
           last.package==command.package && last.name==command.name) {
         last.value=command.value;return true;
@@ -131,7 +181,7 @@ class GuiShortcuts {
   uint64_t revision=uint64_t(-1);
 public:
   void Poll(Store& store,const EiemKeyChord& ins,const EiemKeyChord& reload,bool focused,
-            bool (*sample)(const EiemKeyChord&)) {
+            bool (*sample)(const EiemKeyChord&),const EiemKeyChord& toggle={}) {
     auto view=store.Read();
     if(!view||!view->graph)return;
     if(view->revision!=revision){
@@ -142,7 +192,7 @@ public:
     for(auto& item:entries){
       bool down=sample(item.key),pressed=down&&!item.held;item.held=down;
       auto enabled=view->keySwitchEnabled.find(item.id);
-      if(pressed&&focused&&item.key.vk!=ins.vk&&item.key.vk!=reload.vk&&
+      if(pressed&&focused&&!(item.key==ins)&&!(item.key==reload)&&!(item.key==toggle)&&
          enabled!=view->keySwitchEnabled.end()&&enabled->second)store.ToggleGui(*view,item.id);
     }
   }

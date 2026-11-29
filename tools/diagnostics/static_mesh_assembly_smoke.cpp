@@ -216,6 +216,31 @@ int main(){try{
  for(const auto& part:emptySkin.parts){const auto& t=emptyLayout.types.at(emptyLayout.objects.at(part.renderer).type);
   auto value=ObjectValue(emptySkin.bytes,emptyLayout,part.renderer);
   Require(NullableReference(t,Child(t,value,"m_SkinningRoot"),emptyLayout,skin.cab).second==0,"null native skinning root was synthesized");}
+ auto addonPackage=skinnedPackage;
+ addonPackage.rules["R"].parts={"Q"};
+ addonPackage.parts["Q"].additive=true;
+ const auto sourceSkin=skin.BytesOf();
+ RendererMemberBuilder addonBuilder(sourceSkin,skin.cab,addonPackage,assets,parts);
+ RendererBoundsCache addonBounds;
+ addonBounds.values=skinBounds.values;
+ addonBuilder.SetBoundsCache(addonBounds);
+ auto addon=addonBuilder.Build();
+ Require(addon.parts.size()==1&&addon.parts.front().renderer!=13,"additive skin replaced the source Renderer");
+ auto addonLayout=ParseSerialized(addon.bytes);
+ Require(EncodeValue(skin.T(13),ObjectValue(addon.bytes,addonLayout,13))==EncodeValue(skin.T(13),skin.V(13)),
+         "additive skin changed native Renderer, material, palette or shape weights");
+ EiemRenderAssemblyDescription::Graph addonGraph(addon.bytes,skin.cab,10);
+ Require(addonGraph.Mesh(addon.parts.front().renderer)==NativeReference{skin.cab,101},
+         "additive Renderer did not use its separate Mesh");
+ const auto addonMarker=RuntimePartName(addonPackage,"Q",target);
+ auto addonDescription=EiemRenderAssemblyDescription::Build(sourceSkin,addon.bytes,skin.cab,10,
+     addonPackage,assets,{{{skin.cab,101},addonMarker}});
+ auto originalSkin=std::find_if(addonDescription.sources.begin(),addonDescription.sources.end(),
+     [](const auto& source){return source.id==13;});
+ Require(originalSkin!=addonDescription.sources.end()&&originalSkin->targets.size()==2&&
+         !originalSkin->targets[0].extension&&originalSkin->targets[0].marker.empty()&&
+         originalSkin->targets[1].extension&&originalSkin->targets[1].marker==addonMarker,
+         "reload description omitted the first additive Part or marked the native Renderer");
  skin.Pointer(13,"m_SkinningRoot",11);auto explicitSkin=buildSkin();auto explicitLayout=ParseSerialized(explicitSkin.bytes);
  for(const auto& part:explicitSkin.parts){const auto& t=explicitLayout.types.at(explicitLayout.objects.at(part.renderer).type);
   auto value=ObjectValue(explicitSkin.bytes,explicitLayout,part.renderer);

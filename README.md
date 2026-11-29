@@ -4,7 +4,7 @@
 
 EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeStudio 导出来源，Blender 制作并编译独立 Mod，EFF DLL 读取结果并完成游戏内加载与热重载。
 
-配套发布：**EFF v2.0.5、EFF Blender v0.50.2、AnimeStudio v1.9.1**。DLL 仅接受 Format 3；旧格式由 EFF Mod Manager v0.2.1 离线迁移。
+配套发布：**EFF v2.0.19、EFF Blender v0.50.39、AnimeStudio v1.9.9**。DLL 仅接受 Format 3；旧格式由 EFF Mod Manager v0.2.8 离线迁移。
 
 首次制作 Mod 可先阅读带截图的简易教程：[中文](Mod%20Tutorial.md) · [English](Mod%20Tutorial_EN.md)。
 
@@ -21,7 +21,7 @@ EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeS
 
 ## 安装
 
-从 [EFF Releases](https://github.com/ssice-a/EFF/releases) 下载 `EFF_v2.0.5_dll.zip`。退出游戏，将 ZIP 解压到 `Endfield.exe` 所在目录。当前代理转发支持 Windows 系统目录为 `C:\Windows` 的安装；其他系统目录尚不支持。更新时保留自己的 `plugin/eff.ini`、`plugin/mods/` 和各 Mod 的 `state.ini`。
+从 [EFF Releases](https://github.com/ssice-a/EFF/releases) 下载 `EFF_v2.0.19_dll.zip`。退出游戏，将 ZIP 解压到 `Endfield.exe` 所在目录。当前代理转发支持 Windows 系统目录为 `C:\Windows` 的安装；其他系统目录尚不支持。更新时保留自己的 `plugin/eff.ini`、`plugin/mods/` 和各 Mod 的 `state.ini`。
 
 ```text
 d3dcompiler_47.dll
@@ -47,8 +47,9 @@ plugin/
 ## 游戏内使用
 
 1. 放入完整 Mod 后启动游戏，资源请求使用当前替换规则。
-2. 按 **Ins** 勾选需要响应按键的 Mod，关闭面板后使用按键切换款式或形态。同一个键会触发所有已启用且绑定该键的 Mod；下拉选择只决定面板中手动调整哪个 Mod。面板可拖动窗口边缘或右下角手柄调整大小，也可最大化；内容超出时滚动查看。
+2. 按 **Ins** 选择角色，在「外观」中可选原版、指定一个外观 Mod，或沿用现有 Mod 装配规则。外观选择会保存，并可与同一角色的独立动画 Mod 搭配。「动画」「按键」「参数」按来源 Mod 显示。有自定义界面时，可从「作者面板」打开，共用同一个 Mod 的参数。关闭 Ins 后，同一个键会触发所有已启用且绑定该键的 Mod。窗口支持拖动边缘调整大小、最大化和滚动。
 3. 从 Blender 导出修改、添加或删除 Mod 后，按 **F10** 提交当前完整集合。空集合恢复原版；模型尚在异步加载时请待加载完成后重试。
+4. 按 **F11** 临时隐藏全部 Mod，已由游戏模型加载器管理的角色和武器会刷新为原版。再次按 F11 恢复启用的 Mod。模式仅在本次游戏会话有效，隐藏时按 F10 仍保持隐藏。
 
 同一 Mod 的 UI 与大世界模型共用切换值。UI 原地刷新通过游戏加载器和页面项的模型绑定流程完成，保留旧人物直到候选校验、页面绑定和控制发布完成；无法确认页面归属的实例会在修改前拒绝刷新。
 
@@ -60,10 +61,16 @@ F10 更新 Mod 资源和规则；DLL 代码更新需要退出并重启游戏。�
 [Hotkeys]
 reload=F10
 gui=INSERT
+toggle_mods=F11
 
 [Graphics]
 disable_camera_fade=true
+mod_texture_max_size=0
 ```
+
+`mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。若文件的 mip 链太短，则用最小可用级别，并在日志中标记 `insufficientMips=1`。此选项只作用于 Mod 自带的 DDS。
+
+制作贴图时可以按用途选择分辨率、压缩格式和 mip 链，见 [DDS 制作与显存](docs/format3-ini-assembly.md#dds-制作与显存)。
 
 ## 制作与四端职责
 

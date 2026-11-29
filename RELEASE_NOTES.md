@@ -1,3 +1,13 @@
+# EFF v2.0.19
+
+- Adds unified compressed animation clips for game and author skeletons, shape keys, material parameters and mapped facial animation. Animation groups share playback controls and a timeline, and can include additional meshes and skeletons.
+- Suspends the native Animator and IK while an authored clip drives the game skeleton. Eligible unanimated cloth chains continue using the game's simulation. Stopping the clip restores native control.
+- Organizes the Ins panel by character and Mod, with separate appearance, animation, key and parameter controls, English and Chinese display, and shared state for author panels. F11 temporarily hides Mods for the current session.
+- Preserves proxy renderers' original materials when replacing meshes, including shadow consumers. Adds an optional DDS mip size limit in `eff.ini`, disabled by default.
+- Updates Blender's animation export, VMD import, effect authoring and multi-skeleton workflows. AnimeStudio exports facial mapping data for those workflows.
+
+Download `EFF_v2.0.19_dll.zip` for Windows x64. Existing Format 3 mods remain supported. Animation behavior across every LOD and character display page has not yet been verified in game.
+
 # EFF v2.0.18
 
 - Adds a preview of Lua author panels for Format 3 mods. Authors can build tabs, custom layouts, image buttons, and backgrounds, then connect them to existing INI actions, material controls, and animation playback. Players can enable author panels and their shortcuts from Ins. See the [author guide](https://github.com/ssice-a/EFF/blob/v2.0.18/docs/custom-mod-gui.md).

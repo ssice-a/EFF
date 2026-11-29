@@ -13,6 +13,10 @@ struct EiemKeyChord {
   }
 };
 
+static bool EiemKeyChordMatches(EiemKeyChord chord, UINT modifiers) {
+  return chord.vk && chord.modifiers == modifiers;
+}
+
 static void EiemKeyTrim(std::string &s) {
   auto nonspace = [](unsigned char c) { return !std::isspace(c); };
   s.erase(s.begin(), std::find_if(s.begin(), s.end(), nonspace));
@@ -37,6 +41,7 @@ static UINT EiemKeyCode(std::string name) {
     {"SPACE", VK_SPACE}, {"ENTER", VK_RETURN}, {"ESC", VK_ESCAPE},
     {"TAB", VK_TAB}, {"BACKSPACE", VK_BACK}, {"CAPSLOCK", VK_CAPITAL},
     {"TILDE", VK_OEM_3},
+    {"/", VK_OEM_2}, {"SLASH", VK_OEM_2},
     {"NUMPAD0", VK_NUMPAD0}, {"NUMPAD1", VK_NUMPAD1},
     {"NUMPAD2", VK_NUMPAD2}, {"NUMPAD3", VK_NUMPAD3},
     {"NUMPAD4", VK_NUMPAD4}, {"NUMPAD5", VK_NUMPAD5},
@@ -99,6 +104,7 @@ static std::string EiemFormatKeyChord(EiemKeyChord chord) {
       {VK_LEFT,"Left"},{VK_RIGHT,"Right"},{VK_UP,"Up"},{VK_DOWN,"Down"},
       {VK_SPACE,"Space"},{VK_RETURN,"Enter"},{VK_ESCAPE,"Esc"},
       {VK_TAB,"Tab"},{VK_BACK,"Backspace"},{VK_CAPITAL,"CapsLock"},
+      {VK_OEM_2,"/"},
       {VK_ADD,"Numpad+"},{VK_SUBTRACT,"Numpad-"},
       {VK_MULTIPLY,"Numpad*"},{VK_DIVIDE,"Numpad/"},
       {VK_DECIMAL,"Numpad."}

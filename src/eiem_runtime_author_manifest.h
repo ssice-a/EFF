@@ -37,6 +37,11 @@ struct Part {
   std::string material;
   unsigned materialSlot = 0;
   bool afterimage = true;
+  bool additive = false;
+  std::string gameSkeleton;
+  std::map<std::string,std::string> sourceShapes;
+  MaterialScope materialScope = MaterialScope::Legacy;
+  std::map<Identity, std::set<Identity>> materialBindings;
 };
 struct Manifest {
   std::filesystem::path root;
@@ -88,6 +93,45 @@ inline unsigned PartMaterialSlot(const std::map<std::string, std::string>& value
   auto parsed = std::stoull(text);
   Require(parsed <= UINT_MAX, "Part material_slot is out of range");
   return unsigned(parsed);
+}
+
+inline void ReadPartMaterialScope(const Section& section, Part& part) {
+  const auto scope = section.values.find("material_scope");
+  std::map<unsigned, Settings> bindings;
+  const std::string prefix = "material_binding.";
+  for (const auto& [key, value] : section.values) {
+    if (!Begins(key, prefix.c_str())) continue;
+    const auto dot = key.find('.', prefix.size());
+    const auto index = key.substr(prefix.size(), dot - prefix.size());
+    Require(dot != key.npos && !index.empty() && index.find_first_not_of("0123456789") == index.npos,
+            "invalid Part material binding index: " + section.id);
+    const auto ordinal = PartMaterialSlot({{"material_slot", index}});
+    Require(index == std::to_string(ordinal), "noncanonical Part material binding index: " + section.id);
+    bindings[ordinal].emplace(key.substr(dot + 1), value);
+  }
+  if (scope == section.values.end()) {
+    Require(bindings.empty(), "Part material bindings require material_scope: " + section.id);
+    return;
+  }
+  Require(!part.material.empty(), "Part material_scope requires material: " + section.id);
+  if (scope->second == "visible") part.materialScope = MaterialScope::Visible;
+  else if (scope->second == "shadows") part.materialScope = MaterialScope::Shadows;
+  else if (scope->second == "all") part.materialScope = MaterialScope::All;
+  else Require(false, "invalid Part material_scope: " + section.id);
+  Require(part.materialScope != MaterialScope::All || bindings.empty(),
+          "Part material_scope=all cannot restrict Material bindings: " + section.id);
+  unsigned expected = 0;
+  for (const auto& [index, fields] : bindings) {
+    Require(index == expected++ && fields.size() == 4 &&
+            fields.count("mesh.path") && fields.count("mesh.asset") &&
+            fields.count("material.path") && fields.count("material.asset"),
+            "invalid Part material binding: " + section.id);
+    auto mesh = Source(fields, "mesh.");
+    auto material = Source(fields, "material.");
+    Require(!mesh.asset.empty() && !material.asset.empty() &&
+            part.materialBindings[mesh].insert(std::move(material)).second,
+            "empty or duplicate Part material binding: " + section.id);
+  }
 }
 
 inline EiemAuthorBoneAnimation::RetargetPaths ReadRetargets(const Section& section) {
@@ -244,7 +288,7 @@ inline Manifest Read(const std::filesystem::path& root,
       }
       isResource = true;
     } else if (Begins(section.id, "Part")) {
-      Keys(section, {"mesh", "visible"}, {"material", "material_slot", "afterimage"}, {"shape."});
+      Keys(section, {"visible"}, {"mesh", "material", "material_slot", "material_scope", "afterimage", "additive", "game_skeleton"}, {"shape.", "source_shape.", "material_binding."});
       auto material = values.find("material");
       auto afterimage = values.find("afterimage");
       bool participates = true;
@@ -254,9 +298,24 @@ inline Manifest Read(const std::filesystem::path& root,
                 "invalid Part afterimage setting: " + section.id);
         participates = flag == "true" || flag == "1";
       }
-      result.parts.emplace(section.id, Part{values.at("mesh"),
+      auto& part=result.parts.emplace(section.id, Part{values.count("mesh") ? values.at("mesh") : std::string{},
           material == values.end() ? std::string{} : material->second,
-          PartMaterialSlot(values), participates});
+          PartMaterialSlot(values), participates,
+          values.count("additive") && KeySwitchEnabled(values.at("additive")),
+          values.count("game_skeleton") ? values.at("game_skeleton") : std::string{}, {}}).first->second;
+      ReadPartMaterialScope(section, part);
+      if(values.count("game_skeleton"))
+        Require(Identifier(values.at("game_skeleton")), "invalid Part game_skeleton: " + section.id);
+      if(!values.count("mesh")){
+        Require(result.inlineControls&&part.additive&&!part.gameSkeleton.empty()&&values.at("visible")=="1",
+                "animation-only Part requires an additive game Skeleton and visible=1: "+section.id);
+        for(const auto& field:values)Require(field.first=="visible"||field.first=="additive"||
+          field.first=="game_skeleton"||Begins(field.first,"source_shape."),"invalid animation-only Part field: "+field.first);
+      }else Require(!part.mesh.empty(),"empty Part Mesh reference: "+section.id);
+      for(const auto& [key,variable]:values)if(Begins(key,"source_shape.")){
+        Require(part.additive&&key.size()>13&&EiemVariableName(variable),"invalid source shape route: "+section.id);
+        part.sourceShapes.emplace(key.substr(13),variable);
+      }
     }
     if (!isResource) continue;
     if(!resource.path.empty())ResourcePath(resource.path);
@@ -311,9 +370,17 @@ inline Manifest Read(const std::filesystem::path& root,
     for(const auto& binding:resource.second.textureBindings){auto texture=result.resources.find(binding.second);
       Require(texture!=result.resources.end()&&texture->second.kind==3,"Material Texture resource is unresolved: "+resource.first+"/"+binding.first);}
   for (const auto& row : result.parts) {
+    if(row.second.mesh.empty()){
+      Require(result.inlineControls&&skeletonIds.count(row.second.gameSkeleton),"animation-only Part game Skeleton is unresolved: "+row.first);
+      continue;
+    }
     auto mesh = result.resources.find(row.second.mesh);
     Require(mesh != result.resources.end() && mesh->second.kind == 1,
             "Part Mesh resource is unresolved: " + row.first);
+    if(!row.second.gameSkeleton.empty())
+      Require(row.second.additive && skeletonIds.count(row.second.gameSkeleton) &&
+              row.second.gameSkeleton != mesh->second.skeleton,
+              "Part game_skeleton requires an additive Part and a distinct Skeleton: " + row.first);
     if (!row.second.material.empty()) {
       auto material = result.resources.find(row.second.material);
       Require(material != result.resources.end() && material->second.kind == 2,
@@ -338,7 +405,7 @@ inline Manifest Read(const std::filesystem::path& root,
     for (const auto& part : target.partIds)
       Require(result.parts.count(part), "Replace target Part is unresolved: " + target.rule);
   for (const auto& row : result.parts)
-    Require(result.resources.count(row.second.mesh) &&
+    Require((row.second.mesh.empty()||result.resources.count(row.second.mesh)) &&
                 (row.second.material.empty() || result.resources.count(row.second.material)),
             "unreferenced Part has missing resources: " + row.first);
   return result;

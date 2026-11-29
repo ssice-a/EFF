@@ -114,6 +114,26 @@ PID 24324 于 04:30:39 完成全部五个采样点（0、0.25、0.5、0.75、1 �
 
 ## 进入生产链路前的门槛
 
+### ACL 压缩对照
+
+ACL 输出先通过隔离的混合 Clip 验证。AnimeStudio 使用与 Dense 对照相同的 TypeTree 和绑定目标，分别写 ACL Transform 与标量数据。参考当前游戏 ZFY 原包的版本 10、压缩通道顺序、Transform 位掩码、恒定值索引和 16 字节缓冲区对齐。测试对象的缩放没有绑定。样本通过独立的 AnimationClip 读取和 TypeTree 字节往返，坏 ACL 标头与不一致的时间轴会在写入时被拒绝。测试包只包含 Clip 与 AssetBundle，Dense 通道为空。
+
+测试编码器位于 `tools/diagnostics/encode_native_acl_fixture.cpp`。在 MSVC x64 开发环境下使用 ACL 2.1（`414689d5cff4286a7898487a46dc5e48005d38da`）和该提交锁定的 RTM 子模块编译。验证目录使用独立路径，保留 Dense 对照与已有验证凭证。
+
+```powershell
+$aclRoot = 'bin/animation-compression-bench-20261128/acl'
+cl /nologo /std:c++17 /EHsc /O2 /MT "/I$aclRoot/includes" "/I$aclRoot/external/rtm/includes" tools/diagnostics/encode_native_acl_fixture.cpp /Febin/encode_native_acl_fixture.exe /Fobin/encode_native_acl_fixture.obj
+dotnet run --project tools/AnimeStudio/AnimeStudio.EffectsTests -c Release -p:TargetFrameworks=net9.0-windows -- --native-animation-clip 'E:\EIEM_Workspace\assets\beyond\dynamicassets\gameplay\effects\prefabs\p_fxbat_liino_relax_react_03.efffx' bin/native-acl-check bin/encode_native_acl_fixture.exe
+cmd /d /c build.bat animation-probe
+pwsh -NoProfile -File tools/diagnostics/deploy_native_animation_probe.ps1 -Fixture bin/native-acl-check/mixed-animation.ab
+```
+
+包含三个源采样帧的隔离测试包为 190,036 字节，Dense 对照为 189,796 字节且与先前通过实机验证的包字节一致。两者大部分体积来自相同 TypeTree。长动作的 ACL 压缩体积及解码误差在 `bin/animation-compression-bench-20261128/measurements.jsonl`。
+
+2026-11-28 02:25，PID 33628 通过原生 Bundle 加载并求值 ACL Clip。在 0、0.25、0.5、0.75、1 秒的五个时间点，位置、旋转、形态键、材质浮点、材质颜色和 UV 的读回值均在 0.003 容差内。第二实例与共享材质保持初始值，清理通过。已核对探针 DLL、安装 Bundle 和原始产物的 SHA256。本轮证据在 `bin/animation-compression-bench-20261128/native-acl/engine-validation.json`。真实角色的多骨骼绑定、Animator 混合、IK、布料、LOD 与 F10 仍需接入验证，作者导出尚未切换。
+
+游戏正常退出后已恢复本轮测试前的正式 DLL，SHA256 为 `9a92f3558d866050de1243ffbb5fcb83de9461e5ccc543a979cc5554ae846181`，通过生产校验。恢复回执与验证证据保存在同一目录。
+
 下一轮按用户提供的 ZFY 形态键 Mod 开展真实 Renderer 验证，详见 [ZFY 实验](zfy-native-animation-experiment.md)。这是可复用既有控制与采样的较小入口，不等同于静态武器作者骨架链路已完成。
 
 1. 最小混合 Clip 的同片段求值、反序列化和已覆盖双实例隔离已通过。接下来验证真实武器的作者骨架、蒙皮 Renderer 和来源绑定；当前样本通过不覆盖任意来源 Clip 或新增轨道组合。
@@ -124,3 +144,40 @@ PID 24324 于 04:30:39 完成全部五个采样点（0、0.25、0.5、0.75、1 �
 6. F10 按资源代绑定新对象，损坏 Clip 保留旧代。实测世界/UI 多实例、LOD、隐藏和 owner 退休。
 
 上述通过后才迁移默认导出与现有执行器。INI 的变量和即时按键控制仍属于控制层；原生 Clip 承载时间轴曲线，不承载 INI 表达式程序或任意 UI 逻辑。
+
+## 驱动游戏骨骼与 IK
+
+生产代码中，现有 Bone TRS 运行时写入只绑定作者新增骨骼。要让动作驱动游戏骨骼，仍以命中 Mesh 的 PFB 实例为所有者。动作声明由 INI 关联该 Mod；实例完成后取得该角色正在使用的 Animator 和骨架。同一角色同一时间只激活一个替换动作，按键和 Ins 共用状态。替换游戏当前动作时沿用原状态的相位、速度和过渡；独立作者骨架的循环动作继续用共享的 EFF 时钟。
+
+Blender 负责将 VMD 或其它来源动作重定向到目标骨架。普通变形骨骼输出局部姿态。游戏接管的脚部贴地、手部约束、视线和物理链需要单独确认输入与输出归属。VMD 的脚部目标和开关可以用于离线重定向；如果未来要让一段动作在游戏内指定脚或手的目标，应给已确认的原生求解器传输入。静态模型没有 IK 时无需绑定求解器。脸部原生表情与布料 Animator 参数曲线应继续由原逻辑更新。
+
+### DLL 接入与动作配置
+
+用现有 EFF 骨骼动画导出含游戏骨骼关键帧的动作，在 `mod.ini` 对应的 `[Animation…]` 节中添加 `clock = game`。片段使用骨骼 TRS 轨道，可以包含挂在同一骨架下的作者新增骨骼。Ins 的「游戏动作替换」和该片段的快捷键都使用同一开关。切换动作时，同一 Mod 的上一段游戏替换自动停用。独立作者骨架仍可使用普通动画。
+
+DLL 从命中 Mesh 的实例取得骨骼引用，按游戏 Animator 第 0 层的当前状态采样。循环和推进速度取自游戏，过渡时用两侧状态的相位插值。带 BipedIK 的实例在原生求解前写入姿势。物理链中可动骨骼没有对应轨道时，交由原生布料处理并将模拟、混合两个输入设为 1。停用后释放这些输入的覆盖。本段接入仍待作者用实际动作验收。
+
+### 替换动作的物理权重
+
+- 每个角色实例按当前激活的替换 Clip 判断轨道。物理链的可动骨骼均无有效 TRS 轨道时，该链由游戏求解，EFF 的模拟权重与输出混合输入均为 `1.0`。附着根随父骨骼运动仍由原生求解器读取，手脚 IK 和碰撞体继续按游戏逻辑更新。导出器要保留轨道缺省语义，烘焙整副骨架时跳过无驱动的物理骨骼。
+- 判断使用命中实例的骨骼绑定、Physics 组的可动节点与当前 Clip 轨道。其他 Clip 的轨道不参与判断。链内同时有带帧和无帧的可动骨骼时，逐骨核对动画输入与物理输出的所有权；待实机确认原生求解器的输入分工后再接入混合链。
+- `clothSimulateWeight` 与 `blendWeight` 分别验证。游戏仍依据距离、速度、LOD 和活动状态调度，所求最终混合值要在求解器运行时读回。停播、切片、F10 或实例退役时释放覆盖，由游戏恢复该实例的实时控制；作者新增链回到其导出配置。替换动作以外的角色和链保持原有策略。
+
+### 上游实现与 EFF 接入
+
+- Sasye/EIEM 在 `BipedIK.UpdateSolver` 前准备姿势、按 VMD 脚部开关选择 FK 或 IK，并在 IK 模式传入脚的目标位置与旋转，由 FinalIK 求解。其 Direct VMD 播放器会停用当前角色 Animator，有条件地控制 Grounder 和 FinalIK，并在求解后修正姿态。EFF 采用求解前的边界作为大世界首个验证点，按原生 Animator 的相位写入命中实例的作者轨道，由游戏继续计算脚底贴地、手部 IK、视线、原生表情及根运动。VMD 映射和坐标转换在 Blender 完成。[上游求解边界](https://github.com/Sasye/EIEM/blob/1bc9baa15df9eef712e53c9ee57efc7c14cf8436/src/trojan.h#L1206-L1226) · [上游 Direct VMD 的 Animator 所有权](https://github.com/Sasye/EIEM/blob/1bc9baa15df9eef712e53c9ee57efc7c14cf8436/src/ghost_rig.h#L8276-L8313) · [上游脚部求解输入](https://github.com/Sasye/EIEM/blob/1bc9baa15df9eef712e53c9ee57efc7c14cf8436/src/ghost_rig.h#L6488-L6503)
+- 上游对本次播放持有的布料组件，经原生 setter 传入 `clothSimulateWeight=1.0`，再读回组件属性和序列化参数。这给出了模拟输入的接入方式。EFF 另外按命中实例和当前轨道确定哪些物理链全权交给游戏，并核对 `blendWeight` 和运行中的模拟输出。[上游播放权重](https://github.com/Sasye/EIEM/blob/1bc9baa15df9eef712e53c9ee57efc7c14cf8436/src/cloth/core/cloth_state.h#L14) · [上游 setter 和读回](https://github.com/Sasye/EIEM/blob/1bc9baa15df9eef712e53c9ee57efc7c14cf8436/src/cloth/core/cloth_writer.h#L75-L119)
+- 本机另有 `AnimatorStageCallbackStage` 和 `ComplexAnimatorComponent.SetStateOverrideClip(stateHash, AnimationClip)`。没有 BipedIK 的实例用已验证的 Animator 阶段更新姿势。整段状态覆盖需要额外验证动作事件、原生表情、根运动、混合和物理参数。
+
+### 实机基线
+
+```powershell
+cmd /d /c build.bat game-animation-order
+pwsh -NoProfile -File tools/diagnostics/deploy_native_animation_probe.ps1 -GameAnimationOrder -Target typhoea
+```
+
+观察角色进入大世界并跑动、跳跃，随后打开角色详情页。诊断以已记录的游戏模型生命周期为入口，按逻辑 Prefab 中的角色标识选目标。每个可观测实例在首次读到有效 Animator 后采集约 15 秒，记录 Animator 第 0 层当前状态、归一化相位、速度和过渡状态，以及选中模型的 IK 回调与全局布料调度。唯一的 BipedIK 组件可另外读回骨盆、左右脚和手在求解前后的姿态差。目标实例的布料组件单独记录运行状态和两项输入权重。日志标记为 `[GAME-ANIMATION-ORDER-PROBE]`。
+
+日志中的调用序列只覆盖主线程上实际观测到的回调。没有 `graph` 记录可能表示游戏未启用该回调。首轮接入验收在同一角色上用一个没有物理轨道的短 Clip 做关闭、启用、再关闭的对照。并行记录 Animator 状态相位和速度、脚手求解前后姿态、布料运行状态、输入权重、实际求解步数和有效混合。在坡面与角色详情页分别观察，确认停播恢复。正式回归再覆盖换片、F10 和远近 LOD。
+
+结束后正常退出游戏，再运行 `pwsh -NoProfile -File tools/diagnostics/deploy_native_animation_probe.ps1 -GameAnimationOrder -Restore` 恢复已核验的原 DLL。正式发布的 DLL 校验会拒绝该诊断构建。

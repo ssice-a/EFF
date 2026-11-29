@@ -13,6 +13,7 @@ inline bool IsTransformClass(int kind) { return kind == 4 || kind == 224; }
 using MeshSchemaIndex = std::map<std::array<unsigned char, 16>, Type>;
 using MeshBoneHashIndex = std::map<NativeReference,std::vector<uint32_t>>;
 using AuthorBoneSlots = std::map<std::pair<int64_t,std::string>,std::map<size_t,int64_t>>;
+using AuthorRigRoots = std::map<std::pair<int64_t,std::string>,int64_t>;
 inline std::vector<uint32_t> BoneHashes(const Type& type,const Value& field){
   const auto& values=ArrayValue(type,field);std::vector<uint32_t> hashes;
   if(!values.raw.empty()){
@@ -59,6 +60,16 @@ inline std::vector<NativeReference> RendererMaterialSlots(const Type& type,const
   std::vector<NativeReference> result;const auto& materials=ConstArray(type,Child(type,renderer,"m_Materials"));
   for(const auto& entry:materials.children)result.push_back(NullableReference(type,entry,layout,cab));
   return result;
+}
+inline NativeReference SourceRendererMaterial(const std::vector<NativeReference>& slots, unsigned slot) {
+  if(slot<slots.size()&&slots[slot].second)return slots[slot];
+  // Split author Parts can share the only material of the original Renderer.
+  NativeReference only;
+  for(const auto& reference:slots)if(reference.second){
+    if(only.second)return {};
+    only=reference;
+  }
+  return only;
 }
 // Static Mesh references belong to MeshFilter. Pair only the components that
 // the owning GameObject actually references; names and scene state play no role.
@@ -401,6 +412,7 @@ class RendererMemberBuilder {
   bool retainSourceMaterials = false;
   const std::map<std::string,EiemMeshBindingMetadata::Mesh>* authorMetadata = nullptr;
   const AuthorBoneSlots* authorBoneSlots = nullptr;
+  const AuthorRigRoots* authorRigRoots = nullptr;
   const std::map<std::string,std::string>* authorMarkers = nullptr;
   const RendererMaterialReferences* materialReferences = nullptr;
   const MaterialPreloadIndex* materialClosures = nullptr;
@@ -641,7 +653,7 @@ public:
       if (rule.skip) {
         SetInteger(type, Child(type, Tree(rid), "m_Enabled"), 0);
         changed.insert(rid); rendererExpansion[rid] = {}; ++result.skipped;
-        continue;
+        if(rule.parts.empty())continue;
       }
       auto owner = Local(type, Child(type, original, "m_GameObject"), 1);
       Require(transforms.count(owner), "Renderer owner lacks Transform");
@@ -666,9 +678,44 @@ public:
       }
       Require(rendererComponents == 1 && transformComponents == 1, "Renderer/GameObject component reference mismatch");
       std::set<NativeReference> dependencies;
-      for (size_t i = 0; i < rule.parts.size(); ++i) {
-        const auto& pid = rule.parts[i];
+      bool replaced = false;
+      for (const auto& pid : rule.parts) {
         const auto& part = package.parts.at(pid);
+        if(part.mesh.empty()){
+          if(!skinned)continue;
+          const auto marker=RuntimePartName(package,pid,target);
+          const auto childGo=Allocate("animation-go",rid,pid);
+          const auto childTransform=Allocate("animation-transform",rid,pid);
+          auto go=Tree(owner);
+          SetString(goType,Child(goType,go,"m_Name"),RendererPartTag(originalOwnerName,marker));
+          auto& components=ArrayValue(goType,Child(goType,go,"m_Component"));
+          auto component=ArrayElement(goType,components);
+          SetReference(goType,Child(goType,component,"component"),{cab,childTransform},layout,cab);
+          components.children={std::move(component)};components.count=1;
+          Add(childGo,owner,go);
+          const auto& transformType=Schema(tid);
+          auto transform=Tree(tid);
+          SetReference(transformType,Child(transformType,transform,"m_GameObject"),{cab,childGo},layout,cab);
+          SetReference(transformType,Child(transformType,transform,"m_Father"),{cab,tid},layout,cab);
+          auto& children=ArrayValue(transformType,Child(transformType,transform,"m_Children"));
+          children.children.clear();children.count=0;
+          SetVector(transformType,Child(transformType,transform,"m_LocalPosition"),{0,0,0});
+          SetVector(transformType,Child(transformType,transform,"m_LocalScale"),{1,1,1});
+          auto& rotation=Child(transformType,transform,"m_LocalRotation");
+          SetVector(transformType,rotation,{0,0,0});SetFloat(transformType,Child(transformType,rotation,"w"),1);
+          auto& parentChildren=ArrayValue(transformType,Child(transformType,Tree(tid),"m_Children"));
+          for(auto& field:transform.children)
+            if(transformType.nodes[field.node].name=="m_RootOrder")SetInteger(transformType,field,parentChildren.count);
+          auto child=ArrayElement(transformType,parentChildren);
+          SetReference(transformType,child,{cab,childTransform},layout,cab);
+          parentChildren.children.push_back(std::move(child));parentChildren.count=parentChildren.children.size();
+          changed.insert(tid);Add(childTransform,tid,transform);
+          dependencies.insert({cab,childGo});dependencies.insert({cab,childTransform});
+          continue;
+        }
+        Require(skinned||part.gameSkeleton.empty(),"Part game_skeleton requires a native skinned Renderer: "+pid);
+        const bool appended = part.additive || replaced;
+        replaced |= !appended;
         const auto rendererMarker=authorMarkers?authorMarkers->at(pid):RuntimePartName(package,pid,target);
         const auto& mesh = package.meshes.at(part.mesh);
         if(authorMetadata&&validatedMetadata.insert(mesh.resource).second){
@@ -684,32 +731,22 @@ public:
         Require(sourceMesh != assets.end() && (authorMetadata || sourceMesh->second.type == package.resources.at(mesh.resource)->type),
                 "Renderer author Mesh schema differs from current target");
         NativeReference materialSource,materialReference;std::vector<NativeReference> retainedMaterials;
+        const auto variant=materialReferences?materialReferences->find({rid,pid}):RendererMaterialReferences::const_iterator{};
+        const bool usesVariant=materialReferences&&variant!=materialReferences->end();
         if(retainSourceMaterials){
           retainedMaterials=RendererMaterials(type,original,layout,cab);if(!retainedMaterials.empty())materialReference=retainedMaterials.front();
-        }else if(part.material.empty()){
-          auto sourceSlots=RendererMaterialSlots(type,original,layout,cab);
-          if(part.materialSlot<sourceSlots.size()&&sourceSlots[part.materialSlot].second) {
-            // A valid INI source slot wins.  It is independent of the
-            // author's Blender SubMesh/material slot used during export.
-            materialReference=sourceSlots[part.materialSlot];
-          } else {
-            // Blender splits one author Mesh into one Part per author
-            // SubMesh/material slot. The matched game Renderer can still
-            // expose a single material for that whole Mesh. In that case all
-            // inherited author Parts use the sole non-null source material.
-            size_t only=sourceSlots.size();
-            for(size_t slot=0;slot<sourceSlots.size();++slot)if(sourceSlots[slot].second){
-              if(only!=sourceSlots.size()){only=sourceSlots.size()+1;break;}
-              only=slot;
-            }
-            Require(only<sourceSlots.size(),
-              "Renderer source Material slot is absent or ambiguous: "+pid+" slot="+std::to_string(part.materialSlot));
-            materialReference=sourceSlots[only];
-          }
-        }else if(materialReferences){
-          auto variant=materialReferences->find({rid,pid});
-          Require(variant!=materialReferences->end(),"Renderer material variant missing for source Renderer/Part");
+        }else if(usesVariant){
           materialReference=variant->second;
+        }else if(part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
+          const auto slots=RendererMaterialSlots(type,original,layout,cab);
+          materialReference=SourceRendererMaterial(slots,part.materialSlot);
+          if(!materialReference.second&&materialReferences&&!part.material.empty()&&
+             std::none_of(slots.begin(),slots.end(),[](const auto& slot){return slot.second!=0;}))
+            materialReference={cab,0};
+          else Require(materialReference.second,
+            "Renderer source Material slot is absent or ambiguous: "+pid+" slot="+std::to_string(part.materialSlot));
+        }else if(materialReferences){
+          Require(false,"Renderer material variant missing for source Renderer/Part");
         }
         else{auto material=assets.find(package.materials.at(part.material).source);
           Require(material!=assets.end()&&material->second.classId==21,"Renderer Material dependency absent from current graph");
@@ -718,9 +755,22 @@ public:
         Require(skinned||(mesh.bones.empty()&&mesh.shapes.empty()&&part.shapes.empty()),
                 "static MeshRenderer parts require unskinned geometry without runtime shape channels");
         auto bones = skinned?ResolveBones(tid, rootBone, mesh,nativeMesh->sourceBoneHashes,nativeBones,rid,pid):std::vector<int64_t>{};
+        auto partRoot = rootBone;
         auto renderer = original;
+        if(authorRigRoots){
+          const auto isolated=authorRigRoots->find({rid,pid});
+          if(isolated!=authorRigRoots->end()){
+            Require(skinned&&part.additive,"independent rig requires an additive SkinnedMeshRenderer");
+            partRoot=isolated->second;
+            SetReference(type,Child(type,renderer,"m_RootBone"),{cab,partRoot},layout,cab);
+            auto& skinningRoot=Child(type,renderer,"m_SkinningRoot");
+            if(NullableReference(type,skinningRoot,layout,cab).second)
+              SetReference(type,skinningRoot,{cab,partRoot},layout,cab);
+            dependencies.insert({cab,partRoot});
+          }
+        }
         int64_t newRid = rid, gid = owner, newTid = tid, newFilter=matched.filter;
-        if (i) {
+        if (appended) {
           newRid = Allocate("renderer", rid, pid); gid = Allocate("go", rid, pid); newTid = Allocate("transform", rid, pid);
           if(!skinned)newFilter=Allocate("filter",rid,pid);
           auto go = Tree(owner);
@@ -757,7 +807,7 @@ public:
         } else {
           // Keep the native owner's name and hierarchy path stable. The first
           // authored part is identified by its Mesh marker; only generated
-          // renderer owners (the i>0 branch above) need a provenance tag.
+          // renderer owners need a provenance tag.
         }
         SetReference(type, Child(type, renderer, "m_GameObject"), {cab, gid}, layout, cab);
         if(skinned)SetReference(type, Child(type, renderer, "m_Mesh"), {nativeMesh->cab, nativeMesh->id}, layout, cab);
@@ -765,7 +815,7 @@ public:
           const auto& ft=Schema(matched.filter);auto filter=Tree(matched.filter);
           SetReference(ft,Child(ft,filter,"m_GameObject"),{cab,gid},layout,cab);
           SetReference(ft,Child(ft,filter,"m_Mesh"),{nativeMesh->cab,nativeMesh->id},layout,cab);
-          if(i)Add(newFilter,matched.filter,filter);else {Tree(matched.filter)=std::move(filter);changed.insert(matched.filter);}
+          if(appended)Add(newFilter,matched.filter,filter);else {Tree(matched.filter)=std::move(filter);changed.insert(matched.filter);}
           // Author geometry is not part of the original static batch or donor
           // vertex stream. Let Unity render the replacement Mesh on its own.
           for(auto& field:renderer.children){auto name=type.nodes[field.node].name;
@@ -799,24 +849,24 @@ public:
         SetInteger(type, Child(type, renderer, "m_DirtyAABB"), 0);
         // Mesh schema is part of the validated author input; no original PFB is published in the Mod.
         const auto& resource = *package.resources.at(mesh.resource);
-        auto rootSlot=size_t(std::find(bones.begin(),bones.end(),rootBone)-bones.begin());
+        auto rootSlot=size_t(std::find(bones.begin(),bones.end(),partRoot)-bones.begin());
         auto boneToRoot=AffineIdentity();
         // Unity permits an unweighted rootBone outside the Mesh palette.
         // Convert one authored bindpose through this exact prefab hierarchy.
-        if(rootSlot==bones.size()){rootSlot=0;boneToRoot=AffineMultiply(AffineInverse(WorldMatrix(rootBone)),WorldMatrix(bones.front()));}
+        if(rootSlot==bones.size()){rootSlot=0;boneToRoot=AffineMultiply(AffineInverse(WorldMatrix(partRoot)),WorldMatrix(bones.front()));}
         auto bounds = Bounds(resource, mesh,rootSlot,boneToRoot);
         auto& aabb = Child(type, renderer, "m_AABB");
         SetVector(type, Child(type, aabb, "m_Center"), bounds.first);
         SetVector(type, Child(type, aabb, "m_Extent"), bounds.second);
         if(trackOrigins)BindBoundsOrigins(type,aabb,BoundsOriginName(rootSlot,boneToRoot,mesh.resource));
         }
-        if (i) Add(newRid, rid, renderer);
+        if (appended) Add(newRid, rid, renderer);
         else { Tree(rid) = std::move(renderer); changed.insert(rid); }
         rendererExpansion[rid].push_back(newRid);
         dependencies.insert({nativeMesh->cab, nativeMesh->id});
         if(retainSourceMaterials)dependencies.insert(retainedMaterials.begin(),retainedMaterials.end());
-        else dependencies.insert(materialReference);
-        if(materialClosures&&!part.material.empty()) {
+        else if(materialReference.second)dependencies.insert(materialReference);
+        if(materialClosures&&usesVariant) {
           auto closure=materialClosures->find(materialReference);
           Require(closure!=materialClosures->end(),"Renderer author Material preload closure absent");
           dependencies.insert(closure->second.begin(),closure->second.end());
@@ -829,7 +879,8 @@ public:
         result.parts.push_back({cab, ruleId, pid, nativeMesh->cab, materialReference.first,
             rid, newRid, gid, newTid, tid, nativeMesh->id, materialId, std::move(bones)});
       }
-      preloadExpansion[{cab, rid}] = {dependencies.begin(), dependencies.end()};
+      if(!replaced&&!rule.skip)rendererExpansion[rid].insert(rendererExpansion[rid].begin(),rid);
+      if(!dependencies.empty())preloadExpansion[{cab, rid}] = {dependencies.begin(), dependencies.end()};
     }
     Cost("renderer-parts",start);start=std::chrono::steady_clock::now();
     for (auto id : layout.order) {
@@ -927,6 +978,7 @@ public:
     authorMetadata=&metadata;
   }
   void SetAuthorBoneSlots(const AuthorBoneSlots& slots) {authorBoneSlots=&slots;}
+  void SetAuthorRigRoots(const AuthorRigRoots& rigRoots) {authorRigRoots=&rigRoots;}
   void SetAuthorMarkers(const std::map<std::string,std::string>& markers) {authorMarkers=&markers;}
   void SetMaterialReferences(const RendererMaterialReferences& references) {materialReferences=&references;}
   void SetMaterialClosures(const MaterialPreloadIndex& closures) {materialClosures=&closures;}

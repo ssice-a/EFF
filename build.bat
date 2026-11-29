@@ -2,13 +2,13 @@
 setlocal
 pushd "%~dp0"
 rem The installed DLL accepts Format 3 author directories only.
-rem Usage: build.bat [capture|load-perf|effects-debug|animation-probe|mod-animation-probe|script-binding-probe|prefab-route-probe].
+rem Usage: build.bat [capture|load-perf|effects-debug|animation-probe|mod-animation-probe|game-animation-order|script-binding-probe|prefab-route-probe].
 set "entry_folder=bin\resource-directory-entry-format3"
 set "entry_capture="
 set "entry_effects="
 set "entry_option=%~1"
-if not "%entry_option%"=="" if /i not "%entry_option%"=="capture" if /i not "%entry_option%"=="load-perf" if /i not "%entry_option%"=="effects-debug" if /i not "%entry_option%"=="animation-probe" if /i not "%entry_option%"=="mod-animation-probe" if /i not "%entry_option%"=="script-binding-probe" if /i not "%entry_option%"=="prefab-route-probe" (
- echo [ERROR] Expected capture, load-perf, effects-debug, animation-probe, mod-animation-probe, script-binding-probe or prefab-route-probe.
+if not "%entry_option%"=="" if /i not "%entry_option%"=="capture" if /i not "%entry_option%"=="load-perf" if /i not "%entry_option%"=="effects-debug" if /i not "%entry_option%"=="animation-probe" if /i not "%entry_option%"=="mod-animation-probe" if /i not "%entry_option%"=="game-animation-order" if /i not "%entry_option%"=="script-binding-probe" if /i not "%entry_option%"=="prefab-route-probe" (
+ echo [ERROR] Expected capture, load-perf, effects-debug, animation-probe, mod-animation-probe, game-animation-order, script-binding-probe or prefab-route-probe.
  goto entry_failed
 )
 if /i "%entry_option%"=="capture" (
@@ -25,6 +25,9 @@ if /i "%entry_option%"=="capture" (
 ) else if /i "%entry_option%"=="mod-animation-probe" (
  set "entry_effects=/DEIEM_MOD_ANIMATION_PROBE /DEIEM_LOAD_PERF"
  set "entry_folder=%entry_folder%-mod-animation-probe"
+) else if /i "%entry_option%"=="game-animation-order" (
+ set "entry_effects=/DEIEM_GAME_ANIMATION_ORDER_PROBE"
+ set "entry_folder=%entry_folder%-game-animation-order"
 ) else if /i "%entry_option%"=="script-binding-probe" (
  set "entry_effects=/DEIEM_SCRIPT_BINDING_PROBE"
  set "entry_folder=%entry_folder%-script-binding-probe"
@@ -53,6 +56,7 @@ rc /nologo /fo "%entry_folder%\version.res" src\version.rc
 if errorlevel 1 goto entry_failed
 cl /nologo /utf-8 /O2 /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
  /DEIEM_FORMAT3_RUNTIME=1 %entry_capture% %entry_effects% /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include ^
+ /DEIEM_ANIMATION_ACL /I deps\acl\includes /I deps\rtm\includes ^
  /Fo"%entry_folder%\eff_resource_entry.obj" ^
  /Fd"%entry_folder%\eff_compile.pdb" ^
  src\eiem_resource_entry.cpp "%entry_folder%\version.res" ^

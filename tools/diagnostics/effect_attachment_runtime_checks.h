@@ -86,6 +86,30 @@ void SplitOwnerChecks(){
  A::standalone=std::make_shared<const std::vector<Package>>();A::diskEffects.clear();A::overrides.clear();A::activeStamps=A::CaptureStamps();A::stampsInitialized=true;A::needed=true;A::revision=RuntimeControls::revision;
  RuntimeShapes::enabled=true;RuntimeShapes::packageGeneration=Entry::generation.load();Test::currentRoot=Test::oldRoot;FullResourceReload::RecordPartFinished(Test::mainPart);
  Require(A::bindings.size()==1,"split source Parts selected the wrong bone palette; no effect bound");
+ auto acrossLods=p;
+ auto& routed=acrossLods.effects.at(effect.id);
+ routed.lodTargets.push_back({"Mesh_all/lod1/ClothLOD1","assets/cloth-lods.mesh","ClothLOD1",{}});
+ RuntimeControls::controlGraph=std::make_shared<const std::vector<Package>>(std::vector<Package>{acrossLods});
+ A::ModelReady(Test::oldRoot);
+ Require(A::bindings.size()==1,"explicit LOD routes lost the generated Part below the source Renderer");
+ auto distant=(void*)0xEA13,lodBranch=(void*)0xEA14,lodSource=(void*)0xEA15,lodMesh=(void*)0xEA16;
+ auto lodSpec=exact;lodSpec.marker=RuntimePartName(p,effect.part,rule.targets.at(1));
+ RuntimeControls::specs[lodSpec.marker]=lodSpec;meshNames[lodMesh]=lodSpec.marker;
+ Test::transformParents[lodBranch]=meshGroup;nodeNames[lodBranch]="lod1";
+ Test::transformParents[lodSource]=lodBranch;nodeNames[lodSource]="ClothLOD1";
+ Test::transformParents[distant]=lodSource;nodeNames[distant]=RendererPartTag("ClothLOD1",lodSpec.marker);
+ rendererMeshes[distant]=lodMesh;rendererBones[distant]=rendererBones.at(Test::newRenderer);
+ ownerRenderers[Test::oldRoot].push_back(distant);
+ A::ModelReady(Test::oldRoot);
+ Require(A::bindings.size()==1&&A::bindings.begin()->second.renderers.size()==2,
+  "generated Parts across declared LOD routes did not share the bone mount");
+ nodeNames[distant]=RendererPartTag("ClothLOD1",wrong.marker);
+ A::ModelReady(Test::oldRoot);
+ Require(A::bindings.size()==1&&A::bindings.begin()->second.renderers.size()==1,
+  "a mismatched generated Renderer tag used another Part's source route");
+ ownerRenderers[Test::oldRoot].pop_back();
+ RuntimeControls::controlGraph=std::make_shared<const std::vector<Package>>(std::vector<Package>{p});
+ A::ModelReady(Test::oldRoot);
  auto& world=A::bindings.at({Test::oldRoot,p.id,effect.id,Test::right});Require(world.renderers.size()==1&&world.renderers.front().Get()==Test::newRenderer&&world.parent.Get()==Test::right,"explicit effect Part matched a sibling from its source rule");
  // The real NPC reaches helper completion with authored Meshes but never a
  // BaseModelViewPart/UI callback. Exercise that same production entry.

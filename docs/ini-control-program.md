@@ -184,7 +184,7 @@ code=
 
 ## 声明式 UI
 
-没有 `[UI…]` 时，Ins 自动列出公开参数和公开动作，并兼容旧控件。有 UI 声明时使用作者布局，未被布局中的输入控件引用、且声明了 `ui.type` 的公开参数会显示在布局下方。
+没有 `[UI…]` 时，Ins 在「参数」和「按键」页列出当前角色各 Mod 的公开参数和动作，并兼容旧控件。有 UI 声明时，「作者面板」保留作者布局及条件。未被该布局引用、且声明了 `ui.type` 的公开参数仍可在「参数」页调整。
 
 支持 `group`（折叠组）、`row`（等宽列）、`tabs/tab`、`slider`、`number`、`checkbox`、`button`、`text`。使用 `parent` 组织层级，`order` 指定同级整数顺序，同序按节 ID 排列；`visible` 和 `enabled` 可以写表达式。slider/number/checkbox 引用公开参数，checkbox 要求 bool，button 引用公开动作。text 可显示变量的生效值。
 

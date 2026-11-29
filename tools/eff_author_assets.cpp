@@ -8,6 +8,9 @@
 #include "../src/eiem_runtime_author_manifest.h"
 #include "../src/eiem_author_controls_ini.h"
 #include <chrono>
+#ifdef EIEM_ANIMATION_ACL
+#include "eff_author_animation_acl.h"
+#endif
 
 namespace AuthorAssets {
 using namespace EiemNativeInput;
@@ -151,6 +154,36 @@ inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl EFF_AuthorAssetsAbi(){return 3;}
+#ifdef EIEM_ANIMATION_ACL
+extern "C" __declspec(dllexport) int __cdecl EFF_AnimationAcl_Convert(
+ const unsigned char* input,size_t size,float rate,unsigned char** output,size_t* extent,
+ char* error,size_t errorCapacity) {
+ try {
+  using namespace EiemAnimationAcl;
+  Require(input&&size&&size<=2*MaxValues*sizeof(float)+1024*1024&&output&&extent,
+          "animation codec input extent differs");
+  if(!rate)Require(size<=MaxFile,"ACL animation file exceeds 64 MiB");
+  auto data=EiemAuthorControlsIni::DecodeSamples(Bytes(input,input+size));
+  auto result=rate?AuthorAnimationAcl::Encode(data,rate):AuthorAnimationAcl::Raw32(data);
+  auto owned=std::make_unique<unsigned char[]>(result.size());
+  std::memcpy(owned.get(),result.data(),result.size());
+  *extent=result.size();
+  *output=owned.release();
+  return 0;
+ } catch(const std::exception& exception) {
+  if(error&&errorCapacity) {
+   const auto count=std::min(std::strlen(exception.what()),errorCapacity-1);
+   std::memcpy(error,exception.what(),count);
+   error[count]=0;
+  }
+  return 1;
+ }
+}
+
+extern "C" __declspec(dllexport) void __cdecl EFF_AnimationAcl_Free(unsigned char* output) {
+ delete[] output;
+}
+#endif
 // The authoring side consumes the exact same control grammar as the runtime.
 // This endpoint only parses text and never opens resource payloads.
 extern "C" __declspec(dllexport) int __cdecl EFF_ControlProgram_Describe(

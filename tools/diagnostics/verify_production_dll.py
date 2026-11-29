@@ -50,6 +50,7 @@ else:
 for dll in imports(data):
     assert not dll.startswith(('msvcp', 'vcruntime', 'api-ms-win-crt-')) and dll != 'ucrtbase.dll', \
         f'Production DLL depends on host C++ runtime: {dll}'
+    assert dll != 'dcomp.dll', 'Production DLL must use the HWND swap chain for the control panel'
 for proxy in ('d3dcompiler_47.dll', 'vulkan-1.dll'):
     sibling = path.with_name(proxy)
     if sibling.exists():
@@ -62,6 +63,7 @@ for marker in (
     b"resource-input-diagnostics", b"snapshot-ranges.tsv", b"[ADAPT-PROBE-", b"[CATALOG-SURVEY-", b"[MESH-TARGET-", b"[MESH-NATIVE-",
     b"[NATIVE-ANIMATION-PROBE]",
     b"[MOD-ANIMATION-PROBE]",
+    b"[GAME-ANIMATION-ORDER-PROBE]",
     b"[PHYSICS-WEIGHT-PROBE-",
     b"[SERIALIZATION-CRASH-SNAPSHOT",
     b"script-binding-diagnostics", b"diagnostic-script-binding",

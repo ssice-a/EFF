@@ -62,6 +62,25 @@ public:
  const SerializedLayout& Layout(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
   return Metadata(reader,member).layout;
  }
+ bool Publishes(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member,
+     const std::string& path,const NativeReference& reference){
+  const auto& containers=Containers(reader,member);
+  auto rows=containers.find(path);if(rows==containers.end())return false;
+  auto& metadata=Metadata(reader,member);
+  const auto cab=SerializedAssetCabKey(reference.first);
+  for(const auto& entry:rows->second){
+    if(entry.asset.pathId==reference.second&&SerializedAssetCabKey(entry.asset.cab)==cab)return true;
+    if(!entry.preloadSize)continue;
+    auto table=metadata.preloads.find(entry.owner);
+    if(table==metadata.preloads.end())table=metadata.preloads.emplace(entry.owner,reader.Preloads(member,metadata.layout,entry.owner)).first;
+    const auto& values=table->second;
+    Require(entry.preloadIndex<=values.size()&&entry.preloadSize<=values.size()-entry.preloadIndex,
+      "native container preload range differs");
+    for(size_t i=entry.preloadIndex;i<entry.preloadIndex+entry.preloadSize;++i)
+      if(values[i].second==reference.second&&SerializedAssetCabKey(values[i].first)==cab)return true;
+  }
+  return false;
+ }
  SerializedLayout TakeLayout(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
   auto readers=layouts_.find(&reader);
   if(readers!=layouts_.end()){

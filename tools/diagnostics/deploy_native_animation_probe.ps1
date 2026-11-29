@@ -1,8 +1,14 @@
-param([switch]$Restore)
+param(
+    [switch]$Restore,
+    [switch]$GameAnimationOrder,
+    [string]$Fixture,
+    [ValidatePattern('^[A-Za-z0-9_-]{1,80}$')][string]$Target
+)
 $ErrorActionPreference = 'Stop'
 $animationRepo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $animationPlugin = 'D:\Hypergryph Launcher\games\Endfield Game\plugin'
-$animationInstall = Join-Path $animationPlugin 'diagnostics\native-animation-probe'
+$animationProbeFolder = if ($GameAnimationOrder) { 'game-animation-order' } else { 'native-animation-probe' }
+$animationInstall = Join-Path $animationPlugin "diagnostics\$animationProbeFolder"
 $animationDll = Join-Path $animationPlugin 'eff.dll'
 $animationReceiptPath = Join-Path $animationInstall 'deployment.json'
 $animationProcesses = @(Get-Process -Name Endfield,EndfieldGame,NTEGame -ErrorAction SilentlyContinue)
@@ -23,12 +29,18 @@ if ($Restore) {
     Write-Host "Restored production DLL: $animationDll"
     exit 0
 }
-$animationBuild = Join-Path $animationRepo 'bin\resource-directory-entry-format3-animation-probe\eff.dll'
-$animationFixture = Join-Path $animationRepo 'diagnostics\native-animation-20261113\mixed-animation.ab'
-foreach ($animationFile in @($animationBuild, $animationFixture, $animationDll)) {
+$animationBuildFolder = if ($GameAnimationOrder) { 'game-animation-order' } else { 'animation-probe' }
+$animationBuild = Join-Path $animationRepo "bin\resource-directory-entry-format3-$animationBuildFolder\eff.dll"
+if ($GameAnimationOrder -and $Fixture) { throw '-Fixture applies only to the native Clip probe.' }
+$animationFixture = if ($GameAnimationOrder) { $null } elseif ($Fixture) {
+    (Resolve-Path -LiteralPath $Fixture).Path
+} else { Join-Path $animationRepo 'diagnostics\native-animation-20261113\mixed-animation.ab' }
+$animationMarker = if ($GameAnimationOrder) { '[GAME-ANIMATION-ORDER-PROBE]' } else { '[NATIVE-ANIMATION-PROBE]' }
+if ($GameAnimationOrder -and !$Target) { throw '-Target requires a character token from its logical Prefab path.' }
+foreach ($animationFile in @($animationBuild, $animationFixture, $animationDll) | Where-Object { $_ }) {
     if (-not (Test-Path -LiteralPath $animationFile -PathType Leaf)) { throw "Missing probe input: $animationFile" }
 }
-if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($animationBuild)).Contains('[NATIVE-ANIMATION-PROBE]')) {
+if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($animationBuild)).Contains($animationMarker)) {
     throw 'Selected DLL does not contain the opt-in animation probe.'
 }
 New-Item -ItemType Directory -Force -Path $animationInstall | Out-Null
@@ -45,17 +57,27 @@ if ($animationPrevious -and $animationPrevious.status -eq 'installed') {
 }
 $animationExpected = AnimationDigest $animationBuild
 try {
-    Copy-Item -LiteralPath $animationFixture -Destination (Join-Path $animationInstall 'mixed-animation.ab') -Force
+    $animationInstalledAsset = $null
+    $animationAssetDigest = $null
+    if ($GameAnimationOrder) {
+        $animationInstalledAsset = Join-Path $animationInstall 'target.txt'
+        [IO.File]::WriteAllText($animationInstalledAsset, $Target)
+        $animationAssetDigest = AnimationDigest $animationInstalledAsset
+    } else {
+        $animationInstalledAsset = Join-Path $animationInstall 'mixed-animation.ab'
+        Copy-Item -LiteralPath $animationFixture -Destination $animationInstalledAsset -Force
+        $animationAssetDigest = AnimationDigest $animationFixture
+        if ((AnimationDigest $animationInstalledAsset) -ne $animationAssetDigest) {
+            throw 'Installed animation fixture digest differs.'
+        }
+    }
     Copy-Item -LiteralPath $animationBuild -Destination $animationDll -Force
     if ((AnimationDigest $animationDll) -ne $animationExpected) { throw 'Installed animation probe DLL digest differs.' }
-    if ((AnimationDigest (Join-Path $animationInstall 'mixed-animation.ab')) -ne (AnimationDigest $animationFixture)) {
-        throw 'Installed animation fixture digest differs.'
-    }
     [ordered]@{
         status = 'installed'; installedAt = (Get-Date).ToString('o'); backup = $animationBackup
         originalSha256 = $animationOriginalDigest; probeSha256 = $animationExpected
-        source = $animationBuild; target = $animationDll; asset = (Join-Path $animationInstall 'mixed-animation.ab')
-        assetSha256 = (AnimationDigest $animationFixture); productionReleaseAllowed = $false
+        source = $animationBuild; target = $animationDll; asset = $animationInstalledAsset
+        assetSha256 = $animationAssetDigest; characterTarget = $Target; productionReleaseAllowed = $false
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $animationReceiptPath -Encoding utf8
 } catch {
     Copy-Item -LiteralPath $animationBackup -Destination $animationDll -Force

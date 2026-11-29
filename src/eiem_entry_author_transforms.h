@@ -55,7 +55,7 @@ struct Tree {
 };
 using Key=std::tuple<void*,std::string,void*,std::string>;
 std::map<Key,std::weak_ptr<Tree>> trees;
-std::string Signature(const Package& p,const AuthorTransformHierarchy& graph){auto s=EiemAuthorTransforms::Identity(graph);for(const auto& row:p.shapeAnimations)for(const auto& o:row.second.nativeOutputs)if(o.hierarchy==graph.id)s+="/"+row.first+"/"+std::to_string(row.second.duration)+"/"+o.file+"/"+o.asset+"/"+o.revision;return s;}
+std::string Signature(const Package& p,const AuthorTransformHierarchy& graph){auto s=EiemAuthorTransforms::Identity(graph);for(const auto& row:p.shapeAnimations){for(const auto& o:row.second.nativeOutputs)if(o.hierarchy==graph.id)s+="/"+row.first+"/"+std::to_string(row.second.duration)+"/"+o.file+"/"+o.asset+"/"+o.revision;for(const auto& t:row.second.transformTracks)if(t.hierarchy==graph.id){s+="/"+row.first+"/"+std::to_string(t.channel)+"/"+t.path;if(row.second.sampleSource)s+="/"+row.second.sampleSource->identity;}}return s;}
 std::shared_ptr<Tree> Acquire(void* owner,void* base,const Package& package,const std::shared_ptr<const AuthorTransformHierarchy>& graph){
  Require(RuntimeShapes::Main()&&graph,"author mount requires main thread and declaration");Bind();auto signature=Signature(package,*graph);Key key{owner,package.id,base,signature};if(auto previous=trees[key].lock())if(previous->owner.Get()==owner&&RuntimeShapes::Alive(previous->root.Get()))return previous;
  auto tree=std::make_shared<Tree>();tree->owner=Ref::Make(owner,true);tree->base=Ref::Make(base,false);tree->package=package.id;tree->id=graph->id;tree->signature=signature;tree->declaration=graph;
@@ -71,10 +71,18 @@ void Frame(){if(!RuntimeShapes::Main())return;for(auto i=trees.begin();i!=trees.
   auto player=RuntimeControls::animations.find(tree->package);if(!package||player==RuntimeControls::animations.end())continue;
   if(tree->checkedRevision!=RuntimeControls::revision){tree->compatible=Signature(*package,*tree->declaration)==tree->signature;tree->checkedRevision=RuntimeControls::revision;}if(!tree->compatible)continue;
   const ShapeAnimation* selected=nullptr;const ShapeAnimation::NativeOutput* output=nullptr;double time=0;
-  for(const auto& row:package->shapeAnimations){auto state=player->second.clips.find(row.first);if(state==player->second.clips.end()||!state->second.playing)continue;for(const auto& o:row.second.nativeOutputs)if(o.hierarchy==tree->id){selected=&row.second;output=&o;time=state->second.time;}}
+  for(const auto& row:package->shapeAnimations){auto state=player->second.clips.find(row.first);if(state==player->second.clips.end()||!state->second.playing)continue;for(const auto& o:row.second.nativeOutputs)if(o.hierarchy==tree->id){selected=&row.second;output=&o;time=state->second.time;}for(const auto& track:row.second.transformTracks)if(track.hierarchy==tree->id){selected=&row.second;output=nullptr;time=state->second.time;}}
   try{if(!selected){if(tree->posed)tree->Restore();continue;}if(tree->failed.count(selected->id))continue;
-   auto& clip=tree->loaded[selected->id];if(!clip)clip=Load(*output,selected->duration);if(tree->lastClip==selected->id&&tree->lastTime==time)continue;
-   float value=float(time);void* args[]={tree->root.Get(),&value};Call(api.sample,clip->asset.Get(),args);tree->lastClip=selected->id;tree->lastTime=time;tree->posed=true;
+   if(tree->lastClip==selected->id&&tree->lastTime==time)continue;
+   if(tree->posed&&tree->lastClip!=selected->id)tree->Restore();
+   if(output){auto& clip=tree->loaded[selected->id];if(!clip)clip=Load(*output,selected->duration);
+    float value=float(time);void* args[]={tree->root.Get(),&value};Call(api.sample,clip->asset.Get(),args);
+   }else for(const auto& track:selected->transformTracks)if(track.hierarchy==tree->id){
+    auto sample=player->second.transformOutput.find({track.hierarchy,track.path});Require(sample!=player->second.transformOutput.end(),"author Transform sample output absent");
+    AuthorTransformNode transform;for(size_t i=0;i<3;++i){transform.position[i]=sample->second[i];transform.scale[i]=sample->second[7+i];}for(size_t i=0;i<4;++i)transform.rotation[i]=sample->second[3+i];
+    Transform(tree->nodes.at(track.path).Get(),transform);
+   }
+   tree->lastClip=selected->id;tree->lastTime=time;tree->posed=true;
   }catch(const std::exception& e){if(selected)tree->failed.insert(selected->id);Log("[AUTHOR-MOUNT-ANIMATION-GAP] package=%s hierarchy=%s reason=%s retry=next-generation",tree->package.c_str(),tree->id.c_str(),e.what());}
  }
  for(auto i=clips.begin();i!=clips.end();)if(i->second.expired())i=clips.erase(i);else ++i;

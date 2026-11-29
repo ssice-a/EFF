@@ -102,11 +102,14 @@ struct AuthorRuntime {
 using ScopeAuthors=std::map<std::string,AuthorRuntime>;
 struct InstalledGeneration {
   uint64_t serial=0;
+  uint64_t comparedWith=0;
   std::map<std::string,std::shared_ptr<N::Author>> authors;
+  std::vector<EiemMeshTargetDirectory::Target> declaredTargets;
   std::vector<EiemMeshTargetDirectory::Target> targets;
   std::shared_ptr<const std::vector<Package>> packages;
   std::shared_ptr<const std::vector<Package>> standalone;
   EiemDemandGenerationDiff::Snapshot snapshot;
+  EiemCharacterMods::Choices appearanceChoices,appearance;
   EiemDemandGenerationDiff::Delta delta;
   std::set<std::string> deltaBundles;
   std::map<Identity,std::set<std::string>> deltaRoutes;
@@ -145,7 +148,7 @@ void PublishPrepared(uint64_t token,std::shared_ptr<const EiemInputSpanView::Vie
 void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const std::shared_ptr<R::File>& file,const std::shared_ptr<Manifest>& manifest,
     const MaterialPrepare* materialPrepare=nullptr,const PreparedPublisher* publisher=nullptr,std::unique_lock<std::mutex>* scopeTransaction=nullptr,const char** phaseOut=nullptr,
     void (*phaseObserver)(void*,const char*)=nullptr,void* phaseContext=nullptr,std::set<std::string>* usedMods=nullptr,
-    EiemDemandTargetLookup::Inspection* inspection=nullptr){
+    EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={}){
   auto phase=[&](const char* value){if(phaseOut)*phaseOut=value;if(phaseObserver)phaseObserver(phaseContext,value);};phase("initialize-rewrite");
   auto publish=[&](std::shared_ptr<const EiemInputSpanView::View> view){if(publisher)(*publisher)(token,std::move(view),false);else PublishPrepared(token,std::move(view));};
   phase("lock-mod-generation");
@@ -210,7 +213,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
     }
     if(!authorPackages.empty()){
-      phase("compose-authors");auto combined=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCompose);return N::Author::Compose(authorPackages);}();
+      phase("compose-authors");auto combined=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCompose);return N::Author::Compose(authorPackages,manifest->catalog->appearance);}();
       phase("stage-mesh-carrier");
       auto carrier=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCarrier);return N::StageCarrier(transaction,reader,mi,*combined,combinedTargets);}();++carriers;carrierParts+=carrier.parts.size();
       for(const auto& part:carrier.parts)carrierPartIds.insert(part.part);
@@ -222,7 +225,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
       phase("collect-renderer-material-uses");RendererTargetMatches matches;
       auto uses=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterialUses);
-        matches=N::MatchConsumers(transaction,*combined,combinedTargets);return M::CollectUses(*combined,matches);}();
+        matches=N::MatchConsumers(transaction,*combined,combinedTargets);return M::CollectUses(*combined,matches,&transaction,matchMaterial);}();
       phase("restore-staged-mesh-metadata");N::EnsureStagedMeshMetadata(*combined,stagedParts,matches);
       M::Shared materials;
       if(!uses.empty()){
@@ -232,7 +235,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
       phase("stage-renderer-consumer");
       auto consumer=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandConsumer);return N::StageConsumer(transaction,*combined,combinedTargets,stagedParts,
-        uses.empty()?nullptr:&materials.references,uses.empty()?nullptr:&materials.closures,&matches);}();
+        &materials.references,&materials.closures,&matches);}();
       for(const auto& target:combinedTargets){auto selected=combined->package.targetIndex.find(target.first);
         if(selected==combined->package.targetIndex.end()||!combined->package.rules.at(selected->second).skip)continue;
         NativeReference mesh{target.second.cab,target.second.pathId};std::vector<int64_t> renderers;
@@ -777,15 +780,55 @@ void Report(int frame) noexcept {
   Log("[DEMAND-PROBE-STATS] frame=%d fileEvents=%llu unassociated=%llu unrelated=%llu inspected=%llu meshBindings=%llu exactRendererRefs=%llu assetEvents=%llu gaps=%llu liveRoutes=%zu vfsEvents=%llu matchedVfs=%llu readBytes=%llu decodedBytes=%llu inspectMs=%.3f maxInspectMs=%.3f nativeObjectsCreatedByEff=0",frame,fileEvents.load(),unknownFiles.load(),unrelatedFiles.load(),candidateFiles.load(),exactBindings.load(),exactReferences.load(),assetEvents.load(),gaps.load(),registry.Size(),vfsEvents.load(),matchedVfs.load(),readBytes.load(),decodedBytes.load(),inspectMicros.load()/1000.0,maxInspectMicros.load()/1000.0);
 }
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+void RefreshGenerationDelta(InstalledGeneration& next,const InstalledGeneration* previous){
+  next.comparedWith=previous?previous->serial:0;
+  next.delta=EiemDemandGenerationDiff::Compare(previous?previous->snapshot:EiemDemandGenerationDiff::Snapshot{},next.snapshot);
+  if(previous&&next.appearance!=previous->appearance){
+    const auto changes=[&](const InstalledGeneration& source){
+      for(const auto& target:source.targets){
+        const bool before=EiemCharacterMods::AllowsBase(previous->appearance,target.source,target.mod);
+        const bool after=EiemCharacterMods::AllowsBase(next.appearance,target.source,target.mod);
+        auto author=source.authors.find(target.mod);
+        if(before!=after&&author!=source.authors.end()&&EiemCharacterMods::ReplacesAppearance(
+            author->second->package,author->second->package.rules.at(target.rule))){
+          next.delta.targets.emplace(target.source.path,target.source.asset);
+          next.delta.targetDeclarationsChanged=true;
+          next.delta.changed=true;
+        }
+      }
+    };
+    changes(next);changes(*previous);
+  }
+  next.deltaBundles.clear();next.deltaRoutes.clear();
+  auto retainRoutes=[&](const auto& targets){
+    for(const auto& target:targets)if(!target.bundle.empty()&&next.delta.targets.count({target.source.path,target.source.asset})){
+      next.deltaBundles.insert(target.bundle);next.deltaRoutes[target.source].insert(target.bundle);
+    }
+  };
+  retainRoutes(next.targets);if(previous)retainRoutes(previous->targets);
+  RetainRestorationTargets(next,previous);
+}
+void ApplyAppearance(InstalledGeneration& next){
+  next.appearance.clear();
+  if(!next.appearanceChoices.empty())
+    next.appearance=EiemCharacterMods::Available(EiemCharacterMods::Build(*next.packages),*next.packages,next.appearanceChoices);
+  next.targets=next.declaredTargets;
+  if(next.appearance.empty())return;
+  next.targets.erase(std::remove_if(next.targets.begin(),next.targets.end(),[&](const auto& target){
+    const auto& package=next.authors.at(target.mod)->package;
+    return !EiemCharacterMods::AllowsTarget(next.appearance,target.source,package,package.rules.at(target.rule));
+  }),next.targets.end());
+}
 std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
-    const std::shared_ptr<const std::vector<Package>>& expectedPackages={}){
+    const std::shared_ptr<const std::vector<Package>>& expectedPackages={},unsigned textureMaxSize=0,
+    const EiemCharacterMods::Choices& choices={}){
   auto begin=std::chrono::steady_clock::now();std::map<std::string,std::shared_ptr<N::Author>> next;auto graph=std::make_shared<std::vector<Package>>();std::vector<EiemMeshTargetDirectory::Target> selected;
   EiemDemandGenerationDiff::Snapshot snapshot;
   auto previous=std::atomic_load(&installedGeneration);
   for(const auto& root:DiscoverModRoots()){
     std::string mod=root.filename().u8string();
     try{
-      auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root);
+      auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root,textureMaxSize,Log);
       auto author=std::make_shared<N::Author>(std::move(catalog));author->InstallInstance();mod=author->package.id;author->package.root=root;
       EiemDemandGenerationDiff::Mod fingerprint;fingerprint.root=author->catalog->Root().generic_u8string();
       fingerprint.files=author->catalog->FileFingerprints();
@@ -819,10 +862,6 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     }
   }
   auto result=std::make_shared<InstalledGeneration>();result->serial=++installedGenerationSerial;result->authors=std::move(next);result->targets=std::move(selected);result->packages=graph;result->snapshot=std::move(snapshot);
-  result->delta=EiemDemandGenerationDiff::Compare(previous?previous->snapshot:EiemDemandGenerationDiff::Snapshot{},result->snapshot);
-  auto retainRoutes=[&](const auto& targets){for(const auto& target:targets)if(!target.bundle.empty()&&result->delta.targets.count({target.source.path,target.source.asset})){
-    result->deltaBundles.insert(target.bundle);result->deltaRoutes[target.source].insert(target.bundle);}};
-  retainRoutes(result->targets);if(previous)retainRoutes(previous->targets);
   if(expectedPackages){
     std::set<std::string> expectedIds;
     for(const auto& package:*expectedPackages){
@@ -861,8 +900,10 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
   else {auto runtime=std::make_shared<std::vector<Package>>();for(const auto& row:result->authors)
     if(!EiemCompiledModSet::StandaloneEffectRoot(row.second->catalog->Root()))runtime->push_back(row.second->package);
     result->packages=runtime;}
-  result->delta=EiemDemandGenerationDiff::Compare(previous?previous->snapshot:EiemDemandGenerationDiff::Snapshot{},result->snapshot);
-  RetainRestorationTargets(*result,previous.get());
+  result->declaredTargets=std::move(result->targets);
+  result->appearanceChoices=choices;
+  ApplyAppearance(*result);
+  RefreshGenerationDelta(*result,previous.get());
   Log("[DEMAND-AUTHOR-DECLARATIONS] generation=%llu mods=%zu targets=%zu ms=%.3f meshTextureEffectPayloadBytes=0 compiledInputsRead=0 consumerPfbEnumeration=0",
     (unsigned long long)result->serial,graph->size(),result->targets.size(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
   Log("[DEMAND-GENERATION-DIFF] generation=%llu changed=%d packages=%zu added=%zu removed=%zu modified=%zu affectedTargets=%zu resourcePayloadBytesRead=0",
@@ -897,19 +938,38 @@ bool SameTargetDeclarations(const InstalledGeneration& a,const InstalledGenerati
 }
 std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(
     const std::shared_ptr<const std::vector<Package>>& expectedPackages){
-  return BuildInstalledGeneration(expectedPackages);
+  auto current=CurrentInstalledGeneration();
+  return BuildInstalledGeneration(expectedPackages,settings.Get().modTextureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{});
 }
-std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(){return BuildInstalledGeneration();}
+std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(unsigned textureMaxSize){
+  auto current=CurrentInstalledGeneration();
+  return BuildInstalledGeneration({},textureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{});
+}
+std::shared_ptr<const InstalledGeneration> PrepareHiddenGeneration(EiemCharacterMods::Choices choices){
+  auto next=std::make_shared<InstalledGeneration>();next->serial=++installedGenerationSerial;
+  next->packages=next->standalone=std::make_shared<const std::vector<Package>>();
+  auto current=CurrentInstalledGeneration();
+  next->appearanceChoices=std::move(choices);
+  RefreshGenerationDelta(*next,current.get());
+  return next;
+}
 std::shared_ptr<const InstalledGeneration> CurrentInstalledGeneration(){return std::atomic_load(&installedGeneration);}
 void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next) noexcept {
   if(next)std::atomic_store(&installedGeneration,std::move(next));
 }
 std::shared_ptr<const std::vector<Package>> StandalonePackages(const std::shared_ptr<const InstalledGeneration>& value){return value?value->standalone:nullptr;}
-std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(){auto next=PrepareInstalledGeneration();auto packages=next->packages;PublishInstalledGeneration(std::move(next));return packages;}
+std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(unsigned textureMaxSize){
+  EiemCharacterMods::Choices choices;
+  try{choices=EiemCharacterMods::ReadChoices(gameDirectory/"plugin"/"eff_appearance.ini");}
+  catch(const std::exception& error){Log("[EFF-APPEARANCE] settings=%s",error.what());}
+  auto next=BuildInstalledGeneration({},textureMaxSize,choices);
+  RuntimeControls::panel.PublishAppearance(std::make_shared<const EiemCharacterMods::Choices>(next->appearance));
+  auto packages=next->packages;PublishInstalledGeneration(std::move(next));return packages;
+}
 #endif
 void ReadInstalledTargets(){auto begin=std::chrono::steady_clock::now();size_t mods=0;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  auto current=std::atomic_load(&installedGeneration);if(!current){ReadInstalledPackages();current=std::atomic_load(&installedGeneration);}Require(bool(current),"format 3 runtime generation is absent");mods=current->packages->size();
+  auto current=std::atomic_load(&installedGeneration);if(!current){ReadInstalledPackages(settings.Get().modTextureMaxSize);current=std::atomic_load(&installedGeneration);}Require(bool(current),"format 3 runtime generation is absent");mods=current->packages->size();
   const auto& selectedTargets=current->targets;
 #else
   targets.clear();for(const auto& root:DiscoverModRoots()){auto rows=EiemMeshTargetDirectory::Read(root);targets.insert(targets.end(),rows.begin(),rows.end());++mods;}

@@ -90,11 +90,11 @@ void BundleRequest(void*,uint64_t,const char*) noexcept;
 void RememberListPool(void*,void*) noexcept;
 void Dependencies(void*,uint64_t,void*,bool,bool) noexcept;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-std::shared_ptr<const std::vector<Package>> ReadInstalledPackages();
+std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(unsigned textureMaxSize);
 struct InstalledGeneration;
 std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(
     const std::shared_ptr<const std::vector<Package>>&);
-std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration();
+std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(unsigned textureMaxSize);
 std::shared_ptr<const InstalledGeneration> CurrentInstalledGeneration();
 std::shared_ptr<const std::vector<Package>> StandalonePackages(
     const std::shared_ptr<const InstalledGeneration>&);
@@ -215,6 +215,7 @@ void FlushLog(bool force = false) {
 }
 std::filesystem::path gameDirectory, sessionDirectory;
 std::atomic_bool active{true}, reload{false};
+std::atomic<unsigned> toggleModsRequests{0};
 std::atomic<uint64_t> reloadClock{0};
 std::atomic<unsigned> generation{0};
 EiemEntrySettings settings;
@@ -585,7 +586,7 @@ bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
 }
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory);
-  auto next=DemandLoadingProbe::ReadInstalledPackages();
+  auto next=DemandLoadingProbe::ReadInstalledPackages(config.modTextureMaxSize);
   for(const auto& p:*next) for(const auto& key:p.bindings)
     Require(key.key.vk!=config.reload.vk && key.key.vk!=config.gui.vk,"Mod key overlaps reserved global shortcut: "+p.id+"/"+key.id);
   settings.Publish(config);
@@ -1262,6 +1263,9 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #include "eiem_entry_author_transforms.h"
 #include "eiem_entry_effect_attachments.h"
 #include "eiem_entry_bone_animation.h"
+#include "eiem_entry_game_animation_cloth.h"
+#include "eiem_entry_game_face_animation.h"
+#include "eiem_entry_game_bone_animation.h"
 #include "eiem_entry_animation_frame.h"
 #include "eiem_entry_demand_generation_reload.h"
 #if defined(EIEM_NATIVE_ANIMATION_PROBE) || defined(EIEM_MOD_ANIMATION_PROBE)
@@ -1270,13 +1274,19 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #if defined(EIEM_MOD_ANIMATION_PROBE)
 #include "../tools/diagnostics/mod_animation_probe.h"
 #endif
+#if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
+#include "../tools/diagnostics/game_animation_order_probe.h"
+#endif
 #include "eiem_entry_reload.h"
 
 void ProcessReloadRequests() {
   DemandLoadingProbe::Watchdog();
-  if(reload.exchange(false)){
+  DemandGenerationReload::FlushAppearance();
+  const bool toggle=(toggleModsRequests.exchange(0)&1)!=0;
+  const bool readConfig=reload.exchange(false);
+  if(readConfig||toggle||DemandGenerationReload::HasAppearanceRequest()){
     if(FullResourceReload::enabled&&DemandLoadingProbe::enabled.load())
-      DemandGenerationReload::Prepare();
+      DemandGenerationReload::Prepare(toggle,readConfig);
     else Log("[DEMAND-F10-REJECT] phase=trigger reason=format3DemandRuntimeUnavailable previousGenerationRetained=1");
   }
 }
@@ -1463,6 +1473,10 @@ void InstallHooks(void **assemblies, size_t count) {
   LoadingObservation::InstallOptional(assemblies,count);
 #endif
   FullResourceReload::Install(assemblies,count);
+  RuntimeGameBones::Install(assemblies,count);
+#if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
+  GameAnimationOrderProbe::Install(assemblies,count);
+#endif
 #if defined(EIEM_DEMAND_LOADING_PROBE)
   DemandLoadingProbe::Install(assemblies,count);
 #endif
@@ -1692,6 +1706,8 @@ DWORD StartImpl() {
   InstallHooks(assemblies, count);
   managed.Detach();
   if(!RuntimeControls::panel.Read()) RuntimeControls::PublishPanel();
+  RuntimeControls::panel.guiSettingsPath=gameDirectory/"plugin"/"eff_ui.ini";
+  RuntimeControls::panel.requestAppearance=DemandGenerationReload::RequestAppearance;
   RuntimeControls::panel.diagnostic=[](const std::string& message){Log("[CONTROL-PANEL-GRAPHICS] %s",message.c_str());};
   HANDLE panelThread=CreateThread(nullptr,0,EiemControlPanel::Window::Run,&RuntimeControls::panel,0,nullptr);
   if(panelThread) {CloseHandle(panelThread);Log("[CONTROL-PANEL] workerStarted=1 shortcut=gui selectedModOnly=1");}
@@ -1706,7 +1722,7 @@ DWORD StartImpl() {
 #if !defined(EIEM_MESH_TARGET_PROBE) && (!defined(EIEM_DEMAND_LOADING_PROBE) || defined(EIEM_DEMAND_NATIVE_ACCEPTANCE))
   RuntimeAttachments::PrepareDiskReload(false);
 #endif
-  EiemControlPanel::Shortcut reloadKey, guiKey;
+  EiemControlPanel::Shortcut reloadKey, guiKey, toggleModsKey;
   EiemControlPanel::GuiShortcuts customGuiKeys;
 #if defined(EIEM_DIAGNOSTICS)
   ULONGLONG report = GetTickCount64();
@@ -1718,8 +1734,9 @@ DWORD StartImpl() {
       GetWindowThreadProcessId(window, &process);
     if(process==GetCurrentProcessId() && window!=RuntimeControls::panel.window.load() &&
        !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) RuntimeControls::panel.gameWindow=window;
-    auto gui=settings.Get().gui;
-    bool guiPhysical=RuntimeControls::Down(gui);
+    const auto config=settings.Get();
+    auto gui=config.gui;
+    bool guiPhysical=RuntimeControls::ShortcutDown(gui);
     if(guiKey.Press(gui,guiPhysical,active && process==GetCurrentProcessId())) {
       const bool open=!RuntimeControls::panel.open.load();
       // Keep the request on disk before the worker can enter Win32 or D3D.
@@ -1727,9 +1744,16 @@ DWORD StartImpl() {
       RuntimeControls::panel.open=open;
     }
     if(!active) RuntimeControls::panel.Close();
-    auto shortcut=settings.Get().reload;
-    bool physical=RuntimeControls::Down(shortcut);
-    customGuiKeys.Poll(RuntimeControls::panel,gui,shortcut,active && process==GetCurrentProcessId(),RuntimeControls::Down);
+    auto shortcut=config.reload;
+    bool physical=RuntimeControls::ShortcutDown(shortcut);
+    customGuiKeys.Poll(RuntimeControls::panel,gui,shortcut,
+      active && process==GetCurrentProcessId() && !RuntimeControls::panel.editingText,RuntimeControls::ShortcutDown,config.toggleMods);
+    if(toggleModsKey.Press(config.toggleMods,RuntimeControls::ShortcutDown(config.toggleMods),
+        active && process==GetCurrentProcessId() && !RuntimeControls::panel.editingText)) {
+      ++toggleModsRequests;
+      SetEvent(queueEvent);
+      Log("[ENTRY-MOD-VISIBILITY] transaction=queued");
+    }
     if (reloadKey.Press(shortcut,physical,active && process==GetCurrentProcessId())) {
       reloadClock.store(NativeBundle::Clock());
       reload.store(true);
@@ -1842,17 +1866,23 @@ APPLEPIE_PLUGIN_EXPORT bool AP_ReloadConfig() {
   return true;
 }
 APPLEPIE_PLUGIN_EXPORT int AP_GetHotkeys(AP_HotkeyInfo *output, int maximum) {
-  if (maximum > 0 && output) {
-    output[0] = {"Reload Mod configuration", "reload", int(Entry::settings.Get().reload.vk)};
-    if(maximum>1) {
-      output[1]={"Open Mod controls", "gui", int(Entry::settings.Get().gui.vk)};
-      return 2;
-    }
-    return 1;
-  }
-  return 0;
+  if(maximum<=0||!output)return 0;
+  const auto config=Entry::settings.Get();
+  output[0]={"Reload Mod configuration","reload",int(config.reload.vk)};
+  if(maximum>1)output[1]={"Open Mod controls","gui",int(config.gui.vk)};
+  if(maximum>2)output[2]={"Toggle all Mods","toggle_mods",int(config.toggleMods.vk)};
+  return std::min(maximum,3);
 }
 APPLEPIE_PLUGIN_EXPORT void AP_SetLanguage(const char *) {}
+extern "C" __declspec(dllexport) unsigned EFF_ControlAbi() { return 2; }
+extern "C" __declspec(dllexport) bool EFF_InvokeModBinding(const char* mod,const char* binding,const char* root) {
+  try{return Entry::RuntimeControls::QueueExternalControl(EiemControlPanel::Action::ExternalInvoke,mod,binding,root,0);}
+  catch(...){return false;}
+}
+extern "C" __declspec(dllexport) bool EFF_SetModControlValue(const char* mod,const char* variable,double value,const char* root) {
+  try{return Entry::RuntimeControls::QueueExternalControl(EiemControlPanel::Action::ExternalValue,mod,variable,root,value);}
+  catch(...){return false;}
+}
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_DETACH) {Entry::RuntimeShapes::managedAlive=false;Entry::RuntimeControls::panel.stopping=true;}
   if (reason == DLL_PROCESS_ATTACH) {

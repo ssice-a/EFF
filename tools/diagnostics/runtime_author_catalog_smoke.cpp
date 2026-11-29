@@ -92,10 +92,14 @@ static int SmokeStagedMeshMetadata(const std::filesystem::path& root){
       return std::find(parts.begin(),parts.end(),part)!=parts.end();
     });
   if(target==targets.end()){
-    target=std::find_if(targets.begin(),targets.end(),
-      [&](const auto& entry){return !rules.at(entry.second).parts.empty();});
+    const auto hasMesh=[&](const auto& id){return !carrier->package.parts.at(id).mesh.empty();};
+    target=std::find_if(targets.begin(),targets.end(),[&](const auto& entry){
+      const auto& parts=rules.at(entry.second).parts;
+      return std::any_of(parts.begin(),parts.end(),hasMesh);
+    });
     Require(target!=targets.end(),"metadata regression Mod has no Mesh replacement target");
-    part=rules.at(target->second).parts.front();
+    const auto& parts=rules.at(target->second).parts;
+    part=*std::find_if(parts.begin(),parts.end(),hasMesh);
   }
   const auto carrierMesh=carrier->GetMesh(part);
   EiemNativeInput::BuiltMeshPart staged;
@@ -124,12 +128,39 @@ static int SmokeStagedMeshMetadata(const std::filesystem::path& root){
 
 static int SmokeRealMod(const std::filesystem::path& root){
   auto begin=std::chrono::steady_clock::now();auto catalog=std::make_shared<A::Catalog>(root);const auto& directory=catalog->Directory();
-  Require(!directory.meshes.empty()&&!directory.materials.empty()&&!directory.textures.empty(),
-    "real format 3 Mod lacks Mesh/Material/Texture resources");
   Require(catalog->OpenMeshes()==0&&catalog->OpenMaterials()==0&&catalog->OpenTextures()==0&&
     catalog->OpenPhysics()==0&&catalog->OpenSkeletons()==0,
     "format 3 startup opened a native resource payload");
   Native::Author controlAuthor(catalog);const auto published=controlAuthor.package;
+  if(directory.meshes.empty()){
+    Require(!published.shapeAnimations.empty(),"real Mod has neither Mesh resources nor animation clips");
+    Require(std::any_of(published.parts.begin(),published.parts.end(),[](const auto& row){
+      return row.second.additive&&!row.second.gameSkeleton.empty();
+    }),"real animation-only Mod has no game rig binding");
+  }else Require(!directory.materials.empty()&&!directory.textures.empty(),
+    "real format 3 Mod lacks Material/Texture resources");
+  EiemShapeAnimation::Player animation;
+  animation.Prepare(published);
+  Require(catalog->OpenAnimationSamples()==0,"real Mod eagerly decoded animation samples");
+  for(const auto& row:published.shapeAnimations){
+    const auto& clip=row.second;
+    if(!clip.sampleSource)continue;
+    animation.Play(clip);
+    Require(catalog->OpenAnimationSamples()==0,"unmatched real animation decoded samples");
+    auto owner=catalog->AcquireAnimationOwner();
+    Require(clip.SamplesActive(),"matched real animation has no owner");
+    const auto* data=animation.Samples(clip);
+    Require(data&&catalog->OpenAnimationSamples()==1,"matched real animation failed to decode");
+    Require(clip.sampleSource->Open().get()==data,"real animation decoded a second copy");
+    if(!clip.faceTracks.empty()){
+      const auto& face=clip.FaceSamples(clip.faceTracks.front(),data);
+      Require(face.size()>=2,"real facial animation samples absent");
+    }
+    animation.Stop(clip);
+    Require(catalog->OpenAnimationSamples()==0,"stopped real animation retained decoded samples");
+    std::cout<<"PASS real animation samples id="<<clip.id<<" scalar="<<clip.scalarChannels.size()<<
+      " face="<<clip.faceTracks.size()<<" bone="<<clip.boneTracks.size()<<"\n";
+  }
   for(const auto& row:published.effects){const auto& effect=row.second;
     if(effect.part.empty()||effect.bone.empty())continue;
     const auto& owner=published.meshes.at(published.parts.at(effect.part).mesh);
@@ -208,7 +239,7 @@ static int SmokeRealMod(const std::filesystem::path& root){
     const auto skeleton=catalog->GetSkeleton(declaration.id);
     Require(!skeleton->nodes.empty()&&skeleton->nodes.front().parent==-1,"real Skeleton root differs");
   }catch(const std::exception& error){throw std::runtime_error("real Skeleton "+declaration.id+" ("+declaration.file+"): "+error.what());}}
-  SmokeStagedMeshMetadata(root);
+  if(!directory.meshes.empty())SmokeStagedMeshMetadata(root);
   Native::Author author(catalog);std::vector<MatAsm::Use> uses;size_t renderer=1;
   for(const auto& row:author.package.parts){
     if(!row.second.material.empty())uses.push_back({{int64_t(renderer++),row.first},row.second.material});
@@ -320,7 +351,7 @@ int main(int argc,char** argv){
     Save(root/material.file,F::Encode(2,M::EncodeMaterial(material),authorMaterial));
     D::MaterialEntry twin=material;twin.id="MaterialTwin";twin.file="custom/materials/twin.author";
     Save(root/twin.file,F::Encode(2,M::EncodeMaterial(twin),authorMaterial));
-    auto dds=EiemDdsTexture::Header(1,1,1,4,false);dds.insert(dds.end(),{1,2,3,4});
+    auto dds=EiemDdsTexture::Header(2,2,2,4,false);dds.insert(dds.end(),16,0x80);dds.insert(dds.end(),{1,2,3,4});
     Save(root/"artist/albedo-final.dds",dds);
     D::Writer samples;samples.S("EFF_ANIMATION_SAMPLES/1");samples.N(2);
     samples.N(3);for(double value:{0.0,0.5,1.0})samples.D(value);
@@ -430,6 +461,17 @@ int main(int argc,char** argv){
       opened->authored.textures==std::map<std::string,std::string>{{"_BaseMap","TextureBody"}}&&
       opened->textureAssets.count("_BaseMap")&&opened->textureAssets.at("_BaseMap")->declaration.ddsFile=="artist/albedo-final.dds",
       "format 3 Catalog did not assemble Material Texture bindings from INI and DDS without a scaffold");
+    A::Catalog capped(root,1);
+    Require(capped.OpenTextures()==0&&capped.ResourceDeclarations()!=catalog.ResourceDeclarations(),
+      "texture limit eagerly opened pixels or did not change the generation identity");
+    const auto limited=capped.GetTexture("TextureBody");
+    const auto original=catalog.GetTexture("TextureBody");
+    Bytes retainedMip(4);limited->dds->ReadAt(limited->ddsReadOffset,retainedMip.data(),retainedMip.size());
+    Require(original->replacement.width==2&&limited->replacement.width==1&&
+      limited->replacement.height==1&&limited->replacement.mips==1&&limited->replacement.bytes==4&&
+      limited->replacement.offset==164&&limited->dds->Size()==4&&retainedMip==Bytes{1,2,3,4}&&
+      Read(root/"artist/albedo-final.dds")==dds,
+      "native texture catalog did not select the retained mip range without changing the DDS");
     auto materialBefore=Read(root/material.file);auto iniBefore=Read(root/"mod.ini");
     std::string editedIni(iniBefore.begin(),iniBefore.end());
     auto binding=editedIni.find("texture._BaseMap=TextureBody");Require(binding!=editedIni.npos,"smoke Material binding absent");

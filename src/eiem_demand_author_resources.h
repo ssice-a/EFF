@@ -45,6 +45,7 @@ struct Texture {
   Identity source;
   EiemRuntimeAuthorManifest::TextureSettings settings;
   std::shared_ptr<R::File> dds;
+  size_t ddsReadOffset=0;
   bool GameOwned()const{return declaration.file.empty()&&declaration.ddsFile.empty();}
 };
 using TextureResolver=std::function<std::shared_ptr<const Texture>(const Texture&)>;
@@ -163,13 +164,39 @@ inline std::shared_ptr<const Mesh> OpenMesh(const std::filesystem::path& root,co
 }
 inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& root,
     const D::TextureAsset& declaration,
-    const EiemRuntimeAuthorManifest::TextureSettings& settings = {}) {
+    const EiemRuntimeAuthorManifest::TextureSettings& settings = {},unsigned maxSize=0,
+    void (*log)(const char*,...)=nullptr) {
+  auto readLayout=[&](const std::shared_ptr<R::File>& file){
+    Bytes header(std::min(file->Size(),size_t(148)));file->ReadAt(0,header.data(),header.size());
+    auto original=EiemDdsTexture::Parse(header,file->Size());
+    auto effective=EiemDdsTexture::LimitSize(original,maxSize);
+    const bool aboveLimit=maxSize&&std::max(effective.width,effective.height)>maxSize;
+    if(log&&(effective.offset!=original.offset||aboveLimit||std::max(original.width,original.height)>=8192))
+      log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u insufficientMips=%d",
+        root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,effective.width,effective.height,
+        effective.format,effective.mips,effective.bytes,original.bytes,maxSize,int(aboveLimit));
+    return std::make_pair(original,effective);
+  };
+  auto openDds=[&](){
+    auto file=std::make_shared<R::File>(AssetPath(root,declaration.ddsFile),0);
+    const auto [original,effective]=readLayout(file);
+    std::shared_ptr<R::File> snapshot;
+    size_t readOffset=effective.offset;
+    if(effective.offset!=original.offset){
+      snapshot=file->SnapshotRange(effective.offset,effective.bytes);
+      readOffset=0;
+    }else{
+      file->Freeze();
+      snapshot=std::move(file);
+    }
+    return std::make_tuple(std::move(snapshot),effective,readOffset);
+  };
   if(declaration.file.empty()){
     auto result=std::make_shared<Texture>();result->declaration=declaration;result->ownerRoot=root;result->settings=settings;
     if(declaration.ddsFile.empty())return result;
-    result->dds=std::make_shared<R::File>(AssetPath(root,declaration.ddsFile),0,true);
-    Bytes header(std::min(result->dds->Size(),size_t(148)));result->dds->ReadAt(0,header.data(),header.size());
-    result->replacement=EiemDdsTexture::Parse(header,result->dds->Size());result->metadataReadBytes=header.size();result->dds->VerifyStable();return result;
+    std::tie(result->dds,result->replacement,result->ddsReadOffset)=openDds();
+    result->metadataReadBytes=148;
+    return result;
   }
   auto textureFile=std::make_shared<R::File>(AssetPath(root,declaration.file),0,true);
   auto envelope=AuthorLayout(textureFile,3);
@@ -190,9 +217,7 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   const auto& asset=names.front();
   Require(asset.classId==28,"native author Texture asset is not Texture2D");
 
-  auto dds=std::make_shared<R::File>(AssetPath(root,declaration.ddsFile),0,true);
-  Bytes ddsHeader(std::min(dds->Size(),size_t(148)));dds->ReadAt(0,ddsHeader.data(),ddsHeader.size());
-  auto ddsLayout=EiemDdsTexture::Parse(ddsHeader,dds->Size());
+  auto [dds,ddsLayout,ddsReadOffset]=openDds();
   Require(ddsLayout.bytes<=INT_MAX&&asset.cab==member.name,
     "replacement DDS/Texture2D scaffold identity differs");
   std::set<std::string> mutableFields{"m_Width","m_Height","m_MipCount","m_TextureFormat",
@@ -221,7 +246,7 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   for(const auto* field:{"m_WrapU","m_WrapV","m_WrapW"})
     SetInteger(textureType,Child(textureType,sampling,field),settings.wrap);
 
-  auto ddsView=std::make_shared<const V::View>(std::vector<V::Span>{{0,ddsLayout.offset,ddsLayout.bytes,{}}},
+  auto ddsView=std::make_shared<const V::View>(std::vector<V::Span>{{0,ddsReadOffset,ddsLayout.bytes,{}}},
     std::vector<size_t>{dds->Size()},[dds](size_t source,size_t at,unsigned char* out,size_t n){
       Require(!source,"native author Texture DDS source index differs");dds->ReadAt(at,out,n);});
   const auto& object=layout.objects.at(asset.pathId);const auto& type=layout.types.at(object.type);
@@ -285,6 +310,8 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
 class Catalog {
   std::filesystem::path root_;
   EiemRuntimeAuthorManifest::Manifest manifest_;
+  unsigned textureMaxSize_;
+  void (*textureLog_)(const char*,...);
   D::Directory directory_;
   std::map<std::string,size_t> parts_;
   std::map<std::string,MeshSnapshot> meshSnapshots_;
@@ -316,7 +343,9 @@ class Catalog {
 public:
   const std::vector<EiemMeshTargetDirectory::Target>& Targets() const{return manifest_.targets;}
   struct CacheCounts {size_t meshes=0,textures=0,materials=0,physics=0;};
-  explicit Catalog(const std::filesystem::path& root):root_(std::filesystem::canonical(root)),manifest_(EiemRuntimeAuthorManifest::Read(root_)) {
+  explicit Catalog(const std::filesystem::path& root,unsigned textureMaxSize=0,void (*textureLog)(const char*,...)=nullptr)
+      :root_(std::filesystem::canonical(root)),manifest_(EiemRuntimeAuthorManifest::Read(root_)),
+       textureMaxSize_(textureMaxSize),textureLog_(textureLog) {
     directory_.mod=manifest_.id;
     auto& meshResources=meshResources_;std::set<std::string> effectFiles;
     std::set<std::string> declaredShapeAnimations,declaredMaterialAnimations,declaredEffectAttachments;
@@ -462,7 +491,7 @@ public:
         Require(std::find(channels.begin(),channels.end(),binding.first)!=channels.end(),
           "shape control channel is absent from its Mesh metadata: "+state.first+"/"+binding.first);
     }
-    for(const auto& row:manifest_.parts){auto mesh=meshResources.find(row.second.mesh);
+    for(const auto& row:manifest_.parts){if(row.second.mesh.empty())continue;auto mesh=meshResources.find(row.second.mesh);
       Require(mesh!=meshResources.end(),"format 3 Part Mesh metadata is absent");auto part=mesh->second;
       part.part=row.first;part.material=row.second.material;part.materialSlot=row.second.materialSlot;directory_.meshes.push_back(std::move(part));}
     std::map<std::string,D::ReplaceRule> rules;
@@ -479,6 +508,7 @@ public:
   std::shared_ptr<EiemAnimationSamples::Owner> AcquireAnimationOwner()const{return std::make_shared<EiemAnimationSamples::Owner>(animationActivity_);}
   size_t OpenAnimationSamples()const{size_t count=0;for(const auto& row:animationSamples_)count+=row.second->Loaded();return count;}
   const D::Directory& Directory()const{return directory_;}
+  const auto& Parts()const{return manifest_.parts;}
   const std::filesystem::path& Root()const{return root_;}
   const EiemCustomGui::Declaration& CustomGui()const{return manifest_.customGui;}
   std::map<std::string,std::string> FileFingerprints()const {
@@ -501,9 +531,12 @@ public:
     for(const auto& section:manifest_.sections){const auto& id=section.id;
       if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
       result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||EiemCustomGui::Declaration::Field(field.first)))continue;
-        if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")))continue;
+        if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")||Begins(field.first,"source_shape.")))continue;
         result+=field.first+"="+field.second+"\n";}
-    }return result;
+    }
+    if(textureMaxSize_&&std::any_of(manifest_.resources.begin(),manifest_.resources.end(),[](const auto& row){return !row.second.dds.empty();}))
+      result+="DDS_MAX_SIZE="+std::to_string(textureMaxSize_)+"\n";
+    return result;
   }
   void BindEffects(Package& package)const {
     for(auto& row:package.shapeAnimations)for(auto& output:row.second.nativeOutputs){
@@ -523,6 +556,7 @@ public:
             ((resource.type=="Texture2D"||resource.type=="Texture")&&declaration.kind==3),"effect author Resource type differs: "+resource.resource);}
         D::Writer identity;identity.S(manifest->key);identity.S(manifest->authorRoot);
         for(const auto& id:resources){const auto& declaration=manifest_.resources.at(id);identity.S(id);identity.N(declaration.kind);
+          if(!declaration.dds.empty()&&textureMaxSize_)identity.N(textureMaxSize_);
           identity.S(declaration.source.path);identity.S(declaration.source.asset);
           for(const auto& path:{declaration.path,declaration.dds}){identity.S(path);if(!path.empty())identity.S(EiemDemandGenerationDiff::FileFingerprint(AssetPath(root_,path)));}
           identity.S(declaration.sourcePrefab);
@@ -546,7 +580,9 @@ public:
     meshes_.emplace(part,asset);return asset;
   }
   std::shared_ptr<const Mesh> GetMeshResource(const std::string& id){std::lock_guard<std::mutex> lock(mutex_);return GetMeshResourceLocked(id);}
-  bool PartAfterimage(const std::string& id)const {return manifest_.parts.at(id).afterimage;}
+  const EiemRuntimeAuthorManifest::Part& PartDeclaration(const std::string& id)const {
+    return manifest_.parts.at(id);
+  }
   std::vector<std::string> BonePalette(const std::string& part){
     std::lock_guard<std::mutex> lock(mutex_);
     const auto& declaration=directory_.meshes.at(parts_.at(part));
@@ -588,7 +624,7 @@ private:
     const auto& entry=directory_.textures.at(index->second);const auto key=entry.file.empty()?id:entry.file;
     auto found=textures_.find(key);std::shared_ptr<const Texture> asset;
     if(found!=textures_.end())asset=found->second;
-    else{CheckAssetFile(entry.file);CheckAssetFile(entry.ddsFile);auto opened=OpenTexture(root_,entry,manifest_.resources.at(id).textureSettings);
+    else{CheckAssetFile(entry.file);CheckAssetFile(entry.ddsFile);auto opened=OpenTexture(root_,entry,manifest_.resources.at(id).textureSettings,textureMaxSize_,textureLog_);
       auto described=std::make_shared<Texture>(*opened);described->source=manifest_.resources.at(id).source;asset=described;}
     if(!asset->input&&!asset->id&&resolve)asset=resolve(*asset);
     textures_[key]=asset;return asset;

@@ -32,7 +32,7 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
   auto& stream=fields.at("m_StreamData");SetString(type,Child(type,stream,"path"),"");
   SetInteger(type,Child(type,stream,"offset"),0);SetInteger(type,Child(type,stream,"size"),0);
   auto dds=author.dds;auto pixels=std::make_shared<const EiemInputSpanView::View>(
-    std::vector<EiemInputSpanView::Span>{{0,d.offset,d.bytes,{}}},std::vector<size_t>{dds->Size()},
+    std::vector<EiemInputSpanView::Span>{{0,author.ddsReadOffset,d.bytes,{}}},std::vector<size_t>{dds->Size()},
     [dds](size_t source,size_t at,unsigned char* out,size_t n){Require(!source,"DDS source index differs");dds->ReadAt(at,out,n);});
   P::RangePayload payload;size_t output=0;
   for(auto node:type.nodes[0].children){const auto& name=type.nodes[node].name;

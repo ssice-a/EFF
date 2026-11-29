@@ -6,11 +6,11 @@
 #include "../deps/imgui/imgui_impl_dx11.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <dcomp.h>
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <limits>
 #include <sstream>
+#include <fstream>
 #if defined(EIEM_STATIC_RUNTIME)
 #pragma comment(lib,"bin/imgui-static/eiem_imgui.lib")
 #pragma comment(lib,"bin/imgui-static/eiem_lua.lib")
@@ -20,22 +20,24 @@
 #endif
 #pragma comment(lib,"d3d11.lib")
 #pragma comment(lib,"dxgi.lib")
-#pragma comment(lib,"dcomp.lib")
 #pragma comment(lib,"dwmapi.lib")
+#pragma comment(lib,"gdi32.lib")
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 
-// A separate compositor window works with both game render backends.
+// A separate Win32 window works with both game render backends.
 // Only this UI thread owns ImGui/D3D; immutable Store messages reach Unity.
 namespace EiemControlPanel {
 class Window {
   template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
-  Store& store;HWND hwnd=nullptr;bool shown=false,acrylic=false,win32Ready=false,rendererReady=false;
+  Store& store;HWND hwnd=nullptr;bool shown=false,win32Ready=false,rendererReady=false;
   ImGuiContext* gui=nullptr;
   Ptr<ID3D11Device> device;Ptr<ID3D11DeviceContext> context;Ptr<IDXGISwapChain1> swap;
-  Ptr<ID3D11RenderTargetView> target;Ptr<IDCompositionDevice> compositor;
-  Ptr<IDCompositionTarget> compositionTarget;Ptr<IDCompositionVisual> visual;
-  bool drewIns=false;
+  Ptr<ID3D11RenderTargetView> target;
+  bool drewIns=false,authorOnly=false;
   std::shared_ptr<const Snapshot> view;
+  std::weak_ptr<const std::vector<EiemDirectory::Package>> shapeVisibilityGraph;
+  std::map<std::string,std::set<std::string>> shapeVisibility;
+  const std::set<std::string>* hiddenShapes=nullptr;
   EiemGuiImages customImages;
   EiemGuiState customState;
   struct CustomPanel {
@@ -45,12 +47,120 @@ class Window {
     CustomPanel(const std::string& id,EiemGuiState& state,uint64_t serial):script(id,&state,serial),session(serial){}
   };
   std::map<std::string,CustomPanel> custom;
+  // An empty error denotes the panel limit, whose message follows the UI language.
   std::map<std::string,std::string> customErrors;
   ULONGLONG insQueueNoticeUntil=0;
-  static constexpr const char* queueFullMessage=u8"操作队列已满，本次操作未提交。请稍后重试。";
   UINT width=604,height=640;
   std::exception_ptr pendingError;
-  bool composition=true;
+  bool layoutsDrawn=false,regionApplied=false;
+  bool english=false,showSettings=false;
+  UINT insWidth=604,insHeight=640;
+  ULONGLONG saveLayoutAt=0;
+  std::vector<RECT> appliedRegion;
+  const char* Localized(const char* chinese,const char* translated) const {
+    return english?translated:chinese;
+  }
+  void UpdateWindowTitle(){
+    SetWindowTextW(hwnd,english?L"EFF Mod Controls":L"EFF Mod 控制");
+  }
+  const char* QueueFullMessage() const {
+    return Localized(u8"操作队列已满，本次操作未提交。请稍后重试。","The command queue is full. Please try again.");
+  }
+  void RegisterInsSettings(){
+    ImGuiSettingsHandler handler;
+    handler.TypeName="EFF";
+    handler.TypeHash=ImHashStr(handler.TypeName);
+    handler.UserData=this;
+    handler.ReadOpenFn=[](ImGuiContext*,ImGuiSettingsHandler* settings,const char* name)->void*{
+      return strcmp(name,"Ins")==0?settings->UserData:nullptr;
+    };
+    handler.ReadLineFn=[](ImGuiContext*,ImGuiSettingsHandler*,void* entry,const char* line){
+      auto& panel=*static_cast<Window*>(entry);
+      unsigned w=0,h=0;
+      if(sscanf(line,"Size=%u,%u",&w,&h)==2&&w>=420&&h>=320&&w<=32767&&h<=32767){
+        panel.insWidth=std::min(w,UINT(std::max(420,GetSystemMetrics(SM_CXMAXTRACK))));
+        panel.insHeight=std::min(h,UINT(std::max(320,GetSystemMetrics(SM_CYMAXTRACK))));
+      }
+      if(strcmp(line,"Language=en")==0)panel.english=true;
+      if(strcmp(line,"Language=zh-CN")==0)panel.english=false;
+    };
+    handler.WriteAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings,ImGuiTextBuffer* output){
+      const auto& panel=*static_cast<Window*>(settings->UserData);
+      output->appendf("[EFF][Ins]\nSize=%u,%u\nLanguage=%s\n\n",panel.insWidth,panel.insHeight,
+                      panel.english?"en":"zh-CN");
+    };
+    ImGui::AddSettingsHandler(&handler);
+  }
+  void LoadGuiSettings(){
+    if(store.guiSettingsPath.empty())return;
+    std::ifstream input(store.guiSettingsPath,std::ios::binary|std::ios::ate);
+    if(!input)return;
+    const auto size=input.tellg();
+    if(size<0||size>std::streamoff(1024*1024)){
+      store.Report("stage=gui-settings-load reason=invalid-file");return;
+    }
+    std::string data(static_cast<size_t>(size),'\0');input.seekg(0);
+    if(!data.empty()&&!input.read(data.data(),static_cast<std::streamsize>(size))){
+      store.Report("stage=gui-settings-load reason=read-failed");return;
+    }
+    ImGui::LoadIniSettingsFromMemory(data.data(),data.size());
+    customState.RememberLoadedWindowSettings();
+    store.Report("stage=gui-settings-loaded bytes="+std::to_string(data.size()));
+  }
+  void SaveGuiSettings(){
+    if(!gui||store.guiSettingsPath.empty())return;
+    ImGui::GetIO().WantSaveIniSettings=false;
+    saveLayoutAt=0;
+    std::filesystem::path temporary;
+    try{
+      temporary=store.guiSettingsPath;
+      temporary+=L".tmp-"+std::to_wstring(GetCurrentProcessId());
+      size_t size=0;const char* data=ImGui::SaveIniSettingsToMemory(&size);
+      {
+        std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
+        output.write(data,static_cast<std::streamsize>(size));output.flush();
+        if(!output)throw std::runtime_error("temporary settings write failed");
+      }
+      if(!MoveFileExW(temporary.c_str(),store.guiSettingsPath.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("settings replace failed win32="+std::to_string(GetLastError()));
+    }catch(const std::exception& error){
+      std::error_code ignored;
+      if(!temporary.empty())std::filesystem::remove(temporary,ignored);
+      store.Report(std::string("stage=gui-settings-save reason=")+error.what());
+    }
+  }
+  void SetAuthorOnly(bool value){
+    if(authorOnly==value)return;
+    if(IsZoomed(hwnd))ShowWindow(hwnd,SW_RESTORE);
+    authorOnly=value;
+    const auto exStyle=DWORD(GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
+    const DWORD visible=DWORD(GetWindowLongPtrW(hwnd,GWL_STYLE))&WS_VISIBLE;
+    const DWORD style=visible|(authorOnly?WS_POPUP:insStyle);
+    SetWindowLongPtrW(hwnd,GWL_STYLE,style);
+    RECT outer{0,0,LONG(insWidth),LONG(insHeight)};
+    AdjustWindowRectExForDpi(&outer,style,FALSE,exStyle,GetDpiForWindow(hwnd));
+    SetWindowPos(hwnd,HWND_TOPMOST,0,0,outer.right-outer.left,outer.bottom-outer.top,
+      SWP_NOMOVE|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    if(!authorOnly)SetWindowRgn(hwnd,nullptr,TRUE);
+    regionApplied=false;
+  }
+  void ApplyAuthorRegion(){
+    if(!authorOnly||!gui)return;
+    auto rects=customState.ActiveCustomRects();
+    auto* notice=ImGui::FindWindowByName("##EFF command queue");
+    if(notice&&notice->Active&&!notice->Hidden)rects.push_back(EiemGuiState::ClippedRect(*notice));
+    if(regionApplied&&rects.size()==appliedRegion.size()&&std::equal(rects.begin(),rects.end(),appliedRegion.begin(),
+       [](const RECT& a,const RECT& b){return EqualRect(&a,&b)!=FALSE;}))return;
+    HRGN combined=CreateRectRgn(0,0,0,0);
+    if(!combined)return;
+    for(const auto& rect:rects){
+      HRGN part=CreateRectRgn(rect.left,rect.top,rect.right,rect.bottom);
+      if(!part)continue;
+      CombineRgn(combined,combined,part,RGN_OR);DeleteObject(part);
+    }
+    if(SetWindowRgn(hwnd,combined,TRUE)){appliedRegion=std::move(rects);regionApplied=true;}
+    else DeleteObject(combined);
+  }
   void Check(HRESULT result,const char* stage) {
 #ifdef EIEM_PANEL_TEST
     if(store.graphicsFailure){auto injected=store.graphicsFailure(stage);if(FAILED(injected))result=injected;}
@@ -61,6 +171,7 @@ class Window {
     throw std::runtime_error(message.str());
   }
   static constexpr UINT_PTR resizeTimer=1;
+  static constexpr DWORD insStyle=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_MAXIMIZEBOX;
   std::string holdPackage,holdName;
 #ifdef EIEM_PANEL_TEST
   std::map<std::tuple<Action,std::string,std::string>,RECT> testItems;
@@ -101,17 +212,9 @@ class Window {
     if(ImGui::Begin("##EFF command queue",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs|
         ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoFocusOnAppearing|ImGuiWindowFlags_AlwaysAutoResize)){
       ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-      ImGui::TextUnformatted(queueFullMessage);
+      ImGui::TextUnformatted(QueueFullMessage());
     }
     ImGui::End();
-  }
-  void Backdrop() {
-    BOOL dark=TRUE;DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark));
-    DWM_WINDOW_CORNER_PREFERENCE corners=DWMWCP_ROUND;
-    DwmSetWindowAttribute(hwnd,DWMWA_WINDOW_CORNER_PREFERENCE,&corners,sizeof(corners));
-    DWM_SYSTEMBACKDROP_TYPE type=DWMSBT_TRANSIENTWINDOW;
-    acrylic=SUCCEEDED(DwmSetWindowAttribute(hwnd,DWMWA_SYSTEMBACKDROP_TYPE,&type,sizeof(type)));
-    MARGINS glass{-1,-1,-1,-1};DwmExtendFrameIntoClientArea(hwnd,&glass);
   }
   int GripSize() const {return MulDiv(20,int(GetDpiForWindow(hwnd)),96);}
   static LRESULT CALLBACK Procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -123,7 +226,7 @@ class Window {
       AdjustWindowRectExForDpi(&minimum,DWORD(GetWindowLongPtrW(hwnd,GWL_STYLE)),FALSE,DWORD(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)),GetDpiForWindow(hwnd));
       auto info=reinterpret_cast<MINMAXINFO*>(lp);info->ptMinTrackSize={minimum.right-minimum.left,minimum.bottom-minimum.top};return 0;
     }
-    if(msg==WM_NCHITTEST){
+    if(msg==WM_NCHITTEST&&!self->authorOnly){
       auto hit=DefWindowProcW(hwnd,msg,wp,lp);if(hit!=HTCLIENT||IsZoomed(hwnd))return hit;
       POINT p{static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp))};ScreenToClient(hwnd,&p);RECT client{};GetClientRect(hwnd,&client);
       if(p.x>=client.right-self->GripSize()&&p.y>=client.bottom-self->GripSize())return HTBOTTOMRIGHT;
@@ -140,43 +243,40 @@ class Window {
     if(msg==WM_DESTROY)KillTimer(hwnd,resizeTimer);
     if(self->gui){ImGui::SetCurrentContext(self->gui);if(ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp))return 1;}
     if(msg==WM_CLOSE){self->store.Close();self->StopHold();self->Visible(false);return 0;}
-    if(msg==WM_SIZE&&wp!=SIZE_MINIMIZED){self->width=LOWORD(lp);self->height=HIWORD(lp);return 0;}
+    if(msg==WM_SIZE&&wp!=SIZE_MINIMIZED){
+      self->width=LOWORD(lp);self->height=HIWORD(lp);
+      if(!self->authorOnly&&wp==SIZE_RESTORED&&self->width>=420&&self->height>=320&&
+         (self->insWidth!=self->width||self->insHeight!=self->height)){
+        self->insWidth=self->width;self->insHeight=self->height;
+        self->saveLayoutAt=GetTickCount64()+500;
+      }
+      return 0;
+    }
     if(msg==WM_ERASEBKGND)return 1;
     if(msg==WM_PAINT){PAINTSTRUCT paint{};BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);return 0;}
-    if(msg==WM_DWMCOMPOSITIONCHANGED){if(self->composition)self->Backdrop();return 0;}
     return DefWindowProcW(hwnd,msg,wp,lp);
   }
-  bool Graphics() {
-    store.Report(std::string("stage=device-create backend=")+(composition?"composition":"hwnd"));
+  void Graphics(D3D_DRIVER_TYPE driver) {
+    store.Report(std::string("stage=device-create backend=hwnd driver=")+(driver==D3D_DRIVER_TYPE_WARP?"warp":"hardware"));
     Check(D3D11CreateDevice(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"device-create");
     Ptr<IDXGIDevice> dxgi;Ptr<IDXGIAdapter> adapter;Ptr<IDXGIFactory2> factory;
     Check(device.As(&dxgi),"dxgi-device");Check(dxgi->GetAdapter(&adapter),"adapter");Check(adapter->GetParent(IID_PPV_ARGS(&factory)),"factory");
     DXGI_ADAPTER_DESC adapterInfo{};Check(adapter->GetDesc(&adapterInfo),"adapter-info");
     store.Report("stage=device-ready vendor="+std::to_string(adapterInfo.VendorId)+" device="+std::to_string(adapterInfo.DeviceId)+" driver="+std::to_string(driver));
     DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
-    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
-    if(composition){
-      store.Report("stage=composition-create");
-      Check(factory->CreateSwapChainForComposition(device.Get(),&desc,nullptr,&swap),"composition-swap");
-      Check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&compositor)),"composition-device");
-      Check(compositor->CreateTargetForHwnd(hwnd,TRUE,&compositionTarget),"composition-target");
-      Check(compositor->CreateVisual(&visual),"composition-visual");Check(visual->SetContent(swap.Get()),"composition-content");
-      Check(compositionTarget->SetRoot(visual.Get()),"composition-root");Check(compositor->Commit(),"composition-commit");
-    }else{
-      desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
-      store.Report("stage=hwnd-swap-create");
-      Check(factory->CreateSwapChainForHwnd(device.Get(),hwnd,&desc,nullptr,nullptr,&swap),"hwnd-swap");
-      factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
-    }
-    return true;
+    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
+    desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
+    store.Report("stage=hwnd-swap-create");
+    Check(factory->CreateSwapChainForHwnd(device.Get(),hwnd,&desc,nullptr,nullptr,&swap),"hwnd-swap");
+    factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
   }
-  D3D_DRIVER_TYPE driver=D3D_DRIVER_TYPE_HARDWARE;
   void ReleaseGraphics() {
     custom.clear();
     customImages.Clear();
     if(gui)ImGui::SetCurrentContext(gui);
     if(rendererReady){ImGui_ImplDX11_Shutdown();rendererReady=false;}
-    if(context)context->ClearState();target.Reset();visual.Reset();compositionTarget.Reset();compositor.Reset();swap.Reset();context.Reset();device.Reset();
+    if(context){context->ClearState();}
+    target.Reset();swap.Reset();context.Reset();device.Reset();
   }
   bool RenderTarget() {
     DXGI_SWAP_CHAIN_DESC1 desc{};Check(swap->GetDesc1(&desc),"swap-description");
@@ -210,7 +310,7 @@ class Window {
     ImGui::SetNextItemWidth(inputWidth);
     const bool typed=ImGui::InputDouble("##number",&value,0,0,"%.9g");
     Item(action,package,name+"##number");
-    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"直接输入数值");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",Localized(u8"直接输入数值","Enter a value"));
     return typed||changed;
   }
   void Parameter(const EiemDirectory::Package& p,const EiemControlProgram::Parameter& d,const std::string& type,const std::string& label){
@@ -224,11 +324,28 @@ class Window {
     if(changed)Send(Action::Value,p.id,d.variable,value);
     if(type=="number"||type=="checkbox"||(type.empty()&&d.type==EiemControlProgram::Type::Boolean))Item(Action::Value,p.id,d.variable);
     ImGui::EndDisabled();
-    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){ImGui::BeginTooltip();ImGui::Text("%s",d.variable.c_str());ImGui::Text(u8"设定值: %.6g",view->values.at(p.id).at(d.variable));ImGui::Text(u8"生效值: %.6g",view->effective.at(p.id).at(d.variable));if(d.computed)ImGui::TextUnformatted(u8"由表达式计算（只读）");else{auto animation=view->animations.find(p.id);if(animation!=view->animations.end())for(const auto& clip:p.shapeAnimations)if(clip.second.tracks.count(d.variable)&&animation->second.at(clip.first).playing)ImGui::Text(u8"动画驱动: %s",clip.first.c_str());}if(!d.description.empty())ImGui::TextWrapped("%s",d.description.c_str());ImGui::EndTooltip();}
-    if(d.computed||actual!=view->values.at(p.id).at(d.variable))ImGui::TextDisabled(u8"生效值: %.6g%s",actual,d.computed?u8"（表达式）":u8"（动画）");
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+      ImGui::BeginTooltip();
+      ImGui::TextUnformatted(d.variable.c_str());
+      ImGui::Text(Localized(u8"设定值: %.6g","Set value: %.6g"),view->values.at(p.id).at(d.variable));
+      ImGui::Text(Localized(u8"生效值: %.6g","Effective value: %.6g"),actual);
+      if(d.computed)ImGui::TextUnformatted(Localized(u8"由表达式计算（只读）","Computed from an expression (read-only)"));
+      else {
+        auto animation=view->animations.find(p.id);
+        if(animation!=view->animations.end())for(const auto& clip:p.shapeAnimations)
+          if(clip.second.tracks.count(d.variable)&&animation->second.at(clip.first).playing)
+            ImGui::Text(Localized(u8"动画驱动: %s","Animated by: %s"),clip.first.c_str());
+      }
+      if(!d.description.empty())ImGui::TextWrapped("%s",d.description.c_str());
+      ImGui::EndTooltip();
+    }
+    if(d.computed||actual!=view->values.at(p.id).at(d.variable))
+      ImGui::TextDisabled(Localized(u8"生效值: %.6g%s","Effective value: %.6g%s"),actual,
+        d.computed?Localized(u8"（表达式）"," (expression)"):Localized(u8"（动画）"," (animation)"));
   }
   bool ProgramNode(const EiemDirectory::Package& p,const std::string& id){
     const auto& program=*p.program;const auto& u=program.ui.at(id);const auto& values=view->effective.at(p.id);
+    if(hiddenShapes->count(u.variable))return false;
     bool disabled=false;try{if(u.visible&&!u.visible->Evaluate(values))return false;disabled=u.enabled&&!u.enabled->Evaluate(values);}catch(const std::exception& e){ImGui::TextWrapped("%s: %s",id.c_str(),e.what());return false;}
     ImGui::PushID(id.c_str());ImGui::BeginDisabled(disabled);
     auto children=[&](){auto f=program.children.find(id);if(f==program.children.end()||f->second.empty())return;
@@ -243,32 +360,37 @@ class Window {
     else Parameter(p,program.parameters.at(u.variable),u.type,u.label);
     ImGui::EndDisabled();ImGui::PopID();return true;
   }
-  void Program(const EiemDirectory::Package& p){
+  void Program(const EiemDirectory::Package& p,bool layout,bool actions){
     auto error=view->errors.find(p.id);if(error!=view->errors.end())ImGui::TextWrapped("%s",error->second.c_str());
     try{const auto& program=*p.program;
-      if(!program.ui.empty()){auto root=program.children.find("");if(root!=program.children.end())for(const auto& id:root->second)ProgramNode(p,id);}
-      for(const auto& row:program.parameters){const auto& parameter=row.second;
-        if(!parameter.exposed||(!program.ui.empty()&&(parameter.uiType.empty()||program.placedParameters.count(row.first))))continue;
+      if(layout){auto root=program.children.find("");if(root!=program.children.end())for(const auto& id:root->second)ProgramNode(p,id);return;}
+      if(!actions)for(const auto& row:program.parameters){const auto& parameter=row.second;
+        if(hiddenShapes->count(row.first)||!parameter.exposed||
+            (!program.ui.empty()&&(parameter.uiType.empty()||program.placedParameters.count(row.first))))continue;
         ImGui::PushID(row.first.c_str());Parameter(p,parameter,parameter.uiType,parameter.label);ImGui::PopID();}
-      if(program.ui.empty())for(const auto& row:program.actions)if(row.second.exposed){ImGui::PushID(row.first.c_str());if(ImGui::Button(row.second.label.c_str()))Send(Action::InvokeAction,p.id,row.first);Item(Action::InvokeAction,p.id,row.first);ImGui::PopID();}
-    }catch(const std::exception& e){ImGui::TextWrapped(u8"UI 表达式错误: %s",e.what());}
+      if(actions&&program.ui.empty())for(const auto& row:program.actions)if(row.second.exposed){
+        ImGui::PushID(row.first.c_str());
+        if(ImGui::Button(row.second.label.c_str()))Send(Action::InvokeAction,p.id,row.first);
+        Item(Action::InvokeAction,p.id,row.first);ImGui::PopID();
+      }
+    }catch(const std::exception& e){ImGui::TextWrapped(Localized(u8"UI 表达式错误: %s","UI expression error: %s"),e.what());}
   }
   void CustomSettings(const EiemDirectory::Package& p) {
     bool enabled=view->customGuiEnabled.at(p.id);
     ImGui::PushID(p.id.c_str());
-    if(ImGui::Checkbox(u8"允许作者面板",&enabled))Send(Action::GuiEnabled,p.id,{},enabled?1:0);
+    if(ImGui::Checkbox(Localized(u8"允许作者面板","Allow author panel"),&enabled))Send(Action::GuiEnabled,p.id,{},enabled?1:0);
     ImGui::SameLine();
     bool opened=store.GuiSession(p.id)!=0;
     ImGui::BeginDisabled(!enabled||!p.customGui.error.empty()||!p.loadError.empty());
-    if(ImGui::Button(opened?u8"关闭作者面板":u8"打开作者面板")&&!store.ToggleGui(*view,p.id))
-      customErrors[p.id]=u8"作者面板打开数量已达上限";
+    if(ImGui::Button(opened?Localized(u8"关闭作者面板","Close author panel"):Localized(u8"打开作者面板","Open author panel"))&&
+       !store.ToggleGui(*view,p.id))customErrors[p.id].clear();
     ImGui::EndDisabled();
     if(p.customGui.key.vk)ImGui::TextDisabled("%s",EiemFormatKeyChord(p.customGui.key).c_str());
     if(!p.customGui.error.empty())ImGui::TextWrapped("%s",p.customGui.error.c_str());
     if(auto failure=customErrors.find(p.id);failure!=customErrors.end())
-      ImGui::TextWrapped("%s",failure->second.c_str());
+      ImGui::TextWrapped("%s",failure->second.empty()?Localized(u8"作者面板打开数量已达上限","Too many author panels are open."):failure->second.c_str());
     if(auto editor=custom.find(p.id);editor!=custom.end()&&GetTickCount64()<editor->second.queueNoticeUntil)
-      ImGui::TextWrapped("%s",queueFullMessage);
+      ImGui::TextWrapped("%s",QueueFullMessage());
     if(!p.program)if(auto failure=view->errors.find(p.id);failure!=view->errors.end())
       ImGui::TextWrapped("%s",failure->second.c_str());
     ImGui::PopID();
@@ -298,6 +420,159 @@ class Window {
       if(editor.script.closeRequested)store.CloseGui(p.id);
     }
   }
+  void Keys(const EiemDirectory::Package& p,std::pair<std::string,std::string>& nextHold) {
+    if(HasKeys(p)){
+      bool active=view->keySwitchEnabled.at(p.id);
+      if(ImGui::Checkbox(Localized(u8"响应此 Mod 的快捷键","Enable shortcuts for this Mod"),&active))Send(Action::Keyboard,p.id,{},active?1:0);
+      Item(Action::Keyboard,p.id);
+    }
+    if(p.program){
+      for(const auto& event:p.program->events){
+        const auto& action=p.program->actions.at(event.action);
+        ImGui::TextWrapped("[%s] %s",EiemFormatKeyChord(event.key).c_str(),action.label.c_str());
+      }
+      Program(p,false,true);
+    }
+    for(const auto& [id,clip]:p.shapeAnimations)
+      if(clip.key.vk)ImGui::TextWrapped("[%s] %s",EiemFormatKeyChord(clip.key).c_str(),clip.label.c_str());
+      for(const auto& b:p.bindings){
+        ImGui::PushID(b.id.c_str());auto control=p.controls.find(b.variable);
+        const auto& name=!b.label.empty()?b.label:(control==p.controls.end()?b.id:control->second.label);
+        std::ostringstream label;label<<'['<<EiemFormatKeyChord(b.key)<<"]  "<<name;
+        if(b.type=="hold")label<<Localized(u8"  按住 -> ","  Hold -> ")<<b.values.front();label<<"    "<<view->values.at(p.id).at(b.variable);
+        bool clicked=ImGui::Button(label.str().c_str(),{-1,32});
+        Item(b.type=="hold"?Action::Hold:Action::Invoke,p.id,name);
+        if(b.type=="hold"){if(ImGui::IsItemActive()&&ImGui::IsMouseDown(ImGuiMouseButton_Left))nextHold={p.id,b.id};}
+        else if(clicked)Send(Action::Invoke,p.id,b.id);
+        ImGui::PopID();
+      }
+  }
+  void Parameters(const EiemDirectory::Package& p) {
+    if(p.program)Program(p,false,false);
+      for(const auto& row:p.controls){
+        if(p.program&&p.program->parameters.count(row.first))continue;
+        if(p.materialTracks.count(row.first)||hiddenShapes->count(row.first)||EffectToggle(p,row.first))continue;
+        ImGui::PushID(row.first.c_str());double value=view->values.at(p.id).at(row.first);const auto& c=row.second;
+        if(c.minimum==c.maximum)ImGui::Text("%s = %.3f",c.label.c_str(),value);
+        else if(SliderWithNumber(c.label.c_str(),value,c.minimum,c.maximum,"%.3f",Action::Value,p.id,row.first))
+          Send(Action::Value,p.id,row.first,value);
+        ImGui::PopID();
+      }
+  }
+  void Animations(const EiemDirectory::Package& p) {
+    auto current=p.shapeAnimations.find(view->animationSelection.at(p.id));
+    if(current==p.shapeAnimations.end()&&p.shapeAnimations.size()==1)current=p.shapeAnimations.begin();
+    const auto preview=current==p.shapeAnimations.end()?Localized(u8"选择动画组","Select an animation group"):current->second.label.c_str();
+    ImGui::SetNextItemWidth(-1);
+    const bool pickGroup=ImGui::BeginCombo("##AnimationGroup",preview);
+    Item(Action::AnimationSelect,p.id);
+    if(pickGroup){
+      for(auto option=p.shapeAnimations.begin();option!=p.shapeAnimations.end();++option){
+        const auto& clip=option->second;
+        ImGui::PushID(clip.id.c_str());
+        auto label=clip.key.vk?clip.label+"  ["+EiemFormatKeyChord(clip.key)+"]":clip.label;
+        if(view->boundAnimations.count({p.id,clip.id}))label+=Localized(u8"（已接管）"," (active)");
+        if(ImGui::Selectable(label.c_str(),option==current))Send(Action::AnimationSelect,p.id,clip.id);
+        Item(Action::AnimationSelect,p.id,clip.id);
+        if(option==current)ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+    if(current!=p.shapeAnimations.end()){
+      const auto& clip=current->second;
+      const auto& playback=view->animations.at(p.id).at(clip.id);
+      ImGui::PushID(clip.id.c_str());
+      if(clip.DrivesGameRig()||!clip.faceTracks.empty()){
+        if(view->boundAnimations.count({p.id,clip.id}))ImGui::TextUnformatted(Localized(u8"已接管游戏动作","Driving the game animation"));
+        else if(playback.playing)ImGui::TextDisabled("%s",Localized(u8"已启用，等待目标或由另一动作接管","Enabled. Waiting for a target or another animation is active."));
+      }
+      if(clip.gameClock){
+        const auto action=playback.playing?Action::AnimationStop:Action::AnimationPlay;
+        if(ImGui::Button(playback.playing?Localized(u8"停用","Disable"):Localized(u8"启用","Enable")))Send(action,p.id,clip.id);
+        Item(action,p.id,clip.id);
+      }else{
+        const auto action=!playback.playing||playback.paused?Action::AnimationPlay:Action::AnimationPause;
+        const auto label=playback.paused?Localized(u8"继续","Resume"):playback.playing?Localized(u8"暂停","Pause"):Localized(u8"播放","Play");
+        if(ImGui::Button(label))Send(action,p.id,clip.id);
+        Item(action,p.id,clip.id);
+        ImGui::SameLine();
+        if(ImGui::Button(Localized(u8"停止","Stop")))Send(Action::AnimationStop,p.id,clip.id);
+        Item(Action::AnimationStop,p.id,clip.id);
+        double time=playback.time;
+        char timelineLabel[96];
+        std::snprintf(timelineLabel,sizeof(timelineLabel),Localized(u8"时间轴（总长 %.6g 秒）","Timeline (%.6g s total)"),clip.duration);
+        ImGui::PushID("timeline");
+        if(SliderWithNumber(timelineLabel,time,0,clip.duration,"%.2f s",Action::AnimationSeek,p.id,clip.id))
+          Send(Action::AnimationSeek,p.id,clip.id,time);
+        ImGui::PopID();
+        double speed=view->values.at(p.id).at(clip.speedVariable),low=.1,high=4;
+        if(SliderWithNumber(Localized(u8"速度倍率","Playback speed"),speed,low,high,"%.2fx",Action::AnimationSpeed,p.id,clip.id)&&std::isfinite(speed)&&speed>0)
+          Send(Action::AnimationSpeed,p.id,clip.id,speed);
+        if(ImGui::Button(Localized(u8"恢复作者默认","Restore author defaults")))Send(Action::AnimationReset,p.id,clip.id);
+        Item(Action::AnimationReset,p.id,clip.id);
+      }
+      ImGui::PopID();
+    }
+  }
+  void Appearance(const EiemCharacterMods::Group& group) {
+    const auto choices=store.Appearance();
+    const auto status=store.appearanceStatus.load();
+    const std::string* active=nullptr;
+    if(choices){auto entry=choices->find(group.id);if(entry!=choices->end())active=&entry->second;}
+    const bool hasBase=std::any_of(group.members.begin(),group.members.end(),[](const auto& member){return member.appearance;});
+    if(!group.id.empty()&&hasBase){
+      ImGui::BeginDisabled(status==AppearanceStatus::Pending||!store.requestAppearance);
+      auto option=[&](const char* label,const std::string& mod,bool selected,bool automatic){
+        ImGui::PushID(automatic?"automatic":mod.c_str());
+        if(ImGui::RadioButton(label,selected))Send(Action::Appearance,mod,group.id,automatic?1:0);
+        Item(Action::Appearance,mod,automatic?"automatic":group.id);
+        ImGui::PopID();
+      };
+      option(Localized(u8"按 Mod 现有规则组合","Use existing Mod rules"),{},!active,true);
+      option(Localized(u8"原版外观","Original appearance"),{},active&&active->empty(),false);
+      for(const auto& member:group.members)if(member.appearance){
+        const auto& p=view->graph->at(member.package);
+        option(Label(p).c_str(),p.id,active&&p.id==*active,false);
+      }
+      ImGui::EndDisabled();
+      if(status==AppearanceStatus::Pending)ImGui::TextDisabled("%s",Localized(u8"正在刷新模型…","Refreshing the model..."));
+      if(status==AppearanceStatus::Failed)ImGui::TextWrapped("%s",Localized(
+        u8"外观选择、模型刷新或设置保存遇到错误。可重试或查看 EFF 日志。",
+        "Could not apply or save the appearance. Try again or check the EFF log."));
+    }
+    for(const auto& member:group.members){
+      const auto& p=view->graph->at(member.package);
+      ImGui::PushID(p.id.c_str());
+      if(group.id.empty()||member.additive)ImGui::TextWrapped("%s",Label(p).c_str());
+      if(member.additive)for(const auto& [id,effect]:p.effects){
+        auto control=p.controls.find(effect.variable);
+        auto values=view->values.find(p.id);
+        if(control==p.controls.end()||values==view->values.end()||!values->second.count(effect.variable))continue;
+        bool enabled=values->second.at(effect.variable)>=.5;
+        ImGui::PushID(id.c_str());
+        if(ImGui::Checkbox(effect.label.c_str(),&enabled))Send(Action::Value,p.id,effect.variable,enabled?1:0);
+        Item(Action::Value,p.id,effect.variable);
+        ImGui::PopID();
+      }
+      if(!p.loadError.empty())ImGui::TextWrapped(Localized(u8"保留上次有效配置: %s","Keeping the last valid configuration: %s"),p.loadError.c_str());
+      ImGui::PopID();
+    }
+  }
+  void Settings(){
+    ImGui::TextUnformatted(Localized(u8"界面语言","Interface language"));
+    bool nextEnglish=english;
+    if(ImGui::RadioButton(u8"中文 (Chinese)",!english))nextEnglish=false;
+    Item(Action::BrowseCharacter,"settings","zh-CN");
+    ImGui::SameLine();
+    if(ImGui::RadioButton("English",english))nextEnglish=true;
+    Item(Action::BrowseCharacter,"settings","en");
+    if(english!=nextEnglish){
+      english=nextEnglish;
+      UpdateWindowTitle();
+      saveLayoutAt=GetTickCount64();
+    }
+  }
   void Draw() {
 #ifdef EIEM_PANEL_TEST
     testItems.clear();
@@ -305,76 +580,84 @@ class Window {
     ImGui::SetNextWindowPos({0,0});ImGui::SetNextWindowSize({float(width),float(height)});
     ImGui::SetNextWindowBgAlpha(1.f);
     ImGui::Begin("EFF controls",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(u8"MOD 按键控制");ImGui::Spacing();
-    ImGui::PushTextWrapPos(0);ImGui::TextDisabled("%s",u8"勾选响应按键的 Mod，同一个键可以同时控制多个 Mod。");ImGui::PopTextWrapPos();
-    ImGui::Separator();ImGui::Spacing();
-    if(view&&view->graph)for(const auto& p:*view->graph)if(p.customGui.key.vk||(p.program&&!p.program->events.empty())||!p.bindings.empty()||std::any_of(p.shapeAnimations.begin(),p.shapeAnimations.end(),[](const auto& c){return c.second.key.vk!=0;})){
-      ImGui::PushID(p.id.c_str());bool active=view->keySwitchEnabled.at(p.id);
-      if(ImGui::Checkbox(Label(p).c_str(),&active))Send(Action::Keyboard,p.id,{},active?1:0);
-      Item(Action::Keyboard,p.id);ImGui::PopID();
+    const auto settingsButton=showSettings?Localized(u8"返回 / Back###settings","Back###settings"):
+      Localized(u8"设置 / Settings###settings","Settings###settings");
+    const float buttonWidth=ImGui::CalcTextSize(settingsButton,nullptr,true).x+2*ImGui::GetStyle().FramePadding.x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-buttonWidth));
+    if(ImGui::Button(settingsButton))showSettings=!showSettings;
+    Item(Action::BrowseCharacter,"settings");
+    if(store.modsHidden.load())ImGui::TextUnformatted(Localized(u8"所有 Mod 已临时隐藏","All Mods are temporarily hidden"));
+    std::pair<std::string,std::string> nextHold;
+    if(showSettings)Settings();
+    else if(view&&view->characters&&!view->characters->empty()){
+      const auto& groups=*view->characters;
+      const auto& character=view->character;
+      const auto groupLabel=[&](const std::string& id){
+        return id.empty()?std::string(Localized(u8"武器与其它 Mod","Weapons and other Mods")):id;
+      };
+      ImGui::TextUnformatted(Localized(u8"替换角色","Character"));ImGui::SetNextItemWidth(-1);
+      const bool opened=ImGui::BeginCombo("##character",groupLabel(character).c_str());
+      Item(Action::BrowseCharacter,"");
+      if(opened){
+        for(const auto& [id,group]:groups){
+          ImGui::PushID(id.c_str());
+          if(ImGui::Selectable(groupLabel(id).c_str(),id==character)&&id!=character){
+            StopHold();Send(Action::BrowseCharacter,{},id);
+          }
+          Item(Action::BrowseCharacter,id);
+          ImGui::PopID();
+        }
+        ImGui::EndCombo();
+      }
+      const auto& group=groups.at(character);
+      if(shapeVisibilityGraph.lock()!=view->graph){
+        shapeVisibility.clear();
+        shapeVisibilityGraph=view->graph;
+      }
+      auto drawMembers=[&](auto include,auto draw){
+        bool any=false;
+        for(const auto& member:group.members){
+          const auto& p=view->graph->at(member.package);
+          if(!include(p))continue;
+          any=true;ImGui::PushID(p.id.c_str());
+          ImGui::SeparatorText(Label(p).c_str());
+          auto shapes=shapeVisibility.find(p.id);
+          if(shapes==shapeVisibility.end())shapes=shapeVisibility.emplace(p.id,ShapesWithoutKeys(p)).first;
+          hiddenShapes=&shapes->second;
+          draw(p);hiddenShapes=nullptr;ImGui::PopID();
+        }
+        if(!any)ImGui::TextDisabled("%s",Localized(u8"这个角色没有此类控件","No controls in this category for this character"));
+      };
+      if(ImGui::BeginTabBar("##character-tabs")){
+        auto tab=[&](const char* label,const char* id,auto draw){
+          const auto title=std::string(label)+"###"+id;
+          const auto show=ImGui::BeginTabItem(title.c_str());
+          Item(Action::BrowseCharacter,"tab",id);
+          if(show){draw();ImGui::EndTabItem();}
+        };
+        tab(Localized(u8"外观","Appearance"),"appearance",[&]{Appearance(group);});
+        tab(Localized(u8"动画","Animations"),"animation",[&]{drawMembers([](const auto& p){return !p.shapeAnimations.empty();},[&](const auto& p){Animations(p);});});
+        tab(Localized(u8"按键","Shortcuts"),"keys",[&]{
+          ImGui::TextDisabled("%s",Localized(u8"Ins 打开时暂停 Mod 切换键。","Mod shortcuts are paused while the Ins panel is open."));
+          drawMembers([](const auto& p){return HasKeys(p)||(p.program&&p.program->ui.empty()&&std::any_of(p.program->actions.begin(),
+            p.program->actions.end(),[](const auto& action){return action.second.exposed;}));},[&](const auto& p){Keys(p,nextHold);});
+        });
+        tab(Localized(u8"参数","Parameters"),"parameters",[&]{drawMembers([](const auto& p){return p.program||!p.controls.empty();},[&](const auto& p){Parameters(p);});});
+        const auto hasPanel=[](const auto& p){return !p.customGui.script.empty()||(p.program&&!p.program->ui.empty());};
+        if(std::any_of(group.members.begin(),group.members.end(),[&](const auto& member){return hasPanel(view->graph->at(member.package));}))
+          tab(Localized(u8"作者面板","Author panels"),"author",[&]{drawMembers(hasPanel,[&](const auto& p){
+            if(!p.customGui.script.empty())CustomSettings(p);
+            if(p.program&&!p.program->ui.empty())Program(p,true,false);
+          });});
+        ImGui::EndTabBar();
+      }
+    }else if(!store.modsHidden.load())ImGui::TextUnformatted(Localized(u8"没有已启用的 Mod","No enabled Mods"));
+    if(nextHold!=std::make_pair(holdPackage,holdName)){
+      StopHold();
+      if(!nextHold.second.empty()&&Send(Action::Hold,nextHold.first,nextHold.second,1)){
+        holdPackage=std::move(nextHold.first);holdName=std::move(nextHold.second);
+      }
     }
-    ImGui::Spacing();ImGui::SeparatorText(u8"手动调整");
-    const EiemDirectory::Package* selected=nullptr;
-    if(view&&view->graph)for(const auto& p:*view->graph)if(p.id==view->selected)selected=&p;
-    ImGui::TextUnformatted("Mod");ImGui::SetNextItemWidth(-1);
-    bool opened=ImGui::BeginCombo("##Mod",selected?Label(*selected).c_str():u8"无可控制的 Mod");
-    Item(Action::Select,"");
-    if(opened){if(view&&view->graph)for(const auto& p:*view->graph)if(!p.customGui.script.empty()||p.program||!p.bindings.empty()||!p.controls.empty()||!p.shapeAnimations.empty()){
-      ImGui::PushID(p.id.c_str());
-      if(ImGui::Selectable(Label(p).c_str(),p.id==view->selected)){StopHold();Send(Action::Select,p.id);}
-      Item(Action::Select,p.id);
-      ImGui::PopID();
-    }ImGui::EndCombo();}
-    ImGui::PushTextWrapPos(0);ImGui::TextDisabled("%s",u8"面板打开时暂停物理按键，按钮和滑块仍可使用。");ImGui::PopTextWrapPos();
-    std::string nextHold;
-    if(selected){
-      const auto& p=*selected;
-      if(!p.loadError.empty())ImGui::TextWrapped(u8"保留上次有效配置: %s",p.loadError.c_str());
-      if(!p.customGui.script.empty())CustomSettings(p);
-      if(p.program)Program(p);
-      if(!p.program||p.program->ui.empty()){
-      for(const auto& b:p.bindings){
-        ImGui::PushID(b.id.c_str());auto control=p.controls.find(b.variable);
-        const auto& name=!b.label.empty()?b.label:(control==p.controls.end()?b.id:control->second.label);
-        std::ostringstream label;label<<'['<<EiemFormatKeyChord(b.key)<<"]  "<<name;
-        if(b.type=="hold")label<<u8"  按住 -> "<<b.values.front();label<<"    "<<view->values.at(p.id).at(b.variable);
-        bool clicked=ImGui::Button(label.str().c_str(),{-1,32});
-        Item(b.type=="hold"?Action::Hold:Action::Invoke,p.id,name);
-        if(b.type=="hold"){if(ImGui::IsItemActive()&&ImGui::IsMouseDown(ImGuiMouseButton_Left))nextHold=b.id;}
-        else if(clicked)Send(Action::Invoke,p.id,b.id);
-        ImGui::PopID();
-      }
-      for(const auto& row:p.controls){
-        if(p.program&&p.program->parameters.count(row.first))continue;
-        if(p.materialTracks.count(row.first))continue;
-        ImGui::PushID(row.first.c_str());double value=view->values.at(p.id).at(row.first);const auto& c=row.second;
-        if(EffectToggle(p,row.first)){bool enabled=value>=.5;if(ImGui::Checkbox(c.label.c_str(),&enabled))Send(Action::Value,p.id,row.first,enabled?1:0);Item(Action::Value,p.id,row.first);}
-        else if(c.minimum==c.maximum)ImGui::Text("%s = %.3f",c.label.c_str(),value);
-        else if(SliderWithNumber(c.label.c_str(),value,c.minimum,c.maximum,"%.3f",Action::Value,p.id,row.first))
-          Send(Action::Value,p.id,row.first,value);
-        ImGui::PopID();
-      }
-      for(bool material:{false,true}){
-      bool heading=false;
-      for(const auto& row:p.shapeAnimations){if(bool(p.materialAnimationIds.count(row.first))!=material)continue;
-        if(!heading){ImGui::SeparatorText(material?u8"材质参数动画":u8"形态动画");heading=true;}
-        const auto& clip=row.second;ImGui::PushID(clip.id.c_str());const auto& playback=view->animations.at(p.id).at(clip.id);
-        ImGui::Text("%s  [%s]",clip.label.c_str(),playback.playing?(playback.paused?u8"暂停":u8"播放中"):u8"停止");
-        if(ImGui::Button(playback.paused?u8"继续":u8"播放"))Send(Action::AnimationPlay,p.id,clip.id);Item(Action::AnimationPlay,p.id,clip.id);ImGui::SameLine();
-        if(ImGui::Button(u8"暂停"))Send(Action::AnimationPause,p.id,clip.id);Item(Action::AnimationPause,p.id,clip.id);ImGui::SameLine();
-        if(ImGui::Button(u8"停止"))Send(Action::AnimationStop,p.id,clip.id);Item(Action::AnimationStop,p.id,clip.id);
-        double speed=view->values.at(p.id).at(clip.speedVariable),low=.1,high=4;
-        if(SliderWithNumber(u8"速度倍率",speed,low,high,"%.2fx",Action::AnimationSpeed,p.id,clip.id)&&std::isfinite(speed)&&speed>0)
-          Send(Action::AnimationSpeed,p.id,clip.id,speed);
-        if(ImGui::Button(u8"恢复作者默认"))Send(Action::AnimationReset,p.id,clip.id);Item(Action::AnimationReset,p.id,clip.id);ImGui::PopID();
-      }
-      }
-      }
-      if(ImGui::CollapsingHeader(u8"资源来源"))for(const auto& row:p.targetIndex)ImGui::TextWrapped("%s",row.first.path.c_str());
-      if(nextHold!=holdName){StopHold();if(!nextHold.empty()&&Send(Action::Hold,p.id,nextHold,1)){holdPackage=p.id;holdName=nextHold;}}
-    }else StopHold();
-    ImGui::Spacing();ImGui::Separator();
-    ImGui::TextWrapped("%s",u8"按键开关自动保存到 mod.ini。手改 key_switch_enabled 后按 F10 生效。");
 #ifdef EIEM_PANEL_TEST
     testScrollMax=ImGui::GetScrollMaxY();
 #endif
@@ -391,31 +674,39 @@ class Window {
   }
 public:
   explicit Window(Store& store):store(store){}
-  ~Window(){Visible(false);store.window=nullptr;ReleaseGraphics();if(gui){if(win32Ready)ImGui_ImplWin32_Shutdown();ImGui::DestroyContext(gui);gui=nullptr;}if(hwnd)DestroyWindow(hwnd);}
+  ~Window(){Visible(false);store.window=nullptr;store.editingText=false;ReleaseGraphics();if(gui){if(win32Ready)ImGui_ImplWin32_Shutdown();ImGui::DestroyContext(gui);gui=nullptr;}if(hwnd)DestroyWindow(hwnd);}
   HWND Handle()const{return hwnd;}
 #ifdef EIEM_PANEL_TEST
   ID3D11Device* TestDevice()const{return device.Get();}
   RECT TestRect(Action action,const std::string& package,const std::string& name={})const{return testItems.at({action,package,name});}
-  bool TestAcrylic()const{return acrylic;}
   std::pair<UINT,UINT> TestBufferSize()const{DXGI_SWAP_CHAIN_DESC1 desc{};if(FAILED(swap->GetDesc1(&desc)))throw std::runtime_error("test swap-chain unavailable");return {desc.Width,desc.Height};}
   void TestCaptureBackgroundAlpha(UINT x,UINT y){testBackgroundX=x;testBackgroundY=y;testCaptureBackground=true;}
   UINT TestBackgroundAlpha()const{return testBackgroundAlpha;}
   float TestScrollMax()const{return testScrollMax;}
   void TestMouse(int x,int y,bool down){testMouse.emplace_back(x,y,down);}
 #endif
-  unsigned Backend() const {return composition?0:driver==D3D_DRIVER_TYPE_HARDWARE?1:2;}
-  bool Create(unsigned firstAttempt=0) {
+  bool Create(bool softwareOnly=false) {
     store.Report("stage=window-create");
     WNDCLASSW wc{};wc.lpfnWndProc=Procedure;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"EFF_ResourceControls";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
-    RECT r{0,0,LONG(width),LONG(height)};DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_MAXIMIZEBOX;
+    const DWORD style=insStyle;
+    RECT r{0,0,LONG(width),LONG(height)};
     AdjustWindowRectEx(&r,style,FALSE,WS_EX_TOOLWINDOW|WS_EX_TOPMOST);
     // Cross-thread owned windows share activation/hide work with their owner.
     // Keep the panel independent so closing it never waits for Unity's HWND.
-    hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,wc.lpszClassName,L"EFF Mod 按键控制",style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,this);
+    hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,wc.lpszClassName,L"EFF",style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,this);
     if(!hwnd){store.Report("stage=window-create win32="+std::to_string(GetLastError()));return false;}
+    BOOL dark=TRUE;
+    DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark));
     store.Report("stage=imgui-context-create");
-    IMGUI_CHECKVERSION();gui=ImGui::CreateContext();auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
+    IMGUI_CHECKVERSION();gui=ImGui::CreateContext();ImGui::SetCurrentContext(gui);
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;io.IniSavingRate=.5f;io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
+    RegisterInsSettings();
+    LoadGuiSettings();
+    UpdateWindowTitle();
+    RECT restored{0,0,LONG(insWidth),LONG(insHeight)};
+    AdjustWindowRectExForDpi(&restored,style,FALSE,WS_EX_TOOLWINDOW|WS_EX_TOPMOST,GetDpiForWindow(hwnd));
+    SetWindowPos(hwnd,nullptr,0,0,restored.right-restored.left,restored.bottom-restored.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
     store.Report("stage=font-load");
     char windows[MAX_PATH]{};GetWindowsDirectoryA(windows,MAX_PATH);auto font=std::string(windows)+"/Fonts/msyh.ttc";
     if(std::filesystem::is_regular_file(std::filesystem::u8path(font)))io.Fonts->AddFontFromFileTTF(font.c_str(),17.f,nullptr,io.Fonts->GetGlyphRangesChineseFull());
@@ -424,15 +715,17 @@ public:
     styleSettings.Colors[ImGuiCol_Button]={.16f,.26f,.38f,.9f};styleSettings.Colors[ImGuiCol_ButtonHovered]={.22f,.37f,.54f,1.f};styleSettings.Colors[ImGuiCol_FrameBg]={.12f,.16f,.23f,.85f};
     store.Report("stage=imgui-win32-init");
     win32Ready=ImGui_ImplWin32_Init(hwnd);if(!win32Ready)throw std::runtime_error("stage=imgui-win32");
-    bool wine=GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version")!=nullptr;
-    for(unsigned attempt=std::max(firstAttempt,wine?1u:0u);attempt<3;++attempt){
-      composition=attempt==0;driver=attempt==2?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE;
+    // DirectComposition initialization can fault inside the game process
+    // before returning an HRESULT. Use the HWND swap chain on both drivers.
+    for(auto driver:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP}){
+      if(softwareOnly&&driver==D3D_DRIVER_TYPE_HARDWARE)continue;
       try{
-        if(composition)Backdrop();else{acrylic=false;MARGINS margins{};DwmExtendFrameIntoClientArea(hwnd,&margins);DWM_SYSTEMBACKDROP_TYPE type=DWMSBT_NONE;DwmSetWindowAttribute(hwnd,DWMWA_SYSTEMBACKDROP_TYPE,&type,sizeof(type));}
-        Graphics();store.Report("stage=imgui-dx11-init");rendererReady=ImGui_ImplDX11_Init(device.Get(),context.Get());
+        Graphics(driver);store.Report("stage=imgui-dx11-init");rendererReady=ImGui_ImplDX11_Init(device.Get(),context.Get());
         if(!rendererReady)throw std::runtime_error("stage=imgui-dx11");
         if(!ImGui_ImplDX11_CreateDeviceObjects())throw std::runtime_error("stage=imgui-device-objects");
-        store.failed=false;store.window=hwnd;store.Report(std::string("stage=ready backend=")+(composition?"composition":"hwnd"));return true;
+        store.failed=false;store.window=hwnd;
+        store.Report(std::string("stage=ready backend=hwnd driver=")+(driver==D3D_DRIVER_TYPE_WARP?"warp":"hardware"));
+        return true;
       }catch(const std::exception& error){store.Report(std::string("fallback=1 ")+error.what());ReleaseGraphics();}
     }return false;
   }
@@ -440,9 +733,12 @@ public:
     if(pendingError){auto error=pendingError;pendingError=nullptr;std::rethrow_exception(error);}
     HWND game=store.gameWindow.load();
     (void)foreground;
+    ImGui::SetCurrentContext(gui);
     auto next=store.Read();
+    const bool reload=view&&next&&view->revision!=next->revision;
     if(view&&next&&(view->scope!=next->scope||view->revision!=next->revision))StopHold();
-    if(view&&next&&view->revision!=next->revision){custom.clear();customImages.Clear();customErrors.clear();insQueueNoticeUntil=0;}
+    if(reload&&!custom.empty())SaveGuiSettings();
+    if(reload){custom.clear();customImages.Clear();customErrors.clear();insQueueNoticeUntil=0;}
     view=std::move(next);
     auto open=store.OpenGuis();
     for(auto it=open.begin();it!=open.end();){
@@ -451,6 +747,7 @@ public:
       }else ++it;
     }
     std::vector<uint64_t> retained;
+    const auto previousCustomCount=custom.size();
     for(auto it=custom.begin();it!=custom.end();) {
       auto session=open.find(it->first);
       if(session==open.end()||session->second!=it->second.session){
@@ -458,13 +755,19 @@ public:
         it=custom.erase(it);
       }else {retained.push_back(it->second.session);++it;}
     }
-    ImGui::SetCurrentContext(gui);
+    if(retained.size()!=previousCustomCount&&!reload)SaveGuiSettings();
     customState.Collect(retained);
+    SetAuthorOnly(!store.open&&!open.empty());
     bool wanted=(store.open||!open.empty())&&IsWindow(game)&&!IsIconic(game);
     const bool visible=wanted&&bool(view);
     const bool firstFrame=visible&&!shown;
     if(firstFrame)store.Report("stage=window-show");
-    Visible(visible);if(!shown)return;
+    if(!visible){
+      store.editingText=false;
+      if((shown&&layoutsDrawn)||saveLayoutAt)SaveGuiSettings();
+      Visible(false);return;
+    }
+    if(!authorOnly)Visible(true);
     if(firstFrame)store.Report("stage=first-frame-begin");
     if(!width||!height||!RenderTarget())throw std::runtime_error("control panel graphics target unavailable");
     ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
@@ -483,7 +786,12 @@ public:
     DrawQueueNotice(ins);
     if(ImGui::IsKeyPressed(ImGuiKey_Escape)){store.Close();StopHold();}
     if(firstFrame)store.Report("stage=first-frame-render");
-    ImGui::Render();const float clear[4]={0,0,0,0};auto rt=target.Get();context->OMSetRenderTargets(1,&rt,nullptr);context->ClearRenderTargetView(rt,clear);
+    ImGui::Render();
+    layoutsDrawn=true;
+    store.editingText=ImGui::GetIO().WantTextInput;
+    if(ImGui::GetIO().WantSaveIniSettings||(saveLayoutAt&&GetTickCount64()>=saveLayoutAt))SaveGuiSettings();
+    ApplyAuthorRegion();
+    const float clear[4]={0,0,0,0};auto rt=target.Get();context->OMSetRenderTargets(1,&rt,nullptr);context->ClearRenderTargetView(rt,clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 #ifdef EIEM_PANEL_TEST
     if(testCaptureBackground){
@@ -498,17 +806,18 @@ public:
 #endif
     if(firstFrame)store.Report("stage=first-present");
     Check(swap->Present(1,0),"present");
+    if(authorOnly)Visible(!appliedRegion.empty());
     if(firstFrame)store.Report("stage=first-present-returned");
   }
   static DWORD WINAPI Run(void* arg) {
     auto& store=*static_cast<Store*>(arg);
-    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;unsigned firstAttempt=0;
+    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;bool softwareOnly=false;
     while(!store.stopping){
       while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
       try{
-        if(!panel){if(!store.Visible()||GetTickCount64()<retryAt){Sleep(60);continue;}panel=std::make_unique<Window>(store);if(!panel->Create(firstAttempt))throw std::runtime_error("stage=graphics-unavailable");}
+        if(!panel){if(!store.Visible()||GetTickCount64()<retryAt){Sleep(60);continue;}panel=std::make_unique<Window>(store);if(!panel->Create(softwareOnly))throw std::runtime_error("stage=graphics-unavailable");}
         panel->Tick();Sleep(store.Visible()?8:60);
-      }catch(const std::exception& error){store.Report(std::string("retryMs=3000 ")+error.what());store.failed=true;if(panel)firstAttempt=std::min(2u,panel->Backend()+1);panel.reset();retryAt=GetTickCount64()+3000;}
+      }catch(const std::exception& error){store.Report(std::string("retryMs=3000 ")+error.what());store.failed=true;softwareOnly=true;panel.reset();retryAt=GetTickCount64()+3000;}
     }
     store.Close();return 0;
   }

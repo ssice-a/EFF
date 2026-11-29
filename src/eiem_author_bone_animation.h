@@ -368,14 +368,7 @@ inline Clip DecodeClip(const unsigned char* bytes, size_t size,
   return result;
 }
 
-inline TransformSample Sample(const std::vector<TransformSample>& samples, double phase) {
-  if (samples.size() < 2 || !std::isfinite(phase))
-    throw std::runtime_error("BoneAnimation sample input differs");
-  const double position = std::clamp(phase, 0.0, 1.0) * double(samples.size() - 1);
-  const size_t left = std::min(size_t(position), samples.size() - 2);
-  const double amount = position - double(left);
-  const auto& a = samples[left];
-  const auto& b = samples[left + 1];
+inline TransformSample Interpolate(const TransformSample& a,const TransformSample& b,double amount) {
   TransformSample output{};
   for (size_t i = 0; i < 3; ++i)
     output[i] = float(double(a[i]) + (double(b[i]) - a[i]) * amount);
@@ -394,6 +387,13 @@ inline TransformSample Sample(const std::vector<TransformSample>& samples, doubl
   for (size_t i = 7; i < 10; ++i)
     output[i] = float(double(a[i]) + (double(b[i]) - a[i]) * amount);
   return output;
+}
+inline TransformSample Sample(const std::vector<TransformSample>& samples, double phase) {
+  if (samples.size() < 2 || !std::isfinite(phase))
+    throw std::runtime_error("BoneAnimation sample input differs");
+  const double position = std::clamp(phase, 0.0, 1.0) * double(samples.size() - 1);
+  const size_t left = std::min(size_t(position), samples.size() - 2);
+  return Interpolate(samples[left],samples[left+1],position-double(left));
 }
 inline TransformSample Sample(const Track& track, double phase) {
   return Sample(track.samples, phase);

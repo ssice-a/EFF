@@ -673,6 +673,35 @@ void NativeCatalogAssembly() {
       auto text=aliases.str();{std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<text;}
       EiemDemandAuthorResources::Catalog aliasesCatalog(folder);auto originalMesh=aliasesCatalog.GetMesh("PartP0");auto aliasMesh=aliasesCatalog.GetMesh("PartAlias");
       Require(aliasMesh->declaration.part=="PartAlias"&&aliasMesh->declaration.materialSlot==2&&aliasMesh->declaration.material.empty()&&aliasMesh->object.size==originalMesh->object.size,"Mesh resource could not be independently assembled by multiple Part names");}
+    if(count==3){
+      auto text=ini.str();
+      const auto parts=text.find("parts=PartP0,PartP1,PartP2");
+      text.replace(parts,strlen("parts=PartP0,PartP1,PartP2"),"parts=PartAlias,PartP0,PartP1,PartP2");
+      text+="\n[PartAlias]\nmesh=MeshP0\nmaterial=MaterialAlternate\nadditive=1\nvisible=0\n";
+      text+="\n[MaterialAlternate]\npath=materials/alternate.effres\nsource.path=assets/game/material.mat\nsource.asset=GameMaterial\n";
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<text;}
+      N::Author aliases(std::make_shared<EiemDemandAuthorResources::Catalog>(folder));
+      EiemNativeEditTransaction::Member shared(current,0,layout);
+      auto sharedCarrier=N::StageCarrier(shared,current,0,aliases,targets);
+      Require(sharedCarrier.parts.size()==4&&sharedCarrier.addedObjects==2&&
+        sharedCarrier.parts[0].id==100&&sharedCarrier.parts[1].id==100,"one shared Mesh was emitted per Part");
+      auto mesh=shared.Project(100,{"m_Name"});const auto& meshName=Child(mt,mesh,"m_Name").raw;
+      const auto& targetIdentity=targets.begin()->first;
+      Require(Text(meshName.data(),meshName.size())==RuntimePartName(aliases.package,"PartP0",targetIdentity),
+        "native owner lost its Part marker to an additive alias");
+      const auto matches=N::MatchConsumers(shared,aliases,targets);
+      const auto uses=EiemDemandMaterialAssembly::CollectUses(aliases,matches);
+      Require(std::count_if(uses.begin(),uses.end(),[](const auto& use){return use.material=="MaterialAlternate";})==2&&
+        !aliases.catalog->OpenMaterials(),"material discovery changed the hidden variant's matched PFB dependencies");
+      auto consumers=N::StageConsumer(shared,aliases,targets,sharedCarrier.parts);
+      Require(consumers.result.parts.size()==8,"sharing a Mesh removed distinct Renderer Parts");
+      for(const auto& part:consumers.result.parts)if(part.part=="PartAlias"){
+        const auto& goType=shared.Layout().types.at(shared.Layout().objects.at(part.owner).type);
+        auto go=shared.Object(part.owner);const auto& name=Child(goType,go,"m_Name").raw;
+        Require(part.mesh==100&&RendererPartMarker(Text(name.data(),name.size()))==RuntimePartName(aliases.package,"PartAlias",targetIdentity),
+          "the shared Mesh Renderer lost its independent Part provenance");
+      }
+    }
     // Reopen the carrier VIEW, without serializing a temporary complete input.
     auto viewRead=[view](size_t at,unsigned char* out,size_t n){Require(view->ReadAt(at,out,n)==n,"carrier view read truncated");};R::Reader consumer(view->Size(),viewRead);auto updated=consumer.Layout(consumer.directory.members[0]);
     auto built=N::PrepareConsumer(consumer,0,updated,author,targets,carrier.parts);auto output=S::BuildRanges(consumer,{built.plan.rewrite});auto actual=EndfieldInput::Decode(Materialize(output.Bind(viewRead)));auto after=ParseSerialized(actual.members[0].bytes);

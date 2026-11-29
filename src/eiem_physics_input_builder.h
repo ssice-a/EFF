@@ -27,6 +27,7 @@ struct SkeletonUse {
  std::string id,part;
  std::shared_ptr<const EiemAuthorBoneAnimation::Skeleton> skeleton;
  const std::vector<std::string>* palette;
+ bool additive=false;
 };
 using SkeletonUses=std::map<int64_t,std::vector<SkeletonUse>>;
 inline Document DecodePayload(std::shared_ptr<const Bytes> source,const std::string& resourceName={}){
@@ -62,6 +63,7 @@ class MemberBuilder {
  const std::vector<MeshConsumer>* retargetConsumers=nullptr;
  const std::vector<BuiltMeshPart>* retargetParts=nullptr;
  AuthorBoneSlots authorBoneSlots;
+ AuthorRigRoots authorRigRoots;
  std::set<int64_t> nativePaletteBones;
  struct RetargetScope {
   int64_t renderer=0;
@@ -69,6 +71,7 @@ class MemberBuilder {
   EiemAuthorBoneAnimation::RetargetRoutes routes;
  };
  std::map<std::pair<int64_t,std::string>,RetargetScope> retargetScopes;
+ std::map<std::pair<int64_t,std::string>,int64_t> isolatedSkeletons;
  const AuthorByteSpans* sourceOrigins=nullptr;
  SerializedLayout layout;std::map<int64_t,Value> values;std::map<int64_t,size_t> typeIds;std::set<int64_t> changed;
  std::map<int64_t,int64_t> owners,transforms,parents;std::map<int64_t,std::string> paths;std::map<int64_t,std::map<std::string,int64_t>> hierarchy;
@@ -270,6 +273,9 @@ class MemberBuilder {
   const auto& skeleton=*use.skeleton;
   const auto used=EiemAuthorBoneAnimation::AuthorBoneClosure(skeleton,{use.palette->begin(),use.palette->end()});
   if(std::none_of(used.begin(),used.end(),[](bool value){return value;}))return;
+  const bool independent=use.additive&&std::none_of(skeleton.nodes.begin(),skeleton.nodes.end(),[](const auto& node){
+   return node.source&&!node.path.empty();
+  });
   Document document;document.id=use.id;
   std::set<std::string> required;
   for(size_t i=0;i<skeleton.nodes.size();++i){
@@ -279,10 +285,26 @@ class MemberBuilder {
    std::copy(source.position.begin(),source.position.end(),node.position.begin());
    std::copy(source.rotation.begin(),source.rotation.end(),node.rotation.begin());
    std::copy(source.scale.begin(),source.scale.end(),node.scale.begin());
-   if(used[i]&&node.hasParent&&skeleton.nodes[size_t(source.parent)].source)required.insert(node.parent);
+   if(!independent&&used[i]&&node.hasParent&&skeleton.nodes[size_t(source.parent)].source)required.insert(node.parent);
    document.nodes.emplace(node.path,std::move(node));
   }
-  const auto anchor=Anchor(renderer,document,required,"Skeleton="+use.id);
+  // An independent rig uses the matched actor's common ancestor. Its empty
+  // source path belongs to the new mount, with no native bone to resolve.
+  auto anchor=Anchor(renderer,document,required,"Skeleton="+use.id);
+  if(independent){
+   const auto key=std::make_pair(anchor,use.id);
+   auto found=isolatedSkeletons.find(key);
+   if(found==isolatedSkeletons.end()){
+    const auto name="__EFF_AnimationRig_"+use.id;
+    const auto mount=NewObject(anchor,anchor,name,name,{0,0,0},{0,0,0,1},{1,1,1});
+    found=isolatedSkeletons.emplace(key,mount.second).first;
+   }
+   anchor=found->second;
+   authorRigRoots.emplace(std::make_pair(renderer,use.part),anchor);
+   auto& dependencies=preloads[renderer];
+   dependencies.emplace_back(cab,anchor);
+   dependencies.emplace_back(cab,owners.at(anchor));
+  }
   for(size_t i=0;i<used.size();++i)if(used[i]){
    auto bone=Bone(anchor,document,skeleton.nodes[i].path);
    Require(!skeleton.retargets.count(i)||!movingBones.count(bone),
@@ -299,7 +321,7 @@ class MemberBuilder {
   for(size_t slot=0;slot<use.palette->size();++slot){
    const auto& path=use.palette->at(slot);
    auto node=document.nodes.find(path);
-   if(node!=document.nodes.end()&&!node->second.source)slots.emplace(slot,Resolve(anchor,path));
+   if(node!=document.nodes.end()&&(!node->second.source||independent))slots.emplace(slot,Resolve(anchor,path));
   }
  }
  size_t Import(const Template& donor,size_t index){auto key=std::make_pair(donor.cab,index);auto prior=imported.find(key);if(prior!=imported.end())return prior->second;
@@ -415,6 +437,7 @@ class MemberBuilder {
  }
  const SerializedLayout& OutputLayout()const{Require(built,"Physics metadata requested before Build");return layout;}
  AuthorBoneSlots TakeAuthorBoneSlots(){Require(built,"author Bone slots requested before Build");return std::move(authorBoneSlots);}
+ AuthorRigRoots TakeAuthorRigRoots(){Require(built,"author rig roots requested before Build");return std::move(authorRigRoots);}
  const std::vector<Bytes>& AddedTypes()const{return types;}
  const std::vector<Bytes>& AddedScripts()const{return scripts;}
  std::map<int64_t,Bytes> TakeChanges(){Require(built,"Physics changes requested before Build");return std::move(encodedChanges);}

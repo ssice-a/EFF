@@ -3,6 +3,7 @@
 #include "../../src/eiem_addressed_resource_update.h"
 #include "../../src/eiem_author_texture_bundle.h"
 #include "../../src/eiem_demand_author_resources.h"
+#include "../../src/eiem_demand_texture_build.h"
 #include <fstream>
 
 namespace AddressedTest {
@@ -185,10 +186,90 @@ void TextureDdsResize(){
  std::filesystem::remove_all(output);
  std::cout<<"PASS Format 3 Texture scaffold accepts resized DDS and rewrites native Texture2D fields/pixels\n";
 }
+void TextureMipCapVariants(){
+ namespace Demand=EiemDemandAuthorResources;
+ namespace Dds=EiemDdsTexture;
+ namespace Random=EiemNativeRandomAccess;
+ Setup setup;
+ auto donor=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{setup.fixture.cab,4,setup.pristine}});
+ Random::ReadRange read=[&](size_t at,unsigned char* out,size_t size){memcpy(out,donor.data()+at,size);};
+ Random::Reader reader(donor.size(),read);
+ const auto& member=reader.directory.members.at(0);
+ const auto layout=reader.Layout(member);
+ const auto root=std::filesystem::current_path()/"bin"/"resource-pack"/
+   ("dds-variants-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+ Require(std::filesystem::create_directory(root),"could not create DDS fixture directory");
+ struct Cleanup {
+  std::filesystem::path root;
+  ~Cleanup(){std::error_code ignored;std::filesystem::remove_all(root,ignored);}
+ } cleanup{root};
+ const auto formerSnapshotDirectory=Random::snapshotDirectory;
+ struct RestoreSnapshotDirectory {
+  std::filesystem::path path;
+  ~RestoreSnapshotDirectory(){Random::snapshotDirectory=std::move(path);}
+ } restore{formerSnapshotDirectory};
+ Random::snapshotDirectory=root/"snapshots";
+
+ constexpr unsigned originalSize=8192, cappedSize=4096, mips=14, format=25;
+ const auto originalBytes=Dds::MipBytes(originalSize,originalSize,mips,format);
+ const auto cappedBytes=Dds::MipBytes(cappedSize,cappedSize,mips-1,format);
+ std::set<std::string> nativeCabs;
+ size_t fullTotal=0,cappedTotal=0;
+ for(unsigned variant=0;variant<3;++variant){
+  Demand::D::TextureAsset declaration;
+  declaration.id="TextureColor"+std::to_string(variant);
+  declaration.ddsFile=declaration.id+".dds";
+  const auto path=root/declaration.ddsFile;
+  const auto header=Dds::Header(originalSize,originalSize,mips,format,false);
+  const unsigned char firstRetained=static_cast<unsigned char>(0x40+variant);
+  const unsigned char lastRetained=static_cast<unsigned char>(0x60+variant);
+  {
+   std::ofstream file(path,std::ios::binary|std::ios::trunc);
+   file.write(reinterpret_cast<const char*>(header.data()),header.size());
+   file.put(char(0x12));
+   file.seekp(header.size()+originalBytes-cappedBytes);
+   file.put(char(firstRetained));
+   file.seekp(header.size()+originalBytes-1);
+   file.put(char(lastRetained));
+   file.close();
+   Require(bool(file),"could not write large DDS fixture");
+  }
+  for(unsigned limit:{0u,cappedSize}){
+   const auto author=Demand::OpenTexture(root,declaration,{},limit);
+   const auto native=EiemDemandTextureBuild::Build(*author,reader,0,layout,400,read);
+   Require(nativeCabs.insert(native->cab).second,"texture variant or mip limit reused an incompatible CAB");
+   Random::Reader emitted(native->input->Size(),[&](size_t at,unsigned char* out,size_t size){
+    Require(native->input->ReadAt(at,out,size)==size,"native DDS fixture read truncated");
+   });
+   const auto& textureMember=emitted.directory.members.at(0);
+   const auto schema=emitted.Layout(textureMember);
+   const auto fields=emitted.Fields(textureMember,schema,native->id,
+     {"m_Width","m_Height","m_MipCount","m_TextureFormat","m_CompleteImageSize"});
+   const size_t expectedBytes=limit?cappedBytes:originalBytes;
+   const unsigned size=limit?cappedSize:originalSize;
+   const auto image=emitted.Ranges(textureMember,schema,native->id).at("image data");
+   Require(Integer(fields.at("m_Width"))==size&&Integer(fields.at("m_Height"))==size&&
+     Integer(fields.at("m_MipCount"))==(limit?mips-1:mips)&&Integer(fields.at("m_TextureFormat"))==format&&
+     Integer(fields.at("m_CompleteImageSize"))==expectedBytes&&
+     Le(emitted.ReadAt(image.offset,4,4),0,4)==expectedBytes,
+     "native Texture2D DDS extent differs from selected mip chain");
+   Require(emitted.ReadAt(image.offset+4,1,1).front()==(limit?firstRetained:0x12)&&
+     emitted.ReadAt(image.offset+4+expectedBytes-1,1,1).front()==lastRetained,
+     "native Texture2D points to the wrong DDS mip bytes");
+   Require(author->dds->SnapshotBytes()==(limit?cappedBytes:header.size()+originalBytes),
+     "DDS snapshot retained bytes outside its allowed extent");
+   (limit?cappedTotal:fullTotal)+=expectedBytes;
+  }
+  Require(std::filesystem::file_size(path)==header.size()+originalBytes,"DDS limit changed the fixture file");
+ }
+ std::cout<<"PASS three 8K BC7 variants: nativeTextureBytes="<<fullTotal<<" cappedTextureBytes="<<cappedTotal
+   <<" omittedBytes="<<fullTotal-cappedTotal<<"\n";
+}
 } // namespace AddressedTest
 #ifndef EIEM_ADDRESSED_FIXTURE_ONLY
 int main(int argc,char** argv){try{
  if(argc==2&&std::string(argv[1])=="--texture-only"){AddressedTest::TextureDdsResize();return 0;}
+ if(argc==2&&std::string(argv[1])=="--texture-mip-cap"){AddressedTest::TextureMipCapVariants();return 0;}
  AddressedTest::MixedReplay();AddressedTest::Fallbacks();AddressedTest::MappedAuthorResources();AddressedTest::DuplicateGeneratedContexts();AddressedTest::TextureDdsResize();return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL addressed resources: "<<e.what()<<'\n';return 1;}}
 #endif

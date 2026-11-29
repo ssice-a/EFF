@@ -5,11 +5,12 @@ std::map<void*,std::map<int,float>> blocks,slots,globals;
 std::map<void*,std::map<int,std::array<float,4>>> vectors,slotVectors;
 std::map<void*,void*> assignedMaterials;std::map<void*,std::map<int,std::array<float,4>>> materialVectors;
 std::set<void*> materialClones;unsigned nextMaterial=0;
+std::map<void*,bool> rendererVisibility;
 unsigned writes=0;int propertyId=42;unsigned char empty=0;
 void* Invoke(void* method,void* self,void** args,void** error){
  auto m=uintptr_t(method);if(m<1000)return EffectTest::Invoke(method,self,args,error);*error=nullptr;
  Require(GetCurrentThreadId()==EffectTest::unityThread,"material worker called Unity");
- if(m==1000)return Test::Array(Test::material);
+ if(m==1000)return Test::Array(assignedMaterials.count(self)?assignedMaterials.at(self):Test::material);
  if(m==1001)return &Test::yes;if(m==1002)return &propertyId;if(m==1003)return nullptr;
  if(m==1004){blocks[args[0]]=slots[self];return nullptr;}if(m==1005){blocks[args[0]]=globals[self];return nullptr;}
  if(m==1006){empty=blocks[self].empty();return &empty;}
@@ -31,6 +32,8 @@ void Checks(){
  M::originalGlobal=[](void* renderer,void* block){globals[renderer]=block?blocks[block]:std::map<int,float>{};};
  M::originalGetSlot=[](void* renderer,void* block,int){blocks[block]=slots[renderer];vectors[block]=slotVectors[renderer];};
  Package a,b;a.id="A";b.id="B";a.materialTracks["$a"]={"MaterialBody","_Threshold","FLOAT",0};b.materialTracks["$b"]={"MaterialBody","_Threshold","FLOAT",0};
+ a.defaults["$shown"]=1;
+ auto& toggle=a.bindings.emplace_back();toggle.id="ToggleBar";toggle.type="cycle";toggle.variable="$shown";toggle.key={VK_NUMPAD4,0};toggle.values={1,0};
  auto state=RuntimeControls::Prepare(std::make_shared<const std::vector<Package>>(std::vector<Package>{a,b}),EiemGlobalConfig{});RuntimeControls::Swap(state);
  RuntimeControls::animations[a.id].output["$a"]=.25;RuntimeControls::animations[b.id].output["$b"]=.75;RuntimeControls::Changed(a.id);RuntimeControls::Changed(b.id);
  globals[Test::oldRenderer]={{42,8},{99,12}};globals[Test::newRenderer]={{42,9},{99,15}};
@@ -48,6 +51,67 @@ void Checks(){
  RuntimeControls::animations[b.id].output["$b"]=.75;RuntimeControls::Changed(b.id);M::Frame();auto frozenWrites=writes;M::Frame();Require(writes==frozenWrites,"paused/constant material animation repeated native writes");RuntimeControls::animations[b.id].output.clear();RuntimeControls::Changed(b.id);M::Frame();
  auto before=writes;M::Frame();Require(writes==before,"idle material player kept rewriting native blocks");
  M::Forget(Test::oldRenderer);M::Forget(Test::newRenderer);
+ // The world pool can return all LOD children even when one material slot
+ // is unavailable. The remaining children must still join the control set.
+ auto savedSpecs=RuntimeShapes::specs;
+ const bool shapesEnabled=RuntimeShapes::enabled.load();
+ auto shapeGeneration=RuntimeShapes::packageGeneration;
+ auto savedGetter=RuntimeShapes::originalEnabledGetter;
+ auto savedSetter=RuntimeShapes::originalEnabledSetter;
+ auto savedRoot=Test::currentRoot;
+ auto savedPart=FullResourceReload::liveParts.at(Test::mainPart);
+ RuntimeShapes::enabled=true;RuntimeShapes::packageGeneration=generation.load();
+ RuntimeShapes::originalEnabledGetter=[](void* renderer){return rendererVisibility.at(renderer);};
+ RuntimeShapes::originalEnabledSetter=[](void* renderer,bool visible){rendererVisibility[renderer]=visible;};
+ rendererVisibility={{Test::oldRenderer,true},{Test::newRenderer,true}};
+ auto bar=sa;bar.marker="marker";bar.visible=EiemExpression::Make();bar.visible->op=EiemExpression::Variable;bar.visible->variable="$shown";
+ RuntimeShapes::specs={{bar.marker,bar}};
+ Test::controlRenderers[Test::oldRoot]={Test::oldRenderer,Test::newRenderer};
+ Test::currentRoot=Test::oldRoot;
+ assignedMaterials[Test::oldRenderer]=nullptr;
+ FullResourceReload::RecordPartFinished(Test::mainPart);
+ Require(RuntimeShapes::bound.count(Test::newRenderer)&&RuntimeShapes::bound.at(Test::newRenderer).modelReady,
+         "missing material aborted registration before the next LOD");
+ Require(!M::bound.count(Test::oldRenderer)&&M::bound.count(Test::newRenderer),
+         "missing material suppressed a valid sibling's tracks");
+ auto queue=[&](EiemControlPanel::Action action,std::string name={}){
+   auto view=RuntimeControls::panel.Read();
+   Require(RuntimeControls::panel.Submit({view->revision,view->scope,action,a.id,std::move(name),0}),"panel command queue");
+   RuntimeControls::PanelCommands(true);
+ };
+ RuntimeControls::panel.open=true;
+ queue(EiemControlPanel::Action::Keyboard);
+ queue(EiemControlPanel::Action::Invoke,toggle.id);
+ RuntimeShapes::ApplyOutputs(0);
+ Require(!RuntimeControls::keySwitchEnabled.at(a.id)&&!rendererVisibility.at(Test::oldRenderer)&&!rendererVisibility.at(Test::newRenderer),
+         "panel switch did not hide both LODs with physical keys disabled");
+ queue(EiemControlPanel::Action::Invoke,toggle.id);
+ RuntimeShapes::ApplyOutputs(1);
+ Require(rendererVisibility.at(Test::oldRenderer)&&rendererVisibility.at(Test::newRenderer),"panel switch left a LOD hidden");
+ RuntimeControls::panel.open=false;
+ RuntimeControls::animations[a.id].output["$a"]=.25;RuntimeControls::Changed(a.id);M::Frame();
+ auto pooledMaterial=assignedMaterials.at(Test::newRenderer);
+ Require(materialClones.count(pooledMaterial),"pool fixture did not install a private material");
+ auto savedComponents=FullResourceReload::api.components;
+ auto savedRelease=FullResourceReload::originalPartReleased;
+ FullResourceReload::api.components=(void*)5;Test::currentRoot=Test::oldRoot;
+ FullResourceReload::originalPartReleased=[](void*,void*){
+   Require(assignedMaterials.at(Test::newRenderer)==Test::material,
+           "native model pool received an animated material that EFF can destroy");
+ };
+ FullResourceReload::PartReleased(Test::mainPart,nullptr);
+ Require(!M::bound.count(Test::newRenderer)&&EffectTest::destroyed.count(pooledMaterial),
+         "releasing a pooled model retained its animated material");
+ FullResourceReload::originalPartReleased=savedRelease;
+ FullResourceReload::api.components=savedComponents;Test::currentRoot=savedRoot;
+ FullResourceReload::liveParts.emplace(Test::mainPart,std::move(savedPart));
+ Test::controlRenderers.erase(Test::oldRoot);
+ RuntimeShapes::retiredNativeIntents.clear();
+ RuntimeShapes::specs=std::move(savedSpecs);RuntimeShapes::enabled=shapesEnabled;
+ RuntimeShapes::packageGeneration=shapeGeneration;
+ RuntimeShapes::originalEnabledGetter=savedGetter;
+ RuntimeShapes::originalEnabledSetter=savedSetter;
+ assignedMaterials[Test::oldRenderer]=Test::material;
  // A live renderer is itself a sample consumer, including after its loader's
  // temporary native Bundle proxy has retired. Exercise the real lazy player,
  // vector setter and per-slot write together instead of injecting output.

@@ -1,6 +1,6 @@
 # Mod 自定义面板
 
-Lua 5.4 编写布局和交互，EFF 用 Dear ImGui 绘制控件。作者面板和原有 Ins 面板共用同一个可调整大小的窗口。各个 Mod 安装实例拥有自己的 Lua 状态、图片和控制值。
+Lua 5.4 编写布局和交互，EFF 用 Dear ImGui 绘制控件。作者面板以独立窗口绘制，并与 Ins 面板共享 ImGui 上下文及 Mod 控制参数。只打开作者面板时，EFF 会去掉外层窗口边框和空白区域；打开 Ins 后仍使用原控制面板窗口。各个 Mod 安装实例拥有自己的 Lua 状态、图片和控制值。
 
 在已有 `mod.ini` 的 `[Mod]` 节加上以下字段。
 
@@ -10,7 +10,7 @@ gui_key=F8
 gui_enabled=1
 ```
 
-把脚本和图片放在 Mod 目录内。路径以 `mod.ini` 所在目录为起点。`gui_key` 可省略，也可写 `Ctrl+F8` 等组合键。打开 Ins，在「手动调整」中选择 Mod，即可打开面板或更改「允许作者面板」。该开关即时生效并写入 `gui_enabled`。Ins 的 Mod 按键开关也控制 `gui_key`，仍可用 Ins 手动打开已允许的面板。修改脚本、图片或 INI 后按 F10。对同一 Mod 输出目录重新导出时，Blender 会保留这三个字段和作者的 GUI 文件。
+把脚本和图片放在 Mod 目录内。路径以 `mod.ini` 所在目录为起点。`gui_key` 可省略，也可写 `Ctrl+F8` 等组合键。组合键会精确匹配修饰键，例如 `Ctrl+Insert` 不会触发普通 `Insert`。打开 Ins，在「手动调整」中选择 Mod，即可打开面板或更改「允许作者面板」。该开关即时生效并写入 `gui_enabled`。Ins 的 Mod 按键开关也控制 `gui_key`，仍可用 Ins 手动打开已允许的面板。修改脚本、图片或 INI 后按 F10。对同一 Mod 输出目录重新导出时，Blender 会保留这三个字段和作者的 GUI 文件。
 
 ## 示例
 
@@ -69,7 +69,7 @@ end
 
 可用 Lua 的函数、条件、表、字符串和数学运算组合控件。同一帧的修改按调用顺序交给游戏线程，复用 INI 的变量范围、显隐、材质和动画逻辑。执行结果在后续帧反映到读取值。Lua 可用基础函数、`math`、`string`、`table` 和 `utf8`，文件读取限于 EFF 提供的脚本与图片加载接口。脚本出错会关闭该作者面板，错误显示在相应 Mod 的 Ins 页面和 `eff_log.txt`。
 
-关闭作者面板或按 F10 会回收旧面板的 ImGui 状态。面板打开时，EFF 也会在控件记录增多时回收近期未绘制的状态。给窗口、表格和分页使用稳定 ID，可以让它们在打开期间持续保留状态。标题中的 `###` 后缀可为改名的窗口或控件保留相同的 ID。
+关闭作者面板或按 F10 会回收旧面板的临时 ImGui 控件状态。窗口位置和尺寸保存在游戏目录的 `plugin/eff_ui.ini`，相同 Mod 与稳定窗口 ID 会恢复原来的几何尺寸。`SetNextWindowSize` 和 `SetNextWindowPos` 建议使用 `imgui.Cond.FirstUseEver`，这样作者提供默认布局，用户之后仍能移动或调整窗口。标题中的 `###` 后缀可为改名的窗口或控件保留相同的 ID。EFF 最多保存 512 个作者窗口的几何设置。
 
 游戏线程忙时，作者面板的待处理操作有上限，Ins 保留自己的队列空间。队列满时会提示该帧的操作未提交，等游戏恢复后可重试。脚本可在按钮触发或控件值变化时提交操作。
 
@@ -107,3 +107,17 @@ end
 ```
 
 每个面板脚本限 256 KiB。
+
+## 外部面板控制接口
+
+同进程的外部面板可从 `eff.dll` 获取以下 C 导出，与 Ins 面板共用控制状态。
+
+```cpp
+unsigned EFF_ControlAbi();
+bool EFF_InvokeModBinding(const char* mod, const char* binding, const char* root);
+bool EFF_SetModControlValue(const char* mod, const char* variable, double value, const char* root);
+```
+
+当前 ABI 为 `2`。`mod` 可填运行时包 ID 或 `[Mod] id`。多个安装副本共用一个 ID 时，通过 `root` 传入 UTF-8 的 Mod 安装目录。能唯一识别时，`root` 可为空。
+
+调用返回 `true` 表示请求已入队。游戏获得焦点时，控制线程按提交时的配置版本执行请求。F10 更新了配置版本后，旧请求失效。`Invoke` 支持 `cycle` 和 `press`，并遵守对应 Mod 的「启用按键切换」。`Set` 沿用 Ins 的可写参数和值域检查，也可在关闭按键切换时使用。

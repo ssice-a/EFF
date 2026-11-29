@@ -103,7 +103,7 @@ void* Parent(void* root,void* renderer,const Package& p,const EffectAttachment& 
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectMount);
  if(effect.bone.empty()){Require(RuntimeShapes::RendererKind(renderer)!=0,"renderer-mounted effect owner Renderer absent");auto gameObject=FullResourceReload::Call(FullResourceReload::api.componentGo,renderer);Require(RuntimeShapes::Alive(gameObject),"renderer-mounted effect owner GameObject absent");auto transform=FullResourceReload::Call(FullResourceReload::api.goTransform,gameObject);Require(RuntimeShapes::Alive(transform),"renderer-mounted effect owner Transform absent");return transform;}
  Require(RuntimeShapes::RendererKind(renderer)==137,"bone effect requires a skinned owner mesh");auto expected=effect.part.empty()?effect.targetBones:p.meshes.at(p.parts.at(effect.part).mesh).bones;
- if(effect.part.empty())if(auto spec=RuntimeShapes::Match(RuntimeShapes::SourceMesh(renderer)))if(RuntimeControls::controlGraph)for(const auto& author:*RuntimeControls::controlGraph)if(author.id==spec->package)expected=author.meshes.at(author.parts.at(spec->part).mesh).bones;
+ if(effect.part.empty())if(auto spec=RuntimeShapes::Match(renderer,RuntimeShapes::SourceMesh(renderer)))if(RuntimeControls::controlGraph)for(const auto& author:*RuntimeControls::controlGraph)if(author.id==spec->package)expected=author.meshes.at(author.parts.at(spec->part).mesh).bones;
  auto array=Ref::Make(FullResourceReload::Call(RuntimeShapes::api.bones,renderer),false);size_t count=0;
  Require(ArrayLength(array.Get(),&count),"effect owner bone array unavailable: "+effect.part);
  Require(count==expected.size(),"effect owner bone palette differs: part="+effect.part+" expected="+std::to_string(expected.size())+" actual="+std::to_string(count));
@@ -124,7 +124,17 @@ void ModelReadyDetails(void* root,bool audit){
  auto renderers=FullResourceReload::Components(root);
  for(auto package:packages){const auto& p=*package;std::map<std::string,EffectAttachment> effects=Effects(p);for(const auto& replacement:overrides)if(replacement.first.first==p.id)effects[replacement.first.second]=replacement.second;
   for(const auto& row:effects){const auto& e=row.second;if(IsGamePrefabReplacement(e))continue;std::vector<Ref> matched;std::unique_ptr<FullResourceReload::BoneHierarchy> rendererHierarchy;
-   auto rendererPath=[&](const Ref& r){if(!rendererHierarchy)rendererHierarchy=std::make_unique<FullResourceReload::BoneHierarchy>(root);auto go=Ref::Make(FullResourceReload::Call(FullResourceReload::api.componentGo,r.Get()),false);auto transform=FullResourceReload::Call(FullResourceReload::api.goTransform,go.Get());return rendererHierarchy->Relative(rendererHierarchy->Chain(transform),rendererHierarchy->root.Get());};
+   auto rendererPath=[&](const Ref& r,const RuntimeControls::Spec* part=nullptr){
+    if(!rendererHierarchy)rendererHierarchy=std::make_unique<FullResourceReload::BoneHierarchy>(root);
+    auto go=Ref::Make(Call(FullResourceReload::api.componentGo,r.Get()),false);
+    auto transform=Call(FullResourceReload::api.goTransform,go.Get());
+    auto chain=rendererHierarchy->Chain(transform);
+    // Generated Parts are direct children of the original Renderer owner.
+    // The tag must agree with the already matched Part before using its parent.
+    if(part&&chain.size()>1&&RendererPartMarker(rendererHierarchy->Name(transform))==part->marker)
+     chain.erase(chain.begin());
+    return rendererHierarchy->Relative(chain,rendererHierarchy->root.Get());
+   };
   // A postmodel and a gameplay/display prefab can share the same source Mesh.
   // Verify renderer address + proven logical Mesh identity + skeleton palette;
   // the author prefab is provenance, not a live instance address.
@@ -141,9 +151,9 @@ void ModelReadyDetails(void* root,bool audit){
     if(spec&&e.part.empty()&&RuntimeControls::controlGraph)for(const auto& author:*RuntimeControls::controlGraph)if(author.id==spec->package)
      for(const auto& rule:author.rules)if(std::find(rule.second.parts.begin(),rule.second.parts.end(),spec->part)!=rule.second.parts.end())
       for(const auto& target:rule.second.targets)identities.insert(target.second);
-    if(DeclaredRendererMatches(e,e.rendererPath.empty()&&e.lodTargets.empty()?std::string():rendererPath(r),identities,provenPart))matched.push_back(r);}
+    if(DeclaredRendererMatches(e,e.rendererPath.empty()&&e.lodTargets.empty()?std::string():rendererPath(r,provenPart?spec:nullptr),identities,provenPart))matched.push_back(r);}
   if(audit&&!matched.empty()){size_t packageRenderers=0;std::string sample;
-   for(const auto& r:renderers){auto mesh=RuntimeShapes::SourceMesh(r.Get());auto spec=RuntimeShapes::Match(mesh);if(spec&&spec->package==p.id){++packageRenderers;if(sample.empty())sample=spec->part;}}
+   for(const auto& r:renderers){auto mesh=RuntimeShapes::SourceMesh(r.Get());auto spec=RuntimeShapes::Match(r.Get(),mesh);if(spec&&spec->package==p.id){++packageRenderers;if(sample.empty())sample=spec->part;}}
    Log("[EFFECT-ATTACHMENT-MATCH] package=%s effect=%s owner=%p scope=%s path=%s renderers=%zu packageRenderers=%zu matched=%zu requiredPart=%s samplePart=%s",p.id.c_str(),e.id.c_str(),root,FullResourceReload::liveUIModels.count(root)?"ui":"model-part",OwnerPath(root).c_str(),renderers.size(),packageRenderers,matched.size(),e.part.c_str(),sample.c_str());
   }
   std::map<void*,std::vector<Ref>> groups;
@@ -153,7 +163,7 @@ void ModelReadyDetails(void* root,bool audit){
     for(auto ancestor:chain)if(rendererHierarchy->Relative(rendererHierarchy->Chain(ancestor),rendererHierarchy->root.Get())==e.lodAnchor->path){staticAnchor=ancestor;break;}
     Require(staticAnchor,"effect stable LOD ancestor absent");
    }
-   for(const auto& r:matched){auto target=e;if(!e.lodTargets.empty()){auto actual=rendererPath(r);for(const auto& lod:e.lodTargets)if(lod.renderer==actual)target.targetBones=lod.bones;}
+   for(const auto& r:matched){auto target=e;if(e.part.empty()&&!e.lodTargets.empty()){auto actual=rendererPath(r);for(const auto& lod:e.lodTargets)if(lod.renderer==actual)target.targetBones=lod.bones;}
     groups[staticAnchor?staticAnchor:Parent(root,r.Get(),p,target)].push_back(r);}}
   catch(const std::exception& error){retry=true;Log("[EFFECT-ATTACHMENT-GAP] package=%s effect=%s reason=%s previousInstanceRetained=1",p.id.c_str(),e.id.c_str(),error.what());continue;}
   for(auto it=bindings.begin();it!=bindings.end();)if(std::get<0>(it->first)==root&&std::get<1>(it->first)==p.id&&std::get<2>(it->first)==e.id&&!groups.count(std::get<3>(it->first))){Release(it->second);it=bindings.erase(it);}else ++it;

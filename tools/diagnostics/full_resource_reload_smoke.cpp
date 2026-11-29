@@ -1816,6 +1816,118 @@ void ControlProgramGenerationRegression(){
  D::PublishInstalledGeneration(repaired);std::filesystem::remove(root/"mod.ini");auto removed=D::BuildInstalledGeneration();Require(removed->delta.removedPackages.count(instance)&&removed->packages->empty(),"actual Mod removal retained invalid-edit fallback");
  std::cout<<"PASS installed INI controls: nested discovery, shared parser, UI-only delta, invalid edit retains last-good program, repaired edit and actual removal\n";
 }
+void CharacterAppearanceRegression(){
+ namespace D=DemandLoadingProbe;namespace G=DemandGenerationReload;namespace C=EiemCharacterMods;
+ const Identity sweetpie{"assets/beyond/arts/entity/actor/girl/sweetpie/models/body.asset","Body"};
+ const Identity sleeve{sweetpie.path,"Sleeve"};
+ const Identity pelica{"assets/beyond/arts/entity/actor/girl/pelica/models/body.asset","Body"};
+ const auto folder=std::filesystem::temp_directory_path()/("eff-character-mods-"+std::to_string(GetCurrentProcessId()));
+ Require(std::filesystem::create_directory(folder),"character Mod fixture already exists");
+ struct Cleanup {
+  std::filesystem::path folder;
+  ~Cleanup(){std::error_code error;std::filesystem::remove_all(folder,error);}
+ } cleanup{folder};
+ const auto make=[&](const std::string& id,const Identity& target,bool additive,bool skip=false){
+  const auto root=folder/id;std::filesystem::create_directory(root);
+  std::ofstream(root/"mod.ini")<<"[Mod]\nformat=3\nid="<<id<<"\ncontrols=ini\n";
+  auto author=std::make_shared<D::N::Author>(std::make_shared<EiemDemandAuthorResources::Catalog>(root));
+  auto& package=author->package;
+  Rule rule;rule.skip=skip;rule.targets.emplace(0,target);
+  if(!skip){
+   rule.parts={"PartBody"};package.parts["PartBody"].mesh="MeshBody";package.parts["PartBody"].additive=additive;
+   package.meshes["MeshBody"].resource="meshes/body.effres";
+   package.resources.emplace("meshes/body.effres",std::make_shared<const Resource>());
+  }
+  package.rules.emplace("ReplaceBody",std::move(rule));package.targetIndex.emplace(target,"ReplaceBody");
+  return author;
+ };
+ auto a=make("A",sweetpie,false),b=make("B",sweetpie,false),animation=make("Motion",sweetpie,true);
+ auto hide=make("Hide",sleeve,false,true),other=make("Other",pelica,false);
+ a->package.rules.emplace("ReplaceSleeve",hide->package.rules.at("ReplaceBody"));
+ a->package.targetIndex.emplace(sleeve,"ReplaceSleeve");
+ auto packages=std::make_shared<std::vector<Package>>();
+ D::InstalledGeneration installed;installed.serial=1;installed.packages=packages;
+ installed.standalone=std::make_shared<const std::vector<Package>>();
+ for(const auto& author:{a,b,animation,other}){
+  const auto& p=author->package;packages->push_back(p);installed.authors.emplace(p.id,author);
+  for(const auto& [target,rule]:p.targetIndex){
+   EiemMeshTargetDirectory::Target entry;entry.mod=p.id;entry.source=target;entry.rule=rule;
+   entry.skip=p.rules.at(rule).skip;entry.bundle=p.id+".ab";installed.declaredTargets.push_back(entry);
+  }
+ }
+ D::ApplyAppearance(installed);
+ auto groups=C::Build(*packages);
+ Require(groups.size()==2&&groups.at("sweetpie").members.size()==3&&groups.at("pelica").members.size()==1&&
+   !C::Available(groups,*packages,"sweetpie","Motion")&&C::Available(groups,*packages,"sweetpie","A")&&
+   C::Character("assets/beyond/dynamicassets/gameplay/actors/postmodels/npc/chr_0040_sweetpie_postmodel.prefab")=="sweetpie"&&
+   C::Character("assets/prefabs/uimodels/chr_0040_sweetpie_uimodel.prefab")=="sweetpie"&&
+   C::Character("assets/effects/chr_0040_sweetpie_spark.prefab").empty(),"incorrect Mesh/PFB character grouping");
+ auto chosen=installed;chosen.appearanceChoices={{"sweetpie","A"}};D::ApplyAppearance(chosen);
+ D::RefreshGenerationDelta(chosen,&installed);
+ Require(chosen.delta.targets==decltype(chosen.delta.targets){{sweetpie.path,sweetpie.asset}}&&
+   chosen.targets.size()==4,"changing Sweetpie affected unrelated targets or kept B");
+ auto original=chosen;original.appearanceChoices["sweetpie"].clear();D::ApplyAppearance(original);
+ D::RefreshGenerationDelta(original,&chosen);
+ Require(original.targets.size()==2&&original.restorationTargets.count(sleeve)&&
+   original.delta.targets.count({sweetpie.path,sweetpie.asset})&&original.delta.targets.count({sleeve.path,sleeve.asset})&&
+   !original.delta.targets.count({pelica.path,pelica.asset}),"original appearance lost additive Parts or skip restoration");
+ auto compose=[&](const C::Choices& choices){
+  return EiemComposedPackage::Compose(*packages,true,false,choices);
+ };
+ const auto picked=compose(chosen.appearance),pristine=compose(original.appearance);
+ const auto& pickedParts=picked.rules.at(picked.targetIndex.at(sweetpie)).parts;
+ const auto& originalParts=pristine.rules.at(pristine.targetIndex.at(sweetpie)).parts;
+ Require(pickedParts.size()==2&&picked.partOwners.at(pickedParts[0]).first=="A"&&
+   picked.partOwners.at(pickedParts[1]).first=="Motion"&&picked.rules.at(picked.targetIndex.at(sleeve)).skip&&
+   originalParts.size()==1&&pristine.parts.at(originalParts.front()).additive&&
+   !pristine.targetIndex.count(sleeve)&&pristine.targetIndex.count(pelica),
+   "PFB composition did not isolate a base appearance from independent animation");
+ auto attachment=animation->package;
+ attachment.rules.at("ReplaceBody").targets={{0,sleeve}};
+ attachment.targetIndex={{sleeve,"ReplaceBody"}};
+ const auto skipped=EiemComposedPackage::Compose({a->package,attachment},true,false,chosen.appearance);
+ const auto& skippedRule=skipped.rules.at(skipped.targetIndex.at(sleeve));
+ Require(skippedRule.skip&&skippedRule.parts.size()==1&&skipped.parts.at(skippedRule.parts.front()).additive,
+   "hiding the native Renderer discarded the independent animation attachment");
+ const auto preferences=folder/"eff_appearance.ini";
+ EiemEntryPreferences::WriteText(preferences,C::ChoiceText(chosen.appearanceChoices));
+ auto reread=installed;reread.appearanceChoices=C::ReadChoices(preferences);D::ApplyAppearance(reread);
+ D::RefreshGenerationDelta(reread,&chosen);
+ Require(!reread.delta.changed&&reread.appearance==chosen.appearance,"F10/restart changed a saved choice");
+ D::RefreshGenerationDelta(reread,&original);
+ Require(reread.delta.targets.count({sleeve.path,sleeve.asset})&&reread.restorationTargets.empty(),
+   "returning from original did not restore the selected appearance rules");
+ auto excluded=G::ExcludeMods(std::make_shared<const D::InstalledGeneration>(chosen),{"A"});
+ Require(excluded->appearance.empty()&&excluded->appearanceChoices==chosen.appearanceChoices&&
+   excluded->targets.size()==3&&excluded->authors.count("B"),"unavailable appearance did not fall back to automatic");
+ std::cout<<"PASS character groups, appearance delta, native composition, additive animation, original restoration and preference reload\n";
+}
+void InstalledCharacterAppearanceRegression(const std::filesystem::path& folder){
+ namespace D=DemandLoadingProbe;namespace C=EiemCharacterMods;
+ gameDirectory=folder;
+ auto installed=D::BuildInstalledGeneration();
+ const auto groups=C::Build(*installed->packages);
+ const auto& sweetpie=groups.at("sweetpie");
+ const auto find=[&](const std::wstring& name)->const C::Member&{
+  auto member=std::find_if(sweetpie.members.begin(),sweetpie.members.end(),[&](const auto& item){
+   return installed->packages->at(item.package).root.filename()==name;
+  });
+  Require(member!=sweetpie.members.end(),"installed Sweetpie package missing from group");
+  return *member;
+ };
+ const auto& outfit=find(L"kay Graffiti Girl");const auto& animation=find(L"Just-Tonight-Current");
+ Require(outfit.appearance&&!animation.appearance&&animation.additive,"installed appearance/animation role differs");
+ auto selected=*installed;selected.appearanceChoices["sweetpie"]=installed->packages->at(outfit.package).id;
+ D::ApplyAppearance(selected);D::RefreshGenerationDelta(selected,installed.get());
+ const auto& animations=installed->packages->at(animation.package);
+ Require(!animations.shapeAnimations.empty()&&std::any_of(selected.targets.begin(),selected.targets.end(),[&](const auto& target){
+  return target.mod==animations.id;
+ }),"selecting the installed appearance dropped the independent animation package");
+ for(const auto& [id,author]:selected.authors)
+  Require(!author->catalog->OpenMeshes()&&!author->catalog->OpenTextures()&&!author->catalog->OpenPhysics(),
+   "preparing an appearance opened author payloads");
+ std::cout<<"PASS installed Sweetpie appearance and independent animation share one role and prepare without opening Mesh, Texture or Physics payloads\n";
+}
 void StandaloneControlPublicationRegression(){
  using namespace Entry;
  auto empty=std::make_shared<const std::vector<Package>>();
@@ -2643,8 +2755,15 @@ void UIControlCompletionRegression(){
  RuntimeShapes::variables[spec.package]["shown"]=0;RuntimeShapes::ApplyVisibility(oldRenderer,RuntimeShapes::bound.at(oldRenderer),spec);
  RuntimeShapes::variables[spec.package]["shown"]=1;RuntimeShapes::ApplyVisibility(oldRenderer,RuntimeShapes::bound.at(oldRenderer),spec);
  Require(!staticEnabled,"UI author visibility enabled a game-disabled Renderer");
+ // Bone ownership belongs to the Renderer even when a UI loader releases
+ // its root without going through a world model callback.
+ auto& bone=RuntimeBones::bones[leftBone];
+ bone.transform=RuntimeShapes::Ref::Make(leftBone,true);bone.consumers=1;
+ RuntimeBones::renderers.emplace(oldRenderer,std::vector<void*>{leftBone});
  FullResourceReload::UIUnload(uiLoader,oldRoot,nullptr);
  Require(RuntimeShapes::bound.empty()&&FullResourceReload::liveUIModels.empty(),"UI unload retained instance control bindings");
+ Require(!RuntimeBones::renderers.count(oldRenderer)&&!RuntimeBones::bones.count(leftBone),
+   "UI unload retained a bone binding after the Renderer left its owner");
  for(bool inlineCompletion:{false,true}){
   staticEnabled=1;uiRoot=oldRoot;uiInline=inlineCompletion;RuntimeShapes::variables[spec.package]["shown"]=0;
   FullResourceReload::UIAsync(uiLoader,StringValue(modelPath),factoryParent,uiCallback,nullptr);
@@ -3318,9 +3437,9 @@ void MembershipPreflightRegression(){
  auto a=MakeAttempt();a.prepared->graph=std::make_shared<const std::vector<Package>>();
  Require(AuthorFilesUnchanged(*a.prepared),"empty installed Mod set failed metadata preflight");
  std::filesystem::create_directory(mods/"NewCharacter");EiemResourceReloadPlan::Save(mods/"NewCharacter/mod.ini",{'x'});
- auto original=std::atomic_load(&published);auto selection=RuntimeControls::selected;auto revision=RuntimeControls::revision;
+ auto original=std::atomic_load(&published);auto selection=RuntimeControls::selectedCharacter;auto revision=RuntimeControls::revision;
  bool refused=false;try{Rebuild(a);}catch(const std::exception&){refused=true;}
- Require(refused&&!removeCalls&&!loadCalls&&generation==2&&std::atomic_load(&published)==original&&RuntimeControls::selected==selection&&RuntimeControls::revision==revision,"membership changed after preflight published stale graph or controls");
+ Require(refused&&!removeCalls&&!loadCalls&&generation==2&&std::atomic_load(&published)==original&&RuntimeControls::selectedCharacter==selection&&RuntimeControls::revision==revision,"membership changed after preflight published stale graph or controls");
  Reset();
 }
 void PristineIdentityRegression(){
@@ -3332,7 +3451,7 @@ void PristineIdentityRegression(){
 }
 void ModSetCommitRegression(){
  using namespace FullResourceReload;
- auto mod=[](const char* id){Package p;p.id=id;p.root=std::filesystem::path("fixture")/id;p.defaults={{"$switch",0}};p.persistent={"$switch"};p.bindings.push_back({"style","$switch","cycle",{VK_NUMPAD1,0},{0,1},1});return p;};
+ auto mod=[](const std::string& id){Package p;p.id=id;p.root=std::filesystem::path("fixture")/id;p.targetIndex[{"assets/entity/actor/girl/fixture"+std::string(id=="A"? "a":"b")+"/body.asset","body"}]="body";p.defaults={{"$switch",0}};p.persistent={"$switch"};p.bindings.push_back({"style","$switch","cycle",{VK_NUMPAD1,0},{0,1},1});return p;};
  auto graph=[](std::vector<Package> p){return std::make_shared<const std::vector<Package>>(std::move(p));};
  auto empty=graph({});auto initial=RuntimeControls::Prepare(empty,EiemGlobalConfig{});RuntimeControls::Swap(initial);std::atomic_store(&published,empty);
  for(const auto& packages:std::vector<std::vector<Package>>{{mod("A")},{mod("A"),mod("B")},{mod("A")},{},{mod("B")}}){
@@ -3341,15 +3460,15 @@ void ModSetCommitRegression(){
    plan->roots.front().assembly.sources.front().targets.front().marker.clear();
    a.prepared->plan=plan;
   }
-  auto before=std::atomic_load(&published);auto selection=RuntimeControls::selected;auto panel=RuntimeControls::panel.Read();auto revision=RuntimeControls::revision;
+  auto before=std::atomic_load(&published);auto selection=RuntimeControls::selectedCharacter;auto panel=RuntimeControls::panel.Read();auto revision=RuntimeControls::revision;
   auto failed=MakeAttempt();failed.prepared->controls=RuntimeControls::Prepare(next,EiemGlobalConfig{});rejectVertex=true;bool refused=false;try{Rebuild(failed);}catch(const std::exception&){refused=true;}
-  Require(refused&&std::atomic_load(&published)==before&&RuntimeControls::selected==selection&&RuntimeControls::panel.Read()==panel&&RuntimeControls::revision==revision,"failed Mod membership transaction published controls or selection");
+  Require(refused&&std::atomic_load(&published)==before&&RuntimeControls::selectedCharacter==selection&&RuntimeControls::panel.Read()==panel&&RuntimeControls::revision==revision,"failed Mod membership transaction published controls or selection");
   rejectVertex=false;currentRoot=oldRoot;removeCalls=discardCalls=loadCalls=0;
   Rebuild(a);Require(a.phase==Phase::Passed&&std::atomic_load(&published)==next&&RuntimeControls::controlGraph==next&&RuntimeControls::panel.Read()->graph==next,"Mod membership native commit did not atomically publish graph/UI");
-  Require(RuntimeControls::selected==(packages.empty()?"":packages.front().id),"Mod membership native commit default/fallback selection differs");
-  if(packages.size()==2){RuntimeControls::selected="B";RuntimeControls::PublishPanel();}
+  Require(RuntimeControls::selectedCharacter==(packages.empty()?"":packages.front().id=="A"?"fixturea":"fixtureb"),"Mod membership native commit default/fallback selection differs");
+  if(packages.size()==2){RuntimeControls::selectedCharacter="fixtureb";RuntimeControls::PublishPanel();}
  }
- RuntimeControls::controlGraph.reset();RuntimeControls::keys.clear();RuntimeControls::variables.clear();RuntimeControls::selected.clear();RuntimeControls::panel.Publish({});Reset();
+ RuntimeControls::controlGraph.reset();RuntimeControls::keys.clear();RuntimeControls::variables.clear();RuntimeControls::selectedCharacter.clear();RuntimeControls::panel.Publish({});Reset();
 }
 }
 void AssemblyAddressRegression(){
@@ -3729,7 +3848,443 @@ void ReloadDispatchRegression(){
          DemandGenerationReload::pending&&DemandGenerationReload::pending->generation,
          "F10 did not prepare a Format 3 candidate before the Unity-frame commit");
 }
+void ToggleModsRegression(){
+ namespace D=DemandLoadingProbe;namespace G=DemandGenerationReload;
+ const auto savedGame=gameDirectory;
+ const auto folder=std::filesystem::temp_directory_path()/("eff-toggle-mods-"+std::to_string(GetCurrentProcessId()));
+ struct Cleanup {std::filesystem::path folder,game;~Cleanup(){gameDirectory=game;std::filesystem::remove_all(folder);}} cleanup{folder,savedGame};
+ const auto root=folder/"plugin/mods/ToggleFixture";
+ std::filesystem::create_directories(root);
+ gameDirectory=folder;
+ const auto write=[&](int value){
+  std::ofstream ini(root/"mod.ini",std::ios::binary|std::ios::trunc);
+  ini<<"[Mod]\nformat=3\nid=ToggleFixture\ncontrols=ini\n[Constants]\n$variant="<<value<<"\n";
+  Require(bool(ini),"toggle fixture write failed");
+ };
+ write(1);
+ const auto apply=[&](){
+  auto next=std::exchange(G::pending,{});
+  Require(bool(next),"toggle did not prepare a generation");
+  G::Commit(std::move(next));
+ };
+ LoadInitialPackages();
+ RuntimeControls::LoadControls(std::atomic_load(&published));
+ const auto id=RuntimeControls::controlGraph->front().id;
+ RuntimeControls::variables.at(id).at("$variant")=7;
+ FullResourceReload::enabled=true;D::enabled=true;
+ ++toggleModsRequests;ProcessReloadRequests();
+ Require(G::pending&&G::pending->modsHidden&&!G::modsHidden,"F11 published outside the Unity frame");
+ apply();
+ Require(G::modsHidden&&RuntimeControls::panel.modsHidden&&D::CurrentInstalledGeneration()->authors.empty()&&
+   RuntimeControls::controlGraph->empty()&&G::hiddenControls.at(id).values.at("$variant")==7,
+   "F11 did not suspend the installed graph and retain the live controls");
+ write(2);
+ reload=true;ProcessReloadRequests();apply();
+ Require(G::modsHidden&&D::CurrentInstalledGeneration()->authors.empty(),"F10 re-enabled Mods during F11 suspension");
+ ++toggleModsRequests;ProcessReloadRequests();apply();
+ Require(!G::modsHidden&&!RuntimeControls::panel.modsHidden&&G::hiddenControls.empty()&&
+   D::CurrentInstalledGeneration()->authors.count(id)&&RuntimeControls::variables.at(id).at("$variant")==7&&
+   RuntimeControls::controlGraph->front().defaults.at("$variant")==2,
+   "F11 did not restore enabled Mods with current declarations and saved control values");
+ ++toggleModsRequests;ProcessReloadRequests();
+ ++toggleModsRequests;ProcessReloadRequests();
+ Require(!G::pending&&!G::modsHidden&&RuntimeControls::variables.at(id).at("$variant")==7,
+   "rapid F11 presses lost their parity or changed the visible graph");
+ std::cout<<"PASS F11 suspension publishes an empty graph, F10 stays suspended, restore uses current INI and retains controls, queued presses keep parity\n";
+}
 #include "retarget_generation_checks.h"
+void GameRigSkinBoundsRegression() {
+ using namespace RuntimeGameBones;
+ static auto unrelatedSkin=reinterpret_cast<void*>(0x9200);
+ static auto solver=reinterpret_cast<void*>(0x9217);
+ struct Fixture {
+  std::map<void*,unsigned char> dynamic;
+  std::vector<void*> skins;
+  std::array<float,3> position{};
+  std::array<float,4> rotation{0,0,0,1};
+  std::array<float,3> scale{1,1,1};
+  int frame=0,collections=0,writes=0,ikCalls=0;
+  bool failPose=false;
+  unsigned char animatorEnabled=1,keepAnimatorState=0,otherAnimatorEnabled=1;
+ };
+ static Fixture fixture;
+ fixture={};
+ fixture.dynamic={{Test::oldRenderer,0},{Test::newRenderer,0},
+                  {Test::auxiliaryRenderer,1},{Test::unrelatedRenderer,0},{unrelatedSkin,0}};
+ fixture.skins={Test::oldRenderer,Test::auxiliaryRenderer,Test::unrelatedRenderer,unrelatedSkin};
+ const auto previousApi=api;
+ const auto previousInvoke=il2cpp_runtime_invoke;
+ const auto previousMethods=RuntimeBones::methods;
+ const auto previousFrame=RuntimeShapes::api.frame;
+ api.animatorType=Ref::Make((void*)0x9201,false);
+ api.skinType=Ref::Make((void*)0x9202,false);
+ api.updateWhenOffscreen=(void*)0x9203;api.setUpdateWhenOffscreen=(void*)0x9204;
+ api.parentComponent=(void*)0x9205;api.componentTransform=(void*)0x9206;
+ api.position=(void*)0x9207;api.rotation=(void*)0x9208;api.scale=(void*)0x9209;
+ api.animatorEnabled=(void*)0x9212;api.setAnimatorEnabled=(void*)0x9213;
+ api.keepAnimatorState=(void*)0x9214;api.setKeepAnimatorState=(void*)0x9215;
+ api.active=(void*)0x9216;
+ RuntimeBones::methods={FullResourceReload::api.parent,(void*)0x920A,(void*)0x920B,(void*)0x920C};
+ RuntimeShapes::api.frame=(void*)0x920D;
+ const auto previousRoot=RuntimeShapes::api.rootBone;
+ const auto previousBones=RuntimeShapes::api.bones;
+ const auto previousComponents=FullResourceReload::api.components;
+ RuntimeShapes::api.rootBone=(void*)0x920E;
+ RuntimeShapes::api.bones=(void*)0x920F;
+ FullResourceReload::api.components=(void*)0x9210;
+ il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
+  switch(uintptr_t(method)) {
+   case 0x9203:return &fixture.dynamic.at(self);
+   case 0x9204:++fixture.writes;fixture.dynamic.at(self)=*static_cast<unsigned char*>(args[0]);return nullptr;
+   case 0x9205:return self==Test::foreignRoot?Test::foreignRoot:Test::animator;
+   case 0x9206:return Test::prefabTransform;
+   case 0x9207:
+    if(std::exchange(fixture.failPose,false))throw std::runtime_error("fixture pose read failure");
+    return fixture.position.data();
+   case 0x9208:return fixture.rotation.data();
+   case 0x9209:return fixture.scale.data();
+   case 0x920A:std::copy_n(static_cast<float*>(args[0]),3,fixture.position.begin());return nullptr;
+   case 0x920B:std::copy_n(static_cast<float*>(args[0]),4,fixture.rotation.begin());return nullptr;
+   case 0x920C:std::copy_n(static_cast<float*>(args[0]),3,fixture.scale.begin());return nullptr;
+   case 0x920D:return &fixture.frame;
+   case 0x920E:return self==Test::unrelatedRenderer?Test::foreignRoot:Test::skeletonRoot;
+   case 0x920F:return Test::Array(self==unrelatedSkin?Test::rightBone:Test::leftBone);
+   case 0x9210:
+    Require(self==Test::oldRoot&&args[0]==(void*)0x9202&&*static_cast<unsigned char*>(args[1]),
+            "dynamic skin discovery escaped the matched Animator or excluded inactive LODs");
+    ++fixture.collections;
+    return Test::Array(fixture.skins);
+   case 0x9212:return self==Test::animator?&fixture.animatorEnabled:&fixture.otherAnimatorEnabled;
+   case 0x9213:
+    Require(self==Test::animator,"animation toggled an unrelated Animator");
+    fixture.animatorEnabled=*static_cast<unsigned char*>(args[0]);return nullptr;
+   case 0x9214:return &fixture.keepAnimatorState;
+   case 0x9215:fixture.keepAnimatorState=*static_cast<unsigned char*>(args[0]);return nullptr;
+   case 0x9216:{static unsigned char inactive=0;return &inactive;}
+   default:return Test::Invoke(method,self,args,error);
+  }
+ };
+ Package package;package.id="AnimationMod";package.defaults["$speed"]=1;
+ const BoneTarget key{"Native","Root/Bip001/Left"};
+ const TransformSample pose{1,0,0,0,0,0,1,1,1,1};
+ ShapeAnimation clip;clip.id="Clip";clip.duration=4;clip.speedVariable="$speed";clip.clipClock=true;
+ clip.boneTracks.push_back({key.first,key.second,{pose,pose}});
+ package.shapeAnimations[clip.id]=clip;
+ auto synchronized=clip;
+ synchronized.id="Synchronized";synchronized.clipClock=false;synchronized.gameClock=true;
+ package.shapeAnimations[synchronized.id]=synchronized;
+ auto unmatched=clip;
+ unmatched.id="Unmatched";unmatched.boneTracks.front().path="Missing";
+ package.shapeAnimations[unmatched.id]=unmatched;
+ auto graph=std::make_shared<const std::vector<Package>>(std::vector<Package>{package});
+ auto controls=RuntimeControls::Prepare(graph,EiemGlobalConfig{});
+ RuntimeControls::Swap(controls);
+ auto& player=RuntimeControls::animations.at(package.id);
+ auto& group=rigs[Test::animator];
+ group.animator=Ref::Make(Test::animator,true);
+ auto& rig=group.packages[package.id];
+ rig.animator=group.animator;rig.owner=Ref::Make(Test::oldRoot,true);rig.package=package.id;
+ rig.bones.emplace(key,Bone{Ref::Make(Test::left,true),true,1});
+ auto& skin=RuntimeShapes::bound[Test::oldRenderer];
+ skin.renderer=Ref::Make(Test::oldRenderer,true);skin.mesh=Ref::Make(Test::oldMesh,false);
+ skin.marker="OtherModPart";skin.modelReady=true;
+ player.Play(clip);
+ group.solvers.emplace(solver,Ref::Make(solver,true));
+ solverOwners.emplace(solver,Test::animator);
+ const auto previousIk=originalIk;
+ const auto previousShapeEnabled=RuntimeShapes::enabled.exchange(true);
+ const auto previousVisibilityThread=RuntimeShapes::visibilityThread.exchange(GetCurrentThreadId());
+ originalIk=[](void* instance,void*) {
+  ++fixture.ikCalls;
+  if(instance==solver)fixture.position[0]=2;
+ };
+ SolveIk(solver,nullptr);
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.ikCalls==0&&fixture.position[0]==1,
+         "native IK changed the authored pose during independent playback");
+ SolveIk(reinterpret_cast<void*>(0x9220),nullptr);
+ Require(fixture.ikCalls==1,"unbound solver did not run its native IK");
+ fixture.position[0]=0;
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(!fixture.animatorEnabled&&fixture.keepAnimatorState&&fixture.otherAnimatorEnabled,
+         "independent clip did not suspend just the matched Animator and preserve its state");
+ Require(fixture.position[0]==1&&fixture.dynamic.at(Test::oldRenderer)==1,
+         "a skin from a separate Mod did not update bounds when its bone ancestor was animated");
+ Require(fixture.dynamic.at(Test::unrelatedRenderer)==0&&fixture.dynamic.at(unrelatedSkin)==0&&fixture.writes==1,
+         "animation changed an unrelated skin or wrote a game-owned flag");
+ player.Pause(clip);
+ ++fixture.frame;
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==1&&fixture.position[0]==1,"paused authored pose was changed by native IK");
+ Require(!fixture.animatorEnabled&&fixture.dynamic.at(Test::oldRenderer)==1&&fixture.collections==1&&fixture.writes==1,
+         "paused pose lost dynamic bounds or repeated skin discovery");
+ RuntimeShapes::RegisterRenderer(Test::newRenderer,Test::newMesh,true);
+ Require(fixture.dynamic.at(Test::newRenderer)==1,"a skin completed during playback missed dynamic bounds");
+ RuntimeShapes::RetireRenderer(Test::oldRenderer);
+ fixture.skins.front()=Test::newRenderer;
+ Require(fixture.dynamic.at(Test::oldRenderer)==0&&fixture.dynamic.at(Test::newRenderer)==1,
+         "retiring a skin did not release just that skin's bounds");
+ auto reload=RuntimeControls::Prepare(graph,EiemGlobalConfig{});
+ RuntimeControls::MergeLive(reload);
+ RuntimeControls::Swap(reload);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(!fixture.animatorEnabled&&RuntimeControls::animations.at(package.id).clips.at(clip.id).paused&&fixture.dynamic.at(Test::newRenderer)==1&&
+         fixture.dynamic.at(Test::oldRenderer)==0,
+         "control-only F10 did not rebuild bounds for the retained paused pose");
+ RuntimeControls::animations.at(package.id).Stop(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.animatorEnabled&&!fixture.keepAnimatorState&&
+         fixture.position[0]==0&&fixture.dynamic.at(Test::oldRenderer)==0&&fixture.dynamic.at(Test::newRenderer)==0&&
+         fixture.dynamic.at(Test::auxiliaryRenderer)==1&&skinPlans==0&&skinOwners.empty(),
+         "stop did not restore pose and bounds while preserving the game's original flag");
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==2,"native IK did not resume after stopping playback");
+ fixture.position[0]=0;
+ RuntimeControls::animations.at(package.id).Play(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.dynamic.at(Test::newRenderer)==1,"restart did not reacquire animated skin bounds");
+ ++fixture.frame;
+ fixture.failPose=true;
+ DispatchAnimation(group,Stage::Tail);
+ Require(rig.failed&&fixture.animatorEnabled&&!fixture.keepAnimatorState&&
+         fixture.position[0]==0&&fixture.dynamic.at(Test::newRenderer)==0&&skinPlans==0&&skinOwners.empty(),
+         "failed pose left dynamic skin bounds active");
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==3,"native IK did not resume after a pose failure");
+ fixture.position[0]=0;
+ RuntimeControls::animations.at(package.id).Stop(clip);
+ DispatchAnimation(group,Stage::Tail);
+ RuntimeControls::animations.at(package.id).Play(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.dynamic.at(Test::newRenderer)==1,"replaying after a failure did not restore bounds tracking");
+ RuntimeControls::animations.at(package.id).Play(synchronized);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.animatorEnabled&&!fixture.keepAnimatorState,"game-clock clip did not release the Animator");
+ RuntimeControls::animations.at(package.id).Pause(synchronized);
+ rig.phase=Phase{0,0,0};
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==3&&fixture.position[0]==1,"game-clock authored pose was changed by native IK");
+ RuntimeControls::animations.at(package.id).Play(unmatched);
+ ++fixture.frame;
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==4,"native IK did not run for an unmatched animation");
+ fixture.position[0]=0;
+ fixture.animatorEnabled=0;fixture.keepAnimatorState=1;
+ RuntimeControls::animations.at(package.id).Play(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ RuntimeControls::animations.at(package.id).Stop(clip);
+ DispatchAnimation(group,Stage::Tail);
+ Require(!fixture.animatorEnabled&&fixture.keepAnimatorState,"stopping a clip changed game-owned Animator flags");
+ fixture.animatorEnabled=1;
+ RuntimeControls::animations.at(package.id).Play(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ auto animationPart=reinterpret_cast<void*>(0x9211);
+ renderers.emplace(animationPart,Renderer{Test::animator,&rig,{key},{},{}});
+ Forget(animationPart);
+ Require(fixture.animatorEnabled&&fixture.keepAnimatorState&&
+         fixture.dynamic.at(Test::newRenderer)==0&&skinPlans==0&&skinOwners.empty()&&rigs.empty(),
+         "retiring the last animation binding left the other Mod's skin flag active");
+ originalIk=previousIk;
+ RuntimeShapes::enabled=previousShapeEnabled;
+ RuntimeShapes::visibilityThread=previousVisibilityThread;
+ solverOwners.erase(solver);
+ RuntimeControls::Swap(controls);
+ il2cpp_runtime_invoke=previousInvoke;
+ RuntimeBones::methods=previousMethods;
+ RuntimeShapes::api.frame=previousFrame;
+ RuntimeShapes::api.rootBone=previousRoot;
+ RuntimeShapes::api.bones=previousBones;
+ FullResourceReload::api.components=previousComponents;
+ api=previousApi;
+ std::cout<<"PASS Animator suspension, IK suppression and skin bounds across Mods, pause, clip changes, retirement, F10, stop and failed pose\n";
+}
+void GameRigAnimationRegression(){
+ using namespace RuntimeGameBones;
+ GameRigSkinBoundsRegression();
+ {
+  const auto previousGetter=RuntimeShapes::api.getEnabled;
+  const auto previousSetter=RuntimeShapes::originalEnabledSetter;
+  RuntimeShapes::api.getEnabled=(void*)110;
+  RuntimeShapes::originalEnabledSetter=[](void*,bool value){Test::staticEnabled=value;};
+  RuntimeShapes::enabled=true;
+  Test::staticEnabled=1;
+  auto& spec=RuntimeShapes::specs.at("marker");
+  spec.additive=true;spec.gameSkeleton="Native";
+  auto renderer=Test::oldRenderer;
+  auto mesh=Test::oldMesh;
+  RuntimeShapes::RegisterRenderer(renderer,mesh,false);
+  auto& bound=RuntimeShapes::bound.at(renderer);
+  Require(!Test::staticEnabled&&bound.nativeEnabled&&!bound.modelReady,
+          "companion displayed its rest pose during model initialization");
+  RuntimeShapes::SetEnabled(renderer,false);
+  RuntimeShapes::SetEnabled(renderer,true);
+  Require(!Test::staticEnabled&&bound.nativeEnabled,
+          "native enabled requests exposed a companion before its pose was ready");
+  RuntimeShapes::RetireRenderer(renderer);
+  RuntimeShapes::SetEnabled(renderer,true);
+  Require(!Test::staticEnabled,"native enabled request exposed a pooled companion during reload");
+  RuntimeShapes::RegisterRenderer(renderer,mesh,true);
+  auto& ready=RuntimeShapes::bound.at(renderer);
+  Require(!Test::staticEnabled&&ready.nativeEnabled&&ready.modelReady,
+          "replacement binding lost native intent or exposed a companion at rest");
+  Rig rig;
+  rig.companions.emplace(renderer,Companion{Ref::Make(renderer,true)});
+  const BoneTarget key{"Partner","Root/Hip"};
+  RuntimeGameBones::renderers.emplace(renderer,Renderer{nullptr,&rig,{key},{},{}});
+  rig.bones[key].transform=Ref::Make(Test::bone,true);
+  UpdateCompanions(rig,true);
+  Require(!Test::staticEnabled,"playback exposed a companion before writing its pose");
+  rig.bones.at(key).written=true;
+  UpdateCompanions(rig,true);
+  Require(Test::staticEnabled,"playback did not show the posed companion");
+  RuntimeShapes::SetEnabled(renderer,false);
+  Require(!Test::staticEnabled,"playing companion overrode the native visibility request");
+  RuntimeShapes::SetEnabled(renderer,true);
+  Require(Test::staticEnabled,"native visibility request did not restore a posed companion");
+  UpdateCompanions(rig,false);
+  Require(!Test::staticEnabled,"stopping playback did not hide the companion");
+  RuntimeGameBones::renderers.erase(renderer);
+  Test::Reset();
+  RuntimeShapes::enabled=false;
+  RuntimeShapes::api.getEnabled=previousGetter;
+  RuntimeShapes::originalEnabledSetter=previousSetter;
+ }
+ auto keys=GameFaceAnimation::LinearKeys({0,0,0,1,0.5f,0.5f,0.5f},6);
+ Require(keys.size()==5&&keys[1].time==2&&keys[1].outTangent==1&&
+         keys[2].inTangent==1&&keys[2].outTangent==-0.5f&&keys.back().time==6,
+         "native facial curves did not preserve linear ramps and constant spans");
+ {
+  using namespace GameFaceAnimation;
+  // Sweetpie Avatar's first bone affected by the left-eye closure control.
+  const FaceOffset neutral{{-0.05095888f,0.07753184f,0.01827658f},{28.014284f,-70.00012f,-90.00039f},{1,1,1}};
+  const FaceOffset blink{{0.014514199f,-0.0053504994f,0.0024060698f},{35.17096f,19.034014f,-38.834507f},{}};
+  const auto open=ComposeFaceBone(neutral,{});
+  const auto closed=ComposeFaceBone(neutral,blink);
+  Require(RuntimeBones::SameRotation({open[3],open[4],open[5],open[6]},
+                                    {-0.25332463f,0.53371771f,0.46383895f,0.66017079f})&&
+          std::abs(closed[0]-open[0]-blink.position[0])<1e-6f&&
+          !RuntimeBones::SameRotation({open[3],open[4],open[5],open[6]},{closed[3],closed[4],closed[5],closed[6]}),
+          "facial bone pose did not reproduce the game Avatar neutral basis and blink offset");
+ }
+ {
+  const auto previousInvoke=il2cpp_runtime_invoke;
+  struct Fixture {
+   int plays=0,stops=0;
+   float time=0,weight=0;
+   uint32_t mask=0;
+   int maskWrites=0;
+  };
+  static Fixture fixture;
+  fixture={};
+  const auto oldFace=GameFaceAnimation::api;
+  GameFaceAnimation::api.play=(void*)0x9105;GameFaceAnimation::api.stop=(void*)0x9106;
+  GameFaceAnimation::api.ready=(void*)0x9107;
+  GameFaceAnimation::api.getParts=(void*)0x9108;GameFaceAnimation::api.setParts=(void*)0x9109;
+  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
+   static unsigned char yes=1;
+   switch(uintptr_t(method)){
+    case 0x9105:
+     Require(*static_cast<float*>(args[4])==0,"native face clock was allowed to drift");
+     ++fixture.plays;fixture.weight=*static_cast<float*>(args[2]);fixture.time=*static_cast<float*>(args[3]);return nullptr;
+    case 0x9106:++fixture.stops;return nullptr;
+    case 0x9107:return &yes;
+    case 0x9108:return &fixture.mask;
+    case 0x9109:fixture.mask=*static_cast<uint32_t*>(args[0]);++fixture.maskWrites;return nullptr;
+    default:return Test::Invoke(method,self,args,error);
+   }
+  };
+  auto animator=Test::prefabTransform;
+  GameFaceAnimation::TrackPlayback face;
+  auto& tracker=GameFaceAnimation::api.tracker;
+  face.Apply(animator,animator,tracker,0.5f,1);
+  face.Apply(animator,animator,tracker,0.5f,1);
+  face.Apply(animator,animator,tracker,1.25f,0.75f);
+  face.Stop(animator,tracker);
+  face.Stop(animator,tracker);
+  Require(fixture.plays==2&&fixture.time==1.25f&&fixture.weight==0.75f&&fixture.stops==1,
+          "native face was not updated by the timeline or released on stop");
+  {
+   GameFaceAnimation::PoseParts parts(animator);
+   parts.Enable(0x13);
+   Require(fixture.mask==0x13,"native face update could not apply eyes and mouth with an empty game mask");
+  }
+  Require(fixture.mask==0&&fixture.maskWrites==2,"native face update did not restore the empty game mask");
+  fixture.mask=0x100;
+  {
+   GameFaceAnimation::PoseParts parts(animator);
+   parts.Enable(0x2);
+   Require(fixture.mask==0x102,"native face update dropped existing game mask bits");
+  }
+  {
+   GameFaceAnimation::PoseParts parts(animator);
+   parts.Enable(0);
+  }
+  Require(fixture.mask==0x100&&fixture.maskWrites==4,"idle native face update modified the game mask");
+  il2cpp_runtime_invoke=previousInvoke;
+  GameFaceAnimation::api=oldFace;
+ }
+ Package a,b;a.id="GameRigA";b.id="GameRigB";
+ ShapeAnimation clip;clip.id="Shared";clip.duration=4;clip.speedVariable="$speed";clip.clipClock=true;
+ clip.boneTracks={{"Native","Root/Hip",{}},{"Partner","Root/Hip",{}}};
+ clip.tracks["$matched"]={0,1};clip.tracks["$absent"]={0,1};
+ for(auto package:{&a,&b}){
+  package->defaults[clip.speedVariable]=1;
+  package->shapeAnimations[clip.id]=clip;
+ }
+ auto graph=std::make_shared<const std::vector<Package>>(std::vector<Package>{a,b});
+ auto controls=RuntimeControls::Prepare(graph,EiemGlobalConfig{});
+ RuntimeControls::Swap(controls);
+ auto& first=RuntimeControls::animations.at(a.id);
+ auto& second=RuntimeControls::animations.at(b.id);
+ AnimatorRigs shared,other;
+ shared.packages[a.id].package=a.id;shared.packages[b.id].package=b.id;
+ other.packages[a.id].package=a.id;
+ first.Play(clip);first.Advance(a,a.defaults,1);
+ Require(first.clips.at(clip.id).time==1&&first.boneOutput.empty()&&
+         first.output.at("$matched")==0.25&&first.output.at("$absent")==0.25,
+         "clip clock did not advance the game rig and scalar outputs together");
+ Require(first.gameBonePaths.count("Native")&&first.gameBonePaths.count("Partner"),
+         "shared clip did not index both skeletons");
+ second.Play(clip);
+ Require(SelectActive(shared)==&shared.packages.at(b.id)&&SelectActive(other)==&other.packages.at(a.id),
+         "latest game rig activation collided across model instances");
+ second.Stop(clip);
+ Require(SelectActive(shared)==&shared.packages.at(a.id),"stopping newer Mod did not release game rig ownership");
+ auto next=RuntimeControls::Prepare(graph,EiemGlobalConfig{});
+ RuntimeControls::MergeLive(next);
+ RuntimeControls::Swap(next);
+ Require(SelectActive(shared)==&shared.packages.at(a.id)&&RuntimeControls::animations.at(a.id).clips.at(clip.id).time==1,
+         "F10 lost compatible clip clock or selected Mod");
+ ShapeTarget shapes;
+ BindShapeChannels(shapes,{{"Present",2},{"Ambiguous",-1},{"Unmapped",4}},
+                   {{"Present","$matched"},{"Missing","$absent"},{"Ambiguous","$matched"}},
+                   {"$matched","$absent"});
+ Require(shapes.channels.size()==1&&shapes.channels.at(2).variable=="$matched",
+         "missing, ambiguous, or unmapped native shapes were bound");
+ EiemAuthorBoneAnimation::Skeleton mixed;
+ mixed.nodes={{"",-1},{"Root",0},{"Root/Bip001",1},{"Root/Bip001/Left",2},
+              {"Root/Bip001/Left/Bone",3},{"Root/Bip001/Right",2},{"Root/Bip001/Right/Bone",5}};
+ mixed.nodes[5].source=false;
+ auto previousParent=RuntimeBones::methods.parent;
+ RuntimeBones::methods.parent=FullResourceReload::api.parent;
+ std::map<BoneTarget,std::pair<void*,bool>> resolved;
+ ResolveGameSkeleton(Test::bip,Test::prefabTransform,mixed,
+                     {"Root/Bip001/Left/Bone","Root/Bip001/Right","Root/Bip001/Right/Bone"},
+                     "Native",resolved);
+ RuntimeBones::methods.parent=previousParent;
+ Require(resolved.size()==1&&resolved.at({"Native","Root/Bip001/Left/Bone"})==std::make_pair(Test::leftBone,true),
+         "mixed Skeleton rejected native animation or resolved an authored branch as native");
+ RuntimeControls::Swap(controls);
+ std::cout<<"PASS game rig clip clock, independent skeleton tracks, Mod arbitration, F10 and exact shape binding\n";
+}
 int main(int argc,char** argv){
  using namespace Test;using namespace FullResourceReload;
  using FullResourceReload::Bundle;
@@ -3737,6 +4292,7 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--profile-load-misses"){ProfileLoadMisses();return 0;}
   Setup();Reset();
   struct UIWeaponApiFixtureLifetime {~UIWeaponApiFixtureLifetime(){FullResourceReload::uiWeaponDependenciesApi={};}} uiWeaponApiLifetime;
+  if(argc==2&&std::string(argv[1])=="--game-rig-animation"){GameRigAnimationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--story-controls"){
    StoryCloneControlRegression(true,true);StoryCloneControlRegression(true,true,false);
    StoryCloneControlRegression(false,true,true,true);return 0;}
@@ -3745,6 +4301,9 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--unloaded-prefab-proxy"){PrefabProxyAlreadyUnloadedRegression();std::cout<<"PASS historical unloaded prefab proxy retirement preserves the active-holder barrier\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--retained-world-owner"){PrefabProxyRetainedWorldOwnerRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--installed-controls"){StandaloneControlPublicationRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--toggle-mods"){ToggleModsRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--character-appearance"){CharacterAppearanceRegression();return 0;}
+  if(argc==3&&std::string(argv[1])=="--installed-character-appearance"){InstalledCharacterAppearanceRegression(argv[2]);return 0;}
   if(argc==2&&std::string(argv[1])=="--issue6-selection"){VanillaGenerationSelectionRegression();std::cout<<"PASS issue6 vanilla selection\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--issue6-handoff"){NativeSourceHandoffRegression();std::cout<<"PASS issue6 native handoff\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--cross-group-root"){CrossGroupRootDeclarationRegression();return 0;}
@@ -3808,6 +4367,7 @@ int main(int argc,char** argv){
   check("demand F10 weapon-only native ownership closure",[]{ParentWeaponGenerationRegression(true);ParentWeaponGenerationRegression(true,false);});
   std::cout<<"PASS direct Prefab F10: no instantiate proxy, native deferred unload/shared handles, unchanged retry, parent weapon retirement and rebuild, pooled provenance guard\n";
   check("demand F10 Mod failure isolation",DemandGenerationModIsolationRegression);
+  check("character appearance composition and restoration",CharacterAppearanceRegression);
   check("unified INI installed generation retention",ControlProgramGenerationRegression);
   check("native stream read views",NativeStreamViewRegression);
   check("static Renderer verification and visibility",[]{
@@ -3848,6 +4408,7 @@ int main(int argc,char** argv){
   check("enum",EnumRegression);check("bones",BonePathRegression);check("root paths",RootPathRegression);check("managers",ManagerContractRegression);
   check("production capture completion",ProductionCaptureCompletionRegression);
   check("lazy animation owners",LazyAnimationOwnerLifetimeRegression);
+  check("game rig animation",GameRigAnimationRegression);
   check("Material property bindings",MaterialBindingRegression);check("standby prop lifecycle",PerformLifecycleRegression);check("native performance preloads",PerformPreloadRegression);
 #if defined(EIEM_DIAGNOSTICS)
   check("animation attachment probe contract",AnimationAttachmentProbeRegression);check("unmodified skin probe contract",UnmodifiedSkinProbeRegression);check("actual performance attachment probe",PerformanceProbeRegression);check("native resource release probe",PerformanceReleaseProbeRegression);

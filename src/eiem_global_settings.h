@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "eiem_keys.h"
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <unordered_set>
 #include <string>
@@ -9,8 +10,10 @@
 struct EiemGlobalConfig {
   EiemKeyChord reload{VK_F10, 0};
   EiemKeyChord gui{VK_INSERT, 0};
+  EiemKeyChord toggleMods{VK_F11, 0};
   bool disableCameraFade = true;
   bool detailedDiagnostics = false;
+  unsigned modTextureMaxSize = 0;
 };
 
 static constexpr const char *kEiemGlobalConfigPath = "plugin\\eff.ini";
@@ -20,9 +23,12 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "[Hotkeys]\n"
     "reload=F10\n"
     "gui=INSERT\n"
+    "toggle_mods=F11\n"
     "\n[Graphics]\n"
     "; Disable CameraMono camera fade; Mod mesh/skip state is unchanged.\n"
     "disable_camera_fade=true\n"
+    "; Mod DDS longest side. 0 keeps full resolution. Uses existing mip levels.\n"
+    "mod_texture_max_size=0\n"
     "\n[Diagnostics]\n"
     "; Detailed particle snapshots and loading traces; normally leave disabled.\n"
     "detailed=false\n";
@@ -66,6 +72,12 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
       continue;
     }
     if (section == "graphics") {
+      if (key == "mod_texture_max_size") {
+        auto parsed = std::from_chars(value.data(), value.data()+value.size(), next.modTextureMaxSize);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || next.modTextureMaxSize>16384)
+          return fail("mod_texture_max_size expects an integer from 0 to 16384");
+        continue;
+      }
       if (key != "disable_camera_fade") return fail("Unknown setting: " + key);
       if (!_stricmp(value.c_str(), "true")) next.disableCameraFade = true;
       else if (!_stricmp(value.c_str(), "false")) next.disableCameraFade = false;
@@ -76,6 +88,7 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     if (!EiemParseKeyChord(value, &chord)) return fail("Invalid shortcut: " + value);
     if (key == "reload") next.reload = chord;
     else if (key == "gui") next.gui = chord;
+    else if (key == "toggle_mods") next.toggleMods = chord;
     // Older configs contain effects_reload=F9. Keep parsing that field so
     // existing eff.ini files remain valid; all resource reloads now use reload.
     else if (key == "effects_reload") {}
@@ -83,6 +96,8 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
   }
   if (input.bad()) return fail("Read failed");
   if (next.reload.vk == next.gui.vk) return fail("reload and gui must use different shortcuts");
+  if (next.toggleMods.vk == next.reload.vk || next.toggleMods.vk == next.gui.vk)
+    return fail("toggle_mods must use a different key from reload and gui");
   *out = next;
   return true;
 }

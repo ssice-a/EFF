@@ -2,6 +2,7 @@
 #include "eiem_loading_input_substitution.h"
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_target_mod_precedence.h"
+#include "eiem_character_mods.h"
 
 // Compose declarations BEFORE writing any native input. Shared CABs, Prefabs,
 // preload lists and namespaces are consequently built exactly once.
@@ -72,8 +73,9 @@ inline std::shared_ptr<EiemExpression> Expression(const std::shared_ptr<EiemExpr
   }
   return result;
 }
-inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,bool reuseCopies=true) {
-  if(authors.size()==1 && !forceSet) return authors.front();
+inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,bool reuseCopies=true,
+                       const EiemCharacterMods::Choices& appearance={}) {
+  if(authors.size()==1 && !forceSet&&appearance.empty()) return authors.front();
   Package result;result.id="EFF_COMPOSED_1";result.composed=true;
   struct Instance {const Package* package;std::string id;};
   const auto instanceIds=InstanceIds(authors);std::vector<Instance> ordered;std::set<std::string> folders;
@@ -115,7 +117,8 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
       if(alias.second) result.materials.emplace(candidate,std::move(copy));
     }
     for(const auto& part:p.parts) {
-      auto copy=part.second;copy.mesh=prefix+copy.mesh;if(!copy.material.empty())copy.material=materials.at(copy.material);
+      auto copy=part.second;if(!copy.mesh.empty())copy.mesh=prefix+copy.mesh;
+      if(!copy.material.empty())copy.material=materials.at(copy.material);
       copy.visible=Expression(copy.visible,prefix);
       for(auto& shape:copy.shapes) shape.second="$"+prefix+shape.second.substr(1);
       result.parts.emplace(prefix+part.first,std::move(copy));result.partOwners.emplace(prefix+part.first,std::make_pair(modId,part.first));
@@ -135,9 +138,25 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
   }
   for(const auto& row:targetSelection.claimants){
     const auto& key=row.first;const auto& claims=targetRules.at(key);
-    if(row.second.size()==1){const auto& claim=claims.at(row.second.front());result.targetIndex.emplace(Identity{key.first,key.second},claim.first);continue;}
-    const auto& top=claims.at(targetSelection.winner.at(key)).second;Rule combined;combined.skip=top.skip;
-    if(!combined.skip)for(const auto& mod:row.second){const auto& rule=claims.at(mod).second;if(!rule.skip)combined.parts.insert(combined.parts.end(),rule.parts.begin(),rule.parts.end());}
+    const Identity target{key.first,key.second};
+    const auto choice=appearance.empty()?appearance.end():appearance.find(EiemCharacterMods::Character(target.path));
+    if(choice==appearance.end()&&row.second.size()==1){const auto& claim=claims.at(row.second.front());result.targetIndex.emplace(target,claim.first);continue;}
+    Rule combined;
+    if(choice==appearance.end()){
+      for(auto i=row.second.rbegin();i!=row.second.rend();++i){
+        const auto& rule=claims.at(*i).second;
+        if(!EiemCharacterMods::ReplacesAppearance(result,rule))continue;
+        combined.skip=rule.skip;
+        break;
+      }
+    }
+    else if(auto base=claims.find(choice->second);base!=claims.end())combined.skip=base->second.second.skip;
+    if(!combined.skip||choice!=appearance.end())for(const auto& mod:row.second){
+      const auto& rule=claims.at(mod).second;if(rule.skip)continue;
+      for(const auto& part:rule.parts)
+        if(choice==appearance.end()||choice->second==mod||result.parts.at(part).additive)combined.parts.push_back(part);
+    }
+    if(!combined.skip&&combined.parts.empty())continue;
     auto label=key.first+"\n"+key.second;auto digest=Sha(reinterpret_cast<const unsigned char*>(label.data()),label.size());auto ruleId="EFF_TARGET_"+Hex(digest.data(),digest.size());
     combined.targets.emplace(0,Identity{key.first,key.second});Require(result.rules.emplace(ruleId,std::move(combined)).second,"composed overlapping target rule id collision");
     result.targetIndex.emplace(Identity{key.first,key.second},std::move(ruleId));

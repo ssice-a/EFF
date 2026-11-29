@@ -11,16 +11,18 @@ using namespace Entry;
 using namespace RuntimeControls;
 using EiemControlPanel::Action;
 UINT physical=0;
-bool Sample(const EiemKeyChord& chord) { return physical==chord.vk; }
+UINT physicalModifiers=0;
+bool Sample(const EiemKeyChord& chord) { return physical==chord.vk&&physicalModifiers==chord.modifiers; }
 size_t animationKeySamples=0;
 bool CountAnimationKey(const EiemKeyChord& chord){++animationKeySamples;return Sample(chord);}
-Package Make(const std::string& id) {
+Package Make(const std::string& id,std::string character={}) {
   Package p;p.id=id;p.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/id;
   p.defaults={{"$switch",0},{"$shape",0}};p.controls["$shape"]={u8"体型",0,1};
   p.bindings={{"衣装切换","$switch","cycle",{VK_NUMPAD1,0},{0,1,2},1,u8"外套切换组"},
               {"increase","$shape","hold",{VK_UP,0},{1},1},
               {"set","$switch","press",{'P',0},{2},1}};
-  p.targetIndex[Identity{"assets/characters/actor_"+id+"/body","body"}]="body";
+  if(character.empty()){character=id;std::transform(character.begin(),character.end(),character.begin(),[](unsigned char c){return char(std::tolower(c));});}
+  p.targetIndex[Identity{"assets/beyond/arts/entity/actor/girl/"+character+"/models/body.asset","body"}]="body";
   return p;
 }
 std::shared_ptr<const std::vector<Package>> Graph(std::vector<Package> p) {
@@ -48,7 +50,16 @@ void AnimationChecks(){
  Queue(Action::Value,"Anim","$shape",.7);Frame(true,0);Require(!animations.at("Anim").clips.at("wing").playing&&ShapeValue("Anim","$shape")==.7,"manual slider handoff");
  Queue(Action::AnimationSpeed,"Anim","wing",0);Frame(true,0);Require(variables.at("Anim").at("$speed")==2,"zero speed accepted");
  Queue(Action::AnimationReset,"Anim","wing");Frame(true,0);Require(variables.at("Anim").at("$speed")==1,"default speed reset");
- p.persistent.insert("$speed");auto fixtureRoot=std::filesystem::temp_directory_path()/std::filesystem::path("eff-animation-speed-"+std::to_string(GetCurrentProcessId()));std::filesystem::create_directories(fixtureRoot);auto speedPackage=p;speedPackage.root=fixtureRoot;
+ Queue(Action::AnimationSeek,"Anim","wing",.25);
+ Queue(Action::AnimationSeek,"Anim","wing",.75);
+ Frame(true,0);AdvanceAnimations(.5);
+ const auto seek=panel.Read()->animations.at(p.id).at(clip.id);
+ Require(seek.playing&&seek.paused&&seek.time==.75&&ShapeValue(p.id,"$shape")==.75,
+         "timeline did not preview the last queued pose and hold it");
+ Queue(Action::AnimationPlay,"Anim","wing");Frame(true,0);AdvanceAnimations(.125);
+ Require(ShapeValue(p.id,"$shape")==.875,"timeline did not resume from the preview pose");
+ Queue(Action::AnimationStop,"Anim","wing");Frame(true,0);
+ p.persistent.insert("$speed");auto fixtureRoot=std::filesystem::current_path()/"bin"/("eff-animation-speed-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));std::filesystem::create_directories(fixtureRoot);auto speedPackage=p;speedPackage.root=fixtureRoot;
  EiemVariables saved=p.defaults;saved["$speed"]=1.75;EiemEntryPreferences::Write(fixtureRoot/"state.ini",{{"$speed",1.75}},p.id);EiemEntryPreferences fresh;Require(fresh.Preview(speedPackage).at("$speed")==1.75,"animation speed restart persistence");std::filesystem::remove(fixtureRoot/"state.ini");std::filesystem::remove(fixtureRoot);
  auto stale=panel.Read();Install({p},true);Queue(Action::AnimationPlay,"Anim","wing",0,stale);Frame(true,0);Require(!animations.at("Anim").clips.at("wing").playing,"stale animation command survived reload");
  Require(!immutable->animations.at("Anim").at("wing").paused,"animation snapshot mutated");
@@ -69,6 +80,19 @@ void CompiledAnimationChecks(){
  Require(std::abs(ShapeValue(animated.id,"$shape")-.25)<1e-6,"compiled reload animation playback failed");
  Install({},true);panel.open=false;physical=0;
  std::cout<<"PASS compiled F10 controls preserve players for plain/animated packages, clips/UI, held-key edges and shape sampling\n";
+}
+void ShapePanelVisibilityChecks(){
+ auto p=Make("ShapePanel");
+ p.parts["Body"].shapes={{"Keyed","$shape"},{"Animation only","$animated"},{"Event","$event"}};
+ p.parts["Body"].sourceShapes={{"Source","$source"}};
+ auto program=std::make_shared<EiemControlProgram::Program>();
+ using Instruction=EiemControlProgram::Instruction;
+ program->events.push_back({"Event","Action","press",{VK_F7,0}});
+ program->actions["Action"].code.push_back({Instruction::Call,"Nested"});
+ program->actions["Nested"].code.push_back({Instruction::Assign,"$event"});
+ p.program=program;
+ Require(EiemControlPanel::ShapesWithoutKeys(p)==std::set<std::string>{"$animated","$source"},
+         "Ins did not distinguish key-driven shape weights from animation-only channels");
 }
 void AnimationDefaultReloadChecks(){
  auto p=Make("AnimationDefaultReload");p.bindings.clear();p.defaults["$speed"]=1;p.persistent.insert("$speed");
@@ -120,6 +144,14 @@ void InstalledAnimationKeyChecks(){
  Require(std::abs(animations.at(p.id).clips.at(clip.id).time-.48)<1e-6,"installed animation loop changed phase");
  Queue(Action::AnimationStop,p.id,clip.id);Frame(true,0);
  Require(!animations.at(p.id).clips.at(clip.id).playing&&ShapeValue(p.id,"$shape")==0,"installed animation stop did not restore manual value");
+ panel.editingText=true;physical=VK_NUMPAD5;Frame(true,0);
+ Require(!animations.at(p.id).clips.at(clip.id).playing,"animation shortcut fired during text input");
+ panel.editingText=false;Frame(true,0);
+ Require(!animations.at(p.id).clips.at(clip.id).playing,"leaving text input replayed a held shortcut");
+ physical=0;Frame(true,0);physical=VK_NUMPAD5;Frame(true,0);
+ Require(animations.at(p.id).clips.at(clip.id).playing,"open Ins blocked an animation shortcut outside text input");
+ physical=0;Frame(true,0);physical=VK_NUMPAD5;Frame(true,0);
+ Require(!animations.at(p.id).clips.at(clip.id).playing,"open Ins blocked the second press to stop playback");
  Require(EiemControlPanel::ModLabel(p).find("_INSTANCE_")==std::string::npos,"panel label contains installed hash");
  Install({},true);physical=0;panel.open=false;
  std::cout<<"PASS installed Mod ID: legacy Num5 speed binding, shared playback clock, Ins pause/resume/stop and readable label\n";
@@ -157,6 +189,48 @@ void AnimationSchedulingChecks(){
  auto copied=animations;AdvanceAnimations(.25);Require(copied.at(p.id).clips.at("clip_0").time==.25,"published player copy shares active playback state");
  Install({},true);Require(animationKeys.empty()&&animationPackages.empty(),"removed Mod retained animation indexes");panel.open=false;physical=0;
  std::cout<<"PASS animation scheduling: 2000 groups/64 plain packages, prepared key/package indexes, MergeLive, held-key edges, active sampling, copy and removal\n";
+}
+void AnimationGroupSwitchChecks(){
+ auto mod=Make("AnimationGroups"),other=Make("OtherAnimationGroups");
+ mod.bindings.clear();other.bindings.clear();
+ using Sample=EiemAuthorBoneAnimation::TransformSample;
+ auto add=[&](Package& owner,const std::string& id,float offset,EiemKeyChord key){
+  ShapeAnimation clip;clip.id=clip.label=id;clip.key=key;
+  clip.duration=1;clip.speedVariable="$speed_"+id;
+  owner.defaults[clip.speedVariable]=1;
+  for(const auto* rig:{"Lead","Partner"})
+   clip.boneTracks.push_back({rig,"Root",{Sample{offset,0,0,0,0,0,1,1,1,1},
+                                         Sample{offset+1,0,0,0,0,0,1,1,1,1}}});
+  owner.shapeAnimations.emplace(id,std::move(clip));
+ };
+ add(mod,"A",1,{VK_F6,0});
+ add(mod,"B",3,{VK_F6,0});
+ add(mod,"C",5,{VK_F6,MOD_SHIFT});
+ add(other,"D",7,{VK_F7,0});
+ physical=0;panel.open=false;Install({mod,other});
+ auto check=[&](const char* group,double value){
+  const auto& player=animations.at(mod.id);
+  Require(panel.Read()->animationSelection.at(mod.id)==group,"animation dropdown selection diverged");
+  Require(player.ActiveCount()==1&&player.boneOutput.size()==2,"animation groups overlapped or lost a rig");
+  for(const auto* rig:{"Lead","Partner"})
+   Require(player.boneOutput.at({rig,"Root"})[0]==value,"group did not switch every rig");
+ };
+ Require(animationKeys.size()==3,"duplicate chord was not indexed as one group cycle");
+ auto press=[&](UINT key,UINT modifiers=0){physical=0;Frame(true,0);physical=key;physicalModifiers=modifiers;Frame(true,0);};
+ press(VK_F7);press(VK_F6);check("A",1);
+ Frame(true,0);check("A",1);
+ press(VK_F6);check("B",3);
+ AdvanceAnimations(.25);check("B",3.25);
+ Install({mod,other},true);Frame(true,0);check("B",3.25);
+ press(VK_F6);check("A",1);
+ press(VK_F6,MOD_SHIFT);check("C",5);
+ panel.open=true;Queue(Action::AnimationSelect,mod.id,"B");Frame(true,0);check("B",3);
+ Queue(Action::AnimationStop,mod.id,"B");Frame(true,0);
+ Require(animations.at(mod.id).boneOutput.empty()&&panel.Read()->animationSelection.at(mod.id)=="B",
+         "stopping a group lost its selection or left bone output");
+ Require(animations.at(other.id).clips.at("D").playing,"one Mod's group switch stopped another Mod");
+ Install({});panel.open=false;physical=0;physicalModifiers=0;
+ std::cout<<"PASS animation group switch: multi-rig output, shared and modified chords, dropdown, F10 and Mod isolation\n";
 }
 void ProgramChecks(){
  const std::string source=R"ini([Constants]
@@ -309,6 +383,37 @@ void UnifiedWriteChecks(){
  Install({});panel.open=false;
  std::cout<<"PASS unified parameter writes: animation speed/legacy/computed domains, atomic ownership and ordered slider/action commits\n";
 }
+void ExternalControlChecks(){
+ auto first=Make("ExternalA"),second=Make("ExternalB");
+ first.authorId=second.authorId="ExternalAuthor";
+ first.defaults["$internal"]=0;
+ first.persistent.insert("$switch");
+ const auto root=first.root.u8string();
+ const auto invoke=Action::ExternalInvoke,value=Action::ExternalValue;
+ physical=0;panel.open=false;Install({first,second});
+ Require(!QueueExternalControl(invoke,"ExternalAuthor","set",nullptr,0),"ambiguous external Mod accepted");
+ Require(QueueExternalControl(invoke,"ExternalAuthor","set",root.c_str(),0),"external binding with install root rejected");
+ Frame();
+ Require(variables.at(first.id).at("$switch")==2&&variables.at(second.id).at("$switch")==0,
+         "external binding changed the wrong installed Mod");
+ Require(QueueExternalControl(invoke,first.id.c_str(),"increase",nullptr,0),"external hold failed to queue");
+ Require(QueueExternalControl(value,first.id.c_str(),"$internal",nullptr,1),"external private value failed to queue");
+ Require(QueueExternalControl(value,first.id.c_str(),"$shape",nullptr,2),"external invalid value failed to queue");
+ Frame();
+ Require(variables.at(first.id).at("$shape")==0&&variables.at(first.id).at("$internal")==0,
+         "external hold, private value, or out-of-range write changed state");
+ Require(QueueExternalControl(value,first.id.c_str(),"$shape",nullptr,.5),"external value failed to queue");
+ Install({first,second},true);Frame();
+ Require(variables.at(first.id).at("$shape")==0,"external write survived a graph reload");
+ panel.open=true;Queue(Action::Keyboard,first.id,{},0);Frame();panel.open=false;
+ Require(QueueExternalControl(invoke,first.id.c_str(),u8"衣装切换",nullptr,0),"disabled external binding failed to queue");
+ Require(QueueExternalControl(value,first.id.c_str(),"$shape",nullptr,.5),"external slider failed to queue");
+ Frame();
+ Require(variables.at(first.id).at("$switch")==2&&variables.at(first.id).at("$shape")==.5,
+         "external controls did not honor the keyboard toggle and slider semantics");
+ Install({});
+ std::cout<<"PASS external controls: install root, graph revision, keyboard toggle, cycle/press and exposed value domains\n";
+}
 void EffectiveCacheChecks(){
  const std::string source="[ParameterX]\nvariable=$x\ndefault=0.2\npublic=true\n"
    "[ParameterDerived]\nvariable=$derived\nvalue=$x*2\n";
@@ -360,13 +465,16 @@ void ParameterReloadIdentityChecks(){
 }
 void Checks() {
   AnimationChecks();
+  ShapePanelVisibilityChecks();
   CompiledAnimationChecks();
   AnimationDefaultReloadChecks();
   AnimationGroupReloadChecks();
+  AnimationGroupSwitchChecks();
   SharedChannelAnimationChecks();
   AnimationSchedulingChecks();
   ProgramChecks();
   UnifiedWriteChecks();
+  ExternalControlChecks();
   EffectiveCacheChecks();
   AnimationFailureIsolationChecks();
   ParameterReloadIdentityChecks();
@@ -377,22 +485,22 @@ void Checks() {
   Require(shortcut.Press(insert,true,true) && !shortcut.Press(insert,true,true),"Insert repeats while held");
   shortcut.Press(insert,false,false);Require(!shortcut.Press(insert,true,false) && !shortcut.Press(insert,true,true),"focus synthesized Insert toggle");
   Require(!shortcut.Press({VK_HOME,0},true,true),"new GUI binding synthesized toggle");
-  LoadControls(Graph({Make("A"),Make("B")}));Require(selected=="A","default selection differs from old manager");
+  LoadControls(Graph({Make("A"),Make("B")}));Require(selectedCharacter=="a","default selection differs from old manager");
   auto immutable=panel.Read();
   physical=VK_NUMPAD1;Frame();Frame();
   Require(variables.at("A").at("$switch")==1 && variables.at("B").at("$switch")==1,"same key did not reach both enabled Mods or repeated");
   Require(immutable->values.at("A").at("$switch")==0,"published UI snapshot mutated");
-  panel.open=true;Queue(Action::Select,"B");Frame();
-  panel.open=false;Frame();Require(selected=="B" && variables.at("B").at("$switch")==1,"selection manufactured held edge");
+  panel.open=true;Queue(Action::BrowseCharacter,{},"b");Frame();
+  panel.open=false;Frame();Require(selectedCharacter=="b" && variables.at("B").at("$switch")==1,"selection manufactured held edge");
   physical=0;Frame();physical=VK_NUMPAD1;Frame();
   Require(variables.at("B").at("$switch")==2 && variables.at("A").at("$switch")==2,"panel selection limited physical keys to one Mod");
   panel.open=true;physical=0;Frame();physical=VK_NUMPAD1;Frame();
   Require(variables.at("B").at("$switch")==2,"panel physical shortcut not paused");
   Queue(Action::Invoke,"A",u8"衣装切换");Queue(Action::Invoke,"B",u8"衣装切换");Frame();
-  Require(variables.at("A").at("$switch")==2 && variables.at("B").at("$switch")==0,"panel invocation escaped selection");
+  Require(variables.at("A").at("$switch")==0 && variables.at("B").at("$switch")==0,"panel commands were not isolated by source Mod");
   Queue(Action::Invoke,"B","set");Frame();Require(variables.at("B").at("$switch")==2,"press button");
-  auto oldScope=panel.Read();Queue(Action::Select,"A");Queue(Action::Value,"B","$shape",.9,oldScope);Frame();
-  Require(selected=="A" && variables.at("B").at("$shape")==0,"queued old selection command applied");
+  auto oldScope=panel.Read();Queue(Action::BrowseCharacter,{},"a");Queue(Action::Value,"B","$shape",.9,oldScope);Frame();
+  Require(selectedCharacter=="a" && variables.at("B").at("$shape")==0,"queued old selection command applied");
   Queue(Action::Value,"A","$shape",.7);Frame();Require(variables.at("A").at("$shape")==.7,"shape slider command");
   Queue(Action::Value,"A","$shape",2);Queue(Action::Value,"A","$switch",1);Frame();
   Require(variables.at("A").at("$shape")==.7,"invalid slider range accepted");
@@ -405,27 +513,27 @@ void Checks() {
   Queue(Action::Hold,"A","increase",1);Frame();panel.open=false;physical=0;Frame();panel.open=true;Frame();
   Require(variables.at("A").at("$shape")==.75 && uiHold.empty(),"closed/reopened panel resumed GUI hold");
   Queue(Action::Keyboard,"A",{},0);Frame();panel.open=false;physical=0;Frame();physical=VK_NUMPAD1;Frame();
-  Require(variables.at("A").at("$switch")==2 && variables.at("B").at("$switch")==0,"per-Mod disable also stopped the other enabled Mod");
+  Require(variables.at("A").at("$switch")==0 && variables.at("B").at("$switch")==0,"per-Mod disable also stopped the other enabled Mod");
   panel.open=true;Queue(Action::Invoke,"A",u8"衣装切换");Frame();
-  Require(variables.at("A").at("$switch")==0,"keyboard disable incorrectly disabled panel controls");
+  Require(variables.at("A").at("$switch")==1,"keyboard disable incorrectly disabled panel controls");
   Queue(Action::Keyboard,"A",{},1);Frame();
   auto beforeReload=panel.Read();Queue(Action::Value,"A","$shape",.9,beforeReload);
   auto a=Make("A");a.persistent={"$shape"};
   auto b=Make("B");Install({a,b},true);Frame();
-  Require(selected=="A" && keySwitchEnabled.at("A") && variables.at("A").at("$shape")==0,"reload accepted stale command");
+  Require(selectedCharacter=="a" && keySwitchEnabled.at("A") && variables.at("A").at("$shape")==0,"reload accepted stale command");
   Queue(Action::Value,"A","$shape",.6);Frame();Install({a,b},true);
-  Require(selected=="A" && variables.at("A").at("$shape")==.6,"reload lost valid persistent shape/selection");
+  Require(selectedCharacter=="a" && variables.at("A").at("$shape")==.6,"reload lost valid persistent shape/selection");
   auto oldAuthor=panel.Read();Queue(Action::Value,"A","$shape",.8,oldAuthor);
   auto otherAuthor=a;otherAuthor.root/=L"other-author";Install({otherAuthor,b},true);Frame();
   Require(variables.at("A").at("$shape")==0,"reused Mod ID inherited another author's values/commands");
   auto stale=panel.Read();Install({b},true);Queue(Action::Invoke,"A",u8"衣装切换",0,stale);Frame();
-  Require(selected=="B" && variables.at("B").at("$switch")==0,"removed selected Mod not reconciled");
-  Install({},true);Frame();Require(selected.empty(),"empty graph kept removed selection");
-  Install({Make("A")},true);Frame();Require(selected=="A","adding first character Mod left no keyboard target");
-  Install({Make("A"),Make("B")},true);Frame();Require(selected=="A","adding another character Mod changed existing keyboard target");
-  Install({Make("B")},true);Frame();Require(selected=="B","deleting current character Mod did not select remaining Mod");
-  Install({},true);Frame();Require(selected.empty()&&keys.empty()&&specs.empty()&&panel.Read()->graph->empty(),"deleting last Mod left live controls");
-  Install({Make("B")},true);Frame();Require(selected=="B","readding character Mod after empty set failed default selection");
+  Require(selectedCharacter=="b" && variables.at("B").at("$switch")==0,"removed selected Mod not reconciled");
+  Install({},true);Frame();Require(selectedCharacter.empty(),"empty graph kept removed selection");
+  Install({Make("A")},true);Frame();Require(selectedCharacter=="a","adding first character Mod left no keyboard target");
+  Install({Make("A"),Make("B")},true);Frame();Require(selectedCharacter=="a","adding another character Mod changed existing keyboard target");
+  Install({Make("B")},true);Frame();Require(selectedCharacter=="b","deleting current character Mod did not select remaining Mod");
+  Install({},true);Frame();Require(selectedCharacter.empty()&&keys.empty()&&specs.empty()&&panel.Read()->graph->empty(),"deleting last Mod left live controls");
+  Install({Make("B")},true);Frame();Require(selectedCharacter=="b","readding character Mod after empty set failed default selection");
   for(UINT vk:{UINT(VK_INSERT),UINT(VK_F10)}){
     auto reserved=Make("reserved");reserved.bindings.front().key={vk,MOD_CONTROL};bool rejected=false;
     try{Prepare(Graph({reserved}),EiemGlobalConfig{});}catch(const std::exception&){rejected=true;}
@@ -449,7 +557,7 @@ void Checks() {
   // Store publication and UI submissions use only immutable data across threads.
   EiemControlPanel::Store bridge;std::atomic_bool done=false;
   std::thread producer([&]{for(int i=0;i<2000;++i){auto s=std::make_shared<EiemControlPanel::Snapshot>();s->revision=i;bridge.Publish(s);}done=true;});
-  while(!done) {auto s=bridge.Read();if(s) bridge.Submit({s->revision,0,Action::Select,"A"});bridge.Drain();}
+  while(!done) {auto s=bridge.Read();if(s) bridge.Submit({s->revision,0,Action::BrowseCharacter,{},"a"});bridge.Drain();}
   producer.join();Require(bridge.Read()->revision==1999,"cross-thread snapshot publication");
   panel.open=false;physical=0;
   std::cout<<"PASS per-Mod INI/UI keyboard enable, simultaneous identical keys, independent checkbox queues, default/reload/removal, held edges, immutable snapshots, stale graph/scope rejection, GUI pause/buttons/sliders/hold, focus/close, persistence, reserved global keys, concurrent publication\n";
@@ -544,6 +652,8 @@ void KeySettingsChecks(){
 }
 void CustomGuiChecks(){
   using Op=EiemCustomGui::Operation;
+  Require(EiemKeyChordMatches({VK_INSERT,MOD_CONTROL},MOD_CONTROL)&&
+          !EiemKeyChordMatches({VK_INSERT,MOD_CONTROL},0),"modifier shortcut matching is not exact");
   auto p=Make("CustomGui");
   p.customGui=EiemCustomGui::Declaration::Read(Settings{{"gui_script","ui/panel.lua"},{"gui_key","F8"}});
   Require(p.customGui.error.empty()&&p.customGui.key.vk==VK_F8,"custom GUI INI declaration");
@@ -601,40 +711,129 @@ void CustomGuiChecks(){
   Queue(Action::GuiEnabled,p.id,{},1);Queue(Action::Keyboard,p.id,{},0);Frame();
   physical=0;poll();physical=VK_F8;poll();
   Require(!panel.GuiSession(p.id),"disabled physical keys opened author GUI");
-  panel.Close();Install({});physical=0;
+  auto chord=Make("ChordShortcut");
+  chord.customGui=EiemCustomGui::Declaration::Read(Settings{{"gui_script","ui/panel.lua"},{"gui_key","Ctrl+Insert"}});
+  panel.Close();Install({chord});EiemControlPanel::GuiShortcuts chordKeys;
+  physical=VK_INSERT;physicalModifiers=0;
+  chordKeys.Poll(panel,{VK_INSERT,0},{VK_F10,0},true,Sample);
+  Require(!panel.GuiSession(chord.id),"Ctrl+Insert also matched bare Insert");
+  physical=0;chordKeys.Poll(panel,{VK_INSERT,0},{VK_F10,0},true,Sample);
+  physical=VK_INSERT;physicalModifiers=MOD_CONTROL;
+  chordKeys.Poll(panel,{VK_INSERT,0},{VK_F10,0},true,Sample);
+  Require(panel.GuiSession(chord.id),"modifier custom-GUI shortcut was blocked by the global key");
+  panel.Close();
+  auto number=Make("NumberShortcut");
+  number.customGui=EiemCustomGui::Declaration::Read(Settings{{"gui_script","ui/panel.lua"},{"gui_key","2"}});
+  Require(number.customGui.error.empty()&&number.customGui.key.vk=='2',"numeric custom-GUI shortcut did not parse");
+  Install({number});EiemControlPanel::GuiShortcuts numberKeys;physicalModifiers=0;physical=0;
+  numberKeys.Poll(panel,{VK_INSERT,0},{VK_F10,0},true,Sample);physical='2';
+  numberKeys.Poll(panel,{VK_INSERT,0},{VK_F10,0},true,Sample);
+  Require(panel.GuiSession(number.id),"numeric custom-GUI shortcut did not open");
+  EiemKeyChord slash;
+  Require(EiemParseKeyChord("/", &slash)&&slash.vk==VK_OEM_2&&EiemFormatKeyChord(slash)=="/",
+    "slash shortcut did not round-trip");
+  number.bindings.front().key=slash;
+  Install({number},true);physical=0;Frame();physical=VK_OEM_2;Frame();
+  Require(panel.GuiSession(number.id)&&variables.at(number.id).at("$switch")==1,
+    "author-only panel blocked an enabled Mod's slash key");
+  panel.editingText=true;physical=0;Frame();physical=VK_OEM_2;Frame();
+  Require(variables.at(number.id).at("$switch")==1,"slash binding fired while entering text");
+  panel.editingText=false;
+  panel.Close();Install({});physical=0;physicalModifiers=0;
   std::cout<<"PASS custom GUI shortcut, controls, transaction rollback, session and F10 isolation\n";
+}
+void GuiPersistenceChecks(){
+  const char* source=R"lua(return function()
+    imgui.SetNextWindowPos(10,20,imgui.Cond.FirstUseEver)
+    imgui.SetNextWindowSize(300,200,imgui.Cond.FirstUseEver)
+    if imgui.Begin("Persistent geometry") then imgui.Text("panel") end
+    imgui.End()
+  end)lua";
+  EiemVariables values,writes;std::string saved;
+  auto prepare=[](){
+    auto* context=ImGui::CreateContext();auto& io=ImGui::GetIO();
+    io.IniFilename=nullptr;io.DisplaySize={800,600};io.DeltaTime=1.f/60;
+    io.Fonts->AddFontDefault();unsigned char* pixels=nullptr;int width=0,height=0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);io.Fonts->SetTexID(1);
+    return context;
+  };
+  {
+    auto* context=prepare();EiemGuiState state;EiemLuaUi script("persistent/Mod",&state,1);
+    Require(script.Load(source,"persistent.lua"),"persistent Lua panel failed to load");
+    ImGui::NewFrame();Require(script.Draw(values,writes),"persistent Lua panel failed to draw");ImGui::Render();
+    auto* window=ImGui::FindWindowByName(script.WindowLabel("Persistent geometry").c_str());
+    Require(window&&!(window->Flags&ImGuiWindowFlags_NoSavedSettings),"custom window disabled ImGui geometry storage");
+    window->Pos={120,90};window->Size={420,340};window->SizeFull={420,340};ImGui::MarkIniSettingsDirty(window);
+    size_t bytes=0;const char* data=ImGui::SaveIniSettingsToMemory(&bytes);saved.assign(data,bytes);
+    Require(saved.find("[Window][")!=std::string::npos&&saved.find("Size=420,340")!=std::string::npos,
+      "custom window ID or geometry was not written to settings");
+    ImGui::DestroyContext(context);
+  }
+  {
+    auto* context=prepare();ImGui::LoadIniSettingsFromMemory(saved.data(),saved.size());
+    EiemGuiState state;state.RememberLoadedWindowSettings();EiemLuaUi script("persistent/Mod",&state,2);
+    Require(script.Load(source,"persistent.lua"),"restored Lua panel failed to load");
+    ImGui::NewFrame();Require(script.Draw(values,writes),"restored Lua panel failed to draw");ImGui::Render();
+    auto* window=ImGui::FindWindowByName(script.WindowLabel("Persistent geometry").c_str());
+    Require(window&&window->Pos.x==120&&window->Pos.y==90&&window->SizeFull.x==420&&window->SizeFull.y==340,
+      "custom window position or size did not survive a new ImGui context");
+    ImGui::DestroyContext(context);
+  }
+  std::cout<<"PASS author window position and size persist across UI-context recreation\n";
 }
 void GraphicsRecoveryChecks(){
   Install({Make("GraphicsRecovery")});
   HWND owner=CreateWindowExW(0,L"STATIC",L"EFF graphics recovery fixture",WS_OVERLAPPEDWINDOW|WS_VISIBLE,50,50,800,600,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
   Require(owner!=nullptr,"graphics fixture owner missing");
-  for(unsigned fallback=1;fallback<=2;++fallback){
+  {
+    EiemControlPanel::Store store;store.gameWindow=owner;store.Publish(panel.Read());store.open=true;
+    bool attemptedComposition=false;
+    store.diagnostic=[&](const std::string& message){
+      if(message=="stage=composition-create")attemptedComposition=true;
+    };
+    EiemControlPanel::Window window(store);
+    Require(window.Create(),"default panel graphics initialization failed");
+    Require(!attemptedComposition,"first Ins open entered the DirectComposition initialization that faulted in the game");
+    for(int i=0;i<8;++i){
+      window.Tick();
+      Require(IsWindowVisible(window.Handle()),"Ins failed to show on open");
+      store.open=false;
+      window.Tick();
+      Require(!IsWindowVisible(window.Handle()),"Ins failed to hide on close");
+      store.open=true;
+    }
+  }
+  {
     EiemControlPanel::Store store;store.gameWindow=owner;store.Publish(panel.Read());store.open=true;
     unsigned deviceAttempts=0,firstPresents=0;
-    store.diagnostic=[&](const std::string& message){if(message=="stage=first-present-returned")++firstPresents;};
+    bool warpReady=false;
+    store.diagnostic=[&](const std::string& message){
+      if(message=="stage=first-present-returned")++firstPresents;
+      if(message=="stage=ready backend=hwnd driver=warp")warpReady=true;
+    };
     store.graphicsFailure=[&](const char* stage){
-      if(std::string(stage)=="composition-swap"&&fallback==1)return E_FAIL;
-      if(std::string(stage)=="device-create"&&++deviceAttempts<3&&fallback==2)return E_FAIL;
+      if(std::string(stage)=="device-create"&&++deviceAttempts==1)return E_FAIL;
       return S_OK;
     };
     EiemControlPanel::Window window(store);Require(window.Create(),"compatible backend was not selected");
-    Require(window.Backend()==fallback,"graphics failure did not select expected fallback");
+    Require(deviceAttempts==2&&warpReady,"hardware failure did not select WARP");
     for(int i=0;i<3;++i)window.Tick();
     Require(firstPresents==1,"first-present diagnostics did not match the panel's visible transition");
-    SendMessageW(window.Handle(),WM_DWMCOMPOSITIONCHANGED,0,0);
-    Require(!window.TestAcrylic(),"fallback re-enabled transparent composition");
   }
   EiemControlPanel::Store store;store.gameWindow=owner;store.Publish(panel.Read());store.open=true;
-  std::atomic<unsigned> ready{0};std::atomic_bool failPresent{true};std::atomic_bool hwndReady{false};
-  store.diagnostic=[&](const std::string& message){if(message.find("stage=ready ")!=std::string::npos){++ready;if(message.find("backend=hwnd")!=std::string::npos)hwndReady=true;}};
+  std::atomic_bool failPresent{true},warpPresented{false};bool warpReady=false;
+  store.diagnostic=[&](const std::string& message){
+    if(message=="stage=ready backend=hwnd driver=warp")warpReady=true;
+    if(message=="stage=first-present-returned"&&warpReady)warpPresented=true;
+  };
   store.graphicsFailure=[&](const char* stage){return std::string(stage)=="present"&&failPresent.exchange(false)?DXGI_ERROR_DEVICE_REMOVED:S_OK;};
   std::thread worker([&]{EiemControlPanel::Window::Run(&store);});
   auto until=GetTickCount64()+15000;
-  while(GetTickCount64()<until&&ready<2){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
-  bool recovered=ready>=2&&hwndReady&&!store.failed&&store.window&&store.open;
+  while(GetTickCount64()<until&&!warpPresented){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
+  bool recovered=warpPresented&&!store.failed&&store.window&&store.open;
   store.stopping=true;worker.join();DestroyWindow(owner);
   Require(recovered,"device loss did not recreate the panel through compatible presentation");
-  std::cout<<"PASS real D3D11 composition failure -> HWND, hardware failure -> WARP, Present device loss -> worker recreation, retained open/snapshot and fallback backdrop\n";
+  std::cout<<"PASS first Ins open and repeated toggles use HWND, hardware failure falls back to WARP, Present device loss recreates the open panel\n";
 }
 const unsigned char guiTestPng[]={
   0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,0x49,0x48,0x44,0x52,
@@ -775,13 +974,25 @@ void WindowChecks(bool demo) {
   const std::string rendererMarker="Body__EFF_PART_0123456789abcdef";
   Require(EiemDirectory::RendererPartMarker(EiemDirectory::RendererPartTag("Body",rendererMarker))==rendererMarker,
           "renderer part marker did not round-trip");
-  auto first=Make("lizhiyan"),other=Make("other");other.defaults["$fx_petals"]=0;other.controls["$fx_petals"]={u8"花瓣特效",0,1};
-  EffectAttachment effect;effect.id="petals";effect.label=u8"花瓣特效";effect.variable="$fx_petals";other.effects.emplace(effect.id,effect);
-  Install({first,other});
+  auto first=Make("lizhiyan"),other=Make("other","lizhiyan");other.defaults["$fx_petals"]=0;other.controls["$fx_petals"]={u8"花瓣特效",0,1};
+  for(auto* package:{&first,&other}){
+    Rule rule;rule.skip=true;
+    rule.targets.emplace(0,package->targetIndex.begin()->first);
+    package->rules.emplace("body",std::move(rule));
+  }
+  EffectAttachment effect;effect.id="petals";effect.label=u8"花瓣特效";effect.variable="$fx_petals";effect.targetPath=other.targetIndex.begin()->first.path;other.effects.emplace(effect.id,effect);
+  Install({first,other,Make("unrelated")});
   WNDCLASSW wc{};wc.lpfnWndProc=GameProc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"EFF_PanelTestOwner";
   RegisterClassW(&wc);HWND owner=CreateWindowW(wc.lpszClassName,L"EFF control panel test",WS_OVERLAPPEDWINDOW,
     CW_USEDEFAULT,CW_USEDEFAULT,800,760,nullptr,nullptr,wc.hInstance,nullptr);
   Require(owner!=nullptr,"test owner creation");ShowWindow(owner,SW_SHOW);SetForegroundWindow(owner);
+  auto layoutPath=std::filesystem::current_path()/"bin"/("eff-layout-smoke-"+std::to_string(GetCurrentProcessId())+".ini");
+  struct LayoutFixture {
+    std::filesystem::path path;
+    ~LayoutFixture(){std::error_code ignored;std::filesystem::remove(path,ignored);}
+  } layoutFixture{layoutPath};
+  std::ofstream(layoutPath)<<"[EFF][Ins]\nSize=604,640\n\n";
+  panel.guiSettingsPath=layoutPath;
   panel.gameWindow=owner;panel.open=true;EiemControlPanel::Window window(panel);
   Require(window.Create(),"native control panel creation");window.Tick(owner);
   // Desktop foreground activation may be refused for a background test process.
@@ -792,23 +1003,50 @@ void WindowChecks(bool demo) {
   window.Tick(nullptr);Require(IsWindowVisible(window.Handle()),"open panel flickered off when foreground left game");window.Tick(owner);
   auto ClickAt=[&](int x,int y){window.TestMouse(x,y,false);Pump();window.TestMouse(x,y,true);Pump();window.TestMouse(x,y,false);Pump();Pump();};
   auto Click=[&](RECT rect){ClickAt((rect.left+rect.right)/2,(rect.top+rect.bottom)/2);};
+  auto Tab=[&](const char* id){Click(window.TestRect(Action::BrowseCharacter,"tab",id));};
+  auto hasTitle=[](HWND hwnd,const wchar_t* expected){
+    wchar_t title[64]{};
+    GetWindowTextW(hwnd,title,64);
+    return wcscmp(title,expected)==0;
+  };
+  Require(hasTitle(window.Handle(),L"EFF Mod 控制"),"a legacy layout did not default to Chinese");
+  panel.requestAppearance=[](const std::string& character,const std::string& mod,bool automatic){
+    auto choices=std::make_shared<EiemCharacterMods::Choices>();
+    if(!automatic)choices->emplace(character,mod);
+    panel.PublishAppearance(choices);
+    return true;
+  };
+  Pump();
+  Click(window.TestRect(Action::Appearance,"other","lizhiyan"));
+  Require(panel.Appearance()->at("lizhiyan")=="other","appearance radio selected the wrong character or instance");
+  Click(window.TestRect(Action::Appearance,"","lizhiyan"));
+  Require(panel.Appearance()->at("lizhiyan").empty(),"original appearance did not reach the runtime");
+  Click(window.TestRect(Action::Appearance,"","automatic"));
+  Require(panel.Appearance()->empty(),"automatic appearance did not clear the choice");
+  panel.requestAppearance={};
+  Tab("keys");
   Click(window.TestRect(Action::Keyboard,"lizhiyan"));Click(window.TestRect(Action::Keyboard,"other"));
   Require(!keySwitchEnabled.at("lizhiyan")&&!keySwitchEnabled.at("other"),"ImGui checkboxes were limited by panel selection");
   Click(window.TestRect(Action::Keyboard,"lizhiyan"));Click(window.TestRect(Action::Keyboard,"other"));
   Require(keySwitchEnabled.at("lizhiyan")&&keySwitchEnabled.at("other"),"ImGui could not enable multiple Mods");
-  Click(window.TestRect(Action::Select,""));Click(window.TestRect(Action::Select,"other"));
-  Require(selected=="other","ImGui selector not wired to runtime");
+  Click(window.TestRect(Action::BrowseCharacter,""));Click(window.TestRect(Action::BrowseCharacter,"unrelated"));
+  Require(selectedCharacter=="unrelated","ImGui character selector not wired to runtime");
+  Click(window.TestRect(Action::BrowseCharacter,""));Click(window.TestRect(Action::BrowseCharacter,"lizhiyan"));
+  Require(selectedCharacter=="lizhiyan","ImGui could not restore character controls");
   Click(window.TestRect(Action::Invoke,"other",u8"外套切换组"));
   Require(variables.at("other").at("$switch")==1&&variables.at("lizhiyan").at("$switch")==0,"ImGui cycle button not isolated");
+  Tab("parameters");
   auto before=variables.at("other").at("$shape");Click(window.TestRect(Action::Value,"other","$shape"));
   auto value=variables.at("other").at("$shape");Require(value>=0&&value<=1&&value!=before,"ImGui shape slider not wired");
   Click(window.TestRect(Action::Value,"other","$shape##number"));
   for(wchar_t ch:std::wstring(L"0.375"))SendMessageW(window.Handle(),WM_CHAR,ch,1);
   Pump();Pump();Require(variables.at("other").at("$shape")==.375,"slider number field did not apply typed value");
+  Tab("appearance");
   auto fx=window.TestRect(Action::Value,"other","$fx_petals");RECT fxClient{};GetClientRect(window.Handle(),&fxClient);
   ClickAt(fxClient.right-110,(fx.top+fx.bottom)/2);Require(variables.at("other").at("$fx_petals")==0,"effect enable control still responds as a full-width slider");
   Click(fx);Require(variables.at("other").at("$fx_petals")==1,"effect checkbox failed to enable");Click(fx);
   Require(variables.at("other").at("$fx_petals")==0,"effect checkbox failed to disable");
+  Tab("keys");
   auto handle=window.Handle();RECT initial{},client{};GetWindowRect(handle,&initial);GetClientRect(handle,&client);
   POINT corner{client.right-5,client.bottom-5};ClientToScreen(handle,&corner);
   Require(SendMessageW(handle,WM_NCHITTEST,0,MAKELPARAM(corner.x,corner.y))==HTBOTTOMRIGHT,"visible size grip does not start native resize");
@@ -825,17 +1063,16 @@ void WindowChecks(bool demo) {
     SetForegroundWindow(handle);SendMessageW(handle,WM_ENTERSIZEMOVE,0,0);SendMessageW(handle,WM_TIMER,1,0);SendMessageW(handle,WM_EXITSIZEMOVE,0,0);
     if(GetForegroundWindow()!=handle)window.Tick(handle);
     GetClientRect(handle,&client);
-    Require(window.TestBufferSize()==std::make_pair(UINT(client.right),UINT(client.bottom)),"native drag did not resize the compositor backbuffer");
+    Require(window.TestBufferSize()==std::make_pair(UINT(client.right),UINT(client.bottom)),"native drag did not resize the swap-chain backbuffer");
     Require(window.TestBackgroundAlpha()==255,"resized INS background does not cover the enlarged client area opaquely");
     Pump();auto button=window.TestRect(Action::Invoke,"other",u8"外套切换组");
     Require(button.right<=client.right&&button.right-button.left>client.right-90,"button failed to follow resized client width");
     if(i==0)Require(window.TestScrollMax()>0,"small panel has no scrollable overflow");
-    auto snapshot=panel.Read();Require(snapshot->selected=="other"&&snapshot->values.at("other").at("$switch")==1,"resize changed runtime control state");
+    auto snapshot=panel.Read();Require(snapshot->character=="lizhiyan"&&snapshot->values.at("other").at("$switch")==1,"resize changed runtime control state");
   }
   auto resized=window.TestRect(Action::Invoke,"other",u8"外套切换组");Click(resized);
   Require(variables.at("other").at("$switch")==2,"resized cycle button lost its input mapping");
   std::cout<<"PASS native corner resize hit, minimum size, small/large/restored client and D3D buffers, responsive buttons and control state\n";
-  std::cout<<"Panel backdrop acrylic="<<window.TestAcrylic()<<"\n";
   const std::string uiSource=R"ini([ParameterMode]
 variable=$mode
 type=bool
@@ -905,6 +1142,7 @@ action=ActionReset
   auto declarations=EiemDirectory::ParseIni(Bytes(uiSource.begin(),uiSource.end()));
   auto programState=EiemAuthorControlsIni::Read(declarations,[](const auto&){return EiemAuthorControlsIni::Samples{};},[](const auto&){return EiemAuthorResourceMetadata::Effect{};});
   Package uiPackage;uiPackage.id="ProgramWindow";uiPackage.root=first.root.parent_path()/uiPackage.id;EiemAuthorControlMetadata::Apply(programState,uiPackage);Install({uiPackage});for(int i=0;i<3;++i)Pump();
+  Tab("author");
   Click(window.TestRect(Action::Value,uiPackage.id,"$mode"));Require(variables.at(uiPackage.id).at("$mode")==0,"declarative checkbox did not edit variable");
   Click(window.TestRect(Action::Value,uiPackage.id,"$value"));Require(variables.at(uiPackage.id).at("$value")!=.2,"declarative slider did not edit variable");
   Click(window.TestRect(Action::Value,uiPackage.id,"$actual"));Require(variables.at(uiPackage.id).at("$actual")==0,"computed field was writable");
@@ -924,11 +1162,12 @@ ui.type=slider
   auto wideState=EiemAuthorControlsIni::Read(wideDeclarations,[](const auto&){return EiemAuthorControlsIni::Samples{};},[](const auto&){return EiemAuthorResourceMetadata::Effect{};});
   Package widePackage;widePackage.id="WideRange";widePackage.root=first.root.parent_path()/widePackage.id;
   EiemAuthorControlMetadata::Apply(wideState,widePackage);Install({widePackage});Pump();
+  Tab("parameters");
   Click(window.TestRect(Action::Value,widePackage.id,"$wide##number"));
   for(wchar_t ch:std::wstring(L"1e307"))SendMessageW(window.Handle(),WM_CHAR,ch,1);
   Pump();Pump();Require(variables.at(widePackage.id).at("$wide")==1e307,"wide slider's number field lost the authored domain");
   std::cout<<"PASS valid wide INI range opens the panel and accepts values outside ImGui's slider range\n";
-  auto scripted=Make("ImagePanel");
+  auto scripted=Make("ImagePanel","lizhiyan");
   scripted.customGui=EiemCustomGui::Declaration::Read(Settings{{"gui_script","panel.lua"}});
   for(const char* coordinate:{"$x","$y"}) {
     scripted.defaults[coordinate]=0;
@@ -937,7 +1176,7 @@ ui.type=slider
   std::filesystem::create_directories(scripted.root);
   auto scriptPath=scripted.root/"panel.lua",imagePath=scripted.root/"card.png";
   std::ofstream(imagePath,std::ios::binary).write(reinterpret_cast<const char*>(guiTestPng),sizeof(guiTestPng));
-  auto companion=Make("CompanionPanel");
+  auto companion=Make("CompanionPanel","lizhiyan");
   companion.customGui=scripted.customGui;
   companion.defaults["$x"]=0;companion.controls["$x"]={"x",0,4096};
   companion.defaults["$y"]=0;companion.controls["$y"]={"y",0,4096};
@@ -1003,6 +1242,7 @@ ui.type=slider
   const auto& companionValues=variables.at(companion.id);
   ClickAt(int(companionValues.at("$x")),int(companionValues.at("$y")));
   Require(variables.at(companion.id).at("$switch")==1,"closing one author panel interrupted another panel's input");
+  Tab("keys");
   Click(window.TestRect(Action::Keyboard,companion.id));
   Require(!keySwitchEnabled.at(companion.id),"closing one author panel interrupted Ins");
 
@@ -1013,6 +1253,12 @@ ui.type=slider
   };
   panel.open=false;
   for(int i=0;i<145;++i)window.Tick(window.Handle());
+  Require(!(GetWindowLongPtrW(window.Handle(),GWL_STYLE)&WS_CAPTION),"author-only GUI retained the host frame");
+  HRGN authorRegion=CreateRectRgn(0,0,1,1);
+  const int regionType=GetWindowRgn(window.Handle(),authorRegion);
+  const bool fitted=regionType!=ERROR&&PtInRegion(authorRegion,50,100)&&!PtInRegion(authorRegion,590,620);
+  DeleteObject(authorRegion);
+  Require(fitted,"author-only host region did not fit the visible Lua windows");
   auto* notice=ImGui::FindWindowByName("##EFF command queue");
   Require(queueNotices==2&&notice&&notice->LastFrameActive==ImGui::GetFrameCount(),
     "author-only panel did not report rejected batches once per Mod");
@@ -1026,11 +1272,42 @@ ui.type=slider
   std::cout<<"PASS native Lua windows, image widgets, F10 and close reclaim ImGui state with other panels interactive\n";
   std::cout<<"PASS stalled game thread surfaces rejected commands in author-only mode without log spam\n";
   panel.open=true;Pump();
+  Require((GetWindowLongPtrW(window.Handle(),GWL_STYLE)&WS_CAPTION)==WS_CAPTION,
+    "opening Ins did not restore the main control-panel frame");
+  Click(window.TestRect(Action::BrowseCharacter,"settings"));
+  Click(window.TestRect(Action::BrowseCharacter,"settings","en"));
+  Require(hasTitle(window.Handle(),L"EFF Mod Controls"),"English did not apply immediately");
+  Click(window.TestRect(Action::BrowseCharacter,"settings"));
+  auto* mainWindow=ImGui::FindWindowByName("EFF controls");
+  auto* tabs=ImGui::TabBarFindByID(mainWindow->GetID("##character-tabs"));
+  Require(tabs&&std::any_of(tabs->Tabs.begin(),tabs->Tabs.end(),[&](auto& tab){
+    return strcmp(ImGui::TabBarGetTabName(tabs,&tab),"Appearance###appearance")==0;
+  }),"the Ins tabs did not switch to English");
+  const auto revision=panel.Read()->revision;
+  Install({});
+  Pump();
+  Click(window.TestRect(Action::BrowseCharacter,"settings"));
+  Click(window.TestRect(Action::BrowseCharacter,"settings","zh-CN"));
+  Require(hasTitle(window.Handle(),L"EFF Mod 控制"),"Chinese could not be selected with no enabled Mods");
+  Require(panel.Read()->revision!=revision,"empty-Mod fixture did not replace the Mod list");
+  Click(window.TestRect(Action::BrowseCharacter,"settings","en"));
   if(demo) {auto until=GetTickCount64()+60000;while(GetTickCount64()<until && panel.open){Pump();Sleep(16);}}
   SendMessageW(window.Handle(),WM_CLOSE,0,0);Pump();
   Require(!panel.open && !IsWindowVisible(window.Handle()),"close did not hide control panel");
+  SetWindowPos(handle,nullptr,0,0,510+frameWidth,480+frameHeight,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  panel.open=true;Pump();panel.open=false;Pump();
+  {
+    EiemControlPanel::Store fresh;fresh.guiSettingsPath=layoutPath;fresh.gameWindow=owner;
+    EiemControlPanel::Window restored(fresh);
+    Require(restored.Create(),"could not recreate persisted native window");
+    RECT restoredClient{};GetClientRect(restored.Handle(),&restoredClient);
+    Require(restoredClient.right==510&&restoredClient.bottom==480,"Ins client size did not survive host recreation");
+    Require(hasTitle(restored.Handle(),L"EFF Mod Controls"),"Ins language did not survive host recreation");
+  }
+  panel.guiSettingsPath.clear();
   DestroyWindow(owner);panel.gameWindow=nullptr;
-  std::cout<<"PASS real ImGui/D3D composition, independent checkboxes, Mod dropdown, cycle button, shape slider and close; injected foreground/mouse observation\n";
+  std::cout<<"PASS real ImGui/D3D HWND, independent checkboxes, character dropdown, cycle button, shape slider and close; injected foreground/mouse observation\n";
+  std::cout<<"PASS Ins language settings switch both ways, work with no Mods, and persist alongside window size\n";
 }
 }
 int main(int argc,char** argv) {
@@ -1038,6 +1315,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");EiemOfflinePackage::Writer writer;EiemOfflinePackage::WriteAuthor(writer,p);EiemOfflinePackage::Reader reader{writer.b};auto roundtrip=EiemOfflinePackage::ReadAuthor(reader,p.root.parent_path());Require(reader.p==writer.b.size()&&roundtrip.shapeAnimations.size()==1&&roundtrip.shapeAnimations.begin()->second.tracks==clip.tracks,"compiled author animation roundtrip");std::cout<<"PASS Python/C++ animation package and offline author roundtrip\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::CustomGuiChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

@@ -134,7 +134,9 @@ The reload shortcut comes from game `plugin/eff.ini`. Current source defaults,
 generated configuration, project template and the 2026-10-06 v35 deployment
 use F10 (VK_F10). After editing a binding, use the old active shortcut once
 to publish the new one. Mod bindings may share keys with other Mods, but cannot
-overlap the global reload, effects-reload or GUI keys. Users control which Mods
+use the main key reserved for global reload or Ins. Author-panel shortcuts
+match their modifiers exactly, so `Ctrl+Insert` can toggle an author panel
+independently of `Insert`. Users control which Mods
 respond through their INI flags and panel checkboxes. `gui=INSERT` toggles
 the built-in control panel. Mods can also [declare their own Lua panel](custom-mod-gui.md).
 
@@ -153,9 +155,8 @@ Drag the window edges or its visible bottom-right grip to resize it, or use the
 title-bar maximize button. The client area has a 420 × 320 pixel minimum;
 overflowing content scrolls vertically. The panel redraws and resizes its D3D
 backbuffer during the native drag loop on the UI thread. Combo boxes, buttons
-and shape sliders follow the available width, and help text wraps. Closing and
-reopening with Ins retains the current size within the same game session;
-window geometry is not saved across game restarts.
+and shape sliders follow the available width, and help text wraps. The restored
+client size is saved in `plugin/eff_ui.ini` and applied at the next game launch.
 
 2026-10-20 local verification: the real Windows/ImGui/D3D harness passed corner
 hit testing, minimum dimensions, small/large/restored client and backbuffer sizes,

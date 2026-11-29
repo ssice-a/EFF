@@ -1,13 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
 // Clock/sampling without native objects. Shapes and scalar material tracks can
 // share this kernel while retaining separate binding and write ownership.
 namespace EiemSampledAnimation {
-struct Playback {bool playing=false,paused=false,held=false;double time=0;};
+struct Playback {bool playing=false,paused=false;double time=0;uint64_t activation=0;};
 enum class Step {Unchanged,Advanced,Finished};
 inline Step Advance(Playback& state,double duration,bool loop,double speed,double elapsed){
  if(!std::isfinite(elapsed)||elapsed<0||!std::isfinite(speed)||speed<=0||!std::isfinite(duration)||duration<=0)

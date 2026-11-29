@@ -231,7 +231,7 @@ def _key_chord(value):
              "PAGEUP": 0x21, "PAGEDOWN": 0x22, "LEFT": 0x25, "RIGHT": 0x27,
              "UP": 0x26, "DOWN": 0x28, "SPACE": 0x20, "ENTER": 0x0D,
              "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "CAPSLOCK": 0x14,
-             "TILDE": 0xC0, "NUMPADPLUS": 0x6B, "NUMPADMINUS": 0x6D,
+             "TILDE": 0xC0, "/": 0xBF, "SLASH": 0xBF, "NUMPADPLUS": 0x6B, "NUMPADMINUS": 0x6D,
              "NUMPADMULTIPLY": 0x6A, "NUMPADDIVIDE": 0x6F, "NUMPADDECIMAL": 0x6E}
     vk = modifiers = 0
     for token in value.split("+"):
@@ -341,12 +341,10 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             default(variable, speed)
             animation = dict(id=identity, label=label, speedVariable=variable,
                 key=key or "", duration=duration, speed=speed, loop=loop,
-                autoplay=autoplay, tracks={}, boneTracks=[], nativeOutputs=[], sampleCount=sample_count,
+                autoplay=autoplay, tracks={}, boneTracks=[], transformTracks=[],
+                nativeOutputs=[], sampleCount=sample_count,
                 sampleRate=sample_rate)
             animations[identity] = animation
-            if key:
-                bindings.append(("KeyAnimation" + _identifier(identity), variable,
-                    "press", *_key_chord(key), 1.0, label, [1.0]))
             return animation
         require(abs(float(animation["duration"]) - float(duration)) <= 1e-5 and
                 animation["speed"] == speed and
@@ -443,6 +441,8 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             animation = merge_animation(identity, clip["label"], clip.get("key", ""),
                 clip["duration"], clip["speed"], clip["loop"], clip["autoplay"],
                 next(iter(sample_counts), None), variable, clip.get("sample_rate"), clip.get('_groupIdentity'))
+            if clip.get('clock') == 'clip':
+                animation['clock'] = 'clip'
             for shape, samples in clip["channels"].items():
                 state = runtime_parts[part_id]["shapes"].get(shape)
                 require(state is not None, "animated shape lacks a Format 3 control: " + shape)
@@ -480,21 +480,30 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
         material_ids.add(identity)
 
     for source in bone_animations:
-        decoded = _decode_bone_animation_payload(source["data"], source["id"])
         identity = _identifier(source["id"])
-        require(decoded["id"] == identity and decoded["skeleton"] == _identifier(source["skeleton"]),
+        skeleton = _identifier(source["skeleton"])
+        face = source.get('face_tracks', {})
+        decoded = (_decode_bone_animation_payload(source["data"], source["id"]) if source.get("data")
+                   else dict(id=identity, skeleton=skeleton, tracks=[], duration=source['duration'],
+                             loop=source['loop'], sample_rate=source['sample_rate']))
+        require(decoded["id"] == identity and decoded["skeleton"] == skeleton,
                 "sampled Bone animation identity differs: " + identity)
         speed = float(source.get("speed", 1.0))
         key = source.get("key", "")
         autoplay = bool(source.get("autoplay", False))
-        sample_count = len(decoded["tracks"][0]["samples"])
+        require(decoded['tracks'] or face, 'Animation has no bone or facial channels: ' + identity)
+        sample_count = len(decoded["tracks"][0]["samples"] if decoded['tracks'] else next(iter(face.values())))
         animation = merge_animation(identity, source.get("label", identity), key,
             decoded["duration"], speed, decoded["loop"], autoplay,
             sample_count, source.get("speedVariable") if identity not in animations else None,
             decoded["sample_rate"], source.get('_groupIdentity'))
-        require(all(len(values) == len(decoded["tracks"][0]["samples"])
+        clock = source.get('clock', 'eff')
+        require(clock in ('eff', 'game', 'clip') and animation.get('clock', clock) == clock,
+                'mixed Bone animation tracks must share one playback clock: ' + identity)
+        animation['clock'] = clock
+        require(all(len(values) == sample_count
                     for values in animation["tracks"].values()) and
-                all(len(track["samples"]) == len(decoded["tracks"][0]["samples"])
+                all(len(track["samples"]) == sample_count
                     for track in animation["boneTracks"]),
                 "mixed Animation tracks must share one sample timeline: " + identity)
         existing_bones = {(track["skeleton"], track["path"]) for track in animation["boneTracks"]}
@@ -503,15 +512,54 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             require(key not in existing_bones, "duplicate mixed Animation Bone target: " + identity)
             existing_bones.add(key)
             animation["boneTracks"].append(track)
-        sample_count = len(decoded["tracks"][0]["samples"])
-        require(all(len(values) == sample_count for values in animation["tracks"].values()),
-                "mixed Animation tracks must share one sample timeline: " + identity)
+        if face:
+            targets = animation.setdefault('faceTracks', [])
+            existing = {(track['skeleton'], track['control']) for track in targets}
+            for control, values in sorted(face.items()):
+                require(_face_control(control) and (skeleton, control) not in existing and
+                        len(values) == sample_count >= 2 and all(0 <= v <= 1 for v in values),
+                        'Invalid facial channel: ' + control)
+                targets.append(dict(skeleton=skeleton, control=control, samples=values))
+            require(len(targets) <= 128, 'Too many facial channels: ' + identity)
 
-    native_mounts = {}
+    author_mounts = {}
     for effect in effects:
         graph = effect.get('authorHierarchy')
         if graph:
             validate_author_hierarchy(graph)
+        for source in effect.get('_mount_tracks', ()):
+            require(graph and source['hierarchy'] == graph['id'],
+                    'author mount Animation hierarchy unresolved')
+            key = (source['id'], source['hierarchy'])
+            if key in author_mounts:
+                require(author_mounts[key] == source,
+                        'shared author mount Animation differs')
+                continue
+            author_mounts[key] = source
+            clip = merge_animation(source['id'], source['label'], source.get('key', ''),
+                source['duration'], source['speed'], source['loop'], source['autoplay'],
+                source['sample_count'], source.get('speedVariable'), source['sample_rate'],
+                source.get('_groupIdentity'))
+            targets = {(track['hierarchy'], track['path'])
+                       for track in clip['transformTracks']}
+            for track in source['tracks']:
+                target = (source['hierarchy'], track['path'])
+                require(target not in targets,
+                        'duplicate mixed Animation Transform target: ' + source['id'])
+                require(len(track['samples']) == source['sample_count'] and
+                        all(len(sample) == 10 for sample in track['samples']) and
+                        all(math.isfinite(value) for sample in track['samples'] for value in sample),
+                        'author mount Transform timeline differs: ' + source['id'])
+                targets.add(target)
+                clip['transformTracks'].append(dict(
+                    hierarchy=source['hierarchy'], path=track['path'],
+                    samples=track['samples']))
+
+    # Keep reading and exporting pre-unification author resources. New Blender
+    # exports use transformTracks above and do not create AnimationClip bundles.
+    native_mounts = {}
+    for effect in effects:
+        graph = effect.get('authorHierarchy')
         for source in effect.get('_mount_native', ()):
             require(graph and source['hierarchy'] == graph['id'], 'native mount hierarchy unresolved')
             key = (source['id'], source['hierarchy'])
@@ -523,6 +571,12 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                 source['duration'], source['speed'], source['loop'], source['autoplay'],
                 source['sample_count'], source.get('speedVariable'), source['sample_rate'], source.get('_groupIdentity'))
             clip['nativeOutputs'].append(source)
+
+    for clip in animations.values():
+        if clip.get('clock') == 'game':
+            require(not clip['nativeOutputs'] and not clip['transformTracks'] and
+                    not (clip['tracks'].keys() & material_tracks.keys()),
+                    'game rig Animation supports sampled bone, facial, and Part shape tracks: ' + clip['id'])
 
     effect_state = {}
     effect_bundle_labels = {}
@@ -614,7 +668,7 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                     effects=effect_state, authored_defaults=authored_defaults,
                     authored_controls=authored_controls)
 
-    require(not any(c.get('nativeOutputs') for c in animations.values()) and not any(e.get('authorHierarchy') for e in effect_state.values()), 'author Transform/native animations require controls=ini')
+    require(not any(c.get('nativeOutputs') or c.get('faceTracks') for c in animations.values()) and not any(e.get('authorHierarchy') for e in effect_state.values()), 'author Transform/native animations require controls=ini')
     writer = _ControlWriter()
     writer.string(CONTROLS_METADATA_STRUCTURE)
     writer.integer(6)
@@ -878,9 +932,46 @@ def _logical_source_path(value):
             all(part not in ('', '.', '..') for part in value.split('/')))
 
 
-def decode_animation_samples(data):
+def _part_material_scope(values, section):
+    scope = values.get("material_scope")
+    prefix = "material_binding."
+    bindings = {}
+    for key, value in values.items():
+        if key.startswith(prefix):
+            index, _, field = key[len(prefix):].partition(".")
+            require(index.isascii() and index.isdecimal() and len(index) <= 10 and
+                    index == str(int(index)), "invalid Part Material binding index: " + section)
+            bindings.setdefault(int(index), {})[field] = value
+    if scope is None:
+        require(not bindings, "Part Material bindings require a scope: " + section)
+        return
+    require(scope in ("visible", "shadows", "all") and values.get("material"),
+            "invalid Part Material scope: " + section)
+    require(scope != "all" or not bindings, "all Part Material scope cannot restrict its bindings: " + section)
+    require(sorted(bindings) == list(range(len(bindings))), "Part Material binding indices are not contiguous: " + section)
+    fields = ("mesh.path", "mesh.asset", "material.path", "material.asset")
+    seen = set()
+    for row in bindings.values():
+        require(set(row) == set(fields) and _logical_source_path(row["mesh.path"]) and
+                _logical_source_path(row["material.path"]) and row["mesh.asset"] and row["material.asset"],
+                "invalid Part Material binding: " + section)
+        identity = tuple(row[field] for field in fields)
+        require(identity not in seen, "duplicate Part Material binding: " + section)
+        seen.add(identity)
+
+
+def decode_animation_samples(data, native_library=None):
     reader = _MetadataReader(data)
-    require(reader.string() == 'EFF_ANIMATION_SAMPLES/1', 'animation samples structure differs')
+    structure = reader.string()
+    number, width_bytes = 'd', 8
+    if structure == 'EFF_ANIMATION_ACL/1':
+        from . import animation_acl
+        data = animation_acl.decode(data, native_library)
+        reader = _MetadataReader(data)
+        require(reader.string() == 'EFF_ANIMATION_FLOAT32/1', 'ACL decoder output structure differs')
+        number, width_bytes = 'f', 4
+    else:
+        require(structure == 'EFF_ANIMATION_SAMPLES/1', 'animation samples structure differs')
     result = []
     for width in (1, 10):
         channels = []
@@ -888,10 +979,10 @@ def decode_animation_samples(data):
         require(count <= (len(data) - reader.offset) // 8, 'animation channel extent differs')
         for _ in range(count):
             size = reader.integer()
-            require(2 <= size <= (len(data) - reader.offset) // (8 * width),
+            require(2 <= size <= (len(data) - reader.offset) // (width_bytes * width),
                     'animation sample extent differs')
-            values = struct.unpack_from('<' + str(size * width) + 'd', data, reader.offset)
-            reader.offset += 8 * size * width
+            values = struct.unpack_from('<' + str(size * width) + number, data, reader.offset)
+            reader.offset += width_bytes * size * width
             require(all(math.isfinite(v) and abs(v) <= 3.402823466e38 for v in values),
                     'animation sample is nonfinite or exceeds float')
             channels.append(list(values) if width == 1 else
@@ -899,6 +990,10 @@ def decode_animation_samples(data):
         result.append(channels)
     reader.end()
     return result
+
+
+def _face_control(name):
+    return re.fullmatch(r'(?:eye|brow|mouth)_[A-Za-z0-9_]{1,122}', name) is not None
 
 
 def read_controls_ini(root, ini, native_library=None):
@@ -978,17 +1073,20 @@ def read_controls_ini(root, ini, native_library=None):
             require(visible_variables <= defaults.keys(), 'INI visibility variable is unresolved: ' + section)
             parts[section] = dict(mesh=row.get('mesh', ''), material=row.get('material', ''),
                                   slot=int(row.get('material_slot', '0')),
-                                  visible=row['visible'], shapes={})
+                                  visible=row['visible'], shapes={}, source_shapes={})
             for key, variable in row.items():
                 if key.startswith('shape.'):
                     require(key[6:] and variable in controls, 'INI shape control is unresolved: ' + section)
                     parts[section]['shapes'][key[6:]] = variable
+                elif key.startswith('source_shape.'):
+                    require(key[13:] and variable in controls, 'INI source shape control is unresolved: ' + section)
+                    parts[section]['source_shapes'][key[13:]] = variable
         elif section.startswith('Animation'):
             identity = _identifier(section[len('Animation'):])
             source=row.get('samples')
             if source:
                 require(source in ini and ini[source].get('type') == 'animation-samples', 'animation sample resource is unresolved')
-                scalar,bone=decode_animation_samples(file(ini[source]['path']).read_bytes())
+                scalar,bone=decode_animation_samples(file(ini[source]['path']).read_bytes(), native_library)
             else:scalar,bone=[],[]
             outputs=[]
             indices={int(k.split('.')[1]) for k in row if k.startswith('native.')}
@@ -1004,37 +1102,86 @@ def read_controls_ini(root, ini, native_library=None):
                     defaults[variable] == speed, 'INI animation timing/control differs')
             if row.get('key'):
                 _key_chord(row['key'])
-            tracks = {row['track.' + str(i)]: values for i, values in enumerate(scalar)}
+            face_indices = {int(k.split('.')[1]) for k in row if k.startswith('face.')}
+            require(len(face_indices) <= 128 and face_indices <= set(range(len(scalar))) and
+                    {k for k in row if k.startswith('face.')} ==
+                    {'face.' + str(i) + '.' + f for i in face_indices for f in ('skeleton','control')},
+                    'INI facial channel indices differ')
+            faces = []
+            seen_faces = set()
+            for i in sorted(face_indices):
+                prefix='face.'+str(i)+'.'
+                skeleton, control = row[prefix+'skeleton'],row[prefix+'control']
+                require('Skeleton'+skeleton in ini and _face_control(control) and
+                        (skeleton, control) not in seen_faces and all(0 <= v <= 1 for v in scalar[i]),
+                        'INI facial channel target or weight differs')
+                seen_faces.add((skeleton, control))
+                faces.append(dict(skeleton=skeleton, control=control, samples=scalar[i]))
+            other_indices = set(range(len(scalar))) - face_indices
+            tracks = {row['track.' + str(i)]: scalar[i] for i in sorted(other_indices)}
             require({k for k in row if k.startswith('track.')} ==
-                    {'track.' + str(i) for i in range(len(scalar))}, 'INI animation scalar index is absent')
-            require(len(tracks) == len(scalar) and set(tracks) <= controls.keys(), 'INI animation track binding differs')
+                    {'track.' + str(i) for i in other_indices}, 'INI animation scalar index is absent')
+            require(len(tracks) == len(other_indices) and set(tracks) <= controls.keys(), 'INI animation track binding differs')
             for name, values in tracks.items():
                 control = controls[name]
                 require(all(control['minimum'] - 1e-6 <= v <= control['maximum'] + 1e-6 for v in values),
                         'INI animation exceeds channel range')
             bones = []
             bone_targets = set()
-            for i, values in enumerate(bone):
-                prefix = 'bone.' + str(i) + '.'
-                skeleton, path = row[prefix + 'skeleton'], row[prefix + 'path']
-                require('Skeleton' + skeleton in ini and _valid_bone_path(path) and
-                        (skeleton, path) not in bone_targets, 'INI bone track Skeleton/path is unresolved or duplicated')
-                bone_targets.add((skeleton, path))
-                require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
-                            all(v > 0 for v in sample[7:]) for sample in values), 'INI bone sample transform differs')
-                bones.append(dict(skeleton=skeleton, path=path, samples=values))
+            transforms = []
+            bone_indices = {int(k.split('.')[1]) for k in row if k.startswith('bone.')}
+            transform_indices = {int(k.split('.')[1]) for k in row if k.startswith('transform.')}
+            require(not (bone_indices & transform_indices) and
+                    bone_indices | transform_indices == set(range(len(bone))),
+                    'INI animation transform channel indices differ')
             require({k for k in row if k.startswith('bone.')} ==
-                    {'bone.' + str(i) + '.' + field for i in range(len(bone)) for field in ('skeleton', 'path')},
-                    'INI animation bone index is absent')
+                    {'bone.' + str(i) + '.' + field for i in bone_indices for field in ('skeleton', 'path')},
+                    'INI animation bone binding fields differ')
+            require({k for k in row if k.startswith('transform.')} ==
+                    {'transform.' + str(i) + '.' + field for i in transform_indices for field in ('hierarchy', 'path')},
+                    'INI animation Transform binding fields differ')
+            for i, values in enumerate(bone):
+                if i in bone_indices:
+                    prefix = 'bone.' + str(i) + '.'
+                    skeleton, path = row[prefix + 'skeleton'], row[prefix + 'path']
+                    require('Skeleton' + skeleton in ini and _valid_bone_path(path) and
+                            (skeleton, path) not in bone_targets, 'INI bone track Skeleton/path is unresolved or duplicated')
+                    bone_targets.add((skeleton, path))
+                    require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
+                                all(v > 0 for v in sample[7:]) for sample in values), 'INI bone sample transform differs')
+                    bones.append(dict(skeleton=skeleton, path=path, samples=values))
+                else:
+                    prefix = 'transform.' + str(i) + '.'
+                    hierarchy, path = row[prefix + 'hierarchy'], row[prefix + 'path']
+                    graph = hierarchies.get(hierarchy)
+                    require(graph and path in {node['path'] for node in graph['nodes']} and
+                            (hierarchy, path) not in bone_targets,
+                            'INI author Transform hierarchy/path is unresolved or duplicated')
+                    bone_targets.add((hierarchy, path))
+                    require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
+                                all(v > 0 for v in sample[7:]) for sample in values), 'INI author Transform sample differs')
+                    transforms.append(dict(hierarchy=hierarchy, path=path, samples=values))
             counts = {len(v) for v in scalar + bone}
             require(len(counts)<=1 and bool(scalar or bone or outputs), 'animation channels do not share a timeline')
+            require(not ({o['hierarchy'] for o in outputs} &
+                         {track['hierarchy'] for track in transforms}),
+                    'Animation hierarchy cannot mix native Clip and sampled Transform outputs')
             sample_count = next(iter(counts)) if counts else 2
             sample_rate = int(row.get('sample_rate', max(1, round((sample_count - 1) / duration))))
             require(sample_rate > 0, 'INI animation sample rate differs')
+            clock = row.get('clock', 'eff')
+            require(clock in ('eff', 'game', 'clip') and
+                    (clock != 'game' or not outputs and not transforms),
+                    'game rig Animation clock or native output differs: ' + identity)
             animations[identity] = dict(id=identity, label=row.get('label', section),
                 duration=duration, speed=speed, speedVariable=variable, loop=boolean(row['loop']),
                 autoplay=boolean(row['autoplay']), key=row.get('key', ''), sampleRate=sample_rate,
-                tracks=tracks, boneTracks=bones,nativeOutputs=outputs)
+                tracks=tracks, boneTracks=bones, transformTracks=transforms,
+                nativeOutputs=outputs)
+            if faces:
+                animations[identity]['faceTracks'] = faces
+            if clock != 'eff':
+                animations[identity]['clock'] = clock
         elif section.startswith('EffectAttachment') and not row.get('path'):
             variable = row['variable']
             require(variable in controls and controls[variable]['minimum'] == 0 and
@@ -1148,6 +1295,12 @@ def read_controls_ini(root, ini, native_library=None):
                 if binding['target'] == 'shape.weight':
                     require(binding['channel'] and binding['channel'] not in parts[binding['part']]['shapes'], 'duplicate/empty shape binding')
                     parts[binding['part']]['shapes'][binding['channel']] = binding['variable']
+    shape_variables = {variable for part in parts.values() for group in ('shapes', 'source_shapes')
+                       for variable in part[group].values()}
+    for clip in animations.values():
+        if clip.get('clock') in ('game', 'clip'):
+            require(clip['tracks'].keys() <= shape_variables and not (clip['tracks'].keys() & material_tracks.keys()),
+                    'game rig Animation scalar must bind to a Part shape: ' + clip['id'])
     speeds = [clip['speedVariable'] for clip in animations.values()]
     require(len(set(speeds)) == len(speeds), 'INI animation speed variables alias another group')
     return dict(defaults=defaults, persistent=persistent, controls=controls, bindings=bindings,
@@ -1161,7 +1314,7 @@ def _chord_text(vk, modifiers):
     names = {8: 'BACKSPACE', 9: 'TAB', 13: 'ENTER', 16: 'SHIFT', 17: 'CTRL',
              18: 'ALT', 27: 'ESC', 32: 'SPACE', 33: 'PAGEUP', 34: 'PAGEDOWN',
              35: 'END', 36: 'HOME', 37: 'LEFT', 38: 'UP', 39: 'RIGHT',
-             40: 'DOWN', 45: 'INSERT', 46: 'DELETE', 20: 'CAPSLOCK', 192: 'TILDE',
+             40: 'DOWN', 45: 'INSERT', 46: 'DELETE', 20: 'CAPSLOCK', 192: 'TILDE', 191: '/',
              107: 'NUMPADPLUS', 109: 'NUMPADMINUS', 106: 'NUMPADMULTIPLY',
              111: 'NUMPADDIVIDE', 110: 'NUMPADDECIMAL'}
     if 48 <= vk <= 57 or 65 <= vk <= 90:
@@ -1212,7 +1365,7 @@ def read_hierarchies(ini):
     return result
 
 
-def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None):
+def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, animation_library=None):
     # UUIDs stay author provenance. Public switches use the same readable
     # relationship name as the attachment rather than the internal scene ID.
     aliases = {effect['variable']: '$fx_' + (effect_ids or {}).get(identity, identity)
@@ -1258,7 +1411,8 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None):
     for identity, clip in sorted(state['animations'].items()):
         writer = _ControlWriter()
         writer.string('EFF_ANIMATION_SAMPLES/1')
-        writer.integer(len(clip['tracks']))
+        faces = clip.get('faceTracks', ())
+        writer.integer(len(clip['tracks']) + len(faces))
         values = dict(label=clip['label'] or identity, duration=_number(clip['duration']),
                       speed_variable=clip['speedVariable'], speed=_number(clip['speed']),
                       loop=str(int(clip['loop'])), autoplay=str(int(clip['autoplay'])),
@@ -1266,15 +1420,30 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None):
                           1, round((clip['sampleCount'] - 1) / clip['duration'])))))
         if clip['key']:
             values['key'] = clip['key']
+        if clip.get('clock') in ('game', 'clip'):
+            values['clock'] = clip['clock']
         for index, (variable, samples) in enumerate(sorted(clip['tracks'].items())):
             values['track.' + str(index)] = variable
             writer.integer(len(samples))
-            for sample in samples:
-                writer.data.extend(struct.pack('<d', sample))
-        writer.integer(len(clip['boneTracks']))
+            writer.data.extend(struct.pack(f'<{len(samples)}d', *samples))
+        for index, track in enumerate(faces, len(clip['tracks'])):
+            prefix = 'face.' + str(index) + '.'
+            values[prefix+'skeleton'] = track['skeleton']
+            values[prefix+'control'] = track['control']
+            writer.integer(len(track['samples']))
+            writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
+        writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())))
         for index, track in enumerate(clip['boneTracks']):
             values['bone.' + str(index) + '.skeleton'] = track['skeleton']
             values['bone.' + str(index) + '.path'] = track['path']
+            writer.integer(len(track['samples']))
+            for sample in track['samples']:
+                writer.data.extend(struct.pack('<10d', *sample))
+        transform_offset = len(clip['boneTracks'])
+        for index, track in enumerate(clip.get('transformTracks', ())):
+            channel = transform_offset + index
+            values['transform.' + str(channel) + '.hierarchy'] = track['hierarchy']
+            values['transform.' + str(channel) + '.path'] = track['path']
             writer.integer(len(track['samples']))
             for sample in track['samples']:
                 writer.data.extend(struct.pack('<10d', *sample))
@@ -1285,14 +1454,23 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None):
             target=Path(root)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(output['data'])
             ini[resource]={'type':'animation-clip','path':relative}
             values.update({prefix+'hierarchy':output['hierarchy'],prefix+'resource':resource,prefix+'asset':output['asset']})
-        if not clip['tracks'] and not clip['boneTracks']:
+        if not clip['tracks'] and not clip['boneTracks'] and not clip.get('transformTracks') and not faces:
             ini['Animation'+_identifier(identity)]=values
             continue
         relative = paths[identity]
         sample_id = 'ResourceSamples_' + _identifier(identity)
         path = Path(root) / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(writer.finish())
+        sample_bytes = writer.finish()
+        if animation_library:
+            from . import animation_acl
+            # Sampling is uniform over the exact INI duration. The requested
+            # UI rate may have been rounded up to an integer number of intervals.
+            rate = max(1.0, (clip['sampleCount'] - 1) / clip['duration'])
+            sample_bytes = animation_acl.encode(sample_bytes, rate, animation_library)
+        require(len(sample_bytes) <= 64*1024*1024,
+                'Animation samples exceed 64 MiB; reduce the sample rate or frame range: ' + clip['label'])
+        path.write_bytes(sample_bytes)
         ini[sample_id] = {'type': 'animation-samples', 'path': relative}
         values['samples'] = sample_id
         ini['Animation' + _identifier(identity)] = values
@@ -1367,7 +1545,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                             key_switch_enabled=True, target_bundles=None,
                             preserved_controls=None, preserved_bindings=None,
                             skeletons=(), bone_animations=(), mod_type="", texture_template=None,
-                            control_program_source=None, extra_resources=None):
+                            control_program_source=None, extra_resources=None, animation_library=None):
     """Write one final Format 3 author directory from typed Blender records."""
     import hashlib
     import os
@@ -1475,6 +1653,13 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                     "$shape_" + token + "_" + _identifier(control["identity"]))
     for part in parts:
         section = ids_by_part[part["partId"]]
+        if part.get("animationOnly"):
+            skeleton = _identifier(part["gameSkeleton"])
+            values = {"visible": "1", "additive": "true", "game_skeleton": skeleton}
+            for shape, variable in shape_variables[section].items():
+                values["source_shape." + shape] = variable
+            ini[section] = values
+            continue
         mesh_id = _identifier("Mesh_" + section)
         mesh_file = mesh_paths[part["partId"]]
         mesh_values = {"path": mesh_file}
@@ -1509,12 +1694,30 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         require(isinstance(afterimage, bool), "Format 3 Part afterimage setting is invalid: " + section)
         if not afterimage:
             values["afterimage"] = "false"
+        additive = part.get("additive", False)
+        require(isinstance(additive, bool), "Format 3 Part additive setting is invalid: " + section)
+        if additive:
+            values["additive"] = "true"
+        if part.get("gameSkeleton"):
+            game_skeleton = part["gameSkeleton"]
+            require(additive and identifier(game_skeleton) == game_skeleton,
+                    "Format 3 Part game_skeleton requires an additive Part and a Skeleton ID: " + section)
+            values["game_skeleton"] = game_skeleton
         if material_id:
             material_id = _identifier(material_id)
             require(material_id in material_ids,
                     "Format 3 Part Material is not declared: " + section)
             values["material"] = material_id
+        if "materialScope" in part:
+            values["material_scope"] = part["materialScope"]
+        for index, identities in enumerate(part.get("materialBindings", ())):
+            for field, identity in zip(("mesh.path", "mesh.asset", "material.path", "material.asset"), identities):
+                values[f"material_binding.{index}.{field}"] = identity
+        _part_material_scope(values, section)
         for shape, variable in shape_variables[section].items(): values["shape." + shape] = variable
+        for shape, variable in part.get("sourceShapes", {}).items():
+            require(additive and shape, "Format 3 source shape requires an additive Part and a channel name: " + section)
+            values["source_shape." + shape] = variable
         ini[section] = values
 
     independent_meshes = list(extra_resources.get('meshes', ()))
@@ -1611,13 +1814,18 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         values["skeleton"] for section, values in ini.items()
         if section.startswith("Mesh") and values.get("skeleton")
     }
+    game_skeletons = {
+        values["game_skeleton"] for section, values in ini.items()
+        if section.startswith("Part") and values.get("game_skeleton")
+    }
     require(referenced_skeletons <= skeleton_ids,
             "Format 3 Mesh references an undeclared Skeleton: " +
             repr(sorted(referenced_skeletons - skeleton_ids)))
     require(retargets_by_skeleton.keys() <= referenced_skeletons,
             "Format 3 retarget Skeleton is not used by any Mesh")
-    require({ _identifier(animation["skeleton"]) for animation in bone_animations } <= referenced_skeletons,
-            "Format 3 Animation Skeleton is not used by any Mesh")
+    require({_identifier(animation["skeleton"]) for animation in bone_animations}
+            <= referenced_skeletons | game_skeletons,
+            "Format 3 Animation Skeleton is not used by any Mesh or Part")
 
     animation_ids = set()
     for animation in bone_animations:
@@ -1749,7 +1957,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             state['persistent'].discard(variable)
         # These channels are recreated by the shared compiler, never serialized
         # as a second source of author declarations.
-    _write_controls_ini(root, ini, state, effect_resources, effect_ids)
+    _write_controls_ini(root, ini, state, effect_resources, effect_ids, animation_library)
     if text:
         for key in list(ini['Constants']):
             if (key[8:] if key.startswith('persist ') else key) in owned:
@@ -2357,7 +2565,7 @@ def _validate_effres(path, expected_kind):
     return metadata, payload_bytes
 
 
-def read_format3_directory(root):
+def read_format3_directory(root, native_library=None):
     """Return publication metadata after checking relationships, DDS and envelopes."""
     root = Path(root).resolve()
     ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
@@ -2373,8 +2581,26 @@ def read_format3_directory(root):
     dds_rows = {}
     for section in ini.sections():
         if section.startswith("Part"):
+            _part_material_scope(ini[section], section)
             require(ini[section].get("afterimage", "true") in ("true", "false", "1", "0"),
                     "Format 3 Part afterimage setting is invalid: " + section)
+            additive = ini[section].get("additive", "false")
+            require(additive in ("true", "false", "1", "0"),
+                    "Format 3 Part additive setting is invalid: " + section)
+            require(additive in ("true", "1") or not any(k.startswith("source_shape.") for k in ini[section]),
+                    "Format 3 Part source shapes require an additive Part: " + section)
+            game_skeleton = ini[section].get("game_skeleton")
+            if "mesh" not in ini[section]:
+                require(ini[section].get("visible") == "1" and game_skeleton and
+                        all(key in ("visible", "additive", "game_skeleton") or key.startswith("source_shape.")
+                            for key in ini[section]),
+                        "invalid Format 3 animation-only Part: " + section)
+            if game_skeleton is not None:
+                mesh = ini[section].get("mesh", "")
+                require(additive in ("true", "1") and identifier(game_skeleton) == game_skeleton and
+                        "Skeleton" + game_skeleton in ini and
+                        (mesh not in ini or game_skeleton != ini[mesh].get("skeleton")),
+                        "Format 3 Part game_skeleton requires an additive Part and a distinct Skeleton: " + section)
         if section in ("Mod", "Constants") or section.startswith(("Part", "Replace", "AttachEffect", "Key", "Control", "ShapeControl", "Animation", "MaterialTrack", "Parameter", "Action", "Event", "Binding", "UI", "Hierarchy")):
             continue
         expected_kind = None
@@ -2431,7 +2657,6 @@ def read_format3_directory(root):
             require((root/relative).stat().st_size>=48, "native Animation resource truncated")
             continue
         if kind == 9:
-            decode_animation_samples((root / relative).read_bytes())
             continue
         metadata, payload_bytes = _validate_effres(root / relative, kind)
         resource_metadata[relative] = (metadata, payload_bytes)
@@ -2504,7 +2729,7 @@ def read_format3_directory(root):
     require(control_mode in ('ini', 'resource') and (control_mode == 'ini' or 'ResourceControls' in ini),
             'format-3 controls mode or ResourceControls is invalid')
     if control_mode == 'ini':
-        controls = read_controls_ini(root, ini)
+        controls = read_controls_ini(root, ini, native_library)
         _validate_retarget_animation_ownership(retargets_by_skeleton, controls["animations"])
     files = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
     if mod_type == "effect":
@@ -2516,7 +2741,7 @@ def read_format3_directory(root):
         forbidden.extend(section for section in ini.sections()
                          if section.startswith("Resource") and
                          ini[section].get("type", "") not in
-                         {"controls", "effect", "effect-author", "animation-clip"})
+                          {"controls", "effect", "effect-author", "animation-samples", "animation-clip"})
         require(effect_sections and not forbidden,
                 "standalone Format 3 Effect Mod contains character resources or no effects")
     return dict(format=3, modId=ini["Mod"]["id"], modType=mod_type, _files=files)

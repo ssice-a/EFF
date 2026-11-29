@@ -214,6 +214,63 @@ void RendererBoundsIntegration(){
            "ordinary author parent or weighted Renderer bone slot differs");
  }
  std::cout<<"PASS ordinary author bones: native slot binding, unweighted parent, shared Parts, isolated roots, no Physics\n";
+
+ // An imported standalone rig has an empty source root followed by authored
+ // bones. The matched Renderer's native root bone can be on a sibling branch.
+ auto addSpine=[&](int64_t owner,int64_t bone,int64_t parent,int64_t renderer){
+  fixture.Add(owner,0);fixture.Add(bone,1);
+  SetString(fixture.T(owner),Child(fixture.T(owner),fixture.V(owner),"m_Name"),"Spine");
+  fixture.Pointer(bone,"m_GameObject",owner);fixture.Pointer(bone,"m_Father",parent);
+  fixture.List(owner,"m_Component",{bone},"component");fixture.List(parent,"m_Children",{bone});
+  fixture.Pointer(renderer,"m_RootBone",bone);fixture.SetList(renderer,"m_Bones",{bone});
+  if(renderer==13)fixture.Pointer(renderer,"m_SkinningRoot",bone);
+ };
+ addSpine(40,41,11,13);addSpine(50,51,21,23);
+ auto standaloneInput=fixture.BytesOf();
+ package.rules["R"].parts={"Q"};
+ package.parts["Q"]=package.parts.at("P");
+ package.parts["Q"].additive=true;
+ parts.front().part="Q";
+ uses.clear();
+ for(int64_t id:{13,23})uses[id].push_back({"rig","Q",skeleton,&package.meshes.at("M").bones,true});
+ uses[13].push_back({"rig","SiblingPart",skeleton,&package.meshes.at("M").bones,true});
+ EiemPhysicsInput::MemberBuilder standaloneBuilder(standaloneInput,fixture.cab,package,assets,noPhysics);
+ standaloneBuilder.SetSkeletonUses(uses);
+ auto standalone=standaloneBuilder.Build();
+ auto standaloneSlots=standaloneBuilder.TakeAuthorBoneSlots();
+ auto standaloneRoots=standaloneBuilder.TakeAuthorRigRoots();
+ auto standaloneLayout=ParseSerialized(standalone);
+ auto parent=[&](int64_t id){
+  const auto& type=standaloneLayout.types.at(standaloneLayout.objects.at(id).type);
+  auto value=ObjectValue(standalone,standaloneLayout,id);
+  return NullableReference(type,Child(type,value,"m_Father"),standaloneLayout,fixture.cab).second;
+ };
+ for(int64_t id:{13,23}){
+  const auto& palette=standaloneSlots.at({id,"Q"});
+  Require(parent(parent(palette.at(1)))==palette.at(0)&&parent(palette.at(0))==id-2,
+          "independent Skeleton did not bind the synthetic root on its own actor");
+ }
+ Require(standaloneSlots.at({13,"Q"})==standaloneSlots.at({13,"SiblingPart"})&&
+         standaloneSlots.at({13,"Q"})!=standaloneSlots.at({23,"Q"}),
+         "independent Skeleton did not share mounts only within each actor");
+ RendererMemberBuilder standaloneRenderers(standalone,fixture.cab,package,assets,parts);
+ standaloneRenderers.SetBoundsCache(cache);
+ standaloneRenderers.SetAuthorBoneSlots(standaloneSlots);
+ standaloneRenderers.SetAuthorRigRoots(standaloneRoots);
+ auto assembled=standaloneRenderers.Build();
+ auto assembledLayout=ParseSerialized(assembled.bytes);
+ Require(assembled.parts.size()==2,"independent Renderer parts did not assemble both instances");
+ for(const auto& part:assembled.parts){
+  const auto& type=assembledLayout.types.at(assembledLayout.objects.at(part.renderer).type);
+  auto renderer=ObjectValue(assembled.bytes,assembledLayout,part.renderer);
+  auto rigRoot=standaloneRoots.at({part.sourceRenderer,"Q"});
+  Require(part.renderer!=part.sourceRenderer&&part.bones.front()==rigRoot&&
+          NullableReference(type,Child(type,renderer,"m_RootBone"),assembledLayout,fixture.cab).second==rigRoot&&
+          NullableReference(type,Child(type,renderer,"m_SkinningRoot"),assembledLayout,fixture.cab).second==
+              (part.sourceRenderer==13?rigRoot:0),
+          "standalone Renderer retained a donor root or changed a null skinning root");
+ }
+ std::cout<<"PASS independent Skeleton with a sibling native root: mount and palette stay on the matched actor\n";
 }
 } // namespace
 #ifndef EIEM_AUTHOR_BUILDER_FIXTURE_ONLY

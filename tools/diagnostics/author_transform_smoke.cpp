@@ -88,6 +88,63 @@ node=Pivot/Tip
  rejected(change("HierarchyOrbit","node.1.path","Missing/Tip"));rejected(change("HierarchyOrbit","node.1.rotation","0,0,0,0"));rejected(change("EffectAttachmentRing","node","Missing"));rejected(change("AnimationSpin","native.0.resource","Absent"));rejected(change("ResourceClip","path","../escape.ab"));
  auto mixed=sections;for(auto& s:mixed)if(s.id=="AnimationSpin"){s.values["samples"]="Samples";s.values["track.0"]="$shape";}
  auto mixedState=read(mixed);p.shapeAnimations=mixedState.animations;player.Prepare(p);player.Advance(p,p.defaults,.25);Require(player.output.at("$shape")==.5&&player.clips.at("Spin").time==.25,"mixed outputs use different clocks");
+ auto unified=sections;unified.erase(std::remove_if(unified.begin(),unified.end(),[](const Section& section){return section.id=="ResourceClip";}),unified.end());
+ for(auto& s:unified)if(s.id=="AnimationSpin"){for(auto i=s.values.begin();i!=s.values.end();)if(Begins(i->first,"native."))i=s.values.erase(i);else ++i;
+  s.values["samples"]="Samples";s.values["track.0"]="$shape";s.values["transform.0.hierarchy"]="Orbit";s.values["transform.0.path"]="Pivot";}
+ auto readUnified=EiemAuthorControlsIni::Read(unified,[](const std::string&){EiemAuthorControlsIni::Samples samples;samples.scalar={{0,1}};
+  std::array<float,10> rest{0,0,0,0,0,0,1,1,1,1},raised{1,0,0,0,0,0,1,1,1,1};samples.bone={{rest,raised}};return samples;},
+  [](const std::string&){return EiemAuthorResourceMetadata::Effect{"ResourceEffect","effects/ring.effres",std::string(64,'A'),64};});
+ auto& unifiedClip=readUnified.animations.at("Spin");Require(unifiedClip.transformTracks.size()==1&&unifiedClip.transformTracks.front().hierarchy=="Orbit"&&unifiedClip.transformTracks.front().path=="Pivot","unified author Transform binding differs");
+ Package unifiedPackage;unifiedPackage.id="Mounts";unifiedPackage.defaults=readUnified.defaults;unifiedPackage.persistent=readUnified.persistent;unifiedPackage.controls=readUnified.controls;unifiedPackage.shapeAnimations=readUnified.animations;
+ EiemShapeAnimation::Player unifiedPlayer;unifiedPlayer.Prepare(unifiedPackage);unifiedPlayer.Advance(unifiedPackage,unifiedPackage.defaults,.25);
+ auto pose=unifiedPlayer.transformOutput.at({"Orbit","Pivot"});Require(std::abs(pose[0]-.25f)<1e-6&&std::abs(unifiedPlayer.output.at("$shape")-.25)<1e-6,"sampled mount TRS and scalar animation do not share one clock");
+ unifiedPlayer.Stop(unifiedPackage.shapeAnimations.at("Spin"));Require(unifiedPlayer.transformOutput.empty(),"stopped author Transform output was retained");
+ unifiedPackage.shapeAnimations.at("Spin").clipClock=true;
+ unifiedPlayer.Prepare(unifiedPackage);unifiedPlayer.Advance(unifiedPackage,unifiedPackage.defaults,.25);
+ Require(std::abs(unifiedPlayer.transformOutput.at({"Orbit","Pivot"})[0]-.25f)<1e-6&&
+         std::abs(unifiedPlayer.output.at("$shape")-.25)<1e-6,
+         "game rig clip clock did not drive scalar and author Transform tracks");
+ auto clipSections=unified;
+ const std::string extra=R"ini([SkeletonRig]
+[MaterialCloth]
+[ControlGlow]
+variable=$glow
+label=Glow
+min=0
+max=1
+[MaterialTrackGlow]
+variable=$glow
+material=MaterialCloth
+property=_Glow
+kind=FLOAT
+component=0
+)ini";
+ auto extraSections=ParseIni(Bytes(extra.begin(),extra.end()));
+ clipSections.insert(clipSections.end(),extraSections.begin(),extraSections.end());
+ for(auto& s:clipSections){
+  if(s.id=="Constants")s.values["$glow"]="0";
+  if(s.id=="AnimationSpin"){
+   s.values["clock"]="clip";s.values["track.0"]="$glow";
+   s.values["bone.1.skeleton"]="Rig";s.values["bone.1.path"]="Root";
+  }
+ }
+ auto clipState=EiemAuthorControlsIni::Read(clipSections,[](const std::string&){
+  EiemAuthorControlsIni::Samples samples;samples.scalar={{0,1}};
+  std::array<float,10> rest{0,0,0,0,0,0,1,1,1,1},raised{1,0,0,0,0,0,1,1,1,1};
+  samples.bone={{rest,raised},{rest,raised}};return samples;
+ },[](const std::string&){return EiemAuthorResourceMetadata::Effect{"ResourceEffect","effects/ring.effres",std::string(64,'A'),64};});
+ const auto& parsedClip=clipState.animations.at("Spin");
+ Require(parsedClip.clipClock&&parsedClip.boneTracks.size()==1&&parsedClip.transformTracks.size()==1&&
+         clipState.materialAnimations.count("Spin"),"clip clock mixed INI bindings differ");
+ auto gameSections=clipSections;
+ for(auto& s:gameSections)if(s.id=="AnimationSpin")s.values["clock"]="game";
+ bool gameRejected=false;
+ try{EiemAuthorControlsIni::Read(gameSections,[](const std::string&){
+  EiemAuthorControlsIni::Samples samples;samples.scalar={{0,1}};
+  std::array<float,10> rest{0,0,0,0,0,0,1,1,1,1};samples.bone={{rest,rest},{rest,rest}};return samples;
+ },[](const std::string&){return EiemAuthorResourceMetadata::Effect{"ResourceEffect","effects/ring.effres",std::string(64,'A'),64};});}
+ catch(const std::exception&){gameRejected=true;}
+ Require(gameRejected,"game instance clock accepted an unsynchronized author Transform");
  bool binaryRejected=false;try{EiemRuntimeAuthorDirectory::Writer w;EiemAuthorControlMetadata::Write(w,state);}catch(...){binaryRejected=true;}Require(binaryRejected,"binary controls silently lost native mount data");
- std::cout<<"PASS author mounts: INI hierarchy/provenance validation, native-only/mixed shared clocks, loop/pause/conflicts and no binary data loss\n";
+ std::cout<<"PASS author mounts: INI hierarchy/provenance validation, legacy native Clip compatibility, shared compressed TRS/scalar clock, stop reset and no binary data loss\n";
  }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

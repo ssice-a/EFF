@@ -27,6 +27,17 @@ inline Layout Parse(const Bytes& header,size_t fileBytes){
  result.bytes=MipBytes(result.width,result.height,result.mips,result.format);
  Require(result.offset<=fileBytes&&result.bytes==fileBytes-result.offset,"DDS mip data extent differs");return result;
 }
+inline Layout LimitSize(Layout layout,unsigned maxSize){
+ while(maxSize&&layout.mips>1&&std::max(layout.width,layout.height)>maxSize){
+  const auto skipped=MipBytes(layout.width,layout.height,1,layout.format);
+  layout.offset+=skipped;
+  layout.bytes-=skipped;
+  layout.width=std::max(1u,layout.width/2);
+  layout.height=std::max(1u,layout.height/2);
+  --layout.mips;
+ }
+ return layout;
+}
 inline Bytes Header(unsigned width,unsigned height,unsigned mips,unsigned format,bool linear){
  auto bytes=MipBytes(width,height,mips,format);Require(bytes<=UINT32_MAX,"DDS mip data too large");Bytes result(148);memcpy(result.data(),"DDS ",4);
  auto put=[&](size_t at,uint32_t n){for(unsigned i=0;i<4;++i)result.at(at+i)=static_cast<unsigned char>(n>>(8*i));};

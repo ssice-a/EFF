@@ -287,7 +287,7 @@ int main(int argc,char** argv) {
         const auto variables=RuntimeShapes::variables;
         const auto keys=RuntimeShapes::keys;const auto held=RuntimeShapes::held;
         const auto graph=RuntimeControls::controlGraph;const auto animations=RuntimeControls::animations;
-        const auto selected=RuntimeControls::selected;RuntimeControls::selected="fixture";
+        const auto selected=RuntimeControls::selectedCharacter;RuntimeControls::selectedCharacter="fixture";
       RuntimeShapes::keys.clear();RuntimeShapes::variables.clear();RuntimeShapes::held.clear();
       RuntimeShapes::variables["fixture"]={{"shape",0},{"switch",0}};
       RuntimeShapes::keys["fixture"]={
@@ -314,7 +314,7 @@ int main(int argc,char** argv) {
       Require(RuntimeShapes::variables["fixture"]["switch"]==2,"cycle loses physical release edge");
         RuntimeShapes::variables=variables;RuntimeShapes::keys=keys;RuntimeShapes::held=held;
         RuntimeControls::controlGraph=graph;RuntimeControls::animations=animations;
-        RuntimeControls::selected=selected;
+        RuntimeControls::selectedCharacter=selected;
     }
     // Exercise the regular frame hook through Update and the actual weight
     // writer/readback. No Capture or capture-controller Tick occurs here.

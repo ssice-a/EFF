@@ -4,13 +4,13 @@
 
 AnimeStudio exports source assets and templates. Blender creates and compiles each independent Mod. EFF applies the compiled rules before the game creates resources and uses the game's model lifecycle for reloads.
 
-Paired releases: **EFF v2.0.5, EFF Blender v0.50.2, AnimeStudio v1.9.1**. There is one production DLL package. The DLL accepts Format 3 only; Mod Manager v0.2.1 converts legacy packages offline.
+Paired releases: **EFF v2.0.19, EFF Blender v0.50.39, AnimeStudio v1.9.9**. There is one production DLL package. The DLL accepts Format 3 only; Mod Manager v0.2.8 converts legacy packages offline.
 
 See the illustrated quick tutorial for installation, extraction, Blender editing and export: [English](Mod%20Tutorial_EN.md) · [中文](Mod%20Tutorial.md).
 
 ## Install
 
-Download `EFF_v2.0.5_dll.zip` from [Releases](https://github.com/ssice-a/EFF/releases), quit the game and extract beside `Endfield.exe`. The current proxy forwarders support Windows installations at `C:\Windows`; other system directories are not supported yet. Preserve `plugin/eff.ini`, your Mods and their `state.ini` when upgrading.
+Download `EFF_v2.0.19_dll.zip` from [Releases](https://github.com/ssice-a/EFF/releases), quit the game and extract beside `Endfield.exe`. The current proxy forwarders support Windows installations at `C:\Windows`; other system directories are not supported yet. Preserve `plugin/eff.ini`, your Mods and their `state.ini` when upgrading.
 
 ```text
 d3dcompiler_47.dll
@@ -34,8 +34,9 @@ The production DLL and proxies statically link their own C/C++ runtime implement
 - Independent character Mods; characters without a Mod retain original assets.
 - Skinned Mesh and static MeshFilter/MeshRenderer replacement, materials, textures and visibility. Static Renderers do not support runtime shape controls.
 - One source Renderer can expand into multiple author parts. Unspecified targets retain original content. Materials and textures may use game templates or author-created data.
-- **Ins** opens independent keyboard checkboxes for each Mod, all enabled by default. Multiple Mods can respond to the same key. The dropdown selects the Mod whose buttons and sliders are shown. Key switches, shape controls and saved player values remain supported.
+- **Ins** groups Mods by character. The Appearance tab lets you keep the existing composition rules, use the original appearance, or select an installed appearance Mod. That choice is saved and can be paired with a separate animation Mod for the character. Animation, key bindings and parameters are shown by source Mod. Author panels share those same Mod settings. Multiple enabled Mods can respond to the same key.
 - **F10** reads the full current Mod set, handles additions/removals/changes and the empty set, and reloads supported world/display owners with animation, weapon and audio rebinding. Failed preparation or submission keeps the current generation.
+- **F11** temporarily suspends all Mods and restores original assets on supported model owners. Press it again to restore enabled Mods. F10 keeps the suspension in effect.
 - Shape Keys clips have independent playback groups and play/stop shortcuts. Ins provides pause and persistent live speed controls without resetting playback phase.
 - Effects can ship as standalone Mods or attach to a character Mesh bone. They follow the model lifecycle, can be toggled by key, reload with all Mod resources through F10, and cover all LODs.
 - Animated material parameters and effect resources use the same Mod export and reload pipeline; Mods are discovered recursively below `plugin/mods`.
@@ -48,6 +49,8 @@ a verified page owner reject reload before mutation.
 Set `key_switch_enabled=0` or `1` under `[Mod]` in each `mod.ini`, then press F10 to apply manual edits. An omitted flag defaults to enabled. The Ins checkboxes apply immediately and save this same field; disabling keys preserves the Mod's resources and current values.
 
 DLL updates require a game restart. Wait for active model loads to finish before requesting reload. Global shortcuts and camera fade behavior are configured in `plugin/eff.ini`.
+
+For lower VRAM use, set `mod_texture_max_size=4096` or `2048` under `[Graphics]` in `plugin/eff.ini` and press F10. The default value, `0`, keeps the authored resolution. The limit skips larger levels from the Mod DDS's existing mip chain. A DDS with too few levels uses its smallest available mip and logs `insufficientMips=1`. Game-owned textures retain the game's settings.
 
 ## Author workflow
 

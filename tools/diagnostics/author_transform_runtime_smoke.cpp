@@ -14,6 +14,8 @@ struct BoneArray {char header[24]{};size_t size=1;void* bone=nullptr;};
 std::map<void*,BoneArray> palettes;
 std::map<void*,unsigned> boneWrites;
 std::map<void*,float> boneHeights;
+std::map<void*,std::array<float,3>> positions;
+std::map<void*,std::array<float,3>> scales;
 using EiemAuthorBoneAnimation::Rotation;
 std::map<void*,Rotation> rotations;
 std::map<void*,unsigned> rotationWrites;
@@ -24,7 +26,9 @@ void* Allocate(void*){++created;return reinterpret_cast<void*>(++serial);}
 void* Invoke(void* method,void* self,void** args,void** error){*error=nullptr;switch(uintptr_t(method)){
  case 1:return &yes;case 2:{static unsigned char alive;alive=!dead.count(args[0]);return &alive;}
  case 3:return nullptr;case 4:return self;case 5:parents[self]=args[0];return nullptr;
- case 6:case 7:case 8:return nullptr;
+ case 6:std::copy_n(static_cast<float*>(args[0]),3,positions[self].begin());return nullptr;
+ case 7:std::copy_n(static_cast<float*>(args[0]),4,rotations[self].begin());return nullptr;
+ case 8:std::copy_n(static_cast<float*>(args[0]),3,scales[self].begin());return nullptr;
  case 9:++destroyed;dead.insert(args[0]);return nullptr;
  case 10:++animators;return self;case 11:++sampled;time=*static_cast<float*>(args[1]);return nullptr;
  case 12:return &frame;case 13:return &delta;
@@ -114,6 +118,13 @@ void Run(){
  EiemAuthorBoneAnimation::Skeleton skeleton;skeleton.nodes={root,pivot,tip};
  c.boneTracks.push_back({"Rig","Pivot",{{0,1,0,0,0,0,1,1,1,1},{0,5,0,0,0,0,1,1,1,1}}});
  p.shapeAnimations.at(c.id)=c;
+ ShapeAnimation sampledClip;
+ sampledClip.id="Sampled";sampledClip.duration=2;sampledClip.speedVariable="$speed";sampledClip.loop=true;sampledClip.autoplay=false;
+ sampledClip.transformTracks.push_back({"Sampled","Pivot",{{0,0,0,0,0,0,1,1,1,1},{4,0,0,0,0,0,1,1,1,1}}});
+ p.shapeAnimations.emplace(sampledClip.id,sampledClip);
+ ShapeAnimation otherClip=sampledClip;otherClip.id="Other";otherClip.transformTracks.front().path="Tip";
+ p.shapeAnimations.emplace(otherClip.id,otherClip);
+ auto sampledGraph=std::make_shared<AuthorTransformHierarchy>();sampledGraph->id="Sampled";sampledGraph->nodes.push_back({"Pivot","Pivot"});sampledGraph->nodes.push_back({"Tip","Tip"});
  EffectAttachment effect;effect.id="OrbitEffect";effect.hierarchy=graph;effect.node="Pivot/Tip";p.effects.emplace(effect.id,effect);
  auto controls=RuntimeControls::Prepare(std::make_shared<const std::vector<Package>>(std::vector<Package>{p}),EiemGlobalConfig{});RuntimeControls::Swap(controls);
  auto before=RuntimeAttachments::CaptureStamps();
@@ -153,6 +164,23 @@ void Run(){
  auto replacement=A::Acquire((void*)200,(void*)201,updated,graph);Require(created==6,"changed animation reused stale runtime tree");
  instance.reset();Require(destroyed==1,"retired effect did not release hierarchy");replacement.reset();Require(destroyed==2,"new hierarchy leaked after final consumer");
  A::Frame();Require(A::trees.empty(),"expired author hierarchy registry leaked");
+ auto sampledTree=A::Acquire((void*)200,(void*)202,p,sampledGraph);
+ RuntimeControls::animations[p.id].Play(p.shapeAnimations.at("Sampled"));
+ RuntimeControls::animations[p.id].Advance(p,p.defaults,.5);
+ A::Frame();
+ auto sampledNode=sampledTree->nodes.at("Pivot").Get();
+ Require(sampledTree->posed&&std::abs(positions.at(sampledNode)[0]-1.f)<1e-6&&
+         std::abs(scales.at(sampledNode)[0]-1.f)<1e-6,
+         "sampled author Transform track was not applied by the runtime adapter");
+ RuntimeControls::animations[p.id].Play(p.shapeAnimations.at("Other"));
+ RuntimeControls::animations[p.id].Advance(p,p.defaults,.5);A::Frame();
+ Require(std::abs(positions.at(sampledNode)[0])<1e-6&&
+         std::abs(positions.at(sampledTree->nodes.at("Tip").Get())[0]-1.f)<1e-6,
+         "switching groups did not restore the previous group's unkeyed nodes");
+ RuntimeControls::animations[p.id].Stop(p.shapeAnimations.at("Other"));A::Frame();
+ Require(!sampledTree->posed&&std::abs(positions.at(sampledNode)[0])<1e-6,
+         "sampled author Transform stop did not restore its bind pose");
+ sampledTree.reset();A::Frame();Require(A::trees.empty(),"sampled author hierarchy leaked");
  A::api.animator={};clip.reset();RuntimeControls::animations.clear();RuntimeControls::controlGraph.reset();Require(handles.empty(),"mount test managed handles leaked");
  std::cout<<"PASS runtime author mounts and late-frame bone retarget: isolated model instances, shared LOD, unchanged rotations and retirement\n";
 }

@@ -214,7 +214,19 @@ def native_mesh(template, author, name):
     require(not author['additional'], 'additional native shape-normal payload is unsupported by the source schema')
     require(not mesh['m_CollisionMeshBaked'].data and not mesh['m_CollisionMeshOnly'].data, 'collision-only source Mesh unsupported')
     source_channels = mesh['m_VertexData']['m_Channels'].items()
-    stream0, frame_dimension, precision = frame_stream(source_channels, positions, normals, tangents)
+    if author['blend_channels'] and not tangents.size:
+        # The game's CPU morph path requires a complete Float32 frame even
+        # for an untextured Mesh with no UV0 to derive tangents from.
+        require(uvs[0] is None, 'shaped Mesh with UV0 requires author tangents')
+        axes = np.eye(3)[np.argmin(np.abs(normals), axis=1)]
+        tangent = unit(np.cross(axes, normals), 'shaped normal')
+        tangents = np.column_stack((tangent, np.ones(count)))
+        stream0 = np.column_stack((positions, normals, tangents)).astype('<f4')
+        frame_dimension = 3
+        precision = dict(normalMaxError=float(np.max(np.abs(stream0[:, 3:6] - normals))),
+                         tangentMaxError=float(np.max(np.abs(stream0[:, 6:10] - tangents))))
+    else:
+        stream0, frame_dimension, precision = frame_stream(source_channels, positions, normals, tangents)
     channels = [dict(stream=0,offset=0,format=0,dimension=0) for _ in range(14)]
     channels[0] = dict(stream=0,offset=0,format=0,dimension=3)
     channels[1] = dict(stream=0,offset=12,format=0,dimension=frame_dimension)

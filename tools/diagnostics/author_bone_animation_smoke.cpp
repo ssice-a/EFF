@@ -103,6 +103,15 @@ int main() {
         std::abs(middle[6] - .9807853f) > 1e-5f)
       throw std::runtime_error("BoneAnimation interpolation differs");
 
+    auto signedScaleBytes = ClipBytes();
+    const float signedScale[] = {-1.f, 0.f, 1.f};
+    std::memcpy(signedScaleBytes.data() + signedScaleBytes.size() - 80 + 28,
+                signedScale, sizeof(signedScale));
+    const auto signedScaleClip = DecodeClip(signedScaleBytes.data(), signedScaleBytes.size(), skeleton, "weapon_rig");
+    if (signedScaleClip.tracks.front().samples.front()[7] != -1.f ||
+        signedScaleClip.tracks.front().samples.front()[8] != 0.f)
+      throw std::runtime_error("legacy BoneAnimation signed scale changed");
+
     bool rejected = false;
     try { (void)DecodeClip(clipBytes.data(), clipBytes.size(), skeleton, "other_rig"); }
     catch (const std::exception&) { rejected = true; }

@@ -164,8 +164,10 @@ private:
       int flags = (int)luaL_optinteger(L, 3, 0);
       // Internal child/popup flags cannot be supplied by a public root window.
       if (flags & ~((1 << 19) - 1)) return luaL_error(L, "Unsupported window flags");
+      if(s.guiState&&!(flags&ImGuiWindowFlags_NoSavedSettings)&&!s.guiState->ShouldSaveWindow(ImHashStr(title.c_str())))
+        flags|=ImGuiWindowFlags_NoSavedSettings;
       s.PushScope('w');
-      lua_pushboolean(L,ImGui::Begin(title.c_str(),hasOpen?&open:nullptr,flags|ImGuiWindowFlags_NoSavedSettings));
+      lua_pushboolean(L,ImGui::Begin(title.c_str(),hasOpen?&open:nullptr,flags));
       if(s.guiState)s.guiState->Window(ImGui::GetCurrentWindowRead(),s.session);
       if(hasOpen&&!open)s.closeRequested=true;
       if (hasOpen) lua_pushboolean(L,open); else lua_pushnil(L);
