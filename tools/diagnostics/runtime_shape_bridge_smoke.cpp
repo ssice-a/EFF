@@ -362,7 +362,7 @@ int main(int argc,char** argv) {
       RuntimeShapes::api.frame=(void*)0x301;RuntimeShapes::api.elapsed=(void*)0x302;RuntimeShapes::api.mesh=(void*)0x303;RuntimeShapes::api.getEnabled=(void*)0x308;RuntimeShapes::api.alive=(void*)1;
       RuntimeShapes::packageGeneration=generation.load();RuntimeShapes::lastFrame=-1;
       for(uintptr_t i=0;i<128;++i){auto renderer=(void*)(0x10000+i*16),mesh=(void*)(0x30000+i*16);Test::renderMeshes[renderer]=mesh;Test::renderEnabled[renderer]=1;
-        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker="idle";binding.modelReady=true;binding.nativeEnabled=true;binding.visibilityRevision=RuntimeControls::valueRevision;RuntimeShapes::bound.emplace(renderer,std::move(binding));}
+        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker="idle";binding.modelReady=true;binding.nativeEnabled=true;binding.tracksNativeEnabled=true;binding.visibilityRevision=RuntimeControls::valueRevision;RuntimeShapes::bound.emplace(renderer,std::move(binding));}
       for(uintptr_t i=0;i<128;++i){auto mesh=(void*)(0x50000+i*16);RuntimeShapes::Cached value;value.mesh=RuntimeShapes::Ref::Make(mesh,true);RuntimeShapes::cached.emplace(mesh,std::move(value));}
       Test::cachedAliveReads=0;Test::getters=Test::enabledReads=0;for(int i=0;i<64;++i){++Test::frame;RuntimeShapes::Update();}
       Require(Test::cachedAliveReads==0,"idle frames inspect every captured source Mesh cache");
