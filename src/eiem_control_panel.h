@@ -99,6 +99,7 @@ public:
   std::function<bool(const std::string&,const std::string&,bool)> requestAppearance;
   std::atomic<HWND> window{nullptr}, gameWindow{nullptr};
   std::filesystem::path guiSettingsPath;
+  std::string logDirectory;
   // Assigned before the UI worker starts; UI diagnostics never call Unity.
   std::function<void(const std::string&)> diagnostic;
 #ifdef EIEM_PANEL_TEST

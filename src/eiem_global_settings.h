@@ -30,7 +30,8 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "; Mod DDS longest side. 0 keeps full resolution. Uses existing mip levels.\n"
     "mod_texture_max_size=0\n"
     "\n[Diagnostics]\n"
-    "; Detailed particle snapshots and loading traces; normally leave disabled.\n"
+    "; Enable extra loading and particle traces for a targeted reproduction.\n"
+    "; Startup, reload, resource failures and panel diagnostics are always recorded.\n"
     "detailed=false\n";
 
 // Parse separately from publication/registration so the same API is testable.

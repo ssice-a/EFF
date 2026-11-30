@@ -1066,17 +1066,22 @@ void CrossGroupRootDeclarationRegression(){
  D::DependencyGroup first;first.manifest=state;first.shared=shared;first.root=source;
  first.prepared[token]=view;first.edges[source]={material};
  auto root=first.VersionedRoot(source,record);
- shared->graph.Commit({root},{},{{root.key,{0xEE187}},{source,{0xEE188}}});
+ constexpr uint64_t carrierSource=0xEE188,carrierAlias=0xEE187;
+ shared->graph.Commit({root},{},{{root.key,{carrierSource}},{source,{carrierSource}}});
  // A later scene reuses a prepared source input. PrepareMaterials is not called
  // again, so its per-group edge map is empty although the view still uses it.
  D::DependencyGroup later;later.manifest=state;later.shared=shared;later.root=0xF6A5CBA336A6B5ADULL;
- Require(later.Native(source)==std::vector<uint64_t>{0xEE188},
-   "later scene queried a known native dependency closure again or reused the generation alias closure");
+ auto carrier=root;carrier.key=carrierAlias;carrier.categorySource=carrierSource;
+ carrier.name="eff/reuse/carrier.ab";carrier.cab="CAB-reused-carrier";carrier.dependencies.clear();
+ shared->graph.Commit({carrier},{{root.key,{carrierAlias}}},{{carrierAlias,{}}});
+ shared->bundleNamespace.BindRoot(carrierSource,carrierAlias);
+ Require(later.Native(source)==std::vector<uint64_t>{carrierSource},
+   "publishing a carrier alias changed the cached native source closure");
  G::ReusePreparedRootView(later.prepared,token,true,false,view);
  auto cached=later.VersionedRoot(source,record);
- shared->graph.Commit({cached},{},{{cached.key,{0xEE187}}});
+ shared->graph.Commit({cached},{},{{cached.key,later.Native(source)}});
  Require(cached.view==root.view&&cached.dependencies==root.dependencies&&
-   shared->graph.Edges(root.key)==std::vector<uint64_t>{material}&&shared->graph.Size()==1,
+   shared->graph.Edges(root.key)==std::vector<uint64_t>({material,carrierAlias})&&shared->graph.Size()==2,
    "cross-scene cached root lost its immutable authored dependency declaration");
  auto wrong=cached;wrong.dependencies.clear();bool rejected=false;
  try{shared->graph.Commit({wrong},{},{});}catch(const std::exception&){rejected=true;}
@@ -1244,12 +1249,14 @@ void SyntheticUnloadDependencyRegression(){
  auto oldShared=D::sharedApi;auto oldStartup=S::api;auto oldDirect=S::originalDirect;
  auto oldOriginal=D::originalSharedUnloadDependencies;auto oldInvoke=il2cpp_runtime_invoke;
  auto oldRetain=D::originalRetainBundleRef;auto oldRetirePending=D::sharedRetirementsPending.load();
+  auto oldLookup=D::originalSharedProxyLookup;
  auto oldField=il2cpp_field_get_value;auto oldNew=il2cpp_object_new;auto oldClass=il2cpp_object_get_class;auto oldWidth=propertyElementWidth;
  std::map<void*,S::PoolBinding> oldPools;{std::lock_guard<std::mutex> lock(S::poolMutex);oldPools=S::manifestPools;}
  auto oldEnabled=D::sharedInputsEnabled.exchange(true);
  struct Fixture{bool unloaded=false;unsigned originals=0,manifestMisses=0,poolAllocs=0,poolDisposes=0;std::vector<std::pair<void*,void*>> releases;std::map<void*,unsigned> refs;};
  static Fixture fixture;fixture={};
  static constexpr uint64_t rootKey=0x9BD666C7727C32B7ULL,source=0x89A4103CC3AC1450ULL,material=0xEE191,native=0xEE192,nativeSource=0xEE194,texture=0xEE196,otherRoot=0xEE197;
+ static constexpr uint64_t nextRoot=0xEE198,nextNative=0xEE199;
  auto state=std::make_shared<D::Manifest>();state->serial=0xEE190;state->object=RuntimeShapes::Ref::Make(dependencyManifest,false);
  auto shared=std::make_shared<D::SharedScope>(state);
  auto bytes=std::make_shared<const Bytes>(Bytes{1});
@@ -1257,20 +1264,21 @@ void SyntheticUnloadDependencyRegression(){
  G::Input root;root.key=rootKey;root.categorySource=source;root.name="eff/unload/root.ab";root.cab="CAB-unload";root.view=view;root.versionedRoot=true;root.dependencies={material};
  auto second=root;second.key=otherRoot;second.categorySource=source+1;second.name="eff/unload/second.ab";
  auto materialInput=root;materialInput.key=material;materialInput.name="eff/unload/material.ab";materialInput.cab="CAB-unload-material";materialInput.versionedRoot=false;materialInput.dependencies={texture};
- shared->graph.Commit({root,second,materialInput},{},{});
+ shared->graph.Commit({root,second,materialInput},{},
+   {{rootKey,{nativeSource}},{otherRoot,{nativeSource}},{nativeSource,{}},{texture,{}}});
  shared->bundleNamespace.BindRoot(source,rootKey);shared->bundleNamespace.BindRoot(source+1,otherRoot);
  auto record=D::registry.Observe(state->serial,source,"main/unload.ab",D::Q::Candidate::Yes);
  auto prepared=std::make_shared<D::PreparedInput>();prepared->view=view;prepared->ready=true;
  D::preparedInputs.emplace(record.token,prepared);shared->preparedGroups[source]=record.token;
  D::manifests.emplace(dependencyManifest,state);D::sharedScopes.emplace(state->serial,shared);
- auto cleanup=[&]{D::manifests.erase(dependencyManifest);D::sharedScopes.erase(state->serial);D::sharedApi=oldShared;S::api=oldStartup;S::originalDirect=oldDirect;
+ auto cleanup=[&]{D::manifests.erase(dependencyManifest);D::sharedScopes.erase(state->serial);D::sharedScopes.erase(state->serial+1);D::sharedApi=oldShared;S::api=oldStartup;S::originalDirect=oldDirect;
    D::originalSharedUnloadDependencies=oldOriginal;il2cpp_runtime_invoke=oldInvoke;il2cpp_field_get_value=oldField;il2cpp_object_new=oldNew;il2cpp_object_get_class=oldClass;propertyElementWidth=oldWidth;D::sharedInputsEnabled=oldEnabled;
-   D::originalRetainBundleRef=oldRetain;D::sharedRetirementsPending=oldRetirePending;
+   D::originalRetainBundleRef=oldRetain;D::originalSharedProxyLookup=oldLookup;D::sharedRetirementsPending=oldRetirePending;
    D::registry.RetireScope(state->serial);D::preparedInputs.erase(record.token);
    {std::lock_guard<std::mutex> lock(S::poolMutex);S::manifestPools=oldPools;}dependencyLists.clear();};
  try{
   D::sharedApi.proxyHashField=(void*)0x7910;D::sharedApi.managerTryGetBundleProxy=(void*)0x7912;D::sharedApi.proxyReleaseBundleRef=(void*)0x7913;
-  S::api.managerManifest=(void*)144;S::api.proxyIsUnloaded=(void*)0x7911;S::api.listClass=(void*)700;S::api.listCtor=(void*)140;S::api.listItems=(void*)18;S::api.listSize=(void*)19;propertyElementWidth=8;
+  S::api.managerManifest=(void*)144;S::api.proxyIsUnloaded=(void*)0x7911;S::api.listClass=(void*)700;S::api.listCtor=(void*)140;S::api.listItems=(void*)18;S::api.listSize=(void*)19;S::api.listAdd=(void*)141;propertyElementWidth=8;
   S::api.poolAllocate=(void*)0x7914;S::api.listDispose=(void*)0x7915;
   {std::lock_guard<std::mutex> lock(S::poolMutex);S::manifestPools.insert_or_assign(dependencyManifest,S::PoolBinding{RuntimeShapes::Ref::Make(dependencyManifest,true),RuntimeShapes::Ref::Make((void*)0x7916,false)});}
   il2cpp_object_get_class=[](void* object)->void*{return dependencyLists.count(object)?(void*)700:GetClass(object);};
@@ -1278,6 +1286,7 @@ void SyntheticUnloadDependencyRegression(){
   S::originalDirect=[](void*,uint64_t key,void* list,void*)->bool{Require(key==source,"synthetic unload queried the native manifest with an alias");dependencyLists[list]={nativeSource};return true;};
   D::originalSharedUnloadDependencies=[](void*,void* proxy,void*){++fixture.originals;if(proxy==(void*)0x7920)++fixture.manifestMisses;};
   D::originalRetainBundleRef=[](void* child,void*,void*){++fixture.refs[child];};
+  D::originalSharedProxyLookup=[](void*,uint64_t key,bool,void*)->void*{return (void*)uintptr_t(key);};
   il2cpp_field_get_value=[](void* self,void* field,void* out){if(field==(void*)0x7910){*(uint64_t*)out=self==(void*)0x7920?rootKey:self==(void*)0x7922?material:self==(void*)0x7923?otherRoot:uintptr_t(self);return;}FieldValue(self,field,out);};
   il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void*{
    if(method==(void*)0x7911)return &fixture.unloaded;
@@ -1288,20 +1297,54 @@ void SyntheticUnloadDependencyRegression(){
    return Invoke(method,self,args,exception);
   };
   auto loads=memoryCalls,leases=leaseRequests,scans=sceneQueries;
-  auto retain=[&](void* parent,uint64_t key,void* child){
-    D::SharedDependencyRetainScope scope(parent,shared,key);D::SharedRetainBundleRef(child,parent,nullptr);
+  auto retain=[](const std::shared_ptr<D::SharedScope>& owner,void* parent,uint64_t key,std::initializer_list<void*> children){
+    D::SharedDependencyRetainScope scope(parent,owner,key);
+    for(auto child:children)D::SharedRetainBundleRef(child,parent,nullptr);
+    scope.Publish();
+  };
+  auto query=[&](uint64_t key,bool direct){
+    auto list=il2cpp_object_new(S::api.listClass);bool result=false;
+    Require(D::SharedDependencies(dependencyManifest,key,list,direct,result)&&result,
+      "game could not query the bound native dependencies");
+    return dependencyLists.at(list);
   };
   D::MarkSharedProxyActive(shared,rootKey);D::MarkSharedProxyActive(shared,otherRoot);D::MarkSharedProxyActive(shared,material);
-  retain((void*)0x7920,rootKey,(void*)nativeSource);retain((void*)0x7920,rootKey,(void*)material);
+  retain(shared,(void*)0x7922,material,{(void*)texture});
+  retain(shared,(void*)0x7920,rootKey,{(void*)nativeSource,(void*)material});
   // A previously unmodified dependency gains a generation alias while the
   // first model still owns the native proxy.
   auto isolated=root;isolated.key=native;isolated.categorySource=nativeSource;
   isolated.name="eff/unload/isolated.ab";isolated.cab="CAB-unload-isolated";isolated.dependencies.clear();
-  shared->graph.Commit({isolated},{},{});
+  shared->graph.Commit({isolated},{},{{native,{}}});
   shared->bundleNamespace.BindRoot(nativeSource,native);
   D::MarkSharedProxyActive(shared,native);
-  retain((void*)0x7923,otherRoot,(void*)native);retain((void*)0x7923,otherRoot,(void*)material);
-  retain((void*)0x7922,material,(void*)texture);
+  retain(shared,(void*)0x7923,otherRoot,{(void*)native,(void*)material});
+  Require(query(rootKey,false)==std::vector<uint64_t>({nativeSource,material,texture})&&
+    query(otherRoot,false)==std::vector<uint64_t>({native,material,texture})&&
+    query(rootKey,true)==std::vector<uint64_t>({nativeSource,material}),
+    "later alias publication changed an existing dependency or left the new request waiting for the original key");
+  {
+    D::SharedDependencyRetainScope reselect((void*)0x7920,shared,rootKey);
+    Require(D::SharedGetOrCreate(manager,nativeSource,false,nullptr)==(void*)nativeSource,
+      "repeated lookup transferred an outstanding original dependency to a newly published alias");
+  }
+  auto newer=std::make_shared<D::Manifest>();newer->serial=state->serial+1;newer->object=state->object;
+  auto next=std::make_shared<D::SharedScope>(newer);
+  auto nextPrefab=second;nextPrefab.key=nextRoot;nextPrefab.dependencies.clear();
+  auto nextCarrier=isolated;nextCarrier.key=nextNative;
+  next->graph.Commit({nextPrefab,nextCarrier},{},{{nextRoot,{nativeSource}},{nextNative,{}}});
+  next->bundleNamespace.BindRoot(second.categorySource,nextRoot);next->bundleNamespace.BindRoot(nativeSource,nextNative);
+  D::sharedScopes.emplace(newer->serial,next);D::manifests.at(dependencyManifest)=newer;
+  retain(next,(void*)nextRoot,nextRoot,{(void*)nextNative});
+  Require(query(otherRoot,false)==std::vector<uint64_t>({native,material,texture})&&
+    query(nextRoot,false)==std::vector<uint64_t>{nextNative},
+    "F10 mixed dependency readiness between retained and current PFB generations");
+  {
+    D::SharedDependencyRetainScope reselect((void*)0x7923,shared,otherRoot);
+    Require(D::SharedGetOrCreate(manager,nativeSource,false,nullptr)==(void*)native,
+      "old F10 proxy reselected the current generation's dependency");
+  }
+  D::manifests.at(dependencyManifest)=state;
   fixture.unloaded=true;D::SharedUnloadDependencies(manager,(void*)0x7920,nullptr);
   Require(!fixture.manifestMisses&&fixture.releases==std::vector<std::pair<void*,void*>>{{(void*)nativeSource,(void*)0x7920},{(void*)material,(void*)0x7920}},
    "synthetic PFB unloaded a current alias instead of releasing the native dependency it had retained");
@@ -1322,10 +1365,13 @@ void SyntheticUnloadDependencyRegression(){
   Require(!shared->graph.Find(rootKey,kept)&&shared->graph.Find(material,kept)&&!D::preparedInputs.count(record.token)&&
     !D::registry.Get(record.token).token&&!D::PublishedRootAlias(*shared,source,alias),
     "recycle without ClearAll retained the retired Prefab, or evicted the other model's Material");
-  auto newer=std::make_shared<D::Manifest>();newer->serial=state->serial+1;newer->object=state->object;D::manifests.at(dependencyManifest)=newer;
+  D::manifests.at(dependencyManifest)=newer;
   fixture.unloaded=true;D::SharedUnloadDependencies(manager,(void*)0x7923,nullptr);
   Require(fixture.refs.at((void*)native)==0&&fixture.refs.at((void*)material)==0&&fixture.refs.at((void*)texture)==1,
    "old-generation shared dependency refs were not released by their last consumer");
+  Require(fixture.refs.at((void*)nextNative)==1&&
+    query(nextRoot,false)==std::vector<uint64_t>{nextNative}&&!D::SharedDependencyRetainScope::Read(shared,otherRoot),
+    "old-generation retirement removed active F10 dependencies or kept its own bindings");
   D::SharedUnloadDependencies(manager,(void*)0x7922,nullptr);
   Require(fixture.refs.at((void*)texture)==0&&fixture.releases.back()==std::make_pair((void*)texture,(void*)0x7922)&&!fixture.poolAllocs&&!fixture.poolDisposes,
    "synthetic Material unload lost its direct texture release or re-queried the native manifest");
@@ -1341,7 +1387,8 @@ void SharedMetadataAliasRouteRegression(){
    !D::IsBundleKeyFieldType("System.Int32"),
    "operation Bundle key ABI did not accept both signed and unsigned 64-bit fields");
  auto oldShared=D::sharedApi;auto oldStartup=S::api;auto oldTree=D::originalTree;auto oldTreeSync=D::originalTreeSync;
- auto oldLookup=D::originalSharedProxyLookup;auto oldDirect=S::originalDirect;
+ auto oldLookup=D::originalSharedProxyLookup;auto oldDirect=S::originalDirect;auto oldAll=S::originalAll;auto oldRetain=D::originalRetainBundleRef;
+ auto oldUnload=D::originalSharedUnloadDependencies;auto oldReady=D::originalSharedDependencyReady;
  auto oldOperation=D::originalSharedOperationUpdate;auto oldPriority=D::originalSharedPriorityAssetBundle;
  const auto oldOperationCalls=D::sharedOperationUpdateCalls.load();const auto oldPriorityObservations=D::sharedPriorityObservations.load();
  auto oldInvoke=il2cpp_runtime_invoke;auto oldField=il2cpp_field_get_value;auto oldSet=il2cpp_field_set_value;
@@ -1359,8 +1406,11 @@ void SharedMetadataAliasRouteRegression(){
   std::vector<uint64_t> priorityKeys;
   std::vector<void*> scheduled;
   std::vector<std::pair<void*,void*>> retained;
+  std::vector<uint64_t> unloaded,readyKeys;
+  std::map<void*,unsigned> dependencyRefs;
   std::set<void*> queued;
-  unsigned treeCalls=0,treeSyncCalls=0,operationCalls=0,priorityCalls=0;
+  unsigned treeCalls=0,treeSyncCalls=0,operationCalls=0,priorityCalls=0,nativeUnloads=0;
+  bool unloadedStatus=false;
  };
  static Fixture fixture;fixture={};
  static void* const hashField=(void*)0x7A10;
@@ -1368,10 +1418,16 @@ void SharedMetadataAliasRouteRegression(){
  static void* const managerManifest=(void*)0x7A12;
  static void* const operationField=(void*)0x7A13;
  static void* const terminalStatus=(void*)0x7A14;
+ static void* const unloadedStatus=(void*)0x7A17;
+ static void* const lookup=(void*)0x7A18;
+ static void* const release=(void*)0x7A19;
  static void* const retain=(void*)0x7A15;
  static void* const scratchList=(void*)0x7A16;
  static constexpr uint64_t aliasA=0xA101FEE012345678,aliasB=0xA102;
  static constexpr uint64_t sourceA=0xB201,sourceB=0xB202;
+ static constexpr uint64_t nativeParentKey=0xC304,nativeGrandparentKey=0xC305,lateKey=0xA105;
+ static void* const nativeParent=(void*)0x7A25;
+ static void* const nativeGrandparent=(void*)0x7A29;
  const std::vector<std::pair<void*,std::pair<uint64_t,uint64_t>>> routes{
   {(void*)0x7A20,{aliasA,sourceA}},{(void*)0x7A21,{aliasB,sourceB}}};
  auto state=std::make_shared<D::Manifest>();state->serial=0x7A30;state->object=RuntimeShapes::Ref::Make(fixture.manifest,false);
@@ -1405,9 +1461,15 @@ void SharedMetadataAliasRouteRegression(){
  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void*{
   if(method==managerManifest){*exception=nullptr;return fixture.manifest;}
   if(method==terminalStatus){*exception=nullptr;return &no;}
-  if(method==retain){*exception=nullptr;fixture.retained.emplace_back(self,args[0]);return nullptr;}
+  if(method==unloadedStatus){*exception=nullptr;return fixture.unloadedStatus?&yes:&no;}
+  if(method==lookup){*exception=nullptr;auto found=fixture.proxiesByQueuedKey.find(*(uint64_t*)args[0]);
+   return found==fixture.proxiesByQueuedKey.end()?nullptr:found->second;}
+  if(method==release){*exception=nullptr;Require(args[0]==nativeParent&&fixture.dependencyRefs.at(self)>0,"unexpected native dependency release");
+   --fixture.dependencyRefs.at(self);fixture.unloaded.push_back(fixture.proxyKeys.at(self));return nullptr;}
+  if(method==retain){*exception=nullptr;D::SharedRetainBundleRef(self,args[0],nullptr);return nullptr;}
   return Invoke(method,self,args,exception);
  };
+ D::originalRetainBundleRef=+[](void* child,void* parent,void*){fixture.retained.emplace_back(child,parent);++fixture.dependencyRefs[child];};
  D::originalTree=+[](void*,void*,void* proxy,int32_t,int32_t,bool,int32_t,void*){
   const auto nativeKey=fixture.proxyKeys.at(proxy);
   Require(fixture.nativeManifestKeys.count(nativeKey),"native Bundle metadata lookup received an EFF generation alias");
@@ -1461,7 +1523,10 @@ void SharedMetadataAliasRouteRegression(){
  D::sharedOperationUpdateCalls=1000; // Keep this routing fixture focused on key identity, not proxy-state accessors.
  Bytes operation(72);
  auto cleanup=[&]{D::sharedApi=oldShared;D::originalSharedOperationUpdate=oldOperation;D::originalSharedPriorityAssetBundle=oldPriority;
-  D::originalSharedProxyLookup=oldLookup;S::originalDirect=oldDirect;
+  D::originalSharedProxyLookup=oldLookup;S::originalDirect=oldDirect;S::originalAll=oldAll;D::originalRetainBundleRef=oldRetain;
+  D::originalSharedUnloadDependencies=oldUnload;D::originalSharedDependencyReady=oldReady;
+  D::ForgetNativeDependencySelection(nativeParent);
+  D::ForgetNativeDependencySelection(nativeGrandparent);
   D::sharedOperationUpdateCalls=oldOperationCalls;D::sharedPriorityObservations=oldPriorityObservations;
   S::api=oldStartup;D::originalTree=oldTree;D::originalTreeSync=oldTreeSync;
   il2cpp_runtime_invoke=oldInvoke;il2cpp_field_get_value=oldField;il2cpp_field_set_value=oldSet;
@@ -1511,21 +1576,30 @@ void SharedMetadataAliasRouteRegression(){
   materialInput.metadataLeaf=native;
   auto textureInput=materialInput;textureInput.key=textureKey;textureInput.name="eff/route/texture.ab";
   textureInput.cab="CAB-route-texture";textureInput.dependencies.clear();
-  shared->graph.Commit({materialInput,textureInput},{{aliasA,{materialKey,native}}},{});
+  fixture.proxyKeys.emplace(nativeParent,nativeParentKey);fixture.proxiesByQueuedKey.emplace(nativeParentKey,nativeParent);
+  fixture.proxyKeys.emplace(nativeGrandparent,nativeGrandparentKey);
+  shared->graph.Commit({materialInput,textureInput},{{aliasA,{materialKey}}},
+    {{aliasA,{nativeParentKey,sourceB}},{nativeParentKey,{sourceB}},{aliasB,{}}});
   D::sharedApi.proxyLoadingOperationField=operationField;D::sharedApi.proxyRetainBundleRef=retain;
   D::sharedApi.proxyIsSuccessToLoad=D::sharedApi.proxyIsLoading=D::sharedApi.proxyIsFailedToLoad=terminalStatus;
   S::api.poolAllocate=nullptr;S::api.listCtor=(void*)140;S::api.listClass=(void*)700;
   S::api.listItems=(void*)18;S::api.listSize=(void*)19;propertyElementWidth=8;
+  S::api.listAdd=(void*)141;S::api.proxyIsUnloaded=unloadedStatus;
+  D::sharedApi.managerTryGetBundleProxy=lookup;D::sharedApi.proxyReleaseBundleRef=release;
   il2cpp_object_new=[](void*){return scratchList;};
   S::originalDirect=[](void*,uint64_t key,void* list,void*){
-    Require(key==sourceA,"async native dependencies were queried for a synthetic Material or Texture");
-    dependencyLists[list]={fixture.nativeBundleKey};return true;};
+    Require(key==sourceA||key==nativeParentKey||key==nativeGrandparentKey,"native dependencies were queried for a synthetic Material or Texture");
+    dependencyLists[list]={key==nativeParentKey?sourceB:nativeParentKey};return true;};
+  S::originalAll=[](void*,uint64_t key,void* list,void*){
+    Require(key==nativeParentKey||key==nativeGrandparentKey,"native closure queried an unexpected bundle");
+    dependencyLists[list]=key==nativeParentKey?std::vector<uint64_t>{sourceB}:std::vector<uint64_t>{nativeParentKey,sourceB};return true;
+  };
   D::originalSharedProxyLookup=+[](void*,uint64_t key,bool,void*){return fixture.proxiesByQueuedKey.at(key);};
-  D::originalTree=+[](void*,void* pack,void* proxy,int32_t group,int32_t depth,bool asynchronous,int32_t priority,void*){
+  D::originalTree=+[](void* self,void* pack,void* proxy,int32_t group,int32_t depth,bool asynchronous,int32_t priority,void*){
     Require(pack==(void*)0x7A50&&group==8&&asynchronous&&priority==9,"authored dependency left the game's async group");
     const auto nativeKey=fixture.proxyKeys.at(proxy);
     if(depth==0)Require(nativeKey==sourceA,"game PFB lost its native metadata entry");
-    else{
+    if(proxy==(void*)0x7A23||proxy==(void*)0x7A24){
       Require(nativeKey==fixture.nativeBundleKey,"standalone Bundle entered the native dependency table under its synthetic key");
       uint64_t logicalKey=0;G::Input input;
       Require(D::SharedProxyInput(proxy,logicalKey,input)&&logicalKey==(depth==1?materialKey:textureKey),
@@ -1533,14 +1607,107 @@ void SharedMetadataAliasRouteRegression(){
       Require(!D::SharedTreeInput(manager,fixture.nativeProxy,logicalKey,input),
         "reentrant tree lookup mistook the original game leaf for a synthetic proxy");
     }
+    // A native intermediary is not an EFF input but can retain an alias
+    // prepared by another group while the matched root is being submitted.
+    if(!fixture.queued.count(proxy)&&(depth==0||proxy==nativeParent)){
+      auto key=depth==0?nativeParentKey:sourceB;
+      auto child=D::SharedGetOrCreate(self,key,false,nullptr);
+      D::Tree(self,pack,child,group,depth+1,asynchronous,priority,nullptr);
+      D::SharedRetainBundleRef(child,proxy,nullptr);
+    }
     fixture.scheduled.push_back(proxy);fixture.queued.insert(proxy);
   };
   D::Tree(manager,(void*)0x7A50,root,8,0,true,9,nullptr);
-  Require(fixture.scheduled==std::vector<void*>({texture,material,root})&&
-    fixture.retained==std::vector<std::pair<void*,void*>>({{texture,material},{material,root}}),
+  auto aliasedChild=routes.back().first;
+  Require(fixture.scheduled==std::vector<void*>({texture,material,aliasedChild,nativeParent,root})&&
+    fixture.retained==std::vector<std::pair<void*,void*>>({{texture,material},{material,root},{aliasedChild,nativeParent},{nativeParent,root}}),
     "matched PFB did not queue and retain its authored Material and Texture ahead of the root operation");
+  auto dependencyBinding=D::SharedDependencyRetainScope::Read(shared,aliasA);
+  Require(dependencyBinding&&dependencyBinding->direct==std::vector<uint64_t>({materialKey,nativeParentKey})&&
+    dependencyBinding->all==std::vector<uint64_t>({nativeParentKey,aliasB,materialKey,textureKey}),
+    "native tree did not publish the retained transitive alias and authored keys");
+  {
+    const std::shared_ptr<D::SharedScope> noOwner;
+    D::SharedDependencyRetainScope scope(nativeGrandparent,noOwner,nativeGrandparentKey,fixture.manifest);
+    D::SharedRetainBundleRef(nativeParent,nativeGrandparent,nullptr);
+    scope.Publish();
+  }
+  auto nativeReuse=D::NativeDependencySelection(nativeGrandparent,nativeGrandparentKey);
+  Require(nativeReuse&&nativeReuse->direct==std::vector<uint64_t>{nativeParentKey}&&
+    nativeReuse->all==std::vector<uint64_t>({nativeParentKey,aliasB}),
+    "top-level native request forgot a reused intermediary's retained alias");
+  // Exercise the game's readiness and unload entry points for the native
+  // parent, plus a new F10 root that reuses it without traversing its children.
+  static constexpr uint64_t nextRootKey=0xA106,nextChildKey=0xA107;
+  static void* const nextRoot=(void*)0x7A26;
+  auto nextState=std::make_shared<D::Manifest>();nextState->serial=state->serial+1;nextState->object=state->object;
+  auto next=std::make_shared<D::SharedScope>(nextState);
+  auto nextRootInput=inputs.front();nextRootInput.key=nextRootKey;nextRootInput.name="eff/route/next-root.ab";
+  auto nextChildInput=inputs.back();nextChildInput.key=nextChildKey;nextChildInput.name="eff/route/next-child.ab";
+  next->graph.Commit({nextRootInput,nextChildInput},{},{{nextRootKey,{nativeParentKey,sourceB}},{nextChildKey,{}}});
+  next->bundleNamespace.BindRoot(sourceB,nextChildKey);
+  D::sharedScopes.emplace(nextState->serial,next);D::manifests[fixture.manifest]=nextState;
+  {
+    D::SharedDependencyRetainScope scope(nextRoot,next,nextRootKey);
+    D::SharedRetainBundleRef(nativeParent,nextRoot,nullptr);
+    scope.Publish();
+  }
+  auto reused=D::SharedDependencyRetainScope::Read(next,nextRootKey);
+  Require(reused&&reused->all==std::vector<uint64_t>({nativeParentKey,aliasB}),
+    "new F10 root checked the current alias instead of the reused native intermediary's retained alias");
+  D::ForgetNativeDependencySelection(nextRoot);
+  {
+    std::lock_guard<std::mutex> lock(next->lifetimeMutex);
+    next->dependencySelections.erase(nextRootKey);
+  }
+  auto currentCarrier=(void*)0x7A27;fixture.proxyKeys.emplace(currentCarrier,nextChildKey);
+  {
+    D::SharedDependencyRetainScope scope(nextRoot,next,nextRootKey);
+    D::SharedRetainBundleRef(currentCarrier,nextRoot,nullptr);
+    D::SharedRetainBundleRef(nativeParent,nextRoot,nullptr);
+    scope.Publish();
+  }
+  auto current=D::SharedDependencyRetainScope::Read(next,nextRootKey);
+  Require(current&&current->direct==std::vector<uint64_t>({nextChildKey,nativeParentKey})&&
+    current->all==std::vector<uint64_t>({nativeParentKey,nextChildKey,aliasB}),
+    "explicit current Mesh carrier lost its direct retain when a native intermediary reused the old one");
+  D::originalSharedDependencyReady=+[](void* proxy,void*)->bool{
+    dependencyLists[scratchList].clear();bool result=false;
+    Require(D::SharedDependencies(fixture.manifest,fixture.proxyKeys.at(proxy),scratchList,false,result)&&result,
+      "native readiness did not receive the bound dependency closure");
+    fixture.readyKeys=dependencyLists.at(scratchList);return true;
+  };
+  Require(D::SharedDependenciesReady(nativeParent,nullptr)&&fixture.readyKeys==std::vector<uint64_t>{aliasB},
+    "native intermediary readiness queried a different proxy from the native retain");
+  auto originalCarrier=(void*)0x7A28;fixture.proxyKeys.emplace(originalCarrier,sourceB);
+  fixture.proxiesByQueuedKey.emplace(sourceB,originalCarrier);fixture.dependencyRefs[originalCarrier]=2;
+  D::originalSharedUnloadDependencies=+[](void*,void* proxy,void*){
+    ++fixture.nativeUnloads;
+    if(proxy==nativeParent&&fixture.unloadedStatus){
+      // This is the game's inlined manifest lookup. It does not use a query hook.
+      auto original=fixture.proxiesByQueuedKey.at(sourceB);
+      --fixture.dependencyRefs.at(original);fixture.unloaded.push_back(sourceB);
+    }
+  };
+  D::SharedUnloadDependencies(manager,nativeParent,nullptr);
+  Require(fixture.unloaded.empty()&&fixture.dependencyRefs.at(aliasedChild)==1,
+    "an intermediary released a dependency before the game marked the proxy unloaded");
+  fixture.unloadedStatus=true;
+  D::SharedUnloadDependencies(manager,nativeParent,nullptr);
+  D::SharedUnloadDependencies(manager,nativeParent,nullptr);
+  Require(fixture.unloaded==std::vector<uint64_t>{aliasB}&&fixture.dependencyRefs.at(aliasedChild)==0&&
+    fixture.dependencyRefs.at(originalCarrier)==2&&fixture.dependencyRefs.at(currentCarrier)==1&&!fixture.nativeUnloads,
+    "native unload failed to release only the retained F10 alias exactly once");
+  D::SharedUnloadDependencies(manager,originalCarrier,nullptr);
+  Require(fixture.nativeUnloads==1,"an unrelated original proxy bypassed the native unload path");
+  D::manifests[fixture.manifest]=state;
+  auto lateInput=textureInput;lateInput.key=lateKey;lateInput.name="eff/route/late.ab";lateInput.cab="CAB-route-late";
+  shared->graph.Commit({lateInput},{{aliasA,{lateKey}}},{});
+  const auto scheduledBefore=fixture.scheduled.size(),retainedBefore=fixture.retained.size();
   D::Tree(manager,(void*)0x7A50,root,8,0,true,9,nullptr);
-  Require(fixture.scheduled.size()==4&&fixture.retained.size()==2,"already queued PFB duplicated its authored dependency retains");
+  Require(fixture.scheduled.size()==scheduledBefore+1&&fixture.retained.size()==retainedBefore&&
+    D::SharedDependencyRetainScope::Read(shared,aliasA)==dependencyBinding,
+    "already queued PFB changed its dependency binding or duplicated its retains after publication");
   for(auto [proxy,alias]:{std::make_pair(material,materialKey),std::make_pair(texture,textureKey)}){
     fixture.expectedAliases.emplace(proxy,alias);
     memcpy(operation.data()+16,&native,sizeof(native));memcpy(operation.data()+32,&proxy,sizeof(proxy));

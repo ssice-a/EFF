@@ -6,12 +6,17 @@
 #include <stdexcept>
 class EiemEntrySettings {
   std::shared_ptr<const EiemGlobalConfig> published=std::make_shared<const EiemGlobalConfig>();
+  std::atomic_bool detailedDiagnostics{false};
  public:
   EiemGlobalConfig Get() const {return *std::atomic_load(&published);}
+  bool DetailedDiagnostics() const noexcept {return detailedDiagnostics.load(std::memory_order_relaxed);}
   using Snapshot=std::shared_ptr<const EiemGlobalConfig>;
   static Snapshot Prepare(const EiemGlobalConfig& value) {return std::make_shared<const EiemGlobalConfig>(value);}
   void Publish(const EiemGlobalConfig& value) {PublishPrepared(Prepare(value));}
-  void PublishPrepared(const Snapshot& value) noexcept {std::atomic_store(&published,value);}
+  void PublishPrepared(const Snapshot& value) noexcept {
+    std::atomic_store(&published,value);
+    detailedDiagnostics.store(value->detailedDiagnostics,std::memory_order_relaxed);
+  }
   static EiemGlobalConfig Read(const std::filesystem::path& game) {
     auto path=game/"plugin/eff.ini";
     if (!std::filesystem::exists(path)) {

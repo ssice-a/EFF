@@ -1,3 +1,11 @@
+# EFF v2.0.22
+
+- Fixes a resource dependency lifetime issue that could leave a modded character missing after loading or pressing F10. Loaded bundles keep the dependency versions they acquired until the game releases them.
+- Keeps startup, F10, resource failures, and Ins panel initialization in the default log. Routine messages are written in batches, and the previous log segment is saved as `plugin/eff_log.previous.txt`.
+- Adds **Open log folder** and **Report an issue** to Ins settings. See the [issue reporting guide](https://github.com/ssice-a/EFF#如何提交-issue).
+
+Download `EFF_v2.0.22_dll.zip` for Windows x64. Existing Format 3 mods remain compatible. Authors can re-export their original Blender projects with the current EFF add-on to generate textures eligible for the game's mip streaming when the source texture uses it.
+
 # EFF v2.0.21
 
 - Reduces repeated asset lookups when loading characters and reuses prepared meshes, materials, and textures while the game still holds them. Story prefabs continue to match by logical resource path.

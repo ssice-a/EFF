@@ -453,7 +453,11 @@ void RemovedDependencyMeshGenerationRegression(bool externalMesh=false,bool fall
    if(externalMesh){
     uint64_t remoteAlias=0;EiemDemandSharedGraph::Input carrier;std::vector<uint64_t> inherited;
     Require(shared->bundleNamespace.Alias(0xFEE203,remoteAlias)&&shared->graph.Find(remoteAlias,carrier)&&shared->graph.Native(alias,inherited)&&
-      std::find(inherited.begin(),inherited.end(),remoteAlias)!=inherited.end(),"restored root lost its real cross-CAB Mesh dependency");
+      std::find(inherited.begin(),inherited.end(),0xFEE203)!=inherited.end()&&
+      std::find(inherited.begin(),inherited.end(),remoteAlias)==inherited.end(),"restored root did not cache the original cross-CAB Mesh dependency");
+    auto dependencies=D::SharedAdded(shared,dependencyManifest,alias,{},false,prototype.Get());
+    Require(std::find(dependencies.begin(),dependencies.end(),remoteAlias)!=dependencies.end(),
+      "restored root did not resolve the current generation's cross-CAB Mesh dependency");
     EiemNativeRandomAccess::Reader remote(carrier.view->Size(),[view=carrier.view](size_t at,unsigned char* out,size_t n){Require(view->ReadAt(at,out,n)==n,"remote Mesh input truncated");});
     const auto& remoteMember=remote.directory.members.at(0);auto fields=reader.Fields(member,layout,12,{"m_Mesh"});const auto& filter=layout.types.at(layout.objects.at(12).type);
     const auto& pointer=fields.at("m_Mesh");auto file=Integer(Child(filter,pointer,"m_FileID"));

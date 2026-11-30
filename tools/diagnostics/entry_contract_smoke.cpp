@@ -8,45 +8,58 @@
 using namespace Entry;
 void LoggingChecks(const std::filesystem::path& root) {
   std::filesystem::create_directories(root);
-  auto main=OpenLog(root/"session.log",true),mirror=OpenLog(root/"mirror.log",true);
-  Require(main&&mirror,"buffered log fixture open failed");
-  auto oldLog=logFile,oldMirror=logMirror;logFile=main;logMirror=mirror;
-  auto bytes=[](FILE* file){LARGE_INTEGER size{};Require(GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(file)),&size)!=FALSE,"log file size unavailable");return size.QuadPart;};
-  auto cleanup=[&]{logFile=oldLog;logMirror=oldMirror;fclose(main);fclose(mirror);};
+  const auto current=root/"eff_log.txt", previous=root/"eff_log.previous.txt";
+  std::ofstream(current,std::ios::binary)<<"previous session evidence\n";
+  auto read=[](const std::filesystem::path& path){
+    std::ifstream file(path,std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file),{});
+  };
+  OpenRuntimeLog(root);
+  Require(logFile&&runtimeLogging.load(),"runtime log fixture open failed");
+  auto cleanup=[&]{
+    runtimeLogging=false;
+    if(logFile)fclose(logFile);
+    logFile=nullptr;
+    CloseHandle(logWriterLock);
+    logWriterLock=INVALID_HANDLE_VALUE;
+  };
   try {
-    Log("[ENTRY-FIXTURE] ordinary message mentions ERROR without an error tag");
-    Require(bytes(main)==0&&bytes(mirror)==0,"ordinary event forced synchronous writes instead of bounded buffering");
-    Log("[DEMAND-LIFETIME-GAP] critical fixture evidence");
-    Require(bytes(main)>0&&bytes(main)==bytes(mirror),"critical log did not immediately flush both outputs");
-    auto flushed=bytes(main);
-    Log("[ENTRY-FIXTURE] another ordinary event");
-    Require(bytes(main)==flushed&&bytes(mirror)==flushed,"normal logging stopped buffering after a critical flush");
-    FlushLog();
-    Require(bytes(main)==flushed,"periodic logger flushed before its interval");
-    {std::lock_guard<std::mutex> lock(logMutex);logFlushClock=GetTickCount64()-logFlushIntervalMs;}
-    FlushLog();
-    Require(bytes(main)>flushed&&bytes(main)==bytes(mirror)&&!logDirty.load(),"periodic logger did not flush its pending batch");
-    flushed=bytes(main);
-    Log("[ENTRY-FIXTURE] pending before build identity");
-    Require(bytes(main)==flushed,"ordinary event wrote through before startup evidence");
+    Require(read(previous)=="previous session evidence\n","startup lost preceding session");
     Log("[BUILD] fixture identity");
-    Require(bytes(main)>flushed&&bytes(main)==bytes(mirror),"startup build identity was left buffered");
-    for(const auto* marker:{"[CONTROL-PANEL-REQUEST] requestedOpen=1", "[CONTROL-PANEL-GRAPHICS] stage=first-present"}){
-      flushed=bytes(main);
+    const auto startup=read(current);
+    Require(startup.find("[BUILD] fixture identity")!=std::string::npos,"build identity was left buffered");
+    Log("[ENTRY-FIXTURE] ordinary message mentions ERROR without an error tag");
+    Require(read(current)==startup,"ordinary event forced synchronous writes");
+    logFlushClock=GetTickCount64()-logFlushIntervalMs;
+    WriteLogBatch();
+    Require(read(current).find("ordinary message")!=std::string::npos,"background flush lost context");
+    Log("[DEMAND-PROXY-LOAD] default must omit this");
+    for(const auto* marker:{"[CONTROL-PANEL-REQUEST] requestedOpen=1", "[CONTROL-PANEL-GRAPHICS] stage=first-present",
+                            "[DEMAND-F10-COMMIT] generation=3","[DEMAND-SHARED-SUBMIT-FAIL] route=fixture"}){
       Log("%s",marker);
-      Require(bytes(main)>flushed&&bytes(main)==bytes(mirror),"panel crash breadcrumb was left buffered");
+      Require(read(current).find(marker)!=std::string::npos,"critical event was left buffered");
     }
+    Require(read(current).find("default must omit")==std::string::npos,"detailed trace leaked into default log");
+    EiemGlobalConfig detail;
+    detail.detailedDiagnostics=true;
+    settings.Publish(detail);
+    Log("[DEMAND-PROXY-LOAD] opted into details");
+    Log("[DEMAND-LIFETIME-GAP] critical fixture evidence");
+    Require(read(current).find("opted into details")!=std::string::npos,"opt-in did not restore detailed trace");
+    settings.Publish(EiemGlobalConfig{});
     std::string bounded(2048,'x');
-    for(size_t i=0;i<1000;++i)Log("[ENTRY-FIXTURE] %zu %s",i,bounded.c_str());
-    Require(bytes(main)>1000000,"bounded log buffering grew without flushing full buffers");
-    FlushLog(true);
-    Require(!logDirty.load()&&bytes(main)==bytes(mirror),"explicit flush lost a buffered output");
-  } catch(...) {cleanup();throw;}
+    for(size_t batch=0;batch<34;++batch){
+      for(size_t i=0;i<200;++i)Log("[ENTRY-FIXTURE] %zu %s",i,bounded.c_str());
+      Require(logQueue.size()<=logQueueLimit&&logDropped>0,"burst exceeded the log queue budget");
+      WriteLogBatch({},true);
+    }
+    const auto contents=read(current);
+    Require(contents.find("[BUILD] fixture identity")!=std::string::npos &&
+            contents.find("[LOG-ROTATED]")!=std::string::npos && contents.find("[LOG-DROPPED]")!=std::string::npos &&
+            std::filesystem::file_size(current)<=logFileLimit && std::filesystem::file_size(previous)<=logFileLimit,
+            "rotation lost session identity, dropped-event counts or the file budget");
+  } catch(...) { cleanup(); throw; }
   cleanup();
-  auto read=[](const std::filesystem::path& path){std::ifstream file(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
-  auto contents=read(root/"session.log");
-  Require(contents==read(root/"mirror.log")&&contents.find("critical fixture evidence")!=std::string::npos&&contents.find("[pid=")!=std::string::npos,
-          "session/mirror logging lost lines or process identity");
 }
 void Rejects(const std::function<void()>& action, const std::string& expected) {
   try { action(); }
@@ -138,7 +151,7 @@ int main() {
     Require(std::filesystem::canonical(root).parent_path() == std::filesystem::canonical(std::filesystem::temp_directory_path()),
             "fixture cleanup escaped temporary directory");
     std::filesystem::remove_all(root);
-    std::cout << "PASS current package contract, zero/multiple character Mod discovery, add/remove membership, default F10, config beyond 64 KiB, strict Lua file paths\n";
+    std::cout << "PASS bounded logging, current package contract, character Mod discovery, add/remove membership, default F10, config beyond 64 KiB, strict Lua file paths\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

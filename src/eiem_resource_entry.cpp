@@ -63,6 +63,7 @@
 #include "eiem_entry_settings.h"
 #include "eiem_camera_fade_core.h"
 #include "eiem_package_protocol.h"
+#include "eiem_version.h"
 #include "eiem_control_panel_win32.h"
 #include "eiem_effect_relocation.h"
 #if defined(EIEM_EFFECTS_DEBUG)
@@ -101,6 +102,7 @@ std::shared_ptr<const std::vector<Package>> StandalonePackages(
 void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration>) noexcept;
 bool SharedDependencies(void*,uint64_t,void*,bool,bool&) noexcept;
 bool AppendSharedDependencies(void*,uint64_t,void*,bool,bool) noexcept;
+void ForgetNativeDependencySelection(void*) noexcept;
 bool SharedVfsLoad(uint64_t,uint32_t,bool,void*&) noexcept;
 void Watchdog() noexcept;
 void PumpSharedRetirements() noexcept;
@@ -140,24 +142,26 @@ void Install(void**,size_t);
 #endif
 static_assert(sizeof(void *) == 8,
               "Resource entry observers require Windows x64");
-FILE *OpenLog(const std::filesystem::path &path, bool exclusive = false) {
+FILE *OpenLog(const std::filesystem::path &path, bool exclusive = false, bool append = false) {
   // Readers can follow flushed output. Competing writers must fail before
   // truncation, which would otherwise leave holes at our existing file offset.
-  HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                              nullptr, exclusive ? CREATE_NEW : CREATE_ALWAYS,
+  HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              nullptr, exclusive ? CREATE_NEW : append ? OPEN_ALWAYS : CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE)
     return nullptr;
-  int descriptor = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+  int descriptor = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY | (append ? _O_APPEND : 0));
   if (descriptor < 0) {
     CloseHandle(handle);
     return nullptr;
   }
-  auto file = _fdopen(descriptor, "wb");
+  auto file = _fdopen(descriptor, append ? "ab" : "wb");
   if (!file)
     _close(descriptor);
-  else
+  else {
     setvbuf(file, nullptr, _IOFBF, 64 * 1024);
+    if (append) _fseeki64(file, 0, SEEK_END);
+  }
   return file;
 }
 struct ManagedAttachment {
@@ -185,33 +189,112 @@ struct ManagedAttachment {
 std::mutex logMutex;
 FILE *logFile = nullptr;
 FILE *logMirror = nullptr;
-std::atomic<bool> logDirty{false};
-ULONGLONG logFlushClock = 0; // Protected by logMutex.
+std::filesystem::path logCurrent, logPrevious;
+HANDLE logWriterLock = INVALID_HANDLE_VALUE; // Owned for the process lifetime.
+std::atomic<bool> runtimeLogging{false};
+std::mutex logQueueMutex;
+std::string logQueue, logBatch, logBuildLine;
+size_t logDropped = 0;
+std::atomic<bool> diagnosticLogDirty{false};
+constexpr size_t logQueueLimit = 256 * 1024;
+constexpr int64_t logFileLimit = 8 * 1024 * 1024;
 constexpr ULONGLONG logFlushIntervalMs = 250;
+ULONGLONG logFlushClock = 0; // Protected by logMutex.
+
+void OpenRuntimeLog(const std::filesystem::path& plugin) {
+  std::lock_guard<std::mutex> writer(logMutex);
+  logCurrent = plugin / "eff_log.txt";
+  logPrevious = plugin / "eff_log.previous.txt";
+  logQueue.reserve(logQueueLimit);
+  logBatch.reserve(logQueueLimit);
+  // One writer owns both files even while the current file is being rotated.
+  logWriterLock = CreateFileW((plugin / "eff_log.lock").c_str(), GENERIC_WRITE, 0,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (logWriterLock == INVALID_HANDLE_VALUE) return;
+  WIN32_FILE_ATTRIBUTE_DATA prior{};
+  const bool hasPrior = GetFileAttributesExW(logCurrent.c_str(), GetFileExInfoStandard, &prior) &&
+                        (prior.nFileSizeHigh || prior.nFileSizeLow);
+  const bool append = hasPrior &&
+      !MoveFileExW(logCurrent.c_str(), logPrevious.c_str(), MOVEFILE_REPLACE_EXISTING);
+  logFile = OpenLog(logCurrent, false, append);
+  if (!logFile) return;
+  logFlushClock = GetTickCount64();
+  runtimeLogging.store(true, std::memory_order_release);
+}
+
+bool DetailLog(std::string_view format) {
+  if (format.empty() || format.front() != '[') return false;
+  const auto end = format.find(']');
+  if (end == std::string_view::npos) return false;
+  const auto tag = format.substr(1, end - 1);
+  // These describe successful inner steps. Keep outcomes, routing failures,
+  // and reload transitions visible at the default level.
+  return tag == "ENTRY-HELPER" || tag == "CONTROL-RUNTIME-KEY" ||
+         tag == "CONTROL-STATE-SAVED" || tag == "DEMAND-PROXY-LOAD" ||
+         tag == "DEMAND-PROXY-LOAD-RETURN" || tag == "DEMAND-SHARED-OPERATION" ||
+         tag == "DEMAND-SHARED-TREE-BEGIN" || tag == "DEMAND-SHARED-TREE-END" ||
+         tag == "DEMAND-SHARED-TREE-RAW" || tag == "DEMAND-SHARED-SUBMIT";
+}
+
 bool ImmediateLog(std::string_view line) {
   if (line.empty() || line.front() != '[') return false;
   auto end=line.find(']');if(end==std::string_view::npos)return false;
   auto tag=line.substr(1,end-1);
-  if(tag=="BUILD"||tag=="CONTROL-PANEL-REQUEST"||tag=="CONTROL-PANEL-GRAPHICS")return true;
+  if(tag=="BUILD"||tag=="CONTROL-PANEL-REQUEST"||tag=="CONTROL-PANEL-GRAPHICS"||
+     tag=="ENTRY-GENERATION"||tag=="ENTRY-HOOK-BATCH"||tag=="ENTRY-RELOAD"||
+     tag=="DEMAND-F10-PREPARED"||tag=="DEMAND-F10-COMMIT"||tag=="DEMAND-F10-SETTLED")return true;
   while(!tag.empty()) {
     auto separator=tag.find('-');auto part=tag.substr(0,separator);
     if(part=="FATAL"||part=="GAP"||part=="ERROR"||part=="FAIL"||part=="FAILED"||
        part=="FAILURE"||part=="REJECT"||part=="REJECTED"||part=="QUARANTINE"||
-       part=="CRASH"||part=="WATCHDOG"||part=="TIMEOUT")return true;
+       part=="CRASH"||part=="WATCHDOG"||part=="TIMEOUT"||part=="UNRESOLVED")return true;
     if(separator==std::string_view::npos)break;
     tag.remove_prefix(separator+1);
   }
   return false;
 }
-void FlushLog(bool force = false) {
-  if(!logDirty.load(std::memory_order_acquire))return;
-  std::lock_guard<std::mutex> lock(logMutex);
-  if(!logDirty.load(std::memory_order_relaxed))return;
-  const auto now=GetTickCount64();
-  if(!force&&now-logFlushClock<logFlushIntervalMs)return;
-  if(logFile)fflush(logFile);
-  if(logMirror)fflush(logMirror);
-  logFlushClock=now;logDirty.store(false,std::memory_order_release);
+void WriteLogBatch(std::string_view critical = {}, bool force = false, bool build = false) {
+  std::lock_guard<std::mutex> writer(logMutex);
+  const auto now = GetTickCount64();
+  if (!force && now - logFlushClock < logFlushIntervalMs) return;
+  logFlushClock = now;
+  size_t dropped = 0;
+  {
+    std::lock_guard<std::mutex> queue(logQueueMutex);
+    logBatch.swap(logQueue);
+    dropped = std::exchange(logDropped, 0);
+  }
+  if (build) logBuildLine.assign(critical);
+  if (logFile && (!logBatch.empty() || !critical.empty() || dropped)) {
+    auto position = _ftelli64(logFile);
+    if (!logPrevious.empty() && position >= 0 &&
+        position + static_cast<int64_t>(logBatch.size() + critical.size()) + (dropped ? 128 : 0) > logFileLimit) {
+      fclose(logFile);
+      const bool rotated = MoveFileExW(logCurrent.c_str(), logPrevious.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+      logFile = OpenLog(logCurrent, false, !rotated);
+      if (rotated && logFile) {
+        if (!build) fwrite(logBuildLine.data(), 1, logBuildLine.size(), logFile);
+        fputs("[LOG-ROTATED] See eff_log.previous.txt for the preceding segment.\n", logFile);
+      }
+    }
+    if (logFile) {
+      if (!logBatch.empty()) fwrite(logBatch.data(), 1, logBatch.size(), logFile);
+      if (dropped) fprintf(logFile, "[LOG-DROPPED] background queue full, skipped=%zu ordinary events\n", dropped);
+      if (!critical.empty()) fwrite(critical.data(), 1, critical.size(), logFile);
+      fflush(logFile);
+    }
+  }
+  logBatch.clear();
+}
+void FlushDiagnosticLog() {
+  if (!diagnosticLogDirty.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> writer(logMutex);
+  const auto now = GetTickCount64();
+  if (now - logFlushClock < logFlushIntervalMs) return;
+  if (logFile) fflush(logFile);
+  if (logMirror) fflush(logMirror);
+  diagnosticLogDirty.store(false, std::memory_order_release);
+  logFlushClock = now;
 }
 std::filesystem::path gameDirectory, sessionDirectory;
 std::atomic_bool active{true}, reload{false};
@@ -994,7 +1077,8 @@ void *ObserveHelper(const char *kind, size_t index, void *dir, void *name,
   std::string directory, filename, context;
   bool observed = false;
   Observe([&] {
-    if (!active.load() || sequence > 32)
+    if (!active.load() || sequence > 32 ||
+        (runtimeLogging.load(std::memory_order_relaxed) && !settings.DetailedDiagnostics()))
       return;
     directory = String(dir);
     filename = String(name);
@@ -1628,7 +1712,7 @@ DWORD StartImpl() {
 #else
   std::filesystem::create_directories(gameDirectory / "plugin");
   auto logPath = gameDirectory / "plugin" / "eff_log.txt";
-  logFile = OpenLog(logPath);
+  OpenRuntimeLog(logPath.parent_path());
 #endif
   if (!logFile) {
     OutputDebugStringA("EFF entry log could not be opened; observer "
@@ -1638,7 +1722,7 @@ DWORD StartImpl() {
 #if defined(EIEM_DIAGNOSTICS)
   logMirror = OpenLog(gameDirectory / "plugin" / "eff_log.txt");
 #endif
-  Log("[BUILD] resource-directory-entry %s %s pid=%lu package-contract=structures "
+  Log("[BUILD] resource-directory-entry %s %s pid=%lu effVersion=" EIEM_VERSION " package-contract=structures "
 #if defined(EIEM_FORMAT3_RUNTIME)
       "mode=format3-runtime compiledBackend=disabled replacementApplied=before-deserialize",
 #elif defined(EIEM_DEMAND_LOADING_PROBE) && defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
@@ -1651,8 +1735,8 @@ DWORD StartImpl() {
       "mode=serialized-loading-input startup=initializing replacement=not-yet-armed",
 #endif
       __DATE__, __TIME__, GetCurrentProcessId());
-  Log("[ENTRY-LOG] path=%s diagnostics=%d readers=shared writers=exclusive",
-      logPath.u8string().c_str(), !!logMirror);
+  Log("[ENTRY-LOG] file=%s diagnostics=%d rotating=%d",
+      logPath.filename().u8string().c_str(), !!logMirror, int(runtimeLogging.load()));
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   Log("[DEMAND-SNAPSHOT-STORAGE] directory=%s",
       EiemNativeRandomAccess::snapshotDirectory.u8string().c_str());
@@ -1707,6 +1791,7 @@ DWORD StartImpl() {
   managed.Detach();
   if(!RuntimeControls::panel.Read()) RuntimeControls::PublishPanel();
   RuntimeControls::panel.guiSettingsPath=gameDirectory/"plugin"/"eff_ui.ini";
+  RuntimeControls::panel.logDirectory=logPath.parent_path().u8string();
   RuntimeControls::panel.requestAppearance=DemandGenerationReload::RequestAppearance;
   RuntimeControls::panel.diagnostic=[](const std::string& message){Log("[CONTROL-PANEL-GRAPHICS] %s",message.c_str());};
   HANDLE panelThread=CreateThread(nullptr,0,EiemControlPanel::Window::Run,&RuntimeControls::panel,0,nullptr);
@@ -1786,7 +1871,8 @@ DWORD StartImpl() {
     RuntimeControls::preferences.Flush(Log);
     EiemLoadPerformance::Flush();
     RuntimeControls::keySettings.Flush(Log);
-    FlushLog();
+    if (runtimeLogging.load(std::memory_order_relaxed)) WriteLogBatch();
+    else FlushDiagnosticLog();
     Sleep(25);
   }
 }
@@ -1804,6 +1890,8 @@ DWORD WINAPI Start(void *) {
 } // namespace Entry
 
 void Log(const char *format, ...) {
+  const bool runtime = Entry::runtimeLogging.load(std::memory_order_acquire);
+  if (runtime && Entry::DetailLog(format) && !Entry::settings.DetailedDiagnostics()) return;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::Logging);
   char line[8192];
   va_list args;
@@ -1815,25 +1903,36 @@ void Log(const char *format, ...) {
   // logging, including reports passed through Log("%s", ...).
   if(!strncmp(line,"[DEBUG-loadperf]",16))performance.stage=EiemLoadPerformance::DiagnosticLogging;
 #endif
-  std::lock_guard<std::mutex> lock(Entry::logMutex);
-  if (Entry::logFile) {
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    for (auto output : {Entry::logFile, Entry::logMirror}) {
-      if (!output)
-        continue;
-      fprintf(output, "[%02u:%02u:%02u.%03u] [pid=%lu tid=%lu] %s\n", now.wHour,
-              now.wMinute, now.wSecond, now.wMilliseconds,
-              GetCurrentProcessId(), GetCurrentThreadId(), line);
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+  char record[sizeof(line) + 96];
+  const int size = snprintf(record, sizeof(record), "[%02u:%02u:%02u.%03u] [pid=%lu tid=%lu] %s\n",
+                            now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+                            GetCurrentProcessId(), GetCurrentThreadId(), line);
+  if (size <= 0 || static_cast<size_t>(size) >= sizeof(record)) return;
+  if (runtime) {
+    if (Entry::ImmediateLog(line)) {
+      Entry::WriteLogBatch(std::string_view(record, size), true, !strncmp(line, "[BUILD]", 7));
+      return;
     }
-    if(Entry::ImmediateLog(line)) {
-      fflush(Entry::logFile);
-      if(Entry::logMirror)fflush(Entry::logMirror);
-      Entry::logDirty.store(false,std::memory_order_release);
-    } else if(!Entry::logDirty.exchange(true,std::memory_order_acq_rel)) {
-      Entry::logFlushClock=GetTickCount64();
-    }
+    std::lock_guard<std::mutex> queue(Entry::logQueueMutex);
+    if (Entry::logQueue.size() + size <= Entry::logQueueLimit)
+      Entry::logQueue.append(record, size);
+    else
+      ++Entry::logDropped;
+    return;
   }
+  std::lock_guard<std::mutex> lock(Entry::logMutex);
+  if (!Entry::logFile) return;
+  const bool immediate = Entry::ImmediateLog(line);
+  for (auto output : {Entry::logFile, Entry::logMirror}) {
+    if (!output) continue;
+    fwrite(record, 1, size, output);
+    if (immediate) fflush(output);
+  }
+  if (immediate || !Entry::diagnosticLogDirty.exchange(true, std::memory_order_acq_rel))
+    Entry::logFlushClock = GetTickCount64();
+  if (immediate) Entry::diagnosticLogDirty.store(false, std::memory_order_release);
 }
 AP_PluginInfo info = {APPLEPIE_PLUGIN_API_VERSION, "eff",     "EFF",
                       "Resource input validation", "eff.ini", true};

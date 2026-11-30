@@ -596,6 +596,11 @@ class Window {
       UpdateWindowTitle();
       saveLayoutAt=GetTickCount64();
     }
+    ImGui::Spacing();
+    if(!store.logDirectory.empty())
+      ImGui::TextLinkOpenURL(Localized(u8"打开日志目录","Open log folder"),store.logDirectory.c_str());
+    ImGui::TextLinkOpenURL(Localized(u8"报告问题","Report an issue"),
+      "https://github.com/ssice-a/EFF/issues/new?template=runtime-bug.yml");
   }
   void Draw() {
 #ifdef EIEM_PANEL_TEST

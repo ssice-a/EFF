@@ -212,6 +212,9 @@ void Init(void* self,uint64_t hash,void* manager,void* info){
  if(enabled)try{auto manifest=Call(api.managerManifest,manager);if(manifest)DemandLoadingProbe::BundleRequest(manifest,hash,"proxy-init-enter");}catch(const std::exception& e){Log("[DEMAND-PROBE-GAP] phase=proxy-init reason=%s",e.what());}
 #endif
  originalInit(self,hash,manager,info);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ DemandLoadingProbe::ForgetNativeDependencySelection(self);
+#endif
  if(!enabled)return;
  try{RecordInit(self,hash,manager);}catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] lifecycle=init reason=%s",e.what());}
 }
@@ -220,6 +223,9 @@ void Clear(void* self,void* info){
  // that release completes, then permit the pooled proxy's next Init to bind
  // the current Mod graph.
  originalClear(self,info);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ DemandLoadingProbe::ForgetNativeDependencySelection(self);
+#endif
 #if defined(EIEM_MESH_TARGET_PROBE) || defined(EIEM_DEMAND_LOADING_PROBE)
  // Publish the lifecycle observation outside the snapshot registry lock.
  Ref clearedManifest;uint64_t clearedHash=0;

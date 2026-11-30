@@ -114,7 +114,8 @@ public:
       else{auto inserted=stagedInputs.emplace(input.key,input);Require(inserted.second||same(inserted.first->second,input),"shared native input batch key collision");
         auto named=names_.find(input.name);Require(named==names_.end()||named->second==input.key,"shared native input name collision");
         auto stagedName=stagedNames.emplace(input.name,input.key);Require(stagedName.second||stagedName.first->second==input.key,"shared native input batch name collision");}
-      stagedEdges[input.key]=input.dependencies;
+      const auto publishedEdges=edges_.find(input.key);
+      stagedEdges[input.key]=publishedEdges==edges_.end()?input.dependencies:publishedEdges->second;
     }
     for(const auto& row:edges){auto found=stagedEdges.find(row.first);if(found==stagedEdges.end()){
         auto current=edges_.find(row.first);found=stagedEdges.emplace(row.first,current==edges_.end()?std::vector<uint64_t>{}:current->second).first;}
