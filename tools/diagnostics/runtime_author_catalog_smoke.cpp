@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "../../src/eiem_demand_author_resources.h"
 #include "../../src/eiem_demand_material_assembly.h"
+#include "../../src/eiem_demand_shared_graph.h"
 #include "../../src/eiem_runtime_shape_identity.h"
 #include "../../src/eiem_shape_animation_player.h"
 #include "../../src/eiem_effect_relocation.h"
@@ -551,6 +552,33 @@ int main(int argc,char** argv){
       auto changedDds=dds;changedDds.back()^=0x7f;Save(root/"artist/albedo-final.dds",changedDds);
       Require(Fails([&]{cache.GetTexture("TextureAlt");}),"trimmed cache silently mixed changed DDS into the old generation");
       A::Catalog next(root);Require(bool(next.GetTexture("TextureAlt")),"new generation did not accept changed DDS");}
+    {A::Catalog cache(root);size_t preparations=0;
+      auto resolve=[&](const A::Texture& texture){++preparations;
+        auto native=std::make_shared<A::Texture>(texture);
+        native->cab="CAB-author-texture";native->id=7;
+        auto size=texture.dds->Size();
+        native->input=std::make_shared<const EiemInputSpanView::View>(
+          std::vector<EiemInputSpanView::Span>{{0,0,size,{}}},std::vector<size_t>{size},
+          [dds=texture.dds](size_t,size_t at,unsigned char* out,size_t n){dds->ReadAt(at,out,n);});
+        return native;};
+      auto firstTexture=cache.GetTexture("TextureAlt",resolve);
+      std::weak_ptr<const A::Texture> published=firstTexture;
+      auto view=firstTexture->input;
+      EiemDemandSharedGraph::Graph graph;
+      {EiemDemandSharedGraph::Input input{100,1,"eff/texture.ab",firstTexture->cab,view,{}};
+       input.texture=firstTexture;
+       graph.Commit({input},{{1,{100}},{2,{100}}},{});}
+      firstTexture.reset();
+      graph.RetireUnreachable({2});
+      cache.TrimUnusedAssetCaches();
+      auto reopened=cache.GetTexture("TextureAlt",resolve);
+      Require(preparations==1&&reopened==published.lock()&&reopened->input==view,
+        "active Texture was copied and prepared again after one Prefab retired");
+      reopened.reset();view.reset();
+      graph.RetireUnreachable({});
+      cache.TrimUnusedAssetCaches();
+      Require(published.expired()&&cache.OpenTextures()==0,"last Prefab left the Texture cached");
+      std::cout<<"PASS live Texture input: one preparation across two Prefabs and release after the last owner\n";}
     {auto gameRoot=root/"game-reference";auto source=material;source.id="MaterialGame";source.file="materials/game.effmat";
       Save(gameRoot/source.file,F::Encode(2,M::EncodeMaterial(source),authorMaterial));
       SaveText(gameRoot/"mod.ini","[Mod]\nformat=3\nid=GameTexture\ncontrols=ini\n[MaterialGame]\npath=materials/game.effmat\nsource.path=assets/edited/body.mat\nsource.asset=EditedMaterial\ntexture._BaseMap=TextureGame\n[TextureGame]\nsource.path=assets/game/star.png\nsource.asset=Star\n");

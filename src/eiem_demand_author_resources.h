@@ -46,6 +46,7 @@ struct Texture {
   EiemRuntimeAuthorManifest::TextureSettings settings;
   std::shared_ptr<R::File> dds;
   size_t ddsReadOffset=0;
+  bool nativeMipStreaming=false;
   bool GameOwned()const{return declaration.file.empty()&&declaration.ddsFile.empty();}
 };
 using TextureResolver=std::function<std::shared_ptr<const Texture>(const Texture&)>;
@@ -143,7 +144,7 @@ inline std::shared_ptr<const Mesh> OpenMesh(const std::filesystem::path& root,co
     "native/editable author Mesh payload extents differ");
   // The published Mesh only reads the native Bundle. The Blender payload
   // stays with the editable resource file and is never part of the snapshot.
-  std::shared_ptr<R::File> nativeFile=file->SnapshotRange(envelope.payloadOffset,described.nativeBytes);
+  auto nativeFile=file->LeaseSnapshot(envelope.payloadOffset,described.nativeBytes);
   described.part=declaration.part;described.file=declaration.file;described.material=declaration.material;
   described.materialSlot=declaration.materialSlot;described.skeleton=declaration.skeleton;
   auto read=[nativeFile](size_t at,unsigned char* out,size_t n){nativeFile->ReadAt(at,out,n);};
@@ -183,11 +184,10 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
     std::shared_ptr<R::File> snapshot;
     size_t readOffset=effective.offset;
     if(effective.offset!=original.offset){
-      snapshot=file->SnapshotRange(effective.offset,effective.bytes);
+      snapshot=file->LeaseSnapshot(effective.offset,effective.bytes);
       readOffset=0;
     }else{
-      file->Freeze();
-      snapshot=std::move(file);
+      snapshot=file->LeaseSnapshot(0,file->Size());
     }
     return std::make_tuple(std::move(snapshot),effective,readOffset);
   };

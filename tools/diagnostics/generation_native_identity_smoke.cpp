@@ -70,6 +70,7 @@ void InstalledGame(const char* game){
     sourcePaths.push_back(entry.first);
   }
   auto names=G::Collect(17,sources);
+  const G::PathNames paths(names);
   const auto scriptPreloads=G::CollectScriptPreloads(sources);
   bool checkedAvatarPreloads=false;
   for(size_t index=0;index<sources.size();++index){
@@ -85,7 +86,7 @@ void InstalledGame(const char* game){
       Require(oldLayout.types.size()==newLayout.types.size()&&oldLayout.order==newLayout.order&&oldLayout.externals.size()==newLayout.externals.size(),"installed schema/object/external table changed");
       for(size_t ti=0;ti<oldLayout.types.size();++ti)
         Require(oldLayout.types[ti].nativeRecord==newLayout.types[ti].nativeRecord,"installed native type record changed");
-      for(size_t ei=0;ei<oldLayout.externals.size();++ei){auto expected=G::Path(oldLayout.externals[ei],names);
+      for(size_t ei=0;ei<oldLayout.externals.size();++ei){auto expected=G::Path(oldLayout.externals[ei],paths);
         Require(newLayout.externals[ei]==expected,"installed native external did not follow its generation");externalRemaps+=expected!=oldLayout.externals[ei];}
       for(auto id:oldLayout.order){const auto& type=oldLayout.types.at(oldLayout.objects.at(id).type);
         Require(newLayout.objects.at(id).type==oldLayout.objects.at(id).type,"installed object type changed");
@@ -112,7 +113,7 @@ void InstalledGame(const char* game){
         std::set<std::string> wanted;for(auto node:type.nodes.at(0).children)if(G::StreamSchema(type,node))wanted.insert(type.nodes.at(node).name);
         if(wanted.empty())continue;
         auto fields=before.Fields(original,oldLayout,id,wanted),actual=after.Fields(current,newLayout,id,wanted);
-        for(auto& field:fields){G::RemapStream(type,field.second,names);Bytes expectedBytes,actualBytes;
+        for(auto& field:fields){G::RemapStream(type,field.second,paths);Bytes expectedBytes,actualBytes;
           WriteValue(type,field.second,expectedBytes);WriteValue(type,actual.at(field.first),actualBytes);
           Require(expectedBytes==actualBytes,"installed streaming descriptor differs");++streamFields;}
       }

@@ -42,6 +42,16 @@ class Inspection {
    metadata.containers=std::move(rows);metadata.hasContainers=true;
   }return metadata.containers;
  }
+ const std::vector<NativeReference>& PreloadTable(EiemNativeRandomAccess::Reader& reader,
+     const EiemNativeViewWriter::Member& member,const EiemNativeRandomAccess::Reader::ContainerEntry& entry){
+  auto& metadata=Metadata(reader,member);
+  auto table=metadata.preloads.find(entry.owner);
+  if(table==metadata.preloads.end())table=metadata.preloads.emplace(entry.owner,reader.Preloads(member,metadata.layout,entry.owner)).first;
+  const auto& values=table->second;
+  Require(entry.preloadIndex<=values.size()&&entry.preloadSize<=values.size()-entry.preloadIndex,
+    "native container preload range differs");
+  return values;
+ }
  // Only pointers that can lead to a Mesh or its owning hierarchy expand
  // discovery. Unknown component/PPtr<Object> schemas remain conservative;
  // terminal render resources cannot contain a Mesh's logical container.
@@ -62,20 +72,29 @@ public:
  const SerializedLayout& Layout(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
   return Metadata(reader,member).layout;
  }
+ const std::vector<EiemNativeRandomAccess::Reader::ContainerEntry>& ContainerRows(
+     EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member,const std::string& path){
+  static const std::vector<EiemNativeRandomAccess::Reader::ContainerEntry> empty;
+  const auto& containers=Containers(reader,member);
+  auto rows=containers.find(path);return rows==containers.end()?empty:rows->second;
+ }
+ std::set<NativeReference> ContainerPreloads(EiemNativeRandomAccess::Reader& reader,
+     const EiemNativeViewWriter::Member& member,const std::string& path){
+  std::set<NativeReference> references;
+  for(const auto& entry:ContainerRows(reader,member,path)){
+   const auto& values=PreloadTable(reader,member,entry);
+   for(size_t i=entry.preloadIndex;i<entry.preloadIndex+entry.preloadSize;++i)
+    if(values[i].second)references.insert(values[i]);
+  }
+  return references;
+ }
  bool Publishes(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member,
      const std::string& path,const NativeReference& reference){
-  const auto& containers=Containers(reader,member);
-  auto rows=containers.find(path);if(rows==containers.end())return false;
-  auto& metadata=Metadata(reader,member);
   const auto cab=SerializedAssetCabKey(reference.first);
-  for(const auto& entry:rows->second){
+  for(const auto& entry:ContainerRows(reader,member,path)){
     if(entry.asset.pathId==reference.second&&SerializedAssetCabKey(entry.asset.cab)==cab)return true;
     if(!entry.preloadSize)continue;
-    auto table=metadata.preloads.find(entry.owner);
-    if(table==metadata.preloads.end())table=metadata.preloads.emplace(entry.owner,reader.Preloads(member,metadata.layout,entry.owner)).first;
-    const auto& values=table->second;
-    Require(entry.preloadIndex<=values.size()&&entry.preloadSize<=values.size()-entry.preloadIndex,
-      "native container preload range differs");
+    const auto& values=PreloadTable(reader,member,entry);
     for(size_t i=entry.preloadIndex;i<entry.preloadIndex+entry.preloadSize;++i)
       if(values[i].second==reference.second&&SerializedAssetCabKey(values[i].first)==cab)return true;
   }
@@ -112,13 +131,13 @@ public:
    const auto& metadata=Metadata(reader,member);const auto& layout=metadata.layout;
    for(const auto& row:layout.objects){
     const auto kind=layout.types.at(row.second.type).classId;
-    if(kind==1||kind==4||kind==33||kind==43||kind==137||kind==224||kind==1001)return true;
+    if(kind==1||kind==4||kind==33||kind==137||kind==224||kind==1001)return true;
    }
    if(!metadata.canContainTarget)continue;
    const auto local=SerializedAssetCabKey(member.name);
    for(const auto& [path,entries]:Containers(reader,member)){
-    // The exact container might publish a Mesh through its preload interval.
-    // Keep external containers too, including external Prefab roots.
+    // A Mesh alone does not require dependency discovery. An exact path can
+    // still publish a Mesh through preloads, and external roots can host Prefabs.
     if(matchesPath(path))return true;
     for(const auto& entry:entries)if(entry.asset.pathId){
      const auto cab=SerializedAssetCabKey(entry.asset.cab);
@@ -198,7 +217,7 @@ bool ReferencedMesh(EiemNativeRandomAccess::Reader& reader,const NativeReference
 template<class Resolve>
 std::vector<Asset> Find(EiemNativeRandomAccess::Reader& reader,const Identity& identity,Resolve&& resolve){
  std::map<NativeReference,Asset> matches;
- for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;auto& metadata=Metadata(reader,member);const auto& layout=metadata.layout;
+ for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;auto& metadata=Metadata(reader,member);
   if(!metadata.canContainTarget)continue;
   const auto& containers=Containers(reader,member);
   auto rows=containers.find(identity.path);if(rows==containers.end())continue;
@@ -209,8 +228,7 @@ std::vector<Asset> Find(EiemNativeRandomAccess::Reader& reader,const Identity& i
       (ReferencedMesh(reader,reference,identity,direct)||(SerializedAssetCabKey(reference.first)!=SerializedAssetCabKey(member.name)&&resolve(reference,identity,direct)))){
       auto key=NativeReference{SerializedAssetCabKey(direct.cab),direct.pathId};matches.emplace(std::move(key),std::move(direct));}
     if(!entry.preloadSize)continue;
-    auto table=metadata.preloads.find(entry.owner);if(table==metadata.preloads.end())table=metadata.preloads.emplace(entry.owner,reader.Preloads(member,layout,entry.owner)).first;
-    const auto& values=table->second;Require(entry.preloadIndex<=values.size()&&entry.preloadSize<=values.size()-entry.preloadIndex,"native container preload range differs");
+    const auto& values=PreloadTable(reader,member,entry);
     for(size_t i=entry.preloadIndex;i<entry.preloadIndex+entry.preloadSize;++i)
       if(values[i].second&&GameBundleSource(values[i].first))references.insert(values[i]);
   }

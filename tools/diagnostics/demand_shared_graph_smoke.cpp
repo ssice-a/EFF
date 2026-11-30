@@ -44,6 +44,19 @@ int main(){try{
   });
   Require(sourceDependency!=sourceDependencyCabs.end()&&openedSourceDependencyKeys==std::vector<uint64_t>({23,31}),
     "CAB fallback retried inspected directories or queried a preferred key outside the request");
+  for(auto previousHint:{31ull,23ull,99ull}){
+    sourceDependencyCabs.clear();openedSourceDependencyKeys.clear();
+    sourceDependency=EiemDemandDependencySource::Resolve("CAB-material-texture",sourceCandidates,
+      sourceDependencyCabs,noIndexedSourceDependencies,{},noPreferred,[&](uint64_t key){
+        openedSourceDependencyKeys.push_back(key);
+        if(key==23)throw std::runtime_error("fixture candidate is unreadable");
+        if(key==31)sourceDependencyCabs.emplace("CAB-material-texture",31);
+      },previousHint);
+    const auto expected=previousHint==31?std::vector<uint64_t>{31}:
+      previousHint==23?std::vector<uint64_t>{23,17,31}:std::vector<uint64_t>{17,23,31};
+    Require(sourceDependency!=sourceDependencyCabs.end()&&openedSourceDependencyKeys==expected,
+      "previous-generation CAB hint skipped verification, blocked fallback, or left the request closure");
+  }
   std::vector<std::string> lookupOrder;
   auto fallbackFound=EiemLogicalAssetLookup::Find("assets/weapon/materials/m_weapon.mat",
       [&]{lookupOrder.push_back("path");return false;},

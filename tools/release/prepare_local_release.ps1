@@ -161,6 +161,7 @@ try {
     Invoke-BuiltSmoke 'tools\diagnostics\build_animation_player_smoke.cmd' 'bin/animation-runtime-20261019/current.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_author_bone_animation_smoke.cmd') 'Author bone animation regression build and run'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_dds_texture_smoke.cmd') 'DDS mip regression build and run'
+    Invoke-BuiltSmoke 'tools\diagnostics\build_addressed_resources_smoke.cmd' 'bin/resource-pack/addressed_resources_smoke.exe'
     Invoke-BuiltSmoke 'tools\diagnostics\build_model_pool_discard_smoke.cmd' 'bin/model-pool-discard/smoke.exe'
     Invoke-Checked 'dotnet' @('run', '--project', 'tools/AnimeStudio/AnimeStudio.IndexTests/AnimeStudio.IndexTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'Public index and BLC regression suite'
     Invoke-Checked 'dotnet' @('run', '--project', 'tools/AnimeStudio/AnimeStudio.UpdateTests/AnimeStudio.UpdateTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'AnimeStudio source update regression suite'

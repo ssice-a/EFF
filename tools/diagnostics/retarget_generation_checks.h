@@ -256,8 +256,11 @@ void RemovedDependencyMeshGenerationRegression(bool externalMesh=false,bool fall
   D::api={};D::api.packSize=16;D::api.bundleOffset=0;D::api.assetOffset=8;D::api.subLookup=(void*)181;
   D::api.lookup=routed?(void*)0xFEE214:(void*)181;
   S::api={};S::api.listCtor=(void*)140;S::api.listClass=(void*)700;S::api.listItems=(void*)18;S::api.listSize=(void*)19;S::api.listAdd=(void*)141;S::api.bundleName=(void*)143;
+  S::api.manifestData=(void*)150;S::api.mappedBase=(void*)151;S::api.mappedLength=(void*)152;
+  S::api.bundleSize=64;S::api.bundleNameOffset=20;S::api.bundleKeyOffset=40;
   dependencyNames={{"main/restoration.ab",0xFEE201},{"textures/unrelated.ab",0xFEE202},{"meshes/remote.ab",0xFEE203},
     {"main/other-scene.ab",0xFEE204},{"main/incomplete-unrelated.ab",0xFEE205},{"main/wrapper.ab",0xFEE206},{"main/mesh-route.ab",0xFEE208},{"main/config.ab",0xFEE209}};unrelatedReads=0;
+  BuildDependencyManifest();
   S::originalAll=[](void*,uint64_t key,void* list,void*)->bool{
    auto& dependencies=dependencyLists[list];dependencies.clear();
    if(key==0xFEE201){dependencies.push_back(0xFEE202);if(crossBundle)dependencies.push_back(0xFEE203);if(configLength)dependencies.push_back(0xFEE209);}
@@ -386,6 +389,24 @@ void RemovedDependencyMeshGenerationRegression(bool externalMesh=false,bool fall
   {EiemNativeRandomAccess::Reader reader(oldInput.view->Size(),[view=oldInput.view](size_t at,unsigned char* out,size_t n){Require(view->ReadAt(at,out,n)==n,"old input truncated");});
    const auto& member=reader.directory.members.at(0);auto layout=reader.Layout(member);
    Require(Integer(reader.Fields(member,layout,13,{"m_Enabled"}).at("m_Enabled"))==0,"initial Mod did not hide the source Renderer");}
+  if(checkWrapper){
+   uint64_t carrierAlias=0;EiemDemandSharedGraph::Input carrier,reloaded;
+   Require(oldShared->bundleNamespace.Alias(0xFEE203,carrierAlias)&&oldShared->graph.Find(carrierAlias,carrier),
+     "reselection fixture did not publish its separate Mesh carrier");
+   D::MarkSharedProxyActive(oldShared,carrierAlias);
+   D::RetireSharedLocked(oldShared,oldAlias);
+   Require(!oldShared->graph.Contains(oldAlias)&&oldShared->graph.Contains(carrierAlias),
+     "unloading the Prefab did not leave its still-live Mesh carrier available");
+   Require(D::PrepareDependencyGroup(oldState,0xFEE201,oldList.Get())&&oldShared->graph.Find(oldAlias,reloaded),
+     "reselecting the Prefab did not publish a replacement input");
+   EiemDemandSharedGraph::Input reusedCarrier;
+   Require(oldShared->graph.Find(carrierAlias,reusedCarrier)&&reusedCarrier.view==carrier.view,
+     "reselection rebuilt a Mesh carrier still held by the game");
+   Require(reloaded.dependencies==oldInput.dependencies&&EiemInputSpanView::SameBytes(*reloaded.view,*oldInput.view),
+     "reselected Prefab lost its authored assembly while the Mesh carrier was cached");
+   D::MarkSharedProxyActive(oldShared,oldAlias);
+   std::cout<<"PASS Prefab retirement and reselection preserve assembly with a live Mesh carrier\n";
+  }
   {
    auto observed=std::make_shared<D::InstalledGeneration>();observed->observedMeshTargets.insert({logical,"Static"});
    auto state=std::make_shared<D::Manifest>();state->serial=++D::serial;state->object=oldState->object;state->catalog=observed;state->unresolvedObservedMeshes=true;
@@ -444,8 +465,17 @@ void RemovedDependencyMeshGenerationRegression(bool externalMesh=false,bool fall
     "baseline restoration lost its original Shader/Texture references");
    for(auto previous:aliases)Require(D::SharedInput(dependencyManifest,previous,input),"restoration invalidated a live older UI/world generation");
   }
-  Require(unrelatedReads==beforeReloads+(fallback?3u:0u),"baseline restoration read an unexpected number of unrelated dependencies");
+  Require(unrelatedReads==beforeReloads,"baseline restoration reopened an unrelated dependency despite a verified native CAB route");
   Require(Test::memoryCalls==loads&&!leaseRequests&&!sceneQueries,"baseline preparation loaded native objects or scanned the scene");
+  if(checkWrapper){
+   uint64_t carrierAlias=0;
+   Require(oldShared->bundleNamespace.Alias(0xFEE203,carrierAlias),"live Mesh carrier alias absent");
+   D::RetireSharedLocked(oldShared,oldAlias);
+   Require(D::authors.count(oldState->serial),"Prefab unload discarded the surviving carrier's assembly records");
+   D::RetireSharedLocked(oldShared,carrierAlias);
+   Require(!oldShared->graph.Size()&&!D::authors.count(oldState->serial)&&!D::scopeParts.count(oldState->serial),
+     "unloading the final Mesh carrier retained its assembly records");
+  }
  }catch(...){cleanup();throw;}cleanup();
  std::cout<<"PASS removed dependency-only target: crossBundle="<<externalMesh<<" fallback="<<fallback<<" nativeRoute="<<routed<<" baseline Mesh/Renderer/Shader/Texture, repeated F10 and pinned old generations\n";
 }

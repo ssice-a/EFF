@@ -42,6 +42,7 @@ std::map<void*,std::vector<uint64_t>> dependencyLists;
 std::map<uint64_t,std::vector<uint64_t>> nativeDependencyLists;
 std::map<std::string,uint64_t> dependencyNames;uint64_t dependencyHash=0;bool dependencyHashDiffers=false;void* dependencyManifest=(void*)0x7000;
 Bytes dependencyMapped;unsigned dependencyManifestReads=0,dependencyNameChecks=0;
+unsigned missingManifestPaths=0,missingManifestSubassets=0;
 uint64_t materialVfsBundle=0,materialVfsAsset=0;
 uint64_t materialVfsOnlyPath=0;
 std::map<uint64_t,std::pair<uint64_t,uint64_t>> materialVfsRoutes;
@@ -156,7 +157,8 @@ void* Mesh(void* renderer){return renderer==newRenderer||identitySameMesh?newMes
 void* Invoke(void* method,void* self,void** args,void** exception){
  ++profiledInvokes;
  *exception=nullptr;auto m=uintptr_t(method);
- if(m==181)return &no; // dependency-only Mesh has no standalone asset entry.
+ if(m==181){++missingManifestPaths;return &no;} // dependency-only Mesh has no standalone asset entry.
+ if(m==3918){++missingManifestSubassets;return &no;}
  if(m==183){Require(self==dependencyManifest&&args&&args[1],"material lookup fixture ABI differs");auto route=materialVfsRoutes.find(*(uint64_t*)args[0]);
   if(route!=materialVfsRoutes.end()){memcpy(args[1],&route->second.first,8);memcpy((char*)args[1]+8,&route->second.second,8);return &yes;}
   if(materialVfsOnlyPath&&*(uint64_t*)args[0]!=materialVfsOnlyPath)return &no;
@@ -475,7 +477,7 @@ void PrefabProxyAlreadyUnloadedRegression(){
  Reset();
 }
 void PrefabProxyRetainedWaitRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();DemandGenerationReload::active=false;
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();DemandGenerationReload::active=false;
  directPartFixture=true;partUsesPool=false;
  FullResourceReload::LivePart live;live.part=Ref::Make(mainPart,true);live.root=Ref::Make(oldRoot,true);live.path=modelPath;
  auto owner=MakePartOwner(mainPart,live);auto& batch=AddPath(modelPath,OwnerPathHash(owner));batch.owners.push_back({std::move(owner),OwnerPhase::Queued});
@@ -504,7 +506,7 @@ void PrefabProxyRetainedWaitRegression(){
  reloads.clear();Reset();DemandGenerationReload::active=false;
 }
 void PrefabProxyRetainedWorldOwnerRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();
  auto owner=MakeAttempt().owners.front();FullResourceReload::CaptureConsumers(owner);
  auto& batch=AddPath(modelPath,0x91A02B3C4D5E6F73ULL);
  batch.owners.push_back({std::move(owner),OwnerPhase::Queued});
@@ -732,8 +734,11 @@ void SyntheticInputDirectOwnershipRegression(){
   material.cab="CAB-material";material.dependencies={texture.key};
   G::Input prefab=texture;prefab.key=0x7202;prefab.name="eff/7100/root.ab";
   prefab.cab="CAB-prefab";prefab.versionedRoot=true;prefab.dependencies={material.key};
-  shared->graph.Commit({texture,material,prefab},{},{});
+  auto dependency=prefab;dependency.key=0x7301;dependency.categorySource=0x7101;
+  dependency.name="eff/7100/dependency.ab";dependency.cab="CAB-dependency";dependency.dependencies.clear();
+  shared->graph.Commit({texture,material,prefab,dependency},{},{});
   shared->bundleNamespace.BindRoot(0x7101,0x7301);
+  shared->bundleNamespace.BindRoot(0x7102,0x7302); // Retired input retains its generation identity.
   Require(D::SharedAdded(shared,nullptr,texture.key,{},true,nullptr).empty()&&dependencyNameChecks==0,
     "author Texture inherited the consuming Prefab's native dependencies");
   Require(D::SharedAdded(shared,nullptr,material.key,{},true,nullptr)==std::vector<uint64_t>{texture.key}&&dependencyNameChecks==0,
@@ -882,6 +887,15 @@ void PrefabProxyLookupGenerationRegression(){
  auto state=std::make_shared<D::Manifest>();state->serial=7004;
  state->object=RuntimeShapes::Ref::Make(dependencyManifest,false);
  auto shared=std::make_shared<D::SharedScope>(state);
+ auto bytes=std::make_shared<const Bytes>(Bytes{1});
+ auto view=std::make_shared<const EiemInputSpanView::View>(
+   std::vector<EiemInputSpanView::Span>{{EiemInputSpanView::literalSource,0,1,bytes}},
+   std::vector<size_t>{},EiemInputSpanView::ReadRange{});
+ EiemDemandSharedGraph::Input texture;texture.key=0x7005;texture.categorySource=sourceBundle;
+ texture.name="eff/7004/texture.ab";texture.cab="CAB-already-published";texture.view=view;
+ auto root=texture;root.key=alias;root.name="eff/7004/root.ab";root.cab="CAB-published-root";
+ root.versionedRoot=true;root.dependencies={texture.key};
+ shared->graph.Commit({texture,root},{},{});
  shared->bundleNamespace.BindRoot(sourceBundle,alias);
  D::manifests.emplace(dependencyManifest,state);D::sharedScopes.emplace(state->serial,shared);
  auto cleanup=[&]{D::sharedScopes.erase(state->serial);D::sharedScopes.erase(7006);D::manifests.erase(dependencyManifest);
@@ -896,10 +910,10 @@ void PrefabProxyLookupGenerationRegression(){
   Require(D::SharedGetOrCreate(manager,sourceBundle,false,nullptr)==newRoot&&fixtureProxyHash==alias,
     "matched F10 Prefab reused the old cached BundleProxy instead of its generation alias");
   Require(D::SharedGetOrCreate(manager,unrelated,false,nullptr)==oldRoot&&fixtureProxyHash==unrelated&&
-          D::sharedLoadSubmits==loads&&shared->graph.Size()==0,
+          D::sharedLoadSubmits==loads&&shared->graph.Size()==2,
     "unrelated Bundle lookup prepared or replaced native input");
-  // Reproduce failure inside the real preparation boundary, before the game
-  // has been asked for a proxy. A committed alias must survive this failure.
+  // A published alias is reusable. A failed preparation for an unrelated
+  // request must still reach the original game lookup.
   std::shared_ptr<const D::InstalledGeneration> generation=std::make_shared<D::InstalledGeneration>();
   std::atomic_store(&D::installedGeneration,generation);state->catalog=generation;
   state->bundles.insert(sourceBundle);state->bundles.insert(unrelated);
@@ -913,37 +927,28 @@ void PrefabProxyLookupGenerationRegression(){
     ++lookups;fixtureProxyHash=key;return key==0x7002?newRoot:oldRoot;
   };
   D::sharedRequestDepth=1;
-  Require(D::SharedGetOrCreate(manager,sourceBundle,true,(void*)0x7900)==newRoot&&fixtureProxyHash==alias&&preparations==1&&lookups==1,
-    "failed preparation returned null or discarded an already committed generation alias");
-  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&fixtureProxyHash==unrelated&&preparations==2&&lookups==2,
+  Require(D::SharedGetOrCreate(manager,sourceBundle,true,(void*)0x7900)==newRoot&&fixtureProxyHash==alias&&!preparations&&lookups==1,
+    "prepared Prefab reopened native inputs or discarded its published generation alias");
+  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&fixtureProxyHash==unrelated&&preparations==1&&lookups==2,
     "failed preparation replaced native proxy lookup with a null result");
   state->bundles.clear();state->unresolved={0};
-  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&preparations==3&&lookups==3,
+  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&preparations==2&&lookups==3,
     "unresolved retarget without a matching Bundle hint never reached request-local discovery");
   D::sharedRequestDepth=0;
-  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&preparations==3&&lookups==4,
+  Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&preparations==2&&lookups==4,
     "unresolved targets opened payloads outside a real load-tree request");
-  Require(shared->graph.Size()==0&&shared->preparedGroups.empty()&&D::sharedLoadSubmits==loads,
+  Require(shared->graph.Size()==2&&shared->preparedGroups.empty()&&D::sharedLoadSubmits==loads,
     "failed preparation submitted assets or published a partial dependency group");
   // Real crash-session sequence: unresolved native targets remain while the
   // game's tree recursively asks for already-published synthetic dependencies.
   // Those keys do not exist in the native manifest and must never rediscover
   // the original VFS input through its query-only alias.
-  auto bytes=std::make_shared<const Bytes>(Bytes{1});
-  auto view=std::make_shared<const EiemInputSpanView::View>(
-    std::vector<EiemInputSpanView::Span>{{EiemInputSpanView::literalSource,0,1,bytes}},
-    std::vector<size_t>{},EiemInputSpanView::ReadRange{});
-  EiemDemandSharedGraph::Input texture;texture.key=0x7005;texture.categorySource=sourceBundle;
-  texture.name="eff/7004/texture.ab";texture.cab="CAB-already-published";texture.view=view;
-  auto root=texture;root.key=alias;root.name="eff/7004/root.ab";root.cab="CAB-published-root";
-  root.versionedRoot=true;root.dependencies={texture.key};
-  shared->graph.Commit({texture,root},{},{});
   D::sharedRequestDepth=1;auto lists=dependencyLists.size();
   for(auto key:{texture.key,alias}){
     D::SharedGetOrCreate(manager,key,true,(void*)0x7900);
-    Require(fixtureProxyHash==key&&preparations==3&&dependencyLists.size()==lists,
+    Require(fixtureProxyHash==key&&preparations==2&&dependencyLists.size()==lists,
       "published synthetic proxy re-entered native manifest discovery for unresolved targets");
-    Require(!D::PrepareDependencyGroup(state,key,nullptr)&&preparations==3,
+    Require(!D::PrepareDependencyGroup(state,key,nullptr)&&preparations==2,
       "published synthetic dependency was prepared as a native source group");
   }
   auto next=std::make_shared<D::Manifest>();next->serial=7006;next->object=state->object;
@@ -952,9 +957,9 @@ void PrefabProxyLookupGenerationRegression(){
   D::sharedScopes.emplace(next->serial,std::make_shared<D::SharedScope>(next));
   for(auto key:{texture.key,alias}){
     D::SharedGetOrCreate(manager,key,true,(void*)0x7900);
-    Require(fixtureProxyHash==key&&preparations==3&&dependencyLists.size()==lists,
+    Require(fixtureProxyHash==key&&preparations==2&&dependencyLists.size()==lists,
       "in-flight old-generation synthetic proxy entered current native discovery after F10");
-    Require(!D::PrepareDependencyGroup(next,key,nullptr)&&preparations==3,
+    Require(!D::PrepareDependencyGroup(next,key,nullptr)&&preparations==2,
       "old-generation synthetic dependency was prepared as a current native source group");
   }
   std::cout<<"PASS preparation failure preserves the game proxy lookup exactly once and retains committed generation aliases\n";
@@ -1208,6 +1213,7 @@ void RealEffectSharedInputRegression(const std::filesystem::path& root){
  const auto sourceCab=raw.directory.members.front().name;
  auto commit=[&](uint64_t privateScope,const std::string& label){
   D::DependencyGroup group;group.manifest=state;group.shared=shared;group.root=10;
+  group.keys={group.root};group.directNative.emplace(group.root,std::vector<uint64_t>{});
   for(const auto& row:I::Collect(privateScope,sources))group.privateMembers.emplace(row.first,I::Scoped(shared->serial,row.second));
   auto meshInput=group.Input(mesh->native.first,mesh->input);group.inputs.push_back(meshInput);
   auto bound=EiemEffectRelocation::Bind(sources.front(),0,effect.gameResources,[](const auto&)->EiemEffectRelocation::Reference{return {"CAB-11111111111111111111111111111111",11};},
@@ -1218,6 +1224,8 @@ void RealEffectSharedInputRegression(const std::filesystem::path& root){
  auto first=commit(1,"first"),second=commit(2,"second");
  G::Input left,right;Require(shared->graph.Find(first,left)&&shared->graph.Find(second,right)&&shared->graph.Size()==3,
   "two effect variants duplicated or discarded their shared Mesh input");
+ Require(left.NativeMetadataKey()==10&&right.NativeMetadataKey()==10,
+  "effect variants did not receive a verified native metadata leaf");
  auto inspect=[](const I::View& view){R::Reader reader(view->Size(),[view](size_t at,unsigned char* out,size_t n){view->ReadAt(at,out,n);});
   auto member=reader.directory.members.front();auto layout=reader.Layout(member);return std::make_pair(member.name,layout.externals);};
  auto firstIdentity=inspect(left.view),secondIdentity=inspect(right.view);
@@ -1235,6 +1243,7 @@ void SyntheticUnloadDependencyRegression(){
  namespace D=DemandLoadingProbe;namespace G=EiemDemandSharedGraph;namespace S=StartupDependencies;using namespace Test;
  auto oldShared=D::sharedApi;auto oldStartup=S::api;auto oldDirect=S::originalDirect;
  auto oldOriginal=D::originalSharedUnloadDependencies;auto oldInvoke=il2cpp_runtime_invoke;
+ auto oldRetain=D::originalRetainBundleRef;auto oldRetirePending=D::sharedRetirementsPending.load();
  auto oldField=il2cpp_field_get_value;auto oldNew=il2cpp_object_new;auto oldClass=il2cpp_object_get_class;auto oldWidth=propertyElementWidth;
  std::map<void*,S::PoolBinding> oldPools;{std::lock_guard<std::mutex> lock(S::poolMutex);oldPools=S::manifestPools;}
  auto oldEnabled=D::sharedInputsEnabled.exchange(true);
@@ -1246,12 +1255,18 @@ void SyntheticUnloadDependencyRegression(){
  auto bytes=std::make_shared<const Bytes>(Bytes{1});
  auto view=std::make_shared<const EiemInputSpanView::View>(std::vector<EiemInputSpanView::Span>{{EiemInputSpanView::literalSource,0,1,bytes}},std::vector<size_t>{},EiemInputSpanView::ReadRange{});
  G::Input root;root.key=rootKey;root.categorySource=source;root.name="eff/unload/root.ab";root.cab="CAB-unload";root.view=view;root.versionedRoot=true;root.dependencies={material};
- auto second=root;second.key=otherRoot;second.name="eff/unload/second.ab";
+ auto second=root;second.key=otherRoot;second.categorySource=source+1;second.name="eff/unload/second.ab";
  auto materialInput=root;materialInput.key=material;materialInput.name="eff/unload/material.ab";materialInput.cab="CAB-unload-material";materialInput.versionedRoot=false;materialInput.dependencies={texture};
- shared->graph.Commit({root,second,materialInput},{},{});shared->bundleNamespace.BindRoot(nativeSource,native);
+ shared->graph.Commit({root,second,materialInput},{},{});
+ shared->bundleNamespace.BindRoot(source,rootKey);shared->bundleNamespace.BindRoot(source+1,otherRoot);
+ auto record=D::registry.Observe(state->serial,source,"main/unload.ab",D::Q::Candidate::Yes);
+ auto prepared=std::make_shared<D::PreparedInput>();prepared->view=view;prepared->ready=true;
+ D::preparedInputs.emplace(record.token,prepared);shared->preparedGroups[source]=record.token;
  D::manifests.emplace(dependencyManifest,state);D::sharedScopes.emplace(state->serial,shared);
  auto cleanup=[&]{D::manifests.erase(dependencyManifest);D::sharedScopes.erase(state->serial);D::sharedApi=oldShared;S::api=oldStartup;S::originalDirect=oldDirect;
    D::originalSharedUnloadDependencies=oldOriginal;il2cpp_runtime_invoke=oldInvoke;il2cpp_field_get_value=oldField;il2cpp_object_new=oldNew;il2cpp_object_get_class=oldClass;propertyElementWidth=oldWidth;D::sharedInputsEnabled=oldEnabled;
+   D::originalRetainBundleRef=oldRetain;D::sharedRetirementsPending=oldRetirePending;
+   D::registry.RetireScope(state->serial);D::preparedInputs.erase(record.token);
    {std::lock_guard<std::mutex> lock(S::poolMutex);S::manifestPools=oldPools;}dependencyLists.clear();};
  try{
   D::sharedApi.proxyHashField=(void*)0x7910;D::sharedApi.managerTryGetBundleProxy=(void*)0x7912;D::sharedApi.proxyReleaseBundleRef=(void*)0x7913;
@@ -1262,7 +1277,8 @@ void SyntheticUnloadDependencyRegression(){
   il2cpp_object_new=[](void*)->void*{auto b=std::make_unique<Bytes>(8);auto p=b->data();storage.push_back(std::move(b));dependencyLists[p]={};return p;};
   S::originalDirect=[](void*,uint64_t key,void* list,void*)->bool{Require(key==source,"synthetic unload queried the native manifest with an alias");dependencyLists[list]={nativeSource};return true;};
   D::originalSharedUnloadDependencies=[](void*,void* proxy,void*){++fixture.originals;if(proxy==(void*)0x7920)++fixture.manifestMisses;};
-  il2cpp_field_get_value=[](void* self,void* field,void* out){if(field==(void*)0x7910){*(uint64_t*)out=self==(void*)0x7920?rootKey:self==(void*)0x7922?material:self==(void*)0x7923?otherRoot:0xEE193;return;}FieldValue(self,field,out);};
+  D::originalRetainBundleRef=[](void* child,void*,void*){++fixture.refs[child];};
+  il2cpp_field_get_value=[](void* self,void* field,void* out){if(field==(void*)0x7910){*(uint64_t*)out=self==(void*)0x7920?rootKey:self==(void*)0x7922?material:self==(void*)0x7923?otherRoot:uintptr_t(self);return;}FieldValue(self,field,out);};
   il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void*{
    if(method==(void*)0x7911)return &fixture.unloaded;
    if(method==(void*)0x7912){auto key=*(uint64_t*)args[0];Require(key==material||key==native||key==texture,"unload resolved a dependency outside its exact direct list");return (void*)uintptr_t(key);}
@@ -1272,26 +1288,52 @@ void SyntheticUnloadDependencyRegression(){
    return Invoke(method,self,args,exception);
   };
   auto loads=memoryCalls,leases=leaseRequests,scans=sceneQueries;
-  fixture.refs={{(void*)native,2},{(void*)material,2},{(void*)texture,1}};
+  auto retain=[&](void* parent,uint64_t key,void* child){
+    D::SharedDependencyRetainScope scope(parent,shared,key);D::SharedRetainBundleRef(child,parent,nullptr);
+  };
+  D::MarkSharedProxyActive(shared,rootKey);D::MarkSharedProxyActive(shared,otherRoot);D::MarkSharedProxyActive(shared,material);
+  retain((void*)0x7920,rootKey,(void*)nativeSource);retain((void*)0x7920,rootKey,(void*)material);
+  // A previously unmodified dependency gains a generation alias while the
+  // first model still owns the native proxy.
+  auto isolated=root;isolated.key=native;isolated.categorySource=nativeSource;
+  isolated.name="eff/unload/isolated.ab";isolated.cab="CAB-unload-isolated";isolated.dependencies.clear();
+  shared->graph.Commit({isolated},{},{});
+  shared->bundleNamespace.BindRoot(nativeSource,native);
+  D::MarkSharedProxyActive(shared,native);
+  retain((void*)0x7923,otherRoot,(void*)native);retain((void*)0x7923,otherRoot,(void*)material);
+  retain((void*)0x7922,material,(void*)texture);
   fixture.unloaded=true;D::SharedUnloadDependencies(manager,(void*)0x7920,nullptr);
-  Require(!fixture.manifestMisses&&fixture.releases==std::vector<std::pair<void*,void*>>{{(void*)native,(void*)0x7920},{(void*)material,(void*)0x7920}},
-   "unloaded synthetic PFB did not release its native and authored dependencies through the game proxy lifecycle");
+  Require(!fixture.manifestMisses&&fixture.releases==std::vector<std::pair<void*,void*>>{{(void*)nativeSource,(void*)0x7920},{(void*)material,(void*)0x7920}},
+   "synthetic PFB unloaded a current alias instead of releasing the native dependency it had retained");
+  Require(shared->pendingRetires.count(rootKey),"game notified dependency unload without ClearAll and left a prepared root resident");
+  D::SharedUnloadDependencies(manager,(void*)0x7920,nullptr);
+  Require(fixture.releases.size()==2,"duplicate unload released the same dependencies again");
+  Require(D::PrepareDependencyGroup(state,source,nullptr)&&shared->pendingRetires.count(rootKey)&&
+    D::preparedInputs.count(record.token),"preparation retired the Prefab it had just returned for an immediate reselect");
+  D::MarkSharedProxyActive(shared,rootKey);D::PumpSharedRetirements();
+  Require(shared->graph.Size()==4&&D::preparedInputs.count(record.token),"new load lost its input to the preceding proxy unload");
   fixture.unloaded=false;D::SharedUnloadDependencies(manager,(void*)0x7920,nullptr);
   Require(fixture.releases.size()==2&&!fixture.originals,"synthetic dependency release did not preserve the game's unloaded-status guard");
   Require(fixture.refs.at((void*)native)==1&&fixture.refs.at((void*)material)==1&&fixture.refs.at((void*)texture)==1,
    "unloading one consumer released another consumer or flattened the Material's texture ownership");
+  fixture.unloaded=true;D::SharedUnloadDependencies(manager,(void*)0x7920,nullptr);
+  D::PumpSharedRetirements();
+  uint64_t alias=0;G::Input kept;
+  Require(!shared->graph.Find(rootKey,kept)&&shared->graph.Find(material,kept)&&!D::preparedInputs.count(record.token)&&
+    !D::registry.Get(record.token).token&&!D::PublishedRootAlias(*shared,source,alias),
+    "recycle without ClearAll retained the retired Prefab, or evicted the other model's Material");
   auto newer=std::make_shared<D::Manifest>();newer->serial=state->serial+1;newer->object=state->object;D::manifests.at(dependencyManifest)=newer;
   fixture.unloaded=true;D::SharedUnloadDependencies(manager,(void*)0x7923,nullptr);
   Require(fixture.refs.at((void*)native)==0&&fixture.refs.at((void*)material)==0&&fixture.refs.at((void*)texture)==1,
    "old-generation shared dependency refs were not released by their last consumer");
   D::SharedUnloadDependencies(manager,(void*)0x7922,nullptr);
-  Require(fixture.refs.at((void*)texture)==0&&fixture.releases.back()==std::make_pair((void*)texture,(void*)0x7922)&&fixture.poolAllocs==2&&fixture.poolDisposes==2,
-   "synthetic Material unload lost its direct texture release or the observed native list pool");
+  Require(fixture.refs.at((void*)texture)==0&&fixture.releases.back()==std::make_pair((void*)texture,(void*)0x7922)&&!fixture.poolAllocs&&!fixture.poolDisposes,
+   "synthetic Material unload lost its direct texture release or re-queried the native manifest");
   D::SharedUnloadDependencies(manager,(void*)0x7921,nullptr);D::SharedUnloadDependencies(manager,nullptr,nullptr);
   Require(fixture.originals==2&&!fixture.manifestMisses,"native/null unload did not preserve the original manager call");
   Require(memoryCalls==loads&&leaseRequests==leases&&sceneQueries==scans,"unload dependency release loaded resources or scanned the scene");
  }catch(...){cleanup();throw;}cleanup();
- std::cout<<"PASS synthetic unload preserves the native status guard, releases direct native/authored refs and leaves unmatched calls native\n";
+ std::cout<<"PASS synthetic unload releases the original native/authored refs, guards reuse and retires without ClearAll\n";
 }
 void SharedMetadataAliasRouteRegression(){
  namespace D=DemandLoadingProbe;namespace G=EiemDemandSharedGraph;namespace S=StartupDependencies;using namespace Test;
@@ -1466,6 +1508,7 @@ void SharedMetadataAliasRouteRegression(){
   fixture.proxiesByQueuedKey.emplace(materialKey,material);fixture.proxiesByQueuedKey.emplace(textureKey,texture);
   auto materialInput=inputs.front();materialInput.key=materialKey;materialInput.name="eff/route/material.ab";
   materialInput.cab="CAB-route-material";materialInput.versionedRoot=false;materialInput.dependencies={textureKey};
+  materialInput.metadataLeaf=native;
   auto textureInput=materialInput;textureInput.key=textureKey;textureInput.name="eff/route/texture.ab";
   textureInput.cab="CAB-route-texture";textureInput.dependencies.clear();
   shared->graph.Commit({materialInput,textureInput},{{aliasA,{materialKey,native}}},{});
@@ -1481,8 +1524,15 @@ void SharedMetadataAliasRouteRegression(){
   D::originalTree=+[](void*,void* pack,void* proxy,int32_t group,int32_t depth,bool asynchronous,int32_t priority,void*){
     Require(pack==(void*)0x7A50&&group==8&&asynchronous&&priority==9,"authored dependency left the game's async group");
     const auto nativeKey=fixture.proxyKeys.at(proxy);
-    Require((depth==0&&nativeKey==sourceA)||(depth==1&&nativeKey==materialKey)||(depth==2&&nativeKey==textureKey),
-      "async tree scheduled an unrelated or duplicate native dependency");
+    if(depth==0)Require(nativeKey==sourceA,"game PFB lost its native metadata entry");
+    else{
+      Require(nativeKey==fixture.nativeBundleKey,"standalone Bundle entered the native dependency table under its synthetic key");
+      uint64_t logicalKey=0;G::Input input;
+      Require(D::SharedProxyInput(proxy,logicalKey,input)&&logicalKey==(depth==1?materialKey:textureKey),
+        "standalone Material or Texture lost its synthetic input during native metadata lookup");
+      Require(!D::SharedTreeInput(manager,fixture.nativeProxy,logicalKey,input),
+        "reentrant tree lookup mistook the original game leaf for a synthetic proxy");
+    }
     fixture.scheduled.push_back(proxy);fixture.queued.insert(proxy);
   };
   D::Tree(manager,(void*)0x7A50,root,8,0,true,9,nullptr);
@@ -1491,11 +1541,20 @@ void SharedMetadataAliasRouteRegression(){
     "matched PFB did not queue and retain its authored Material and Texture ahead of the root operation");
   D::Tree(manager,(void*)0x7A50,root,8,0,true,9,nullptr);
   Require(fixture.scheduled.size()==4&&fixture.retained.size()==2,"already queued PFB duplicated its authored dependency retains");
+  for(auto [proxy,alias]:{std::make_pair(material,materialKey),std::make_pair(texture,textureKey)}){
+    fixture.expectedAliases.emplace(proxy,alias);
+    memcpy(operation.data()+16,&native,sizeof(native));memcpy(operation.data()+32,&proxy,sizeof(proxy));
+    D::SharedOperationUpdate(manager,operation.data(),nullptr);
+    uint64_t restored=0;memcpy(&restored,operation.data()+16,sizeof(restored));
+    Require(restored==native&&fixture.proxyKeys.at(proxy)==alias,
+      "standalone Bundle metadata leaf escaped into the live proxy identity");
+  }
+  Require(fixture.operationCalls==routes.size()+2,"standalone Bundles sharing a leaf collided in the operation scheduler");
  }catch(...){cleanup();throw;}cleanup();
  std::cout<<"PASS native tree routes and priority keys; matched PFB queues and retains authored Material/Texture before its async operation\n";
 }
 void OwnerlessCachedPrefabGenerationRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();DemandGenerationReload::active=false;
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();DemandGenerationReload::active=false;
  currentRoot=nullptr;RuntimeControls::specs.at("marker").package="changed";
   FullResourceReload::Path(modelPath);const auto hash=pathHashValue;
   FullResourceReload::RememberPrefabProxy(hash,instance,source);
@@ -1628,7 +1687,7 @@ void NativeSourceHandoffRegression(){
  std::cout<<"PASS isolated F10 proceeds with pinned native world/UI Bundle leases; legacy unsafe unload guards remain closed\n";
 }
 void DirectPrefabGenerationRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();
  directPartFixture=true;partUsesPool=false;
  FullResourceReload::LivePart live;live.part=Ref::Make(mainPart,true);live.root=Ref::Make(oldRoot,true);live.path=modelPath;
  auto owner=MakePartOwner(mainPart,live);
@@ -1640,7 +1699,7 @@ void DirectPrefabGenerationRegression(){
  reloads.clear();Reset();
 }
 void SharedWorldUIWeaponGenerationRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();
  directPartFixture=true;parentWeaponFixture=true;partUsesPool=false;rawProxyRefs=2;uiWeaponHeld=true;uiRoot=unrelatedRoot;
  FullResourceReload::uiWeaponDependenciesApi.collections={{(void*)188,(void*)187,(void*)188,(void*)189,(void*)21,false}};
  auto dependencies=FullResourceReload::UIWeaponDependencies(uiRoot);
@@ -1673,7 +1732,7 @@ void SharedWorldUIWeaponGenerationRegression(){
 void DirectPrefabLeaseAndRetryRegression(){
  using namespace DemandGenerationReload;
  for(bool externalLease:{false,true}){
-  Reset();reloads.clear();pendingUIPaths.clear();directPartFixture=true;partUsesPool=false;
+  Reset();reloads.clear();pendingUIRequests.clear();directPartFixture=true;partUsesPool=false;
   rawUnloadDelayed=true;rawProxyRefs=externalLease?2:1;
   FullResourceReload::LivePart live;live.part=Ref::Make(mainPart,true);live.root=Ref::Make(oldRoot,true);live.path=modelPath;
   auto owner=MakePartOwner(mainPart,live);auto& batch=AddPath(modelPath,OwnerPathHash(owner));
@@ -1709,7 +1768,7 @@ void PooledPrefabEvidenceRegression(){
  reloads.clear();Reset();
 }
 void DirectPrefabNewHolderRetryRegression(){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();
  directPartFixture=true;partUsesPool=false;rawUnloadDelayed=true;
  FullResourceReload::LivePart live;live.part=Ref::Make(mainPart,true);live.root=Ref::Make(oldRoot,true);live.path=modelPath;
  auto owner=MakePartOwner(mainPart,live);auto& batch=AddPath(modelPath,OwnerPathHash(owner));
@@ -1730,7 +1789,7 @@ void DirectPrefabNewHolderRetryRegression(){
  reloads.clear();Reset();
 }
 void ParentWeaponGenerationRegression(bool weaponOnly=false,bool parentRecorded=true){
- using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIPaths.clear();
+ using namespace DemandGenerationReload;Reset();reloads.clear();pendingUIRequests.clear();
  parentWeaponFixture=true;rawUnloadDelayed=true;
  RuntimeControls::specs.at("marker").package="changed";
  FullResourceReload::LivePart parent;parent.part=Ref::Make(mainPart,true);parent.model=Ref::Make(model,true);
@@ -2890,6 +2949,24 @@ void UIDelayedFrameRegression(){
   attempt.reset();std::atomic_store(&requested,std::shared_ptr<const Ticket>{});
  }
 }
+void DemandWorldReloadTurnRegression(){
+ using namespace DemandGenerationReload;
+ Reset();reloads.clear();pendingUIRequests.clear();cursor=0;staggerVisibilityRelease=false;
+ auto& unrelated=AddPath("assets/unrelated.prefab",0xDA10);unrelated.cacheInvalidated=true;
+ FullResourceReload::LivePart live;live.part=Ref::Make(mainPart,true);live.model=Ref::Make(model,false);
+ live.root=Ref::Make(oldRoot,true);live.path=modelPath;
+ auto owner=MakePartOwner(mainPart,live);
+ auto& world=AddPath(modelPath,OwnerPathHash(owner));world.prefabInvalidated=true;
+ world.owners.push_back({std::move(owner),OwnerPhase::Queued});
+ DemandGenerationReload::active=true;Frame();
+ Require(currentRoot==oldRoot&&animationRoot==oldRoot&&!removeCalls,
+   "F10 retired the world Animator in a frame reserved for another Prefab path");
+ Frame();
+ Require(removeCalls==1&&loadCalls==1&&animationRebinds==1&&currentRoot&&currentRoot!=oldRoot&&animationRoot==currentRoot,
+   "F10 yielded between retiring an independent world model and rebinding its Animator");
+ Frame();Require(!DemandGenerationReload::active,"world reload did not settle after the handoff");
+ reloads.clear();Reset();
+}
 void DemandUIPageReleaseRegression(){
  using namespace DemandGenerationReload;Reset();
  FullResourceReload::UILoad(uiLoader,StringValue(modelPath),factoryParent,nullptr);
@@ -2900,6 +2977,76 @@ void DemandUIPageReleaseRegression(){
  Require(uiPageReleases==1&&uiUnloads==1&&batch.owners.front().phase==OwnerPhase::Released&&!uiOwned.count(oldRoot),"demand F10 unloaded the UI model without staging its page state");
  Reset();
  std::cout<<"PASS demand F10 stages UI page state before unloading the old native model\n";
+}
+void DemandUIOwnerRetirementRegression(){
+ using namespace DemandGenerationReload;
+ Reset();reloads.clear();pendingUIRequests.clear();
+ FullResourceReload::UILoad(uiLoader,StringValue(modelPath),factoryParent,nullptr);
+ auto owner=MakeUIOwner(oldRoot,FullResourceReload::liveUIModels.at(oldRoot));
+ auto& batch=AddPath(modelPath,OwnerPathHash(owner));
+ batch.rawCaptured=batch.poolDiscarded=batch.cacheInvalidated=true;
+ batch.owners.push_back({std::move(owner),OwnerPhase::Queued});
+ // Unity can keep the wrapper alive after the loader has given up ownership.
+ FullResourceReload::UIUnload(uiLoader,oldRoot,nullptr);
+ ReleasePath(batch);
+ Require(batch.owners.front().phase==OwnerPhase::Ended&&!uiPageReleases,
+   "F10 scheduled a replacement for a UI model the game had already released");
+ DemandGenerationReload::active=true;Frame();
+ Require(!DemandGenerationReload::active&&!batch.owners.front().owner.component.Get()&&
+   !batch.owners.front().owner.uiPage.Get()&&!batch.owners.front().owner.root.Get(),
+   "settled F10 kept the old UI root, loader or page closure alive");
+ reloads.clear();Reset();
+ std::cout<<"PASS F10 respects UI release and drops finished owner references\n";
+}
+void DemandUIPendingRequestRegression(){
+ using namespace DemandGenerationReload;
+ namespace U=FullResourceReload;
+ namespace D=DemandLoadingProbe;
+ Reset();reloads.clear();pendingUIRequests.clear();
+ const auto installed=D::CurrentInstalledGeneration();
+ auto next=std::make_shared<D::InstalledGeneration>();
+ next->delta.changed=true;next->delta.packages.insert("changed");
+ std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(next));
+ RuntimeControls::specs.at("marker").package="changed";
+ U::UILoad(uiLoader,StringValue(modelPath),factoryParent,nullptr);
+ const U::UIRequestKey key{uiLoader,7};
+ const auto now=GetTickCount64();
+ pendingUIRequests.emplace(key,PendingUIModel{modelPath,now});
+ U::pendingUIModels.emplace(key,modelPath);
+ PollUIPaths();
+ Require(pendingUIRequests.size()==1&&reloads.empty(),"F10 consumed a pending request using another UI instance at the same path");
+ U::liveUIModels.at(oldRoot).request=7;
+ U::pendingUIModels.erase(key);
+ PollUIPaths();
+ Require(pendingUIRequests.empty()&&reloads.size()==1&&reloads.front().owners.size()==1,
+   "F10 did not pick up the UI instance from the exact completed request");
+ pendingUIRequests.emplace(key,PendingUIModel{modelPath,now-kUIRequestWaitMs});
+ U::pendingUIModels.emplace(key,modelPath);
+ PollUIPaths();
+ Require(pendingUIRequests.empty()&&U::pendingUIModels.count(key),"an unfinished game request blocked queued F10 or was cancelled by it");
+ U::pendingUIModels.clear();
+ auto demand=U::LoadUIModel(uiLoader,modelPath,factoryParent,nullptr,{});
+ Require(!demand->instantiateProxy.Get()&&U::uiProxyRequests.empty(),"demand F10 tried to route through a staged prefab override");
+ U::CancelUIModel(demand);
+ Require(demand->cancelled&&U::uiReloadRequests.empty()&&U::pendingUIModels.empty(),"cancelled demand request retained a loader while waiting for a late completion");
+ U::UIComplete(uiClosure,uiProxy,nullptr);
+ Require(uiCancelledCompletions==1&&!uiCallbacks,"late demand completion did not use native cancellation");
+ auto inFlight=U::LoadUIModel(uiLoader,modelPath,factoryParent,nullptr,{});
+ auto& failedPath=reloads.front();
+ failedPath.failed=true;
+ auto& waiting=failedPath.owners.front();
+ waiting.owner.uiRequest=inFlight;waiting.phase=OwnerPhase::WaitingUI;
+ U::UICancel(uiLoader,inFlight->id,nullptr);
+ DemandGenerationReload::active=true;cursor=0;
+ Frame();
+ Require(DemandGenerationReload::active&&waiting.phase==OwnerPhase::Ended&&U::uiReloadRequests.empty(),
+   "failed prefab path abandoned the outstanding UI request instead of cancelling it");
+ Frame();
+ Require(!DemandGenerationReload::active&&!waiting.owner.component.Get(),"failed path retained a terminal UI owner");
+ U::UIComplete(uiClosure,uiProxy,nullptr);
+ Require(uiCancelledCompletions==2&&!uiCallbacks,"late completion after path failure escaped native cancellation");
+ std::atomic_store(&D::installedGeneration,installed);reloads.clear();Reset();
+ std::cout<<"PASS F10 observes individual pending UI request IDs, bounds the wait and releases a cancelled demand request\n";
 }
 void UIModelReloadRegression(){
  using namespace FullResourceReload;
@@ -3723,28 +3870,42 @@ void DependencyOnlyMeshRouteRegression(){
  struct Restore{decltype(oldApi) a;decltype(oldS) s;decltype(oldCatalog) catalog;decltype(oldManifests) manifests;decltype(oldScopes) scopes;
   ~Restore(){D::api=a;S::api=s;std::atomic_store(&D::installedGeneration,catalog);D::manifests=std::move(manifests);D::scopes=std::move(scopes);Reset();}
  } restore{oldApi,oldS,oldCatalog,oldManifests,oldScopes};
- D::api.packSize=16;D::api.bundleOffset=0;D::api.assetOffset=8;D::api.subLookup=D::api.lookup=(void*)181;
+ D::api.packSize=16;D::api.bundleOffset=0;D::api.assetOffset=8;D::api.lookup=(void*)181;D::api.subLookup=(void*)3918;
  S::api.bundleName=(void*)143;S::api.manifestData=(void*)150;S::api.mappedBase=(void*)151;S::api.mappedLength=(void*)152;S::api.mappedData=(void*)153;S::api.bundles=(void*)154;
  S::api.arraySize=24;S::api.arrayCount=4;S::api.arrayHead=16;S::api.bundleSize=64;S::api.bundleNameOffset=20;S::api.bundleKeyOffset=40;
  constexpr uint64_t key=0xF0FFD8EC6AA24E24ULL;dependencyNames={{"main/weapon.ab",key}};BuildDependencyManifest();
  auto catalog=std::make_shared<D::InstalledGeneration>();catalog->serial=0xFE01;
  EiemMeshTargetDirectory::Target target;target.mod="sw";target.source={"assets/weapon.fbx","Sword"};catalog->targets.push_back(target);
+ auto second=target;second.source.asset="SwordVfx";catalog->targets.push_back(second);
+ missingManifestPaths=missingManifestSubassets=0;
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(catalog));
  auto missing=D::Current(dependencyManifest);Require(missing->bindings.empty(),"fixture unexpectedly has a standalone weapon asset entry");
- auto routed=std::make_shared<D::InstalledGeneration>(*catalog);routed->serial++;routed->targets[0].bundle="main/weapon.ab";
+ Require(missingManifestPaths==1&&missingManifestSubassets==2,
+  "different Mesh targets repeated their shared container fallback or skipped the exact name lookup");
+ auto routed=std::make_shared<D::InstalledGeneration>(*catalog);routed->serial++;routed->targets.pop_back();routed->targets[0].bundle="main/weapon.ab";
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(routed));
  auto resolved=D::Current(dependencyManifest);
  Require(resolved->bindings.size()==1&&resolved->bindings[0].bundle==key&&resolved->bindings[0].asset==0&&resolved->bundles.count(key),
   "dependency-only Mesh was dropped instead of routed by its current native Bundle key with exact payload identity deferred");
  D::api.subLookup=(void*)183;materialVfsBundle=0x1111976;materialVfsAsset=42;
  auto changed=std::make_shared<D::InstalledGeneration>(*routed);changed->serial++;
+ const auto manifestReads=dependencyManifestReads;
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(changed));auto logical=D::Current(dependencyManifest);
- Require(logical->bindings.size()==1&&logical->bindings[0].bundle==materialVfsBundle&&logical->bindings[0].asset==42,
-  "stale exporter Bundle hint overrode the current logical target");
+ Require(logical->bindings.size()==1&&logical->bindings[0].bundle==materialVfsBundle&&logical->bindings[0].asset==42&&
+  dependencyManifestReads==manifestReads&&logical->meshRoutes==resolved->meshRoutes,
+  "same native manifest rescanned the Bundle table or cached an unresolved logical target");
  auto removed=std::make_shared<D::InstalledGeneration>();removed->serial=routed->serial+1;removed->deltaBundles.insert("main/weapon.ab");
  removed->delta.targets.insert({target.source.path,target.source.asset});removed->deltaRoutes[target.source].insert("main/weapon.ab");
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(removed));auto restored=D::Current(dependencyManifest);
  Require(restored->bindings.empty()&&restored->bundles.count(key)&&restored->bundles.count(materialVfsBundle),"F10 removed-target routing did not preserve both legacy hint and current logical roots");
+ Require(dependencyManifestReads==manifestReads,"F10 rescanned unchanged native Bundle hints");
+ dependencyNames.emplace("main/new-game-input.ab",0xF0FFD8EC6AA24E25ULL);
+ BuildDependencyManifest();materialVfsBundle=0x1111977;
+ auto updated=std::make_shared<D::InstalledGeneration>(*changed);updated->serial=removed->serial+1;
+ std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(updated));auto newManifest=D::Current(dependencyManifest);
+ Require(newManifest->meshRoutes!=logical->meshRoutes&&dependencyManifestReads==manifestReads+1&&
+    newManifest->bindings.size()==1&&newManifest->bindings[0].bundle==materialVfsBundle,
+  "new mapped game manifest reused the previous logical route or Bundle hints");
  Require(Test::memoryCalls==loaded&&!leaseRequests&&!sceneQueries,"resolving weapon routes loaded native resources or scanned the scene");
 }
 void StartupDependencyHookRegression(bool profile=false){
@@ -3890,7 +4051,29 @@ void ToggleModsRegression(){
  ++toggleModsRequests;ProcessReloadRequests();
  Require(!G::pending&&!G::modsHidden&&RuntimeControls::variables.at(id).at("$variant")==7,
    "rapid F11 presses lost their parity or changed the visible graph");
+ const auto releaseCachedPaths=[&](bool visibilityToggle){
+  Test::Reset();
+  Test::currentRoot=nullptr;
+  G::reloads.clear();G::pendingUIRequests.clear();G::cursor=0;
+  G::active=true;G::staggerVisibilityRelease=visibilityToggle;
+  auto& blocked=G::AddPath("assets/still-retained.prefab",0x501);
+  blocked.prefabRetryAt=GetTickCount64()+60000;
+  G::AddPath("assets/first-idle.prefab",0x502);
+  G::AddPath("assets/second-idle.prefab",0x503);
+  G::Frame();
+  Require(Test::discardCalls==(visibilityToggle?1u:2u)&&
+    !G::reloads[0].cacheInvalidated&&G::reloads[1].cacheInvalidated&&
+    G::reloads[2].cacheInvalidated!=visibilityToggle,
+    "F11 batched independent native releases or F10 changed its existing release behavior");
+  G::Frame();
+  Require(Test::discardCalls==2&&G::reloads[2].cacheInvalidated,
+    "a backed-off Prefab prevented the next F11 release from progressing");
+  G::reloads.clear();G::active=false;G::staggerVisibilityRelease=false;
+ };
+ releaseCachedPaths(false);
+ releaseCachedPaths(true);
  std::cout<<"PASS F11 suspension publishes an empty graph, F10 stays suspended, restore uses current INI and retains controls, queued presses keep parity\n";
+ std::cout<<"PASS F11 releases independent native paths on separate frames and skips a retained path's retry delay\n";
 }
 #include "retarget_generation_checks.h"
 void GameRigSkinBoundsRegression() {
@@ -4309,6 +4492,8 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--cross-group-root"){CrossGroupRootDeclarationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--synthetic-unload"){SyntheticUnloadDependencyRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--shared-metadata-alias"){SharedMetadataAliasRouteRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--demand-world-reload-turn"){DemandWorldReloadTurnRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--demand-ui-owner-retire"){DemandUIOwnerRetirementRegression();DemandUIPendingRequestRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--effect-resource-lifetime"){EffectSharedResourceLifetimeRegression();CachedResourceLogicalUsageRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--generation-root-lifetime"){PreparedGenerationRootLifetimeRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--retarget-native-routes"){NativeSourceRouteIsolationRegression();return 0;}
@@ -4390,7 +4575,10 @@ int main(int argc,char** argv){
   check("UI wait retains newly cached prefab aliases",UIWaitCachedAliasRegression);
   check("UI wait rejects a newly cached unprepared root",UIWaitNewCachedRootRegression);
   check("UI delayed completion through Frame",UIDelayedFrameRegression);
+  check("independent world Animator handoff on its reload turn",DemandWorldReloadTurnRegression);
   check("UI page state before demand release",DemandUIPageReleaseRegression);
+  check("ended UI owner reference retirement",DemandUIOwnerRetirementRegression);
+  check("exact pending UI request and demand cancellation",DemandUIPendingRequestRegression);
   check("UI model lifecycle reload",UIModelReloadRegression);
   check("synchronous world owner",SynchronousOwnerRegression);
   check("unrelated prefab allocation",UnrelatedPrefabAllocationRegression);

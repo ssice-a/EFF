@@ -12,12 +12,16 @@ namespace Q=EiemDemandRequests;
 namespace R=EiemNativeRandomAccess;
 struct Api {void *lookup=nullptr,*subLookup=nullptr,*packClass=nullptr,*proxyInfo=nullptr,*assetPath=nullptr;size_t packSize=0,bundleOffset=0,assetOffset=0;} api;
 struct Binding {size_t target=0;uint64_t bundle=0,asset=0;std::string cab;int64_t object=0;};
+struct LogicalRoute {uint64_t bundle=0,asset=0;bool found=false,exact=false;};
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
 struct NativeMeshAddress {uint64_t bundle;std::string cab;int64_t object;};
 struct NativeMeshRoutes {
   using Addresses=std::vector<NativeMeshAddress>;
   std::mutex mutex;
   std::map<Identity,std::map<uint64_t,Addresses>> confirmed;
+  std::map<Identity,LogicalRoute> logical;
+  std::map<std::string,uint64_t> hints;
+  std::map<std::string,uint64_t> cabHints;
   size_t routeCount=0;
   Addresses Read(const Identity& identity,uint64_t candidate){
     std::lock_guard<std::mutex> lock(mutex);
@@ -145,10 +149,23 @@ void PublishPrepared(uint64_t token,std::shared_ptr<const EiemInputSpanView::Vie
     found->second->view=std::move(view);found->second->blocked=blocked;found->second->failure=std::move(failure);found->second->ready=true;}
   preparedReady.notify_all();
 }
+struct PreparationComposition {
+  std::vector<std::shared_ptr<N::Author>> authors;
+  std::shared_ptr<N::Author> combined;
+  N::Author& Get(const std::vector<std::shared_ptr<N::Author>>& requested,
+      const EiemCharacterMods::Choices& appearance){
+    if(authors!=requested){
+      EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCompose);
+      combined=N::Author::Compose(requested,appearance);
+      authors=requested;
+    }
+    return *combined;
+  }
+};
 void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const std::shared_ptr<R::File>& file,const std::shared_ptr<Manifest>& manifest,
     const MaterialPrepare* materialPrepare=nullptr,const PreparedPublisher* publisher=nullptr,std::unique_lock<std::mutex>* scopeTransaction=nullptr,const char** phaseOut=nullptr,
     void (*phaseObserver)(void*,const char*)=nullptr,void* phaseContext=nullptr,std::set<std::string>* usedMods=nullptr,
-    EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={}){
+    EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={},PreparationComposition* groupComposition=nullptr){
   auto phase=[&](const char* value){if(phaseOut)*phaseOut=value;if(phaseObserver)phaseObserver(phaseContext,value);};phase("initialize-rewrite");
   auto publish=[&](std::shared_ptr<const EiemInputSpanView::View> view){if(publisher)(*publisher)(token,std::move(view),false);else PublishPrepared(token,std::move(view));};
   phase("lock-mod-generation");
@@ -157,6 +174,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
   else serial=std::unique_lock<std::mutex>(*scopeLock);
   auto begin=std::chrono::steady_clock::now();auto record=registry.Get(token);std::vector<EiemNativeSpliceView::Rewrite> rewrites;size_t carriers=0,carrierParts=0,consumerMatches=0;
   std::set<std::string> matchedModIds,carrierPartIds;
+  PreparationComposition localComposition;
   ScopeAuthors staged;std::vector<BuiltMeshPart> stagedParts;{std::lock_guard<std::mutex> lock(mutex);auto old=authors.find(scope);if(old!=authors.end())staged=old->second;auto parts=scopeParts.find(scope);if(parts!=scopeParts.end())stagedParts=parts->second;}
   auto nativeName=[](const std::string& value){auto result=value;std::transform(result.begin(),result.end(),result.begin(),[](unsigned char c){return char(std::tolower(c));});return result;};
   for(size_t mi=0;mi<reader.directory.members.size();++mi){const auto& member=reader.directory.members[mi];if(!(member.flags&4))continue;phase("read-native-member-layout");
@@ -213,7 +231,9 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
     }
     if(!authorPackages.empty()){
-      phase("compose-authors");auto combined=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCompose);return N::Author::Compose(authorPackages,manifest->catalog->appearance);}();
+      // All inputs in the group share the same declarations and appearance.
+      // Mesh metadata filled by one carrier is valid for its other consumers.
+      phase("compose-authors");auto* combined=&(groupComposition?*groupComposition:localComposition).Get(authorPackages,manifest->catalog->appearance);
       phase("stage-mesh-carrier");
       auto carrier=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCarrier);return N::StageCarrier(transaction,reader,mi,*combined,combinedTargets);}();++carriers;carrierParts+=carrier.parts.size();
       for(const auto& part:carrier.parts)carrierPartIds.insert(part.part);
@@ -375,10 +395,23 @@ void UnsupportedInput(const char* kind) noexcept {
 #endif
   if(!enabled)return;auto n=++gaps;if(n<=32)Log("[DEMAND-PROBE-GAP] phase=input boundary=%s fileCorrelationUnavailable=1 originalArgumentsPreserved=1",kind);
 }
-bool LookupTarget(void* object,const Identity& source,Bytes& info,bool& exact){
+bool LookupTarget(void* object,const Identity& source,Bytes& info,bool& exact,
+                  std::map<std::string,Bytes>* pathResults=nullptr){
   info.assign(api.packSize,0);exact=false;
-  auto byPath=[&](){std::fill(info.begin(),info.end(),static_cast<unsigned char>(0));auto path=FullResourceReload::Path(source.path);uint64_t hash=0;
-    il2cpp_field_get_value(path.Get(),FullResourceReload::api.pathHashField,&hash);void* args[]={&hash,info.data()};return RuntimeShapes::Scalar<unsigned char>(api.lookup,object,args)!=0;};
+  auto byPath=[&](){
+    if(pathResults){
+      auto saved=pathResults->find(source.path);
+      if(saved!=pathResults->end()){
+        if(saved->second.empty())return false;
+        info=saved->second;return true;
+      }
+    }
+    std::fill(info.begin(),info.end(),static_cast<unsigned char>(0));auto path=FullResourceReload::Path(source.path);uint64_t hash=0;
+    il2cpp_field_get_value(path.Get(),FullResourceReload::api.pathHashField,&hash);void* args[]={&hash,info.data()};
+    const bool found=RuntimeShapes::Scalar<unsigned char>(api.lookup,object,args)!=0;
+    if(pathResults)pathResults->try_emplace(source.path,found?info:Bytes{});
+    return found;
+  };
   auto byAsset=[&](){std::fill(info.begin(),info.end(),static_cast<unsigned char>(0));auto path=Ref::Make(il2cpp_string_new(source.path.c_str()),false),name=Ref::Make(il2cpp_string_new(source.asset.c_str()),false);
     void* args[]={path.Get(),info.data(),name.Get()};exact=RuntimeShapes::Scalar<unsigned char>(api.subLookup,object,args)!=0;return exact;};
   return EiemLogicalAssetLookup::Find(source.path,byPath,byAsset);
@@ -387,18 +420,28 @@ std::shared_ptr<Manifest> Current(void* object) {
   for(;;){
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   auto catalog=std::atomic_load(&installedGeneration);Require(bool(catalog),"format 3 runtime generation is absent");const auto& activeTargets=catalog->targets;
+  std::shared_ptr<Manifest> previous;
 #else
   const auto& activeTargets=targets;
 #endif
-  {std::lock_guard<std::mutex> lock(mutex);auto old=manifests.find(object);if(old!=manifests.end()&&old->second->object.Get()==object
+  {std::lock_guard<std::mutex> lock(mutex);auto old=manifests.find(object);if(old!=manifests.end()&&old->second->object.Get()==object){
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-      &&old->second->catalog==catalog
+    if(old->second->catalog==catalog)return old->second;
+    previous=old->second;
+#else
+    return old->second;
 #endif
-      )return old->second;}
+  }}
   auto state=std::make_shared<Manifest>();state->object=Ref::Make(object,true);state->serial=++serial;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   state->catalog=catalog;
   if(StartupDependencies::api.manifestData)state->nativeSource=StartupDependencies::State(object);
+  if(previous){
+    const auto& before=previous->nativeSource;const auto& after=state->nativeSource;
+    if(before.data&&before.address&&before.length>0&&
+        before.data==after.data&&before.address==after.address&&before.length==after.length)
+      state->meshRoutes=previous->meshRoutes;
+  }
 #endif
   auto begin=std::chrono::steady_clock::now();
   StartupDependencies::Names hintNames;
@@ -407,11 +450,57 @@ std::shared_ptr<Manifest> Current(void* object) {
   for(const auto& name:catalog->deltaBundles)hintNames[name];
 #endif
   std::map<std::string,uint64_t> hintKeys;
-  if(!hintNames.empty())try{hintKeys=StartupDependencies::ManifestKeys(object,StartupDependencies::State(object),hintNames,false);}
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  {
+    std::lock_guard<std::mutex> lock(state->meshRoutes->mutex);
+    for(auto hint=hintNames.begin();hint!=hintNames.end();){
+      auto saved=state->meshRoutes->hints.find(hint->first);
+      if(saved==state->meshRoutes->hints.end()){++hint;continue;}
+      hintKeys.insert(*saved);hint=hintNames.erase(hint);
+    }
+  }
+#endif
+  if(!hintNames.empty())try{
+    auto found=StartupDependencies::ManifestKeys(object,StartupDependencies::State(object),hintNames,false);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    {
+      std::lock_guard<std::mutex> lock(state->meshRoutes->mutex);
+      for(const auto& hint:found)if(state->meshRoutes->hints.size()<4096)state->meshRoutes->hints.insert(hint);
+    }
+#endif
+    hintKeys.merge(found);
+  }
   catch(const std::exception& e){Log("[DEMAND-TARGET-ROUTE-GAP] scope=%llu reason=%s",state->serial,e.what());}
-  for(size_t i=0;i<activeTargets.size();++i){const auto& source=activeTargets[i].source;Bytes info;bool exactLookup=false;
+  std::map<Identity,LogicalRoute> logicalRoutes;
+  // Several Meshes can share one FBX/asset container. Only the path-only
+  // lookup is shared, and only while resolving this generation's routes.
+  std::map<std::string,Bytes> pathResults;
+  const auto resolve=[&](const Identity& source){
+    auto [entry,inserted]=logicalRoutes.try_emplace(source);
+    auto& route=entry->second;
+    if(inserted){
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+      {
+        std::lock_guard<std::mutex> lock(state->meshRoutes->mutex);
+        auto saved=state->meshRoutes->logical.find(source);
+        if(saved!=state->meshRoutes->logical.end())return route=saved->second;
+      }
+#endif
+      Bytes info;route.found=LookupTarget(object,source,info,route.exact,&pathResults);
+      if(route.found){
+        std::memcpy(&route.bundle,info.data()+api.bundleOffset,sizeof(route.bundle));
+        std::memcpy(&route.asset,info.data()+api.assetOffset,sizeof(route.asset));
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+        std::lock_guard<std::mutex> lock(state->meshRoutes->mutex);
+        if(route.bundle&&state->meshRoutes->logical.size()<4096)state->meshRoutes->logical.try_emplace(source,route);
+#endif
+      }
+    }
+    return route;
+  };
+  for(size_t i=0;i<activeTargets.size();++i){const auto& source=activeTargets[i].source;const auto route=resolve(source);
     const auto& hint=activeTargets[i].bundle;auto hinted=hintKeys.find(hint);
-    const bool found=LookupTarget(object,source,info,exactLookup);
+    const auto [bundle,asset,found,exactLookup]=route;
     if(!found||(!exactLookup&&(source.path.size()<5||source.path.compare(source.path.size()-5,5,".mesh")!=0)))state->unresolved.push_back(i);
     if(!found&&!hint.empty()&&hinted!=hintKeys.end()){
       // Some dependency-only Meshes have no standalone RuntimeManifest asset
@@ -422,30 +511,26 @@ std::shared_ptr<Manifest> Current(void* object) {
         state->serial,activeTargets[i].mod.c_str(),source.path.c_str(),source.asset.c_str(),hint.c_str(),hinted->second);continue;
     }
     if(!found){Log("[DEMAND-TARGET-UNRESOLVED] scope=%llu mod=%s target=%s#%s bundleHint=%s replacementUnavailable=1",state->serial,activeTargets[i].mod.c_str(),source.path.c_str(),source.asset.c_str(),hint.c_str());if(activeTargets[i].skip)Log("[DEMAND-SKIP-MANIFEST] scope=%llu mod=%s target=%s#%s resolved=0",state->serial,activeTargets[i].mod.c_str(),source.path.c_str(),source.asset.c_str());continue;}
-    Binding binding;binding.target=i;std::memcpy(&binding.bundle,info.data()+api.bundleOffset,8);std::memcpy(&binding.asset,info.data()+api.assetOffset,8);state->bindings.push_back(binding);state->bundles.insert(binding.bundle);
+    Binding binding{i,bundle,asset};state->bindings.push_back(binding);state->bundles.insert(binding.bundle);
     if(activeTargets[i].skip)Log("[DEMAND-SKIP-MANIFEST] scope=%llu mod=%s target=%s#%s resolved=1 bundle=%016llX asset=%016llX",state->serial,activeTargets[i].mod.c_str(),source.path.c_str(),source.asset.c_str(),binding.bundle,binding.asset);
   }
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   for(const auto& identity:catalog->observedMeshTargets){Bytes info;bool exact=false;
-    if(!LookupTarget(object,identity,info,exact)){state->unresolvedObservedMeshes=true;continue;}
-    uint64_t bundle=0,asset=0;memcpy(&bundle,info.data()+api.bundleOffset,8);memcpy(&asset,info.data()+api.assetOffset,8);
+   for(const auto& identity:catalog->observedMeshTargets){const auto [bundle,asset,found,exact]=resolve(identity);
+    if(!found){state->unresolvedObservedMeshes=true;continue;}
     state->observedMeshBundles.insert(bundle);
     if(exact||(identity.path.size()>=5&&identity.path.compare(identity.path.size()-5,5,".mesh")==0))state->observedMeshBindings.emplace(identity,std::make_pair(bundle,asset));
     else state->unresolvedObservedMeshes=true;
    }
    for(const auto& name:catalog->deltaBundles){auto key=hintKeys.find(name);if(key!=hintKeys.end())state->bundles.insert(key->second);}
-  for(const auto& identity:catalog->restorationTargets){Bytes info;bool exact=false;
-    const bool found=LookupTarget(object,identity,info,exact);
-    uint64_t bundle=0;if(found)memcpy(&bundle,info.data()+api.bundleOffset,sizeof(bundle));
-    if(bundle){state->bundles.insert(bundle);state->restorationCandidates.emplace(identity,bundle);}
-    if(!found||(!exact&&(identity.path.size()<5||identity.path.compare(identity.path.size()-5,5,".mesh")))){
+  for(const auto& identity:catalog->restorationTargets){const auto route=resolve(identity);
+    if(route.bundle){state->bundles.insert(route.bundle);state->restorationCandidates.emplace(identity,route.bundle);}
+    if(!route.found||(!route.exact&&(identity.path.size()<5||identity.path.compare(identity.path.size()-5,5,".mesh")))){
       state->unresolvedRestorations.push_back(identity);
     }
   }
   EiemDemandGenerationRoutes::IncludeTargetRoots(state->bundles,catalog->delta.targets,
     [&](const std::string& path,const std::string& asset){
-      Bytes info;bool exact=false;const bool found=LookupTarget(object,{path,asset},info,exact);
-      uint64_t bundle=0;if(found)memcpy(&bundle,info.data()+api.bundleOffset,sizeof(bundle));return bundle;
+      return resolve({path,asset}).bundle;
     });
 #endif
   {std::lock_guard<std::mutex> lock(mutex);auto old=manifests.find(object);if(old!=manifests.end()&&old->second->object.Get()==object
@@ -456,11 +541,6 @@ std::shared_ptr<Manifest> Current(void* object) {
     // A slower builder must not publish an older catalog over a completed F10.
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(std::atomic_load(&installedGeneration)!=catalog)continue;
-    if(old!=manifests.end()&&old->second->object.Get()==object){
-      const auto& before=old->second->nativeSource;const auto& after=state->nativeSource;
-      if(before.data==after.data&&before.address==after.address&&before.length==after.length)
-        state->meshRoutes=old->second->meshRoutes;
-    }
 #endif
     for(auto it=manifests.begin();it!=manifests.end();)if(!it->second->object.Get()){registry.RetireScope(it->second->serial);scopes.erase(it->second->serial);it=manifests.erase(it);}else if(it->first==object){it=manifests.erase(it);}else ++it;
     PruneLocked();Require(manifests.size()<64,"demand manifest scope budget exhausted");
@@ -589,10 +669,15 @@ void Dependencies(void* manifest,uint64_t hash,void* list,bool complete,bool dir
 void Retire(void* manifest,uint64_t hash) noexcept {
   try{
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-    auto shared=ExistingShared(manifest,hash);uint64_t retiredHash=hash;
-    if(shared)shared->bundleNamespace.Source(hash,retiredHash);
+    auto shared=ExistingShared(manifest,hash);
     ObserveSharedRetire(manifest,hash);
-    if(shared){registry.Retire(shared->serial,retiredHash);return;}
+    if(shared){
+      uint64_t related=0;
+      // A source record backs the prepared alias. Retire it with the graph
+      // after its last consumer releases, including when ClearAll was inlined.
+      if(shared->bundleNamespace.Source(hash,related)||PublishedRootAlias(*shared,hash,related))return;
+      registry.Retire(shared->serial,hash);return;
+    }
 #endif
     std::lock_guard<std::mutex> lock(mutex);auto found=manifests.find(manifest);
     if(found!=manifests.end()){registry.Retire(found->second->serial,hash);PruneLocked();}

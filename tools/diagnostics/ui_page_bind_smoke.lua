@@ -89,6 +89,30 @@ do
     assert(not pcall(binding, new) and item.go == old and item.animator == old.animator, "page rollback lost old references")
 end
 do
+    local old, new = model("old generation"), model("new generation")
+    old.animator.runtimeAnimatorController = {}
+    local newController = {}
+    new.animator.runtimeAnimatorController = newController
+    new.animator.layerCount = 1
+    new.animator.parameterCount = 2
+    local getParameter = new.animator.GetParameter
+    function new.animator:GetParameter(i)
+        if i == 1 then return {type = 3, nameHash = 20} end
+        return getParameter(self, i)
+    end
+    new.animator.values[10], new.animator.values[20], new.animator.values[30] = 0, false, false
+    local item = setup(old)
+    local binding = assert(factory(loader, old))
+    assert(binding(nil, "release"))
+    old.destroyed = true
+    assert(binding(new) and item.go == new)
+    assert(new.animator.runtimeAnimatorController == newController, "F10 kept the outgoing generation's controller")
+    assert(new.animator.values[10] == 0.6 and new.animator.values[20] == false and new.animator.values[30] == false,
+        "F10 wrote values to missing or incompatible Animator parameters")
+    assert(new.animator.played[0][1] == 100 and new.animator.played[1] == nil,
+        "F10 restored state into a layer absent from the incoming Animator")
+end
+do
     local old = model("old"); local item, phase = setup(old); local binding = assert(factory(loader, old))
     phase.m_phaseItems[item] = nil; assert(not binding(nil) and not binding(model("new")))
     assert(factory({}, old) == nil, "another loader was accepted")

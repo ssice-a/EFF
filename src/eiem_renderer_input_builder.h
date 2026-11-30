@@ -7,6 +7,7 @@
 #include <functional>
 #include <chrono>
 #include <mutex>
+#include <optional>
 
 namespace EiemNativeInput {
 inline bool IsTransformClass(int kind) { return kind == 4 || kind == 224; }
@@ -155,25 +156,65 @@ inline double FloatValue(const Type& type, const Value& value) {
 }
 using Vector3 = std::array<double, 3>;
 using AffineMatrix = std::array<double,16>;
+using RendererBounds = EiemMeshBindingMetadata::Bounds;
 inline AffineMatrix AffineIdentity(){return {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};}
-inline std::string BoundsOriginName(size_t rootSlot,const AffineMatrix& boneToRoot,const std::string& resource){
+inline std::string BoundsOriginName(size_t rootSlot,const AffineMatrix& boneToRoot,const std::string& resource,
+                                   const std::optional<RendererBounds>& sourceBounds={}){
   Require(!resource.empty(),"Renderer bounds author resource absent");
   static_assert(sizeof(AffineMatrix)==128,"Renderer bounds context encoding differs");
   const auto* bytes=reinterpret_cast<const unsigned char*>(boneToRoot.data());
-  std::string name="@bounds:"+std::to_string(rootSlot)+":";constexpr char digits[]="0123456789abcdef";
-  for(size_t i=0;i<sizeof(AffineMatrix);++i){name.push_back(digits[bytes[i]>>4]);name.push_back(digits[bytes[i]&15]);}
+  std::string name="@bounds:"+std::to_string(rootSlot)+":";
+  auto matrixHex=Hex(bytes,sizeof(AffineMatrix));
+  // Keep pre-existing origin keys stable for parts without a source box.
+  for(char& c:matrixHex)if(c>='A'&&c<='F')c=char(c-'A'+'a');
+  name+=matrixHex;
+  if(sourceBounds){
+    // The original PFB box stays constant when the author Mesh is updated.
+    std::array<float,6> source{};
+    for(size_t i=0;i<3;++i){source[i]=float(sourceBounds->first[i]);source[i+3]=float(sourceBounds->second[i]);}
+    name+="+"+Hex(reinterpret_cast<const unsigned char*>(source.data()),sizeof(source));
+  }
   return name+":"+resource;
 }
-inline bool DecodeBoundsOrigin(const std::string& name,size_t& rootSlot,AffineMatrix& boneToRoot,std::string& resource){
+inline bool DecodeBoundsOrigin(const std::string& name,size_t& rootSlot,AffineMatrix& boneToRoot,std::string& resource,
+                               std::optional<RendererBounds>& sourceBounds){
   constexpr size_t prefix=8;if(name.compare(0,prefix,"@bounds:"))return false;
   auto separator=name.find(':',prefix);if(separator==std::string::npos||separator==prefix)return false;
   size_t slot=0;for(size_t i=prefix;i<separator;++i){auto c=name[i];if(c<'0'||c>'9'||slot>(SIZE_MAX-size_t(c-'0'))/10)return false;slot=slot*10+size_t(c-'0');}
-  auto begin=separator+1;if(name.size()-begin<=257||name[begin+256]!=':')return false;
-  auto hex=[](char c)->int{return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};
-  AffineMatrix matrix{};auto* bytes=reinterpret_cast<unsigned char*>(matrix.data());
-  for(size_t i=0;i<sizeof(AffineMatrix);++i){auto hi=hex(name[begin+i*2]),lo=hex(name[begin+i*2+1]);if(hi<0||lo<0)return false;bytes[i]=static_cast<unsigned char>((hi<<4)|lo);}
+  auto begin=separator+1;
+  auto hex=[](char c)->int {
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    return c>='A'&&c<='F'?c-'A'+10:-1;
+  };
+  auto readHex=[&](size_t offset,void* output,size_t size){
+    if(offset>name.size()||size>(name.size()-offset)/2)return false;
+    auto* bytes=static_cast<unsigned char*>(output);
+    for(size_t i=0;i<size;++i){
+      const auto hi=hex(name[offset+i*2]),lo=hex(name[offset+i*2+1]);
+      if(hi<0||lo<0)return false;
+      bytes[i]=static_cast<unsigned char>((hi<<4)|lo);
+    }
+    return true;
+  };
+  AffineMatrix matrix{};
+  if(!readHex(begin,matrix.data(),sizeof(matrix)))return false;
   for(auto value:matrix)if(!std::isfinite(value))return false;
-  rootSlot=slot;boneToRoot=matrix;resource=name.substr(begin+257);return true;
+  auto end=begin+2*sizeof(matrix);
+  std::optional<RendererBounds> original;
+  if(end<name.size()&&name[end]=='+'){
+    std::array<float,6> source{};
+    if(!readHex(++end,source.data(),sizeof(source)))return false;
+    end+=2*sizeof(source);
+    RendererBounds bounds;
+    for(size_t i=0;i<3;++i){
+      if(!std::isfinite(source[i])||!std::isfinite(source[i+3])||source[i+3]<0)return false;
+      bounds.first[i]=source[i];bounds.second[i]=source[i+3];
+    }
+    original=bounds;
+  }
+  if(end>=name.size()||name[end]!=':'||end+1==name.size())return false;
+  rootSlot=slot;boneToRoot=matrix;resource=name.substr(end+1);sourceBounds=original;return true;
 }
 inline void BindBoundsOrigins(const Type& type,Value& aabb,const std::string& resource){
   Bytes bytes;bytes.reserve(24);for(const char* field:{"m_Center","m_Extent"})for(char axis:std::string("xyz")){
@@ -201,6 +242,37 @@ inline Vector3 ReadVector(const Type& type, const Value& value) {
 }
 inline void SetVector(const Type& type, Value& value, const Vector3& vector) {
   for (size_t i = 0; i < 3; ++i) SetFloat(type, Child(type, value, std::string(1, "xyz"[i])), vector[i]);
+}
+inline std::optional<RendererBounds> NativeRendererBounds(const Type& type,const Value& renderer) {
+  if(Integer(Child(type,renderer,"m_DirtyAABB")))return {};
+  const auto& aabb=Child(type,renderer,"m_AABB");
+  RendererBounds bounds;
+  auto read=[&](const char* field,Vector3& vector) {
+    const auto& value=Child(type,aabb,field);
+    for(size_t i=0;i<3;++i){
+      const auto& raw=Child(type,value,std::string(1,"xyz"[i])).raw;
+      float number;
+      if(raw.size()!=sizeof(number))return false;
+      memcpy(&number,raw.data(),sizeof(number));
+      if(!std::isfinite(number))return false;
+      vector[i]=number;
+    }
+    return true;
+  };
+  if(!read("m_Center",bounds.first)||!read("m_Extent",bounds.second)||
+     *std::min_element(bounds.second.begin(),bounds.second.end())<0||
+     *std::max_element(bounds.second.begin(),bounds.second.end())==0)return {};
+  return bounds;
+}
+inline RendererBounds UnionRendererBounds(const RendererBounds& author,const RendererBounds& source) {
+  RendererBounds bounds;
+  for(size_t i=0;i<3;++i){
+    const auto low=std::min(author.first[i]-author.second[i],source.first[i]-source.second[i]);
+    const auto high=std::max(author.first[i]+author.second[i],source.first[i]+source.second[i]);
+    bounds.first[i]=(low+high)*0.5;
+    bounds.second[i]=(high-low)*0.5;
+  }
+  return bounds;
 }
 inline Value AuthorField(const Type& type, const Value& source,
                            const Resource& resource, const char* name) {
@@ -669,6 +741,11 @@ public:
         if(NullableReference(type, skinningRoot, layout, cab).second)Local(type, skinningRoot, 4);
         Require(roots.at(rootBone) == roots.at(tid), "Renderer root bone belongs to another hierarchy");
         for(const auto& bone:ConstArray(type,Child(type,original,"m_Bones")).children)nativeBones.push_back(Local(type,bone,4));}
+      std::optional<RendererBounds> splitSourceBounds;
+      if(skinned&&std::count_if(rule.parts.begin(),rule.parts.end(),[&](const auto& id){
+        const auto& part=package.parts.at(id);
+        return !part.additive&&!part.mesh.empty();
+      })>1)splitSourceBounds=NativeRendererBounds(type,original);
       size_t rendererComponents = 0, transformComponents = 0;
       const auto& goType = Schema(owner);
       for (const auto& item : ConstArray(goType, Child(goType, Tree(owner), "m_Component")).children) {
@@ -855,10 +932,14 @@ public:
         // Convert one authored bindpose through this exact prefab hierarchy.
         if(rootSlot==bones.size()){rootSlot=0;boneToRoot=AffineMultiply(AffineInverse(WorldMatrix(partRoot)),WorldMatrix(bones.front()));}
         auto bounds = Bounds(resource, mesh,rootSlot,boneToRoot);
+        // Split replacements keep the native root and skinning frame. Retain
+        // its animation culling range even for a small standalone Part.
+        const auto sourceBounds=!part.additive&&partRoot==rootBone?splitSourceBounds:std::nullopt;
+        if(sourceBounds)bounds=UnionRendererBounds(bounds,*sourceBounds);
         auto& aabb = Child(type, renderer, "m_AABB");
         SetVector(type, Child(type, aabb, "m_Center"), bounds.first);
         SetVector(type, Child(type, aabb, "m_Extent"), bounds.second);
-        if(trackOrigins)BindBoundsOrigins(type,aabb,BoundsOriginName(rootSlot,boneToRoot,mesh.resource));
+        if(trackOrigins)BindBoundsOrigins(type,aabb,BoundsOriginName(rootSlot,boneToRoot,mesh.resource,sourceBounds));
         }
         if (appended) Add(newRid, rid, renderer);
         else { Tree(rid) = std::move(renderer); changed.insert(rid); }

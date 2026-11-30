@@ -41,6 +41,19 @@ void ExactContainerPreloads() {
   Require(inspect("assets/b.prefab")==std::vector<NativeReference>{{fixture.cab,20},{fixture.cab,201}},
     "same-name Material from another prefab entered the requested container scope");
   Require(inspect("assets/missing.prefab").empty(),"missing prefab fell back to unrelated named objects");
+  {
+    auto input=Bundle(fixture.BytesOf(),fixture.cab);
+    R::Reader reader(input.size(),[&](size_t at,unsigned char* out,size_t size){std::memcpy(out,input.data()+at,size);});
+    const auto& member=reader.directory.members.at(0);
+    EiemDemandTargetLookup::Inspection inspection;
+    Require(!inspection.ContainerRows(reader,member,"assets/a.prefab").empty(),"direct resource address missing from the native container");
+    Require(inspection.ContainerPreloads(reader,member,"assets/a.prefab").count({fixture.cab,200}),"first embedded resource missing");
+    reader.DiscardDecodedCache();const auto bytes=reader.stats.encodedBytes;
+    Require(inspection.ContainerPreloads(reader,member,"assets/b.prefab")==std::set<NativeReference>{{fixture.cab,20},{fixture.cab,201}},
+      "shared container table leaked references from another Prefab");
+    Require(inspection.ContainerRows(reader,member,"assets/missing.prefab").empty(),"missing direct resource gained a container record");
+    Require(reader.stats.encodedBytes==bytes,"second resource in the same Bundle reread the native container or preload table");
+  }
   auto& info=Child(fixture.T(300),container.children[0],"second");
   SetInteger(fixture.T(300),Child(fixture.T(300),info,"preloadSize"),6);
   RejectRead([&]{inspect("assets/a.prefab");},"container preload size");
@@ -109,6 +122,31 @@ void MeshSourceReachability(){
   Require(matches.empty()&&observed==std::set<NativeReference>{{SerializedAssetCabKey(member.name),100}},
     "a root without resolved targets lost its serialized Mesh references before caching discovery");
  }
+ // A settings Bundle may also publish a local Mesh and point to many native
+ // resources. That does not make the settings request a prefab consumer.
+ {
+  auto carrier=fixture;
+  for(auto object=carrier.objects.begin();object!=carrier.objects.end();){
+   if(object->first==100||object->first==200||object->first==300)++object;
+   else object=carrier.objects.erase(object);
+  }
+  auto& entries=ArrayValue(carrier.T(300),Child(carrier.T(300),carrier.V(300),"m_Container"));
+  entries.children={entries.children.front()};entries.count=1;
+  auto& info=Child(carrier.T(300),entries.children.front(),"second");
+  SetReference(carrier.T(300),Child(carrier.T(300),info,"asset"),{carrier.cab,200},carrier.refs,carrier.cab);
+  SetInteger(carrier.T(300),Child(carrier.T(300),info,"preloadIndex"),0);
+  SetInteger(carrier.T(300),Child(carrier.T(300),info,"preloadSize"),1);
+  carrier.SetList(300,"m_PreloadTable",{100,100});
+  auto& table=ArrayValue(carrier.T(300),Child(carrier.T(300),carrier.V(300),"m_PreloadTable"));
+  SetReference(carrier.T(300),table.children.back(),{"CAB-settings-dependency",1},carrier.refs,carrier.cab);
+  auto input=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{carrier.cab,4,carrier.BytesOf()}});
+  R::Reader reader(input.size(),[&](size_t at,unsigned char* out,size_t n){memcpy(out,input.data()+at,n);});
+  EiemDemandTargetLookup::Inspection inspection;
+  Require(!inspection.NeedsRootMeshDiscovery(reader,[](const std::string& path){return path=="assets/missing.mesh";}),
+    "a non-prefab input with a Mesh or unused external table entered consumer discovery");
+  Require(inspection.NeedsRootMeshDiscovery(reader,[](const std::string& path){return path=="assets/a.prefab";}),
+    "a route-only Bundle with the exact consumer path lost its Mesh preload discovery");
+ }
  SetReference(fixture.T(12),Child(fixture.T(12),fixture.V(12),"m_Mesh"),{"CAB-static-mesh",100},fixture.refs,fixture.cab);
  auto skin=fixture.types.size();fixture.types.push_back(Schema(137,{Ref("m_Mesh")}));fixture.Add(40,skin);
  SetReference(fixture.T(40),Child(fixture.T(40),fixture.V(40),"m_Mesh"),{"CAB-skin-mesh",101},fixture.refs,fixture.cab);
@@ -146,6 +184,8 @@ void MeshSourceReachability(){
  auto wrapper=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{fixture.cab,4,fixture.BytesOf()}});
  R::Reader second(wrapper.size(),[&](size_t at,unsigned char* out,size_t size){memcpy(out,wrapper.data()+at,size);});
  EiemDemandTargetLookup::Inspection fresh;Require(fresh.MeshSources(second).count("CAB-external-root"),"external container root omitted from Mesh traversal");
+ Require(fresh.NeedsRootMeshDiscovery(second,[](const std::string&){return false;}),
+   "nested or external prefab root was rejected before dependency discovery");
  auto nativeBytes=fixture.BytesOf();
  Require(SerializedMayContainMeshRoutes(nativeBytes,nativeBytes.size()),"external Mesh route was excluded by object preflight");
  fixture.refs.externals.clear();fixture.objects.clear();nativeBytes=fixture.BytesOf();
@@ -821,6 +861,7 @@ void RetainedSourceLease() {
   auto input=Bundle(data,"lease");{std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(input.data()),input.size());}
   constexpr size_t fileOffset=17, rangeOffset=23, rangeBytes=101;
   std::unique_ptr<R::File> snapshot;
+  std::shared_ptr<R::File> shared,changed;
   {
     R::File file(path,fileOffset);
     Rejected([&]{file.SnapshotRange(file.Size()-1,2);});
@@ -828,6 +869,30 @@ void RetainedSourceLease() {
     Require(!file.SnapshotBytes()&&snapshot->Size()==rangeBytes&&snapshot->SnapshotBytes()==rangeBytes,
       "native author range copied bytes outside the leased range");
     Require(!std::filesystem::is_empty(R::snapshotDirectory),"runtime snapshot used the caller's TEMP directory");
+    shared=file.LeaseSnapshot(rangeOffset,rangeBytes);
+    R::File another(path,0);
+    Require(another.LeaseSnapshot(fileOffset+rangeOffset,rangeBytes)==shared,
+      "an active unchanged author range was copied again");
+    const auto lastWrite=std::filesystem::last_write_time(path);
+    {
+      std::fstream edit(path,std::ios::binary|std::ios::in|std::ios::out);
+      edit.seekp(fileOffset+rangeOffset);
+      edit.put(char(input[fileOffset+rangeOffset]^255));
+      Require(bool(edit),"cannot modify snapshot reuse fixture");
+    }
+    std::filesystem::last_write_time(path,lastWrite);
+    R::File revised(path,0);
+    changed=revised.LeaseSnapshot(fileOffset+rangeOffset,rangeBytes);
+    Bytes previous(1),current(1);
+    shared->ReadAt(0,previous.data(),1);
+    changed->ReadAt(0,current.data(),1);
+    Require(changed!=shared&&previous[0]==input[fileOffset+rangeOffset]&&current[0]==(previous[0]^255),
+      "in-place overwrite reused an old snapshot or changed the bytes held by the old input");
+    {
+      std::fstream edit(path,std::ios::binary|std::ios::in|std::ios::out);
+      edit.seekp(fileOffset+rangeOffset);
+      edit.put(char(previous[0]));
+    }
   }
   {
     auto preferred = R::snapshotDirectory;
@@ -878,6 +943,7 @@ void RetainedSourceLease() {
   for(size_t ti=0;ti<4;++ti)threads.emplace_back([&,ti]{try{EiemInputSpanView::Cursor cursor(view);for(size_t k=0;k<40;++k){auto at=(ti*977+k*67)%(input.size()-64);cursor.Seek(int64_t(at),0);Bytes bytes(64);Require(cursor.Read(bytes.data(),bytes.size())==bytes.size(),"retained source short read");if(!std::equal(bytes.begin(),bytes.end(),input.begin()+at))correct=false;}}catch(...){correct=false;}});
   for(auto& thread:threads)thread.join();Require(correct,"concurrent streams reopened the changed path or lost source position isolation");
   view.reset();Require(weak.expired(),"native view source lease survived final cursor retirement");
+  shared.reset();changed.reset();
   snapshot.reset();Require(std::filesystem::is_empty(R::snapshotDirectory),"runtime snapshot was not deleted on final close");
   std::filesystem::remove(R::snapshotDirectory);std::filesystem::remove(R::snapshotDirectory.parent_path());
   std::filesystem::remove(path);std::filesystem::remove(folder);

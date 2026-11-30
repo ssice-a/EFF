@@ -10,6 +10,8 @@ for %%i in (deps\lua\*.c) do if /i not "%%~nxi"=="luac.c" set "ui_sources=!ui_so
 cl /nologo /O2 /MD /DLUA_USE_WINDOWS /Ideps\lua /Fo"bin\ui-page-bind\\" !ui_sources! /Fe"bin\ui-page-bind\lua.exe" /link /INCREMENTAL:NO >bin\ui-page-bind\build.log 2>&1
 if errorlevel 1 (type bin\ui-page-bind\build.log & popd & exit /b 1)
 bin\ui-page-bind\lua.exe tools\diagnostics\ui_page_bind_smoke.lua src\eiem_entry_ui_page.h
+if errorlevel 1 (popd & exit /b 1)
+bin\ui-page-bind\lua.exe tools\diagnostics\ui_page_lifecycle_smoke.lua src\eiem_entry_ui_page.h
 set "ui_result=%errorlevel%"
 popd
 exit /b %ui_result%

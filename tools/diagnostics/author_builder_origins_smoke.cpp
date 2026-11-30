@@ -130,8 +130,17 @@ void PhysicsBuilderOrigins(){
 }
 void BoundsOrigins(){
  auto matrix=AffineIdentity();matrix[3]=0.123;matrix[7]=-2;auto name=BoundsOriginName(17,matrix,"resources/mesh:variant.bin");
- size_t slot=0;AffineMatrix decoded{};std::string resource;Require(DecodeBoundsOrigin(name,slot,decoded,resource)&&slot==17&&decoded==matrix&&resource=="resources/mesh:variant.bin","bounds context identity did not roundtrip");
- Require(!DecodeBoundsOrigin("@bounds::invalid",slot,decoded,resource)&&!DecodeBoundsOrigin(name.substr(0,name.size()-resource.size()),slot,decoded,resource),"invalid bounds context accepted");
+ const RendererBounds native{{-1.5,2,3},{4,5,6}};
+ size_t slot=0;AffineMatrix decoded{};std::string resource;std::optional<RendererBounds> sourceBounds;
+ auto splitName=BoundsOriginName(17,matrix,"resources/mesh:variant.bin",native);
+ Require(DecodeBoundsOrigin(splitName,slot,decoded,resource,sourceBounds)&&slot==17&&decoded==matrix&&resource=="resources/mesh:variant.bin"&&sourceBounds==native,
+         "split bounds context lost its source Renderer box");
+ Require(DecodeBoundsOrigin(name,slot,decoded,resource,sourceBounds)&&slot==17&&decoded==matrix&&resource=="resources/mesh:variant.bin"&&!sourceBounds,
+         "existing bounds context did not roundtrip");
+ Require(!DecodeBoundsOrigin("@bounds::invalid",slot,decoded,resource,sourceBounds)&&
+         !DecodeBoundsOrigin(name.substr(0,name.size()-resource.size()),slot,decoded,resource,sourceBounds)&&
+         !DecodeBoundsOrigin(splitName.substr(0,splitName.find('+')+10),slot,decoded,resource,sourceBounds),
+         "invalid bounds context accepted");
  auto type=Schema(137,{{"AABB","m_AABB",{Vec("m_Center"),Vec("m_Extent")}}});auto value=EmptyValue(type,0);auto& bounds=Child(type,value,"m_AABB");
  SetVector(type,Child(type,bounds,"m_Center"),{1,2,3});SetVector(type,Child(type,bounds,"m_Extent"),{4,5,6});BindBoundsOrigins(type,bounds,name);
  AuthorByteSpans origins;auto bytes=EncodeValue(type,value,&origins);Require(origins.size()==1&&origins.front().resource==name&&origins.front().size==24&&origins.front().owned&&origins.front().owned->size()==24,"bounds leaves did not share an owned 24-byte derived buffer");

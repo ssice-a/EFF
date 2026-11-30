@@ -205,17 +205,36 @@ int main(){try{
  skin.objects.at(13)={skin.types.size()-1,EmptyValue(skin.types.back(),0)};
  skin.Pointer(13,"m_GameObject",10);skin.Pointer(13,"m_Mesh",100);skin.Pointer(13,"m_RootBone",11);
  skin.List(13,"m_Bones",{11});skin.List(13,"m_Materials",{200});
+ auto& originalBox=Child(skin.T(13),skin.V(13),"m_AABB");
+ SetVector(skin.T(13),Child(skin.T(13),originalBox,"m_Center"),{0,1,1});
+ SetVector(skin.T(13),Child(skin.T(13),originalBox,"m_Extent"),{2,1,3});
  skin.Pointer(12,"m_Mesh",102);skin.Pointer(22,"m_Mesh",102);skin.Add(102,5);
  auto skinnedPackage=p;skinnedPackage.meshes["M"].bones={""};
  RendererBoundsCache skinBounds;skinBounds.values.emplace(std::make_tuple(std::string("mesh"),size_t(0),AffineIdentity()),
   std::make_pair(Vector3{0,0,0},Vector3{1,1,1}));
- auto buildSkin=[&](){auto input=skin.BytesOf();RendererMemberBuilder builder(input,skin.cab,skinnedPackage,assets,parts);
-  builder.SetBoundsCache(skinBounds);return builder.Build();};
+ const std::map<std::string,EiemMeshBindingMetadata::Mesh> preparedBounds{{"mesh",{{0},{{{0,0,0},{1,1,1}}}}}};
+ auto buildSkin=[&](bool prepared=false){auto input=skin.BytesOf();RendererMemberBuilder builder(input,skin.cab,skinnedPackage,assets,parts);
+  if(prepared)builder.SetAuthorMetadata(preparedBounds);else builder.SetBoundsCache(skinBounds);
+  return builder.Build();};
  auto emptySkin=buildSkin();Require(emptySkin.matches==1&&emptySkin.parts.size()==2,"null optional skinning root prevented skinned assembly");
  auto emptyLayout=ParseSerialized(emptySkin.bytes);
+ const auto checkBounds=[](const Type& type,const Value& renderer,Vector3 center,Vector3 extent){
+  const auto& aabb=Child(type,renderer,"m_AABB");
+  Require(ReadVector(type,Child(type,aabb,"m_Center"))==center&&ReadVector(type,Child(type,aabb,"m_Extent"))==extent,
+          "Renderer culling bounds differ");
+ };
  for(const auto& part:emptySkin.parts){const auto& t=emptyLayout.types.at(emptyLayout.objects.at(part.renderer).type);
   auto value=ObjectValue(emptySkin.bytes,emptyLayout,part.renderer);
-  Require(NullableReference(t,Child(t,value,"m_SkinningRoot"),emptyLayout,skin.cab).second==0,"null native skinning root was synthesized");}
+  Require(NullableReference(t,Child(t,value,"m_SkinningRoot"),emptyLayout,skin.cab).second==0,"null native skinning root was synthesized");
+  checkBounds(t,value,{0,0.5,1},{2,1.5,3});}
+ Require(buildSkin(true).bytes==emptySkin.bytes,"cached author bounds changed split Renderer assembly");
+ SetInteger(skin.T(13),Child(skin.T(13),skin.V(13),"m_DirtyAABB"),1);
+ const auto dirtySkin=buildSkin();
+ const auto dirtyLayout=ParseSerialized(dirtySkin.bytes);
+ for(const auto& part:dirtySkin.parts)
+  checkBounds(skin.T(13),ObjectValue(dirtySkin.bytes,dirtyLayout,part.renderer),{0,0,0},{1,1,1});
+ SetInteger(skin.T(13),Child(skin.T(13),skin.V(13),"m_DirtyAABB"),0);
+ std::cout<<"PASS split skin culling bounds: native animation range, authored range, and dirty source fallback\n";
  auto addonPackage=skinnedPackage;
  addonPackage.rules["R"].parts={"Q"};
  addonPackage.parts["Q"].additive=true;
@@ -229,6 +248,7 @@ int main(){try{
  auto addonLayout=ParseSerialized(addon.bytes);
  Require(EncodeValue(skin.T(13),ObjectValue(addon.bytes,addonLayout,13))==EncodeValue(skin.T(13),skin.V(13)),
          "additive skin changed native Renderer, material, palette or shape weights");
+ checkBounds(skin.T(13),ObjectValue(addon.bytes,addonLayout,addon.parts.front().renderer),{0,0,0},{1,1,1});
  EiemRenderAssemblyDescription::Graph addonGraph(addon.bytes,skin.cab,10);
  Require(addonGraph.Mesh(addon.parts.front().renderer)==NativeReference{skin.cab,101},
          "additive Renderer did not use its separate Mesh");

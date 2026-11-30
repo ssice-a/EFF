@@ -1,3 +1,14 @@
+# EFF v2.0.21
+
+- Reduces repeated asset lookups when loading characters and reuses prepared meshes, materials, and textures while the game still holds them. Story prefabs continue to match by logical resource path.
+- Uses the game's mip streaming for eligible BC5 and BC7 DDS replacements with a complete mip chain when the source texture uses streaming. Existing Format 3 mods remain compatible.
+- Improves F10 reloads and character-page switching by keeping idle animations, preview props, and pending asset requests associated with the correct model instance.
+- Preserves temporary materials used by native skills and resumes mod material controls when the base material returns.
+- Retains the original culling bounds for split skinned mesh parts that share the original root, reducing cases where whole parts disappear during animations.
+- Updates the Blender add-on's UV controls and fixes editing and applying presets on newly created physics chains. The update is available through the Blender continuous channel.
+
+Download `EFF_v2.0.21_dll.zip` for Windows x64. Peak VRAM usage with many mods installed has yet to be measured.
+
 # EFF v2.0.20
 
 - Adds unified compressed animation clips for game and author skeletons, shape keys, material parameters and mapped facial animation. Animation groups share playback controls and a timeline, and can include additional meshes and skeletons.

@@ -28,11 +28,21 @@ inline Names Collect(uint64_t scope,const std::vector<View>& inputs) {
     }
   }return names;
 }
-inline std::string Path(std::string value,const Names& names){
+struct PathNames {
+  const Names& exact;
+  std::map<std::string,const std::string*> folded;
+  explicit PathNames(const Names& names):exact(names){
+    for(const auto& row:names)folded.try_emplace(Lower(row.first),&row.second);
+  }
+  const std::string* Find(const std::string& name)const{
+    auto match=exact.find(name);if(match!=exact.end())return &match->second;
+    auto fallback=folded.find(Lower(name));return fallback==folded.end()?nullptr:fallback->second;
+  }
+};
+inline std::string Path(std::string value,const PathNames& names){
   for(size_t begin=0;begin<value.size();){auto end=value.find_first_of("/\\",begin);if(end==value.npos)end=value.size();
-    auto token=value.substr(begin,end-begin);auto found=names.find(token);
-    if(found==names.end()){const auto lower=Lower(token);found=std::find_if(names.begin(),names.end(),[&](const auto& row){return Lower(row.first)==lower;});}
-    if(found!=names.end()){Require(found->second.size()==token.size(),"native generation path width differs");value.replace(begin,token.size(),found->second);}
+    auto token=value.substr(begin,end-begin);
+    if(auto mapped=names.Find(token)){Require(mapped->size()==token.size(),"native generation path width differs");value.replace(begin,token.size(),*mapped);}
     begin=end+1;
   }return value;
 }
@@ -41,7 +51,7 @@ inline bool StreamSchema(const Type& type,size_t node){
   if(current.type=="StreamingInfo"||current.type=="StreamedResource")return true;
   for(auto child:current.children)if(StreamSchema(type,child))return true;return false;
 }
-inline bool RemapStream(const Type& type,Value& value,const Names& names,bool stream=false){
+inline bool RemapStream(const Type& type,Value& value,const PathNames& names,bool stream=false){
   const auto& node=type.nodes.at(value.node);stream|=node.type=="StreamingInfo"||node.type=="StreamedResource";bool changed=false;
   if(stream&&node.type=="string"){auto before=Text(value.raw.data(),value.raw.size());auto after=Path(before,names);
     if(before!=after){SetString(type,value,after);changed=true;}}
@@ -89,7 +99,7 @@ inline bool IncludeScriptPreloads(const Type& type,Value& bundle,SerializedLayou
   std::set<NativeReference> referenced;
   return ExpandNativePreloads(type,bundle,layout,cab,expansion,referenced,NativePreloadPlacement::BeforeAnchor);
 }
-inline View Isolate(const View& input,const Names& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={}){
+inline View Isolate(const View& input,const PathNames& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={}){
   namespace R=EiemNativeRandomAccess;namespace P=EiemNativeSerializedSplice;namespace S=EiemNativeSpliceView;
   auto read=[input](size_t at,unsigned char* out,size_t n){Require(input->ReadAt(at,out,n)==n,"native generation source truncated");};
   R::Reader reader(input->Size(),read);std::vector<S::Rewrite> rewrites;
@@ -99,7 +109,8 @@ inline View Isolate(const View& input,const Names& names,const std::string& bund
     // before the Prefab's own asset request. Bring its MonoScripts forward.
     const bool crossBundleScripts=std::any_of(layout.externals.begin(),layout.externals.end(),
       [&](const auto& cab){return scriptPreloads.count(Lower(cab))!=0;});
-    for(auto id:layout.order){const auto& object=layout.objects.at(id);const auto& type=layout.types.at(object.type);std::set<std::string> wanted;
+    std::map<size_t,std::set<std::string>> fieldsByType;
+    for(auto id:layout.order){const auto& object=layout.objects.at(id);const auto& type=layout.types.at(object.type);
       if(type.classId==142&&crossBundleScripts){
         auto bundle=reader.Object(member,layout,id);
         if(IncludeScriptPreloads(type,bundle,layout,member.name,scriptPreloads)){
@@ -110,7 +121,12 @@ inline View Isolate(const View& input,const Names& names,const std::string& bund
           continue;
         }
       }
-      for(auto node:type.nodes.at(0).children)if(StreamSchema(type,node)||(type.classId==142&&!bundleName.empty()&&(type.nodes.at(node).name=="m_Name"||type.nodes.at(node).name=="m_AssetBundleName")))wanted.insert(type.nodes.at(node).name);
+      auto [fieldsForType,inserted]=fieldsByType.try_emplace(object.type);
+      auto& wanted=fieldsForType->second;
+      if(inserted)for(auto node:type.nodes.at(0).children){
+        const auto& name=type.nodes.at(node).name;
+        if(StreamSchema(type,node)||(type.classId==142&&!bundleName.empty()&&(name=="m_Name"||name=="m_AssetBundleName")))wanted.insert(name);
+      }
       if(wanted.empty())continue;auto fields=reader.Fields(member,layout,id,wanted);std::map<std::string,Value> edits;
       for(auto& field:fields){bool edited=RemapStream(type,field.second,names);
         if(type.classId==142&&(field.first=="m_Name"||field.first=="m_AssetBundleName")){SetString(type,field.second,bundleName);edited=true;}
@@ -137,9 +153,12 @@ inline View Isolate(const View& input,const Names& names,const std::string& bund
   }
   Require(!rewrites.empty(),"native generation has no SerializedFile member");
   auto prepared=S::BuildRanges(reader,rewrites);
-  for(auto& member:prepared.members){auto found=names.find(member.name);Require(found!=names.end(),"native generation member mapping absent");member.name=found->second;}
+  for(auto& member:prepared.members){auto found=names.exact.find(member.name);Require(found!=names.exact.end(),"native generation member mapping absent");member.name=found->second;}
   auto prefix=std::make_shared<const Bytes>(EiemNativeViewWriter::Prefix(reader.headerBytes,prepared.blocks,prepared.members));
   prepared.size=prepared.size-prepared.spans.at(0).size+prefix->size();prepared.spans.at(0)={EiemInputSpanView::literalSource,0,prefix->size(),prefix};
   return prepared.Bind(read);
+}
+inline View Isolate(const View& input,const Names& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={}){
+  return Isolate(input,PathNames(names),bundleName,scriptPreloads);
 }
 } // namespace EiemNativeGenerationIdentity

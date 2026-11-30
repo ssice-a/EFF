@@ -42,6 +42,11 @@ class File {
   BY_HANDLE_FILE_INFORMATION stamp_{};
   std::mutex mutex_;
   bool frozen_ = false;
+  struct SourceHandle {
+    HANDLE value;
+    ~SourceHandle() { CloseHandle(value); }
+  };
+  using SnapshotKey = std::array<uint64_t,8>;
   File() = default;
 public:
   File(const std::filesystem::path& path, uint64_t offset, bool immutableAuthor = false) : offset_(offset) {
@@ -79,31 +84,74 @@ public:
     Require(start <= available_ && length <= available_ - start, "author snapshot range exceeds source");
     return CopyRange(start, length);
   }
+  std::shared_ptr<File> LeaseSnapshot(size_t start, size_t length) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Require(start <= available_ && length <= available_ - start, "author snapshot range exceeds source");
+    auto source = ProtectSource();
+    VerifyStable();
+    FILE_BASIC_INFO info{};
+    if (!GetFileInformationByHandleEx(source.value, FileBasicInfo, &info, sizeof(info)) ||
+        !info.ChangeTime.QuadPart || (!stamp_.nFileIndexHigh && !stamp_.nFileIndexLow))
+      return CopyRangeFrom(source.value, start, length);
+    const SnapshotKey key{stamp_.dwVolumeSerialNumber,
+      (uint64_t(stamp_.nFileIndexHigh) << 32) | stamp_.nFileIndexLow,
+      uint64_t(offset_ + available_), uint64_t(info.CreationTime.QuadPart),
+      uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length};
+    // Never keep a snapshot alive via the index. Only existing stream leases
+    // can share it, and in-place edits and atomic replacement change the key.
+    static std::mutex indexMutex;
+    static std::map<SnapshotKey,std::weak_ptr<File>> snapshots;
+    {
+      std::lock_guard<std::mutex> indexLock(indexMutex);
+      auto found = snapshots.find(key);
+      if (found != snapshots.end()) {
+        if (auto live = found->second.lock()) return live;
+        snapshots.erase(found);
+      }
+    }
+    std::shared_ptr<File> snapshot = CopyRangeFrom(source.value, start, length);
+    std::lock_guard<std::mutex> indexLock(indexMutex);
+    constexpr size_t indexLimit = 4096;
+    if (snapshots.size() >= indexLimit) {
+      for (auto found = snapshots.begin(); found != snapshots.end();) {
+        if (found->second.expired()) found = snapshots.erase(found);
+        else ++found;
+      }
+    }
+    if (snapshots.size() < indexLimit) {
+      auto& slot = snapshots[key];
+      if (auto live = slot.lock()) return live;
+      slot = snapshot;
+    }
+    return snapshot;
+  }
 private:
-  std::unique_ptr<File> CopyRange(size_t start, size_t length) {
-    EiemLoadPerformance::Scope performance(EiemLoadPerformance::AuthorSnapshot);
-    performance.hit=true;
-    struct SourceHandle {
-      HANDLE value;
-      ~SourceHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
-    };
+  SourceHandle ProtectSource() const {
     // Reopen the same file object, not its possibly replaced pathname. Deny
     // concurrent writers while copying, while allowing atomic replacement.
-    SourceHandle held{ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                 FILE_FLAG_SEQUENTIAL_SCAN)};
-    Require(held.value != INVALID_HANDLE_VALUE, "author resource is being written; retry loading after replacement completes");
+    auto handle = ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN);
+    Require(handle != INVALID_HANDLE_VALUE, "author resource is being written; retry loading after replacement completes");
+    return {handle};
+  }
+  std::unique_ptr<File> CopyRange(size_t start, size_t length) {
+    auto source = ProtectSource();
     VerifyStable();
+    return CopyRangeFrom(source.value, start, length);
+  }
+  std::unique_ptr<File> CopyRangeFrom(HANDLE source, size_t start, size_t length) {
+    EiemLoadPerformance::Scope performance(EiemLoadPerformance::AuthorSnapshot);
+    performance.hit=true;
     std::unique_ptr<File> snapshot;
     if (snapshotDirectory.empty()) {
-      snapshot = CopyRangeTo(held.value, start, length, TemporarySnapshotDirectory());
+      snapshot = CopyRangeTo(source, start, length, TemporarySnapshotDirectory());
     } else {
       try {
-        snapshot = CopyRangeTo(held.value, start, length, snapshotDirectory);
+        snapshot = CopyRangeTo(source, start, length, snapshotDirectory);
       } catch (const SnapshotStorageError& preferred) {
         // Preserve the same protected source across attempts. Only destination
         // failures are retried and an incomplete destination closes first.
         try {
-          snapshot = CopyRangeTo(held.value, start, length, TemporarySnapshotDirectory());
+          snapshot = CopyRangeTo(source, start, length, TemporarySnapshotDirectory());
         } catch (const SnapshotStorageError& temporary) {
           throw std::runtime_error(std::string(preferred.what()) + "; TEMP fallback: " + temporary.what());
         }

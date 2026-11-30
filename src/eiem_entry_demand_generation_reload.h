@@ -8,6 +8,7 @@ constexpr ULONGLONG kPrefabProxyRetryIntervalMs=250;
 constexpr ULONGLONG kPrefabProxyWaitTimeoutMs=3000;
 constexpr ULONGLONG kPrefabProxyDeferredRetryMs=1500;
 constexpr ULONGLONG kPrefabHolderPollMs=500;
+constexpr ULONGLONG kUIRequestWaitMs=30000;
 
 struct Prepared {
   std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> generation;
@@ -23,6 +24,7 @@ struct OwnerReload {
   ULONGLONG started=0;
   bool timeoutLogged=false;
   Ref rebuildParent;
+  ULONGLONG releasedAt=0;
 };
 struct PathReload {
   std::string path;
@@ -37,7 +39,6 @@ struct PathReload {
   std::vector<Ref> rawAssets;
   bool failed=false;
   ULONGLONG started=0;
-  bool waitLogged=false;
   std::string lastError;
 };
 std::mutex mutex;
@@ -55,10 +56,12 @@ std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> appearanceToSave;
 struct HiddenControls {std::filesystem::path root;EiemVariables values;};
 std::map<std::string,HiddenControls> hiddenControls;
 std::vector<PathReload> reloads;
-std::set<std::string> pendingUIPaths;
+struct PendingUIModel {std::string path;ULONGLONG started;};
+std::map<FullResourceReload::UIRequestKey,PendingUIModel> pendingUIRequests;
 size_t cursor=0;
 size_t uncoveredHelpers=0;
 bool active=false;
+bool staggerVisibilityRelease=false;
 uint64_t committedGeneration=0;
 
 bool RequestAppearance(const std::string& character,const std::string& mod,bool automatic) {
@@ -100,7 +103,7 @@ size_t RetireOwnerBindings(const Owner& owner) {
   size_t retired=0;
   for(const auto& renderer:FullResourceReload::Components(root)) {
     RuntimeShapes::RetireRenderer(renderer.Get());
-    RuntimeMaterials::Forget(renderer.Get());
+    RuntimeMaterials::Suspend(renderer.Get());
     ++retired;
   }
   if(retired)Log("[DEMAND-F10-OWNER-INVALIDATE] path=%s renderers=%zu bindingsRetired=1",
@@ -141,40 +144,50 @@ std::string SourceMeshName(std::string name) {
       name.erase(name.size()-length);break;}}
   return name;
 }
-struct SelectionContext {std::map<std::pair<std::string,EiemDirectory::Identity>,bool> logicalOwners;};
-bool Affected(void* root,const DemandLoadingProbe::InstalledGeneration& next,const std::string& path={},SelectionContext* context=nullptr,uint64_t pathHash=0) {
-  if(!next.delta.changed)return false;
-  if(!RuntimeShapes::Alive(root))return true;
+struct SelectionContext {
+  const EiemDemandGenerationDiff::Delta& delta;
   std::set<std::string> changedParts;
-  std::map<EiemDirectory::Identity,std::set<std::string>> changedTargets;
-  for(const auto& identity:next.delta.targets)changedTargets[{identity.first,identity.second}];
-  for(const auto& target:next.targets)if(next.delta.packages.count(target.mod)&&!next.delta.controlOnlyPackages.count(target.mod)){
-    changedParts.insert(target.partIds.begin(),target.partIds.end());
-    auto& hints=changedTargets[target.source];if(!target.bundle.empty())hints.insert(target.bundle);
+  using Routes=std::map<EiemDirectory::Identity,std::set<std::string>>;
+  std::map<std::string,Routes> targetsByMesh;
+  std::map<std::pair<std::string,EiemDirectory::Identity>,bool> logicalOwners;
+  explicit SelectionContext(const DemandLoadingProbe::InstalledGeneration& next):delta(next.delta){
+    for(const auto& identity:delta.targets)targetsByMesh[identity.second][{identity.first,identity.second}];
+    for(const auto& target:next.targets)if(delta.packages.count(target.mod)&&!delta.controlOnlyPackages.count(target.mod)){
+      changedParts.insert(target.partIds.begin(),target.partIds.end());
+      auto& hints=targetsByMesh[target.source.asset][target.source];if(!target.bundle.empty())hints.insert(target.bundle);
+    }
+    for(auto& row:targetsByMesh)for(auto& target:row.second){
+      auto hints=next.deltaRoutes.find(target.first);
+      if(hints!=next.deltaRoutes.end())target.second.insert(hints->second.begin(),hints->second.end());
+    }
   }
-  for(auto& target:changedTargets){auto hints=next.deltaRoutes.find(target.first);
-    if(hints!=next.deltaRoutes.end())target.second.insert(hints->second.begin(),hints->second.end());}
+};
+bool Affected(void* root,SelectionContext& selection,const std::string& path={},uint64_t pathHash=0) {
+  if(!selection.delta.changed)return false;
+  if(!RuntimeShapes::Alive(root))return true;
   for(const auto& renderer:FullResourceReload::Components(root)) {
     auto mesh=RuntimeShapes::SourceMesh(renderer.Get());
     auto spec=RuntimeShapes::Match(renderer.Get(),mesh);
-    if(spec&&next.delta.packages.count(spec->package)&&!next.delta.controlOnlyPackages.count(spec->package))return true;
-    if(spec&&changedTargets.count(spec->target))return true;
-    if(!path.empty()&&RuntimeShapes::Alive(mesh)){
+    if(spec){
+      if(selection.delta.packages.count(spec->package)&&!selection.delta.controlOnlyPackages.count(spec->package))return true;
+      auto targets=selection.targetsByMesh.find(spec->target.asset);
+      if(targets!=selection.targetsByMesh.end()&&targets->second.count(spec->target))return true;
+    }
+    if(!path.empty()&&!selection.targetsByMesh.empty()&&RuntimeShapes::Alive(mesh)){
       const auto name=SourceMeshName(String(RuntimeShapes::Call(RuntimeShapes::api.name,mesh)));
-      for(const auto& target:changedTargets)if(target.first.asset==name){
-        const auto key=std::make_pair(path,target.first);bool contains=false;
-        if(context){auto found=context->logicalOwners.find(key);if(found!=context->logicalOwners.end())contains=found->second;
-          else {contains=LogicalOwnerContains(path,target.first,target.second,pathHash);context->logicalOwners.emplace(key,contains);}}
-        else contains=LogicalOwnerContains(path,target.first,target.second,pathHash);
-        if(contains)return true;
+      auto targets=selection.targetsByMesh.find(name);
+      if(targets!=selection.targetsByMesh.end())for(const auto& target:targets->second){
+        auto [found,inserted]=selection.logicalOwners.try_emplace({path,target.first},false);
+        if(inserted)found->second=LogicalOwnerContains(path,target.first,target.second,pathHash);
+        if(found->second)return true;
       }
     }
-    if(changedParts.empty()||!RuntimeShapes::api.rendererGameObject)continue;
+    if(selection.changedParts.empty()||!RuntimeShapes::api.rendererGameObject)continue;
     auto gameObject=Ref::Make(RuntimeShapes::Call(RuntimeShapes::api.rendererGameObject,renderer.Get()),false);
     if(!RuntimeShapes::Alive(gameObject.Get()))continue;
     auto marker=EiemDirectory::RendererPartMarker(String(RuntimeShapes::Call(
       RuntimeShapes::api.name,gameObject.Get())));
-    if(changedParts.count(marker))return true;
+    if(selection.changedParts.count(marker))return true;
   }
   return false;
 }
@@ -385,9 +398,10 @@ bool HasAppearanceRequest() {
 }
 
 void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate) {
-  SelectionContext selection;
   auto previous=std::move(reloads);
-  reloads.clear();pendingUIPaths.clear();cursor=0;uncoveredHelpers=0;
+  reloads.clear();pendingUIRequests.clear();cursor=0;uncoveredHelpers=0;
+  if(!candidate.delta.changed&&std::none_of(previous.begin(),previous.end(),[](const auto& path){return path.failed;}))return;
+  SelectionContext selection(candidate);
   std::vector<OwnerReload> foundOwners;std::set<std::string> affectedPaths;
   // A failed published path remains affected even when the disk delta is
   // empty. Capture holders created since that failure before merging retries.
@@ -397,7 +411,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     bool affected=false;
     for(auto entry=it->second.begin();entry!=it->second.end();){
       if(!entry->proxy.Get()){entry=it->second.erase(entry);continue;}
-      auto source=entry->source.Get();if(RuntimeShapes::Alive(source)&&Affected(source,candidate,it->first,&selection))affected=true;++entry;
+      auto source=entry->source.Get();if(!affected&&RuntimeShapes::Alive(source)&&Affected(source,selection,it->first))affected=true;++entry;
     }
     if(affected){AddPath(it->first,PathHash(it->first));affectedPaths.insert(it->first);}
     if(it->second.empty())it=FullResourceReload::rawPrefabsByPath.erase(it);else ++it;
@@ -407,7 +421,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     const auto label="prefab-proxy:"+std::to_string(it->first);
     for(auto source=it->second.begin();source!=it->second.end();) {
       auto root=source->Get();if(!RuntimeShapes::Alive(root)){source=it->second.erase(source);continue;}
-      affected=affected||Affected(root,candidate,label,&selection,it->first);++source;
+      affected=affected||Affected(root,selection,label,it->first);++source;
     }
     if(affected){auto label="prefab-proxy:"+std::to_string(it->first);AddPath(label,it->first);
       Log("[DEMAND-F10-CACHED-PREFAB] hash=%016llX activeOwnerCaptured=0 invalidateBeforeNextLoad=1",
@@ -418,7 +432,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     auto root=it->second.Get();if(!RuntimeShapes::Alive(root)){
       it=FullResourceReload::observedPrefabs.erase(it);continue;
     }
-    if(!Affected(root,candidate,it->first,&selection)){++it;continue;}
+    if(!Affected(root,selection,it->first)){++it;continue;}
     auto path=it->first;AddPath(path,PathHash(path));affectedPaths.insert(FullResourceReload::NormalizeAssetPath(path));
     Log("[DEMAND-F10-CACHED-PREFAB] path=%s rootId=%d activeOwnerCaptured=0 invalidateBeforeNextLoad=1",
       path.c_str(),FullResourceReload::Id(root));
@@ -430,7 +444,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     try{
       auto owner=MakePartOwner(part,live);
       auto phase=RuntimeShapes::Alive(owner.root.Get())?OwnerPhase::Queued:OwnerPhase::AwaitExisting;
-      if(Affected(owner.root.Get(),candidate,owner.path,&selection))affectedPaths.insert(FullResourceReload::NormalizeAssetPath(owner.path));
+      if(Affected(owner.root.Get(),selection,owner.path))affectedPaths.insert(FullResourceReload::NormalizeAssetPath(owner.path));
       OwnerReload item;item.rebuildParent=WeaponModelOwner(owner);
       item.owner=std::move(owner);item.phase=phase;foundOwners.push_back(std::move(item));
     }catch(const std::exception& error){Log("[DEMAND-F10-OWNER-GAP] kind=world-part reason=%s otherOwnersContinue=1",error.what());}
@@ -438,12 +452,15 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
   for(const auto& row:FullResourceReload::liveUIModels) {
     auto root=row.first;try{
       auto owner=MakeUIOwner(root,row.second);
-      if(Affected(root,candidate,owner.path,&selection))affectedPaths.insert(FullResourceReload::NormalizeAssetPath(owner.path));
+      if(Affected(root,selection,owner.path))affectedPaths.insert(FullResourceReload::NormalizeAssetPath(owner.path));
       foundOwners.push_back({std::move(owner),OwnerPhase::Queued});
     }catch(const std::exception& error){Log("[DEMAND-F10-OWNER-GAP] kind=ui reason=%s otherOwnersContinue=1",error.what());}
   }
-  for(const auto& row:FullResourceReload::pendingUIModels)
-    if(candidate.delta.changed){pendingUIPaths.insert(row.second);affectedPaths.insert(FullResourceReload::NormalizeAssetPath(row.second));}
+  if(candidate.delta.changed){
+    const auto now=GetTickCount64();
+    for(const auto& row:FullResourceReload::pendingUIModels)
+      pendingUIRequests.emplace(row.first,PendingUIModel{row.second,now});
+  }
   CaptureWeaponParents(foundOwners);
   // A page may own the same raw weapon as the world without that weapon's
   // Renderer being parented to the page yet. Use the native owner's dependency
@@ -482,7 +499,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
   for(auto& old:previous)if(old.failed){
     auto& batch=AddPath(old.path,old.hash);
     const bool empty=batch.owners.empty()&&!batch.rawCaptured;
-    if(empty){batch=std::move(old);batch.failed=false;batch.started=0;batch.lastError.clear();batch.waitLogged=false;}
+    if(empty){batch=std::move(old);batch.failed=false;batch.started=0;batch.lastError.clear();}
     else{
       for(auto& item:old.owners)if(std::none_of(batch.owners.begin(),batch.owners.end(),[&](const auto& next){
           return next.owner.component.Get()==item.owner.component.Get();}))batch.owners.push_back(std::move(item));
@@ -506,7 +523,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     Log("[DEMAND-F10-PATH-RETRY] path=%s previousCacheFailure=1 diskDeltaRequired=0",batch.path.c_str());
   }
   for(const auto& row:FullResourceReload::liveHelperModels){
-    auto helperRoot=row.second.root.Get();if(!RuntimeShapes::Alive(helperRoot)||!Affected(helperRoot,candidate))continue;
+    auto helperRoot=row.second.root.Get();if(!RuntimeShapes::Alive(helperRoot)||!Affected(helperRoot,selection))continue;
     bool covered=false;for(const auto& batch:reloads)for(const auto& item:batch.owners){auto root=item.owner.root.Get();
       covered=covered||(RuntimeShapes::Alive(root)&&FullResourceReload::RootContains(root,helperRoot));}
     if(!covered){++uncoveredHelpers;Log("[DEMAND-F10-HELPER-GAP] rootId=%d reason=affected-helper-has-no-reloadable-model-owner otherOwnersContinue=1",FullResourceReload::Id(helperRoot));}
@@ -514,6 +531,7 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
 }
 
 void Commit(std::shared_ptr<Prepared> candidate) {
+  const auto begin=std::chrono::steady_clock::now();
   Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
     "Format 3 Mod files changed before F10 publication");
   auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
@@ -543,7 +561,9 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   }
   const auto preparedSettings=EiemEntrySettings::Prepare(candidate->config);
   const auto appearance=std::make_shared<const EiemCharacterMods::Choices>(resources->appearance);
+  const auto selectionBegin=std::chrono::steady_clock::now();
   AddAffectedOwners(*candidate->generation);
+  const auto selectionEnd=std::chrono::steady_clock::now();
   auto graph=candidate->generation->packages;RuntimeControls::Swap(controls);
   std::atomic_store(&published,graph);settings.PublishPrepared(preparedSettings);
   RuntimeAttachments::CommitResourceGeneration(resources);
@@ -552,17 +572,21 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   RuntimeBones::RefreshControls(candidate->generation->delta.controlOnlyPackages);
   auto next=generation.load()+1;
   RuntimeShapes::packageGeneration=next;RuntimeShapes::checkedGeneration=next;generation.store(next);
-  if(candidate->modsHidden!=modsHidden){
+  staggerVisibilityRelease=candidate->modsHidden!=modsHidden;
+  if(staggerVisibilityRelease){
     hiddenControls.swap(capture);
     {std::lock_guard<std::mutex> lock(mutex);modsHidden=candidate->modsHidden;}
     RuntimeControls::panel.modsHidden=candidate->modsHidden;
-    Log("[ENTRY-MOD-VISIBILITY] hidden=%d generation=%llu",int(modsHidden),(unsigned long long)resources->serial);
+    Log("[ENTRY-MOD-VISIBILITY] hidden=%d generation=%llu selectionMs=%.3f commitMs=%.3f staggeredRelease=1",
+      int(modsHidden),(unsigned long long)resources->serial,
+      std::chrono::duration<double,std::milli>(selectionEnd-selectionBegin).count(),
+      std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
   }
   committedGeneration=resources->serial;active=true;
   size_t ownerCount=0;for(const auto& batch:reloads)ownerCount+=batch.owners.size();
   Log("[DEMAND-F10-COMMIT] generation=%llu mods=%zu targets=%zu changed=%d paths=%zu owners=%zu pendingUIPaths=%zu uncoveredHelpers=%zu payloadsPreloaded=0 ownerReload=game-lifecycle generationProxyNamespace=1 nativeGenerationIdentity=1 nativeGameBundlesRetained=1 oldBundleLeaseBarrier=0 resourceGenerationReused=%d",
     (unsigned long long)committedGeneration,candidate->generation->packages->size(),
-    candidate->generation->targets.size(),int(candidate->generation->delta.changed),reloads.size(),ownerCount,pendingUIPaths.size(),uncoveredHelpers,int(reuseResources));
+    candidate->generation->targets.size(),int(candidate->generation->delta.changed),reloads.size(),ownerCount,pendingUIRequests.size(),uncoveredHelpers,int(reuseResources));
 }
 
 void CompleteModel(OwnerReload& item,void* root) {
@@ -583,9 +607,11 @@ void AppendOwner(Owner owner,OwnerPhase phase) {
   auto& batch=AddPath(owner.path,OwnerPathHash(owner));
   auto component=owner.component.Get();
   auto duplicate=std::find_if(batch.owners.begin(),batch.owners.end(),[&](const auto& row){
-    return row.owner.component.Get()==component&&row.owner.uiModel==owner.uiModel;
+    return row.owner.component.Get()==component&&row.owner.uiModel==owner.uiModel&&
+      (!owner.uiModel||row.owner.oldRootId==owner.oldRootId);
   });
-  if(duplicate==batch.owners.end())batch.owners.push_back({std::move(owner),phase});
+  if(duplicate!=batch.owners.end())return;
+  batch.owners.push_back({std::move(owner),phase});
   batch.started=0;batch.poolDiscarded=false;batch.idlePoolChecked=false;batch.cacheInvalidated=false;
   batch.prefabInvalidated=false;batch.prefabInvalidationAttempted=false;batch.rawCaptured=false;
   batch.prefabRetryAt=0;batch.prefabBlockedSince=0;batch.prefabRetryDeferred=false;batch.prefabDeferredRetries=0;
@@ -615,14 +641,17 @@ void StartLoads(PathReload& batch) {
         }
       if(waitingForChild)continue;
       if(owner.uiModel){
+        if(!FullResourceReload::BindUIPage(owner.uiPage)){item.phase=OwnerPhase::Ended;continue;}
         owner.uiRequest=FullResourceReload::LoadUIModel(owner.component.Get(),owner.path,owner.uiParent.Get(),nullptr,{});
         item.phase=OwnerPhase::WaitingUI;
       }else{
         item.phase=OwnerPhase::WaitingModel;FullResourceReload::LoadOwner(owner);
-        if(owner.viewPart)CompleteModel(item,FullResourceReload::CurrentRoot(owner));
+        auto root=FullResourceReload::CurrentRoot(owner);
+        if(owner.viewPart||(RuntimeShapes::Alive(root)&&FullResourceReload::Id(root)!=owner.oldRootId))
+          CompleteModel(item,root);
       }
       Log("[DEMAND-F10-OWNER-REQUEST] path=%s oldRootId=%d gameLifecycle=1 asynchronous=%d",
-        owner.path.c_str(),owner.oldRootId,int(owner.uiModel||!owner.viewPart));
+        owner.path.c_str(),owner.oldRootId,int(item.phase==OwnerPhase::WaitingModel||item.phase==OwnerPhase::WaitingUI));
     }catch(const std::exception& error){
       item.phase=OwnerPhase::Failed;
       Log("[DEMAND-F10-OWNER-FAIL] path=%s reason=%s generationPublished=1 siblingOwnersContinue=1",
@@ -641,15 +670,19 @@ bool DependsOn(const PathReload& ownerPath,const PathReload& dependencyPath){
   return false;
 }
 
-PathReload* RetainedPrefabPath(PathReload& batch,bool discardIdle){
-  // A retained weapon proxy can block its parent and a display page. Check
-  // those paths as one group before retiring any live model in the group.
+std::vector<PathReload*> RelatedPaths(PathReload& batch){
   std::vector<PathReload*> related{&batch};
   for(size_t i=0;i<related.size();++i)for(auto& other:reloads){
     if(std::find(related.begin(),related.end(),&other)==related.end()&&
         (DependsOn(*related[i],other)||DependsOn(other,*related[i])))related.push_back(&other);
   }
-  for(auto* path:related){
+  return related;
+}
+
+PathReload* RetainedPrefabPath(PathReload& batch,bool discardIdle){
+  // A retained weapon proxy can block its parent and a display page. Check
+  // those paths together before retiring any live model in the group.
+  for(auto* path:RelatedPaths(batch)){
     if(path->cacheInvalidated)continue;
     std::set<void*> roots;
     for(const auto& item:path->owners){
@@ -717,23 +750,30 @@ void ReleasePath(PathReload& batch) {
       item.phase=OwnerPhase::Queued;
     }
     if(item.phase!=OwnerPhase::Queued)continue;
-    auto root=FullResourceReload::CurrentRoot(owner);if(!RuntimeShapes::Alive(root)){item.phase=OwnerPhase::AwaitExisting;continue;}
+    auto root=FullResourceReload::CurrentRoot(owner);
+    if(owner.uiModel){
+      if(!RuntimeShapes::Alive(root)||!FullResourceReload::UIOwns(owner.component.Get(),root)||
+          !FullResourceReload::BindUIPage(owner.uiPage,nullptr,true)){
+        item.phase=OwnerPhase::Ended;
+        Log("[DEMAND-F10-OWNER-ABSENT] path=%s reason=ui-page-ended futureRequestUsesCurrentGeneration=1",owner.path.c_str());
+        continue;
+      }
+      RetireOwnerBindings(owner);
+      void* args[]={root};
+      item.releasedAt=GetTickCount64();
+      FullResourceReload::Call(FullResourceReload::api.uiUnload,owner.component.Get(),args);
+      owner.uiLoadedRoot={};
+      item.phase=OwnerPhase::Released;
+      continue;
+    }
+    if(!RuntimeShapes::Alive(root)){item.phase=OwnerPhase::AwaitExisting;continue;}
     if(FullResourceReload::Id(root)!=owner.oldRootId){
       owner.root=Ref::Make(root,false);owner.oldRootId=FullResourceReload::Id(root);
       if(!owner.viewPart)FullResourceReload::CaptureConsumers(owner);
     }
     RetireOwnerBindings(owner);
-    if(owner.uiModel){
-      auto oldRoot=owner.uiLoadedRoot.Get();
-      if(RuntimeShapes::Alive(oldRoot)&&FullResourceReload::UIOwns(owner.component.Get(),oldRoot)){
-        Require(FullResourceReload::BindUIPage(owner.uiPage,nullptr,true),"UI page refused to release its old model");
-        void* args[]={oldRoot};FullResourceReload::Call(FullResourceReload::api.uiUnload,owner.component.Get(),args);
-      }
-      owner.uiLoadedRoot={};
-    }else{
-      if(!owner.viewPart)FullResourceReload::ReleaseConsumers(owner);
-      FullResourceReload::RemoveOwner(owner);
-    }
+    if(!owner.viewPart)FullResourceReload::ReleaseConsumers(owner);
+    FullResourceReload::RemoveOwner(owner);
     item.phase=OwnerPhase::Released;
   }
   if(std::any_of(batch.owners.begin(),batch.owners.end(),[](const auto& item){
@@ -794,20 +834,49 @@ void Start(PathReload& batch) {
   EiemDemandGenerationRoutes::StartAfterCacheInvalidation(batch,[&](PathReload& ready){StartLoads(ready);});
 }
 
-void PollUIPaths() {
-  for(auto it=pendingUIPaths.begin();it!=pendingUIPaths.end();) {
-    auto found=std::find_if(FullResourceReload::liveUIModels.begin(),FullResourceReload::liveUIModels.end(),
-      [&](const auto& row){return FullResourceReload::SameAssetPath(row.second.path,*it);});
-    if(found==FullResourceReload::liveUIModels.end()){
-      const bool pending=std::any_of(FullResourceReload::pendingUIModels.begin(),FullResourceReload::pendingUIModels.end(),
-        [&](const auto& row){return FullResourceReload::SameAssetPath(row.second,*it);});
-      if(pending){++it;continue;}
-      Log("[DEMAND-F10-UI-REQUEST-GONE] path=%s reason=request-ended futureRequestUsesCurrentGeneration=1",it->c_str());
-      it=pendingUIPaths.erase(it);continue;
+void ReleaseScheduledPath(PathReload& batch,ULONGLONG now){
+  if(batch.failed||batch.cacheInvalidated||(batch.prefabRetryAt&&now<batch.prefabRetryAt))return;
+  try{
+    CheckPrefabHolders(batch,now);
+    ReleasePath(batch);
+  }catch(const std::exception& error){
+    if(batch.lastError!=error.what()){
+      batch.lastError=error.what();
+      Log("[DEMAND-F10-PATH-WAIT] path=%s phase=%s reason=%s otherPathsContinue=1",batch.path.c_str(),
+        batch.waitingForPrefabHolder?"holder-before-release":"owner-release",error.what());
     }
-    try{AppendOwner(MakeUIOwner(found->first,found->second),OwnerPhase::Queued);}
-      catch(const std::exception& error){Log("[DEMAND-F10-UI-OWNER-GAP] path=%s reason=%s ownerRecorded=1",it->c_str(),error.what());++it;continue;}
-    it=pendingUIPaths.erase(it);
+  }
+}
+
+void PollUIPaths() {
+  if(pendingUIRequests.empty())return;
+  const auto now=GetTickCount64();
+  auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
+  std::optional<SelectionContext> selection;
+  for(auto it=pendingUIRequests.begin();it!=pendingUIRequests.end();) {
+    const auto& [request,pendingUI]=*it;
+    if(now-pendingUI.started>=kUIRequestWaitMs){
+      Log("[DEMAND-F10-UI-REQUEST-GAP] path=%s request=%d reason=wait-timeout gameRequestPreserved=1",pendingUI.path.c_str(),request.second);
+      it=pendingUIRequests.erase(it);continue;
+    }
+    auto found=std::find_if(FullResourceReload::liveUIModels.begin(),FullResourceReload::liveUIModels.end(),
+      [&](const auto& row){return row.second.request==request.second&&row.second.loader.Get()==request.first&&
+        FullResourceReload::SameAssetPath(row.second.path,pendingUI.path);});
+    if(found==FullResourceReload::liveUIModels.end()){
+      if(FullResourceReload::pendingUIModels.count(request)){++it;continue;}
+      Log("[DEMAND-F10-UI-REQUEST-GONE] path=%s request=%d reason=request-ended futureRequestUsesCurrentGeneration=1",pendingUI.path.c_str(),request.second);
+      it=pendingUIRequests.erase(it);continue;
+    }
+    try{
+      if(installed){
+        if(!selection)selection.emplace(*installed);
+        if(Affected(found->first,*selection,pendingUI.path))
+          AppendOwner(MakeUIOwner(found->first,found->second),OwnerPhase::Queued);
+      }
+    }catch(const std::exception& error){
+      Log("[DEMAND-F10-UI-OWNER-GAP] path=%s request=%d reason=%s gameModelRetained=1",pendingUI.path.c_str(),request.second,error.what());
+    }
+    it=pendingUIRequests.erase(it);
   }
 }
 
@@ -818,12 +887,25 @@ void PollOwner(OwnerReload& item) {
       auto root=FullResourceReload::CurrentRoot(owner);
       if(RuntimeShapes::Alive(root)&&FullResourceReload::Id(root)!=owner.oldRootId)CompleteModel(item,root);
     }else if(item.phase==OwnerPhase::WaitingUI){
-      auto request=owner.uiRequest;if(!request)return;
-      Require(!request->cancelled,"game cancelled Format 3 F10 UI load");
+      auto request=owner.uiRequest;
+      Require(bool(request),"Format 3 F10 UI request was not retained");
+      if(request->cancelled){
+        FullResourceReload::CancelUIModel(request);
+        item.phase=OwnerPhase::Ended;
+        return;
+      }
+      Require(request->completed||GetTickCount64()-item.started<=kUIRequestWaitMs,"game UI reload completion timed out");
       if(!request->completed)return;
+      if(!FullResourceReload::BindUIPage(owner.uiPage)){
+        FullResourceReload::CancelUIModel(request);
+        item.phase=OwnerPhase::Ended;
+        return;
+      }
       Require(request->error.empty(),request->error);FullResourceReload::FinishUIModel(owner);
       item.phase=OwnerPhase::Done;
-      Log("[DEMAND-F10-OWNER-READY] path=%s ui=1 gameLifecycle=1 resourcePayloadsLoadedOnDemand=1",owner.path.c_str());
+      const auto now=GetTickCount64();
+      Log("[DEMAND-F10-OWNER-READY] path=%s ui=1 gameLifecycle=1 resourcePayloadsLoadedOnDemand=1 requestToBindMs=%llu releaseToBindMs=%llu",
+        owner.path.c_str(),(unsigned long long)(now-item.started),(unsigned long long)(item.releasedAt?now-item.releasedAt:0));
     }
     if((item.phase==OwnerPhase::WaitingModel||item.phase==OwnerPhase::WaitingUI)&&item.started&&
        GetTickCount64()-item.started>30000&&!item.timeoutLogged){
@@ -832,6 +914,8 @@ void PollOwner(OwnerReload& item) {
     }
   }catch(const std::exception& error){
     item.phase=OwnerPhase::Failed;
+    if(owner.uiRequest)try{FullResourceReload::CancelUIModel(owner.uiRequest);}
+    catch(const std::exception& cleanup){Log("[DEMAND-F10-UI-CANCEL-GAP] path=%s reason=%s",owner.path.c_str(),cleanup.what());}
     Log("[DEMAND-F10-OWNER-FAIL] path=%s reason=%s generationPublished=1 siblingOwnersContinue=1",
       owner.path.c_str(),error.what());
   }
@@ -853,7 +937,7 @@ void ResumeDeferredPrefabRetries() {
     }
     if(!ready)continue;
     batch.failed=false;batch.started=now;batch.prefabBlockedSince=0;batch.prefabRetryAt=0;
-    batch.prefabRetryDeferred=false;batch.lastError.clear();batch.waitLogged=false;active=true;
+    batch.prefabRetryDeferred=false;batch.lastError.clear();active=true;
     Log("[DEMAND-F10-PATH-AUTO-RETRY] path=%s previousReason=prefab-proxy-retained latestGeneration=%llu",
       batch.path.c_str(),(unsigned long long)committedGeneration);
   }
@@ -882,21 +966,19 @@ void Frame() {
   ResumeDeferredPrefabRetries();
   if(!active)return;
   PollUIPaths();
-  for(auto& batch:reloads)if(!batch.failed&&!batch.cacheInvalidated)try{
-    const auto now=GetTickCount64();
-    if(batch.prefabRetryAt&&now<batch.prefabRetryAt)continue;
-    CheckPrefabHolders(batch,now);
-    ReleasePath(batch);
-  }
-    catch(const std::exception& error){
-      if(batch.lastError!=error.what()){
-        batch.lastError=error.what();batch.waitLogged=false;
-        Log("[DEMAND-F10-PATH-WAIT] path=%s phase=%s reason=%s otherPathsContinue=1",batch.path.c_str(),
-          batch.waitingForPrefabHolder?"holder-before-release":"owner-release",error.what());
-      }
-    }
-  size_t ownerCount=0,settled=0,failed=0,failedPaths=0,settledPaths=0;
   const auto now=GetTickCount64();
+  if(!staggerVisibilityRelease)for(auto& batch:reloads)
+    if(batch.owners.empty())ReleaseScheduledPath(batch,now);
+  std::vector<PathReload*> turn;
+  for(size_t i=0;i<reloads.size();++i){
+    if(cursor>=reloads.size())cursor=0;
+    auto& batch=reloads[cursor++];
+    if(batch.prefabRetryAt&&now<batch.prefabRetryAt)continue;
+    turn=RelatedPaths(batch);
+    for(auto* path:turn)ReleaseScheduledPath(*path,now);
+    break;
+  }
+  size_t ownerCount=0,settled=0,failed=0,failedPaths=0,settledPaths=0;
   for(auto& batch:reloads)if(!batch.failed&&!batch.cacheInvalidated&&batch.prefabBlockedSince&&
       now-batch.prefabBlockedSince>=kPrefabProxyWaitTimeoutMs){
     const auto exponent=std::min(batch.prefabDeferredRetries,5u);
@@ -919,12 +1001,15 @@ void Frame() {
   }
   for(const auto& batch:reloads){
     bool pathSettled=batch.failed||batch.cacheInvalidated;
-    for(const auto& item:batch.owners){++ownerCount;const bool terminal=batch.failed||item.phase==OwnerPhase::Done||item.phase==OwnerPhase::Ended||item.phase==OwnerPhase::Failed;
+    for(const auto& item:batch.owners){
+      ++ownerCount;
+      const bool inFlight=item.phase==OwnerPhase::WaitingModel||item.phase==OwnerPhase::WaitingUI;
+      const bool terminal=(batch.failed&&!inFlight)||item.phase==OwnerPhase::Done||item.phase==OwnerPhase::Ended||item.phase==OwnerPhase::Failed;
       if(terminal)++settled;if(item.phase==OwnerPhase::Failed)++failed;pathSettled=pathSettled&&terminal;}
     if(batch.failed)++failedPaths;
     if(pathSettled)++settledPaths;
   }
-  if(pendingUIPaths.empty()&&settledPaths==reloads.size()){
+  if(pendingUIRequests.empty()&&settledPaths==reloads.size()){
     active=false;
     if(settlingAppearance){
       settlingAppearance=false;
@@ -936,26 +1021,26 @@ void Frame() {
         SetEvent(queueEvent);
       }
     }
-    size_t refreshed=0,ended=0;for(const auto& batch:reloads)for(const auto& item:batch.owners){
-      if(item.phase==OwnerPhase::Done)++refreshed;if(item.phase==OwnerPhase::Ended)++ended;
+    size_t refreshed=0,ended=0;
+    for(auto& batch:reloads){
+      for(auto& item:batch.owners){
+        if(item.phase==OwnerPhase::Done)++refreshed;
+        if(item.phase==OwnerPhase::Ended)++ended;
+        if(!batch.failed||item.phase==OwnerPhase::Done||item.phase==OwnerPhase::Ended||item.phase==OwnerPhase::Failed){
+          item.owner={};item.rebuildParent={};
+        }
+      }
+      if(!batch.failed)batch.rawAssets.clear();
     }
     Log("[DEMAND-F10-SETTLED] generation=%llu paths=%zu owners=%zu refreshed=%zu ended=%zu failed=%zu failedPaths=%zu uncoveredHelpers=%zu allModResourcesLoaded=0",
       (unsigned long long)committedGeneration,reloads.size(),ownerCount,refreshed,ended,failed+failedPaths,failedPaths,uncoveredHelpers);return;
   }
-  if(reloads.empty())return;
-  if(cursor>=reloads.size())cursor=0;
-  auto& batch=reloads[cursor++];if(cursor>=reloads.size())cursor=0;
-  try{Start(batch);for(auto& item:batch.owners)PollOwner(item);}
-  catch(const std::exception& error){
-    if(batch.lastError!=error.what()){
-      batch.lastError=error.what();batch.waitLogged=false;
-      Log("[DEMAND-F10-PATH-WAIT] path=%s reason=%s otherPathsContinue=1",batch.path.c_str(),error.what());
-    }
-    if(!batch.waitLogged&&batch.started&&GetTickCount64()-batch.started>30000){batch.waitLogged=true;
-      Log("[DEMAND-F10-PATH-UNRESOLVED] path=%s elapsedMs=%llu oldOwnersReleased=%d cacheInvalidated=%d",
-        batch.path.c_str(),(unsigned long long)(GetTickCount64()-batch.started),
-        int(std::all_of(batch.owners.begin(),batch.owners.end(),[](const auto& item){return item.phase==OwnerPhase::Released||item.phase==OwnerPhase::WaitingModel||item.phase==OwnerPhase::WaitingUI||item.phase==OwnerPhase::Done||item.phase==OwnerPhase::Ended||item.phase==OwnerPhase::Failed;})),int(batch.cacheInvalidated));
-    }
+  // Do not expose a retired world Animator to another frame just because a
+  // different prefab was selected for loading. Shared weapon and UI paths
+  // release together so their native proxy counts can reach zero first.
+  for(auto* path:turn)Start(*path);
+  for(auto* path:turn){
+    for(auto& item:path->owners)PollOwner(item);
   }
 }
 } // namespace DemandGenerationReload

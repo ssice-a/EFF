@@ -4,6 +4,8 @@
 #include <mutex>
 #include <optional>
 
+namespace EiemDemandAuthorResources { struct Texture; }
+
 // Declarations for additional native inputs, not a second object loader. The
 // game's dependency lists, BundleProxy and unload machinery own live objects.
 namespace EiemDemandSharedGraph {
@@ -43,6 +45,12 @@ struct Input {
   bool generationIsolated=false;
   std::optional<bool> observedDependencyReady;
   uint64_t observationScope=0;
+  uint64_t metadataLeaf=0;
+  // A live modified Mesh input may outlast all of its current Prefab owners.
+  std::set<std::string> assemblyMods;
+  // Keep the Catalog entry reusable for as long as the native dependency is live.
+  std::shared_ptr<const EiemDemandAuthorResources::Texture> texture;
+  uint64_t NativeMetadataKey()const{return versionedRoot?categorySource:metadataLeaf;}
 };
 class Graph {
   mutable std::mutex mutex_;
@@ -73,7 +81,11 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);std::vector<Input> result;
     for(const auto& row:inputs_)if(sources.count(row.second.categorySource))result.push_back(row.second);return result;
   }
-  struct Eviction {size_t inputs=0,viewBytes=0,dependencyNodes=0;};
+  struct Eviction {
+    size_t inputs=0,viewBytes=0,dependencyNodes=0;
+    std::vector<uint64_t> versionedSources;
+    std::set<std::string> liveAssemblyMods;
+  };
   void Commit(const std::vector<Input>& inputs,const EiemBundleDependencies::Keys& edges,
       const EiemBundleDependencies::Keys& native) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -87,7 +99,7 @@ public:
       if(contentSame)*contentSame=viewSame;
       return left.name==right.name&&left.cab==right.cab&&viewSame&&
         left.dependencies==right.dependencies&&left.versionedRoot==right.versionedRoot&&
-        left.generationIsolated==right.generationIsolated;};
+        left.generationIsolated==right.generationIsolated&&left.assemblyMods==right.assemblyMods;};
     for(const auto& input:inputs){Require(input.key&&input.categorySource&&!input.name.empty()&&!input.cab.empty()&&input.view,
         "shared native input declaration incomplete");
       auto prior=inputs_.find(input.key);if(prior!=inputs_.end()){bool contentSame=false;if(!same(prior->second,input,&contentSame))Require(false,
@@ -97,6 +109,7 @@ public:
         " viewPointerSame="+std::to_string(prior->second.view==input.view)+
         " viewContentSame="+std::to_string(contentSame)+
         " dependenciesSame="+std::to_string(prior->second.dependencies==input.dependencies)+
+        " assemblyModsSame="+std::to_string(prior->second.assemblyMods==input.assemblyMods)+
         " versionedRootSame="+std::to_string(prior->second.versionedRoot==input.versionedRoot));}
       else{auto inserted=stagedInputs.emplace(input.key,input);Require(inserted.second||same(inserted.first->second,input),"shared native input batch key collision");
         auto named=names_.find(input.name);Require(named==names_.end()||named->second==input.key,"shared native input name collision");
@@ -141,6 +154,9 @@ public:
   }
   bool Find(uint64_t key,Input& output)const {
     std::lock_guard<std::mutex> lock(mutex_);auto found=inputs_.find(key);if(found==inputs_.end())return false;output=found->second;return true;
+  }
+  bool Contains(uint64_t key)const {
+    std::lock_guard<std::mutex> lock(mutex_);return inputs_.count(key)!=0;
   }
   bool FindAndObserveReadiness(uint64_t key,bool ready,Input& output,bool& changed) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -189,10 +205,17 @@ public:
       auto native=native_.find(key);if(native!=native_.end())work.insert(work.end(),native->second.begin(),native->second.end());}
     std::map<uint64_t,std::vector<uint64_t>> stagedReverse;
     for(const auto& row:edges_)if(reachable.count(row.first))for(auto child:row.second)stagedReverse[child].push_back(row.first);
-    for(auto it=inputs_.begin();it!=inputs_.end();)if(!reachable.count(it->first)){
-      if(it->second.view)result.viewBytes+=it->second.view->Size();
-      names_.erase(it->second.name);it=inputs_.erase(it);++result.inputs;
-    }else ++it;
+    for(const auto& row:inputs_)if(row.second.versionedRoot&&!reachable.count(row.first))
+      result.versionedSources.push_back(row.second.categorySource);
+    for(auto it=inputs_.begin();it!=inputs_.end();){
+      if(reachable.count(it->first)){
+        result.liveAssemblyMods.insert(it->second.assemblyMods.begin(),it->second.assemblyMods.end());
+        ++it;
+      }else{
+        if(it->second.view)result.viewBytes+=it->second.view->Size();
+        names_.erase(it->second.name);it=inputs_.erase(it);++result.inputs;
+      }
+    }
     for(auto it=edges_.begin();it!=edges_.end();)if(!reachable.count(it->first)){it=edges_.erase(it);++result.dependencyNodes;}else ++it;
     for(auto it=native_.begin();it!=native_.end();)if(!reachable.count(it->first)){it=native_.erase(it);++result.dependencyNodes;}else ++it;
     if(result.inputs||result.dependencyNodes){

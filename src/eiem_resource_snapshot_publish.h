@@ -50,7 +50,8 @@ inline bool TryPublish(const std::filesystem::path& mod,const std::filesystem::p
  if(RequiresSemanticRebuild(author,changed))return false;
  for(const auto& frame:before.manifest.plan.frameRecipes)if(changed.count(frame.resource))before.preparedFrames.emplace(frame.resource,Unpack(EiemModUpdateStore::Get(file,snapshot,"runtime/frame/"+frame.resource)));
  for(const auto& row:snapshot.blocks)if(row.first.rfind("runtime/generated/",0)==0){auto name=row.first.substr(strlen("runtime/generated/"));size_t root;AffineMatrix matrix;std::string resource;
-  if(DecodeBoundsOrigin(name,root,matrix,resource)&&changed.count(resource))before.preparedFrames.emplace(name,Unpack(EiemModUpdateStore::Get(file,snapshot,row.first)));}
+  std::optional<RendererBounds> sourceBounds;
+  if(DecodeBoundsOrigin(name,root,matrix,resource,sourceBounds)&&changed.count(resource))before.preparedFrames.emplace(name,Unpack(EiemModUpdateStore::Get(file,snapshot,row.first)));}
  auto after=before;auto update=EiemResourceReloadPlan::Measure(cost,"resource-rebind-wall",[&]{return Rebind(after,author,cost);});if(!update.compatible)return false;
  auto nextCommon=RebindCommon(common,before,after);EiemModUpdateStore::Changes records{{"runtime/common",nextCommon},{"runtime/author-seal",EiemCompiledModStore::AuthorSeal(after)}};
  for(const auto& name:update.generated)records[(name.rfind("@bounds:",0)==0?"runtime/generated/":"runtime/frame/")+name]=Pack(after.preparedFrames.at(name));

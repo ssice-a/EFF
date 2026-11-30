@@ -2,7 +2,14 @@
 #include "eiem_shape_snapshot.h"
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_entry_controls.h"
-namespace RuntimeMaterials {void Register(void*,void*,const RuntimeControls::Spec&);void Frame();void Forget(void*);void Install(void**,size_t);}
+namespace RuntimeMaterials {
+void Register(void*,void*,const RuntimeControls::Spec&);void Frame();void Forget(void*);void Suspend(void*);void Install(void**,size_t);
+struct ReleaseScope {
+ ReleaseScope();~ReleaseScope();
+ ReleaseScope(const ReleaseScope&)=delete;
+ ReleaseScope& operator=(const ReleaseScope&)=delete;
+};
+}
 namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets();}
 namespace RuntimeGameBones {void Tail() noexcept;bool OwnsShape(void*,int);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
 namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);void OwnerReleasing(void*) noexcept;void Frame();}

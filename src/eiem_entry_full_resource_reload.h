@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "eiem_model_pool_discard.h"
 #include "eiem_offline_resource_package.h"
 // Resource reload transaction: offline manifest -> prepared isolated inputs ->
@@ -627,6 +628,7 @@ void ObservePartReleased(void* self,void* info,PartFinishedFn original){
  bool outer=partReleaseDepth++==0;
  struct ReleaseDepthScope{~ReleaseDepthScope(){--partReleaseDepth;}} releaseDepth;
  if(!outer){original(self,info);return;}
+ RuntimeMaterials::ReleaseScope materialRelease;
  std::vector<Ref> renderers;
  bool incoming=PartLoadScope::Contains(self);
  try{if(RuntimeShapes::Main())if(auto model=MainModelLoadScope::Owner(self)){

@@ -162,9 +162,11 @@ inline Update Rebind(Artifact& artifact,const Package& author,const std::functio
  }
  auto frames=artifact.preparedFrames;auto recipes=artifact.manifest.plan.frameRecipes;
  for(auto& frame:recipes)if(update.resources.count(frame.resource)){frame.hash.clear();auto bytes=EiemResourceRecipe::ExpandFrame(frame,author.resources.at(frame.resource)->bytes);frame.hash=Hash(bytes);frames[frame.resource]=std::move(bytes);update.generated.insert(frame.resource);}
- for(auto& row:frames){size_t root=0;AffineMatrix matrix;std::string resource;if(!DecodeBoundsOrigin(row.first,root,matrix,resource)||!update.resources.count(resource))continue;
+ for(auto& row:frames){size_t root=0;AffineMatrix matrix;std::string resource;std::optional<RendererBounds> sourceBounds;
+  if(!DecodeBoundsOrigin(row.first,root,matrix,resource,sourceBounds)||!update.resources.count(resource))continue;
   auto mesh=std::find_if(author.meshes.begin(),author.meshes.end(),[&](const auto& value){return value.second.resource==resource;});Require(mesh!=author.meshes.end()&&bindings.meshes.count(resource),"generated bounds Mesh absent");
   const auto& type=bindings.meshes.at(resource);auto bounds=PartBounds(type,EmptyValue(type,0),*author.resources.at(resource),mesh->second,root,matrix);Bytes bytes;
+  if(sourceBounds)bounds=UnionRendererBounds(bounds,*sourceBounds);
   for(const auto& vector:{bounds.first,bounds.second})for(auto value:vector){float number=float(value);auto p=bytes.size();bytes.resize(p+4);memcpy(bytes.data()+p,&number,4);}row.second=std::move(bytes);update.generated.insert(row.first);
  }
  artifact.preparedFrames=std::move(frames);artifact.manifest.plan.frameRecipes=std::move(recipes);

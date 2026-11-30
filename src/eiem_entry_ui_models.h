@@ -1,9 +1,10 @@
 #pragma once
 // Included in FullResourceReload after the common typed reflection helpers.
 // UIModelLoader owns these instances independently of BaseModelViewPart.
-struct LiveUIModel {Ref loader,root,parent,callback;std::string path;};
+using UIRequestKey=std::pair<void*,int>;
+struct LiveUIModel {Ref loader,root,parent,callback;std::string path;std::optional<int> request;};
 std::map<void*,LiveUIModel> liveUIModels;
-std::map<std::pair<void*,int>,std::string> pendingUIModels;
+std::map<UIRequestKey,std::string> pendingUIModels;
 using UILoadFn=void*(*)(void*,void*,void*,void*);
 using UIAsyncFn=int(*)(void*,void*,void*,void*,void*);
 using UICompleteFn=void(*)(void*,void*,void*);
@@ -16,7 +17,7 @@ UIUnloadFn originalUIUnload=nullptr;UICancelFn originalUICancel=nullptr;
 PartFinishedFn originalUIDispose=nullptr;
 UIHandleCallbackFn originalUIHandleCallback=nullptr;
 std::atomic<bool> uiLifecycleReady{false};
-std::map<std::pair<void*,int>,std::shared_ptr<UIModelRequest>> uiReloadRequests;
+std::map<UIRequestKey,std::shared_ptr<UIModelRequest>> uiReloadRequests;
 std::map<void*,std::weak_ptr<UIModelRequest>> uiProxyRequests;
 #include "eiem_entry_ui_page.h"
 Ref CandidateUIProxy(void* proxy,uint64_t hash){
@@ -39,10 +40,13 @@ void UICancel(void* self,int request,void* info);
 void UIHandleCallback(void* self,void* callback,void* info){
  originalUIHandleCallback(self,callback,info);
  if(!RuntimeShapes::Main()||!UIRequestScope::current)return;
- bool needed=false;for(auto scope=UIRequestScope::current;scope;scope=scope->previous)needed=needed||(scope->requestState&&!scope->requestState->completed);if(!needed)return;
+ bool needed=false;for(auto scope=UIRequestScope::current;scope;scope=scope->previous)
+  needed=needed||(scope->requestState&&!scope->requestState->completed&&scope->requestState->candidatePrefab.Get());
+ if(!needed)return;
  try{
   auto target=Ref::Make(Call(api.delegateTarget,callback),false);if(!target.Get())return;
-  for(auto scope=UIRequestScope::current;scope;scope=scope->previous){auto requestState=scope->requestState;if(!requestState||requestState->completed)continue;
+  for(auto scope=UIRequestScope::current;scope;scope=scope->previous){auto requestState=scope->requestState;
+   if(!requestState||requestState->completed||!requestState->candidatePrefab.Get())continue;
    if(ReadObject(target.Get(),"<>4__this","Beyond.UI.UIModelLoader")!=scope->loader||!SameAssetPath(scope->path,String(ReadObject(target.Get(),"modelPath","System.String")))||ReadObject(target.Get(),"callback",nullptr)!=requestState->callback.Get())continue;
    auto boxed=Ref::Make(il2cpp_value_box(api.handleClass,self),false);uint32_t alignment=0;auto size=il2cpp_class_value_size(api.handleUntrackedClass,&alignment);Require(size>0,"UI handle structure is unavailable");
    Bytes untracked(size);il2cpp_field_get_value(boxed.Get(),api.handleUntrackedField,untracked.data());
@@ -55,25 +59,27 @@ std::shared_ptr<UIModelRequest> LoadUIModel(void* loader,const std::string& path
  auto requestState=std::make_shared<UIModelRequest>();requestState->loader=Ref::Make(loader,false);requestState->callback=Ref::Make(callback,false);requestState->path=path;
  requestState->candidatePrefab=std::move(candidate);auto hash=Path(path);il2cpp_field_get_value(hash.Get(),api.pathHashField,&requestState->pathHash);
  UIRequestScope scope(loader,path);scope.requestState=requestState;
- Log("[FULL-RELOAD-UI-REQUEST] path=%s callbackProvided=%d originalDisplayRetained=1",path.c_str(),int(callback!=nullptr));
+ Log("[FULL-RELOAD-UI-REQUEST] path=%s callbackProvided=%d candidatePrefabProvided=%d",path.c_str(),int(callback!=nullptr),int(bool(requestState->candidatePrefab.Get())));
  auto source=Ref::Make(il2cpp_string_new(path.c_str()),false);void* args[]={source.Get(),parent,callback};
  requestState->id=RuntimeShapes::Scalar<int>(api.uiAsyncLoad,loader,args);requestState->submitted=true;
- uiReloadRequests[{loader,requestState->id}]=requestState;pendingUIModels[{loader,requestState->id}]=path;
+ if(!requestState->delivered){
+  uiReloadRequests[{loader,requestState->id}]=requestState;pendingUIModels[{loader,requestState->id}]=path;
+ }
  return requestState;
 }
 bool UIOwns(void* loader,void* root){
  auto dictionary=Ref::Make(ReadObject(loader,"m_instance2AssetHandle",nullptr),false);if(!dictionary.Get())return false;
  void* args[]={root};return RuntimeShapes::Scalar<unsigned char>(api.uiDictionaryContains,dictionary.Get(),args)!=0;
 }
-void RecordUIModel(void* loader,void* root,const std::string& path,void* parent,void* callback){
+void RecordUIModel(void* loader,void* root,const std::string& path,void* parent,void* callback,std::optional<int> request={}){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::UIRegister);
  if(!uiLifecycleReady||!RuntimeShapes::Main()||!RuntimeShapes::Alive(root)||!UIOwns(loader,root))return;
- performance.hit=true;LiveUIModel live{Ref::Make(loader,true),Ref::Make(root,true),Ref::Make(parent,true),Ref::Make(callback,false),path};
+ performance.hit=true;LiveUIModel live{Ref::Make(loader,true),Ref::Make(root,true),Ref::Make(parent,true),Ref::Make(callback,false),path,request};
  liveUIModels[root]=std::move(live);++ownerRevision;auto controlsReady=RuntimeShapes::RegisterModel(root);
 #if defined(EIEM_DIAGNOSTICS)
  ProbeModelMaterials(root,"ui-complete");
 #endif
- Log("[FULL-RELOAD-UI-READY] path=%s rootId=%d originalCallbackRecorded=%d parentProvided=%d hierarchyActive=%d controlsReady=%zu gameOwnedInstance=1",path.c_str(),Id(root),int(callback!=nullptr),int(parent!=nullptr),int(RuntimeShapes::Scalar<unsigned char>(api.uiActiveHierarchy,root)!=0),controlsReady);
+ Log("[FULL-RELOAD-UI-READY] path=%s rootId=%d originalCallbackRecorded=%d parentProvided=%d hierarchyActive=%d controlsReady=%zu gameOwnedInstance=1 request=%d loader=%p",path.c_str(),Id(root),int(callback!=nullptr),int(parent!=nullptr),int(RuntimeShapes::Scalar<unsigned char>(api.uiActiveHierarchy,root)!=0),controlsReady,request.value_or(-1),loader);
 }
 void* UILoad(void* self,void* path,void* parent,void* info){
  auto root=originalUILoad(self,path,parent,info);
@@ -82,8 +88,12 @@ void* UILoad(void* self,void* path,void* parent,void* info){
 }
 int UIAsync(void* self,void* path,void* parent,void* callback,void* info){
  if(!uiLifecycleReady||!RuntimeShapes::Main())return originalUIAsync(self,path,parent,callback,info);
+ const bool trace=settings.Get().detailedDiagnostics;
+ const auto start=trace?GetTickCount64():0;
  UIRequestScope scope(self,String(path));auto request=originalUIAsync(self,path,parent,callback,info);
  if(RuntimeShapes::Main()&&!scope.completed)pendingUIModels[{self,request}]=scope.path;
+ if(trace)Log("[FULL-RELOAD-UI-SUBMIT] path=%s request=%d loader=%p submitMs=%llu inline=%d",
+   scope.path.c_str(),request,self,(unsigned long long)(GetTickCount64()-start),int(scope.completed));
  return request;
 }
 void UIComplete(void* self,void* proxy,void* info){
@@ -117,8 +127,10 @@ void UIComplete(void* self,void* proxy,void* info){
     requestState->root=Ref::Make(Call(api.uiUntrackedGet,proxy),false);Require(RuntimeShapes::Alive(requestState->root.Get()),"UI async creation returned no model");
     // Material Init may have observed this provisional instance. Its page
     // completion has not run, so keep only the old display's control bindings.
-    for(const auto& renderer:Components(requestState->root.Get()))RuntimeShapes::bound.erase(renderer.Get());
-    RuntimeShapes::boundCount.store(unsigned(RuntimeShapes::bound.size()));
+    for(const auto& renderer:Components(requestState->root.Get())){
+     RuntimeShapes::RetireRenderer(renderer.Get());
+     RuntimeMaterials::Suspend(renderer.Get());
+    }
    }catch(const std::exception& e){requestState->error=e.what();}
    requestState->completed=true;
    Log("[FULL-RELOAD-UI-CANDIDATE] path=%s gameCompletionRetained=1 validInstance=%d",path.c_str(),int(requestState->error.empty()));
@@ -130,7 +142,7 @@ void UIComplete(void* self,void* proxy,void* info){
  if(!captured)return;
  pendingUIModels.erase({loader.Get(),request});uiReloadRequests.erase({loader.Get(),request});
  for(auto scope=UIRequestScope::current;scope;scope=scope->previous)if(scope->loader==loader.Get()&&SameAssetPath(scope->path,path))scope->completed=true;
- try{auto root=Ref::Make(Call(api.uiUntrackedGet,proxy),false);RecordUIModel(loader.Get(),root.Get(),path,parent.Get(),callback.Get());}
+ try{auto root=Ref::Make(Call(api.uiUntrackedGet,proxy),false);RecordUIModel(loader.Get(),root.Get(),path,parent.Get(),callback.Get(),request);}
  catch(const std::exception& e){Log("[FULL-RELOAD-UI-GAP] completion=%s",e.what());}
 }
 void FinishUIModel(const Owner& owner){
@@ -146,16 +158,22 @@ void FinishUIModel(const Owner& owner){
  RecordUIModel(requestState->loader.Get(),requestState->root.Get(),owner.path,owner.uiParent.Get(),nullptr);
  Log("[FULL-RELOAD-UI-PAGE] path=%s pageItemRebound=1 oldContinuationReplayed=0",owner.path.c_str());
 }
-void CancelUIModels(Attempt& a){
- for(auto& owner:a.owners){auto requestState=owner.uiRequest;if(!requestState||requestState->delivered)continue;
-  if(!requestState->cancelled&&requestState->submitted)UICancel(requestState->loader.Get(),requestState->id,nullptr);
-  requestState->cancelled=true;
-  uiProxyRequests.erase(requestState->instantiateProxy.Get());
-  // Cancel removes the game's request token. A retained completed callback
-  // must still run its native cancellation branch to dispose its own handle.
-  if(requestState->completed&&requestState->closure.Get()){requestState->delivered=true;originalUIComplete(requestState->closure.Get(),Self(requestState->proxy,api.handleUntrackedClass),requestState->completionInfo);uiReloadRequests.erase({requestState->loader.Get(),requestState->id});}
+void CancelUIModel(const std::shared_ptr<UIModelRequest>& requestState){
+ if(!requestState||requestState->delivered)return;
+ if(!requestState->cancelled&&requestState->submitted)UICancel(requestState->loader.Get(),requestState->id,nullptr);
+ requestState->cancelled=true;
+ uiProxyRequests.erase(requestState->instantiateProxy.Get());
+ // Let the game's completion drain its own handle after its request is cancelled.
+ if(requestState->completed&&requestState->closure.Get()){
+  requestState->delivered=true;
+  originalUIComplete(requestState->closure.Get(),Self(requestState->proxy,api.handleUntrackedClass),requestState->completionInfo);
  }
+ // Demand loads have no staged prefab lease. A late completion can use the
+ // normal native cancellation path without a strong reference in this table.
+ if(requestState->delivered||!requestState->candidatePrefab.Get())
+  uiReloadRequests.erase({requestState->loader.Get(),requestState->id});
 }
+void CancelUIModels(Attempt& a){for(auto& owner:a.owners)CancelUIModel(owner.uiRequest);}
 
 void ForgetUIModel(void* root){
  if(!liveUIModels.count(root))return;
@@ -166,6 +184,7 @@ void ForgetUIModel(void* root){
  RuntimeShapes::boundCount.store(unsigned(RuntimeShapes::bound.size()));liveUIModels.erase(root);++ownerRevision;
 }
 void UIUnload(void* self,void* root,void* info){
+ RuntimeMaterials::ReleaseScope materialRelease;
  try{if(RuntimeShapes::Main())ForgetUIModel(root);}catch(const std::exception& e){Log("[FULL-RELOAD-UI-GAP] unload=%s",e.what());}
  originalUIUnload(self,root,info);
 }
@@ -174,6 +193,7 @@ void UICancel(void* self,int request,void* info){
  pendingUIModels.erase({self,request});auto requestState=uiReloadRequests.find({self,request});if(requestState!=uiReloadRequests.end())requestState->second->cancelled=true;
 }
 void UIDispose(void* self,void* info){
+ RuntimeMaterials::ReleaseScope materialRelease;
  if(RuntimeShapes::Main()){
   for(const auto& requestState:uiReloadRequests)if(requestState.first.first==self)requestState.second->cancelled=true;
   std::vector<void*> roots;for(const auto& live:liveUIModels)if(live.second.loader.Get()==self)roots.push_back(live.first);

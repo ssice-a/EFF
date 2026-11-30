@@ -18,7 +18,10 @@ struct Input {
   std::shared_ptr<const EiemInputSpanView::View> view;
   size_t literalBytes=0,streamedBytes=0;
 };
-struct StreamRange {size_t offset=0,size=0;};
+struct StreamRange {
+  size_t offset=0,size=0;
+  std::shared_ptr<const EiemInputSpanView::View> view;
+};
 inline void RebaseReferences(const Type& type,Value& value,const SerializedLayout& source,const std::string& sourceCab,
     SerializedLayout& destination,const std::string& destinationCab,std::set<NativeReference>& references,size_t depth=0) {
   Require(depth<type.nodes.size(),"standalone native reference schema cycle");const auto& node=type.nodes.at(value.node);
@@ -70,7 +73,12 @@ inline Input Build(R::Reader& reader,size_t memberIndex,const SerializedLayout& 
   edits.insert(localObjects.begin(),localObjects.end());
   std::set<int64_t> removed;for(auto id:source.order)if(id!=assetId&&id!=bundleId&&!localObjects.count(id))removed.insert(id);
   auto plan=P::BuildRanges(reader,memberIndex,output,edits,{},removed);
-  size_t streamBytes=0;for(const auto& stream:streams){Require(stream.offset<=reader.directory.decoded&&stream.size<=reader.directory.decoded-stream.offset,"standalone native resource stream range differs");streamBytes=AddSize(streamBytes,stream.size);}
+  size_t streamBytes=0;
+  for(const auto& stream:streams){
+    const auto extent=stream.view?stream.view->Size():reader.directory.decoded;
+    Require(stream.offset<=extent&&stream.size<=extent-stream.offset,"standalone native resource stream range differs");
+    streamBytes=AddSize(streamBytes,stream.size);
+  }
   std::vector<EiemNativeViewWriter::Block> blocks;for(size_t left=AddSize(plan.size,streamBytes);left;){auto n=std::min(left,size_t(UINT32_MAX));blocks.push_back({n,n,0});left-=n;}
   std::vector<EiemNativeViewWriter::Member> members{{result.cab,4,0,plan.size}};
   if(streamBytes)members.push_back({result.cab+".resS",0,plan.size,streamBytes});
@@ -81,7 +89,12 @@ inline Input Build(R::Reader& reader,size_t memberIndex,const SerializedLayout& 
     else{size_t sourceId=0;auto offset=AddSize(member.offset,piece.offset);
       if(piece.view){sourceId=inputs.size();inputs.push_back(piece.view);offset=piece.offset;}
       spans.push_back({sourceId,offset,piece.size,{}});result.streamedBytes=AddSize(result.streamedBytes,piece.size);}}
-  for(const auto& stream:streams)if(stream.size){spans.push_back({0,stream.offset,stream.size,{}});result.streamedBytes=AddSize(result.streamedBytes,stream.size);}
+  for(const auto& stream:streams)if(stream.size){
+    size_t sourceId=0;
+    if(stream.view){sourceId=inputs.size();inputs.push_back(stream.view);}
+    spans.push_back({sourceId,stream.offset,stream.size,{}});
+    result.streamedBytes=AddSize(result.streamedBytes,stream.size);
+  }
   std::vector<size_t> sizes;for(const auto& input:inputs)sizes.push_back(input->Size());
   result.view=std::make_shared<const EiemInputSpanView::View>(std::move(spans),sizes,
     [inputs=std::move(inputs)](size_t id,size_t at,unsigned char* out,size_t n){Require(inputs.at(id)->ReadAt(at,out,n)==n,"standalone native source read truncated");});
