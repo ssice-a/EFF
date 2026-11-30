@@ -1,0 +1,29 @@
+name: EFF runtime bug / 游戏内问题
+description: Report a crash, missing Mod, or other in-game problem.
+title: "[Bug] "
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: EFF and game versions / EFF 与游戏版本
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened? / 问题与操作步骤
+      description: Include the affected Mod and scene, what you did, what you expected, what happened, and how often. 请写明涉及的 Mod、场景、操作步骤、预期与实际结果、发生时间和频率。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 日志
+      description: Save plugin/eff_log.txt before restarting. Attach the matching Player.log for crashes if available. If the log is empty or missing, say so here. 请附上当次游戏日志，空白或缺失时可直接注明。提交前检查附件中的本地路径和 Mod 名称。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and GPU / 系统和显卡
+      description: Helpful for Ins crashes and visual issues. Ins 闪退或画面异常时请填写。

@@ -1,6 +1,6 @@
 # EFF：终末地资源替换框架
 
-[English](README_EN.md)
+[English](README_EN.md) · [如何提交 Issue](#如何提交-issue)
 
 EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeStudio 导出来源，Blender 制作并编译独立 Mod，EFF DLL 读取结果并完成游戏内加载与热重载。
 
@@ -71,6 +71,14 @@ mod_texture_max_size=0
 `mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。若文件的 mip 链太短，则用最小可用级别，并在日志中标记 `insufficientMips=1`。此选项只作用于 Mod 自带的 DDS。
 
 制作贴图时可以按用途选择分辨率、压缩格式和 mip 链，见 [DDS 制作与显存](docs/format3-ini-assembly.md#dds-制作与显存)。
+
+## 如何提交 Issue
+
+1. **先保存当次日志。** 重启游戏前，从游戏安装目录复制 `plugin/eff_log.txt`。如果已经重启且目录里有 `eff_log.previous.txt`，查看它是否对应出问题的那次会话。闪退时也可以附上同一会话的游戏 `Player.log`。如果日志为空或没有生成，在表单里注明。
+2. **在 GitHub 搜索同类问题。** 如果已有同类 Issue，可以在原帖补充你的版本、复现步骤和日志。否则登录 GitHub，打开 **Issues → New issue**，选择 **EFF runtime bug / 游戏内问题**。[搜索已有 Issue](https://github.com/ssice-a/EFF/issues) · [打开问题表单](https://github.com/ssice-a/EFF/issues/new?template=runtime-bug.yml)
+3. **填写表单并提交。** 写明 EFF 和游戏版本、受影响的 Mod 和场景、具体操作、预期与实际结果，以及大致发生时间和复现频率。例如「打开提丰角色详情页，按 F10 后人物消失，连续两次都出现」。若问题涉及 Ins 闪退或画面异常，也请注明系统和显卡。
+
+把日志拖到表单的「日志」栏。也可以附上截图或短视频。提交前检查附件中的本地路径和 Mod 名称，删去不想公开的信息。`eff_log.txt` 足够提交首次报告，即使问题只出现过一次。如果维护者需要更多细节，再在 `plugin/eff.ini` 的 `[Diagnostics]` 下设 `detailed=true`，按 F10 后复现并保存新日志。
 
 ## 制作与四端职责
 
