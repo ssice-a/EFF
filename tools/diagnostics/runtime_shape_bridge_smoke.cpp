@@ -132,7 +132,6 @@ int main(int argc,char** argv) {
     RuntimeShapes::originalInit=Test::Init;RuntimeShapes::originalMeshGetter=Test::Getter;
     RuntimeShapes::originalShapeCount=Test::ShapeCount;RuntimeShapes::originalFilterSetter=Test::FilterSetter;
     RuntimeShapes::originalMatrixRequest=Test::Matrices;
-    RuntimeControls::keySwitchEnabled["fixture"]=true;
     void *self=(void*)0xA1,*root=(void*)0xB2,*info=(void*)0xC3;
     RuntimeShapes::enabled=false;
     Require(RuntimeShapes::Capture(self,root,0x11223344,info)==(void*)0x1040 && Test::captures==1 &&
@@ -283,20 +282,16 @@ int main(int argc,char** argv) {
     // Input sampling continues on regular frames without any Capture call.
     // Check time-based holds, release/focus behavior and cycle edges through
     // the actual polling function used by Update.
-      {
-        const auto variables=RuntimeShapes::variables;
-        const auto keys=RuntimeShapes::keys;const auto held=RuntimeShapes::held;
-        const auto graph=RuntimeControls::controlGraph;const auto animations=RuntimeControls::animations;
-        const auto selected=RuntimeControls::selectedCharacter;RuntimeControls::selectedCharacter="fixture";
-      RuntimeShapes::keys.clear();RuntimeShapes::variables.clear();RuntimeShapes::held.clear();
-      RuntimeShapes::variables["fixture"]={{"shape",0},{"switch",0}};
-      RuntimeShapes::keys["fixture"]={
+    {
+      Package inputOwner;
+      inputOwner.id="fixture";
+      inputOwner.defaults={{"shape",0},{"switch",0}};
+      inputOwner.bindings={
         {"increase","shape","hold",{VK_UP,0},{1},1},
         {"decrease","shape","hold",{VK_DOWN,0},{0},1},
         {"cycle","switch","cycle",{VK_NUMPAD1,0},{0,1,2},1}};
-      Package inputOwner;inputOwner.id="fixture";inputOwner.defaults=RuntimeShapes::variables.at(inputOwner.id);
-      inputOwner.bindings=RuntimeShapes::keys.at(inputOwner.id);RuntimeControls::animations[inputOwner.id].Prepare(inputOwner);
-      RuntimeControls::controlGraph=std::make_shared<const std::vector<Package>>(std::vector<Package>{inputOwner});
+      inputOwner.keySwitchEnabled=true;
+      RuntimeShapes::LoadControls(std::make_shared<const std::vector<Package>>(std::vector<Package>{inputOwner}));
       Test::downKey=VK_UP;
       for (int frame=0;frame<4;++frame) RuntimeShapes::PollControls(true,.25,Test::KeyDown);
       Require(RuntimeShapes::variables["fixture"]["shape"]==1,"regular hold does not reach target");
@@ -312,9 +307,8 @@ int main(int argc,char** argv) {
       Test::downKey=0;RuntimeShapes::PollControls(false,.25,Test::KeyDown);
       Test::downKey=VK_NUMPAD1;RuntimeShapes::PollControls(true,.25,Test::KeyDown);
       Require(RuntimeShapes::variables["fixture"]["switch"]==2,"cycle loses physical release edge");
-        RuntimeShapes::variables=variables;RuntimeShapes::keys=keys;RuntimeShapes::held=held;
-        RuntimeControls::controlGraph=graph;RuntimeControls::animations=animations;
-        RuntimeControls::selectedCharacter=selected;
+      Test::downKey=0;
+      RuntimeShapes::LoadControls(std::make_shared<const std::vector<Package>>());
     }
     // Exercise the regular frame hook through Update and the actual weight
     // writer/readback. No Capture or capture-controller Tick occurs here.
