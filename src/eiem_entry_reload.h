@@ -4,6 +4,7 @@ void CommitPendingReload() {
   FullResourceReload::PollControlledClones();
   DemandGenerationReload::Frame();
   NativeBundle::CollectMemory();
+  DemandLoadingProbe::PumpSharedFallbackCompletions();
   ::Entry::EffectDebug::Frame();
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   DemandLoadingProbe::PumpSharedRetirements();

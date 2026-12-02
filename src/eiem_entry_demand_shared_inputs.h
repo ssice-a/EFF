@@ -473,7 +473,59 @@ uint64_t SharedVfsHash(const std::string& name){
   return SharedVfsPathHash("Data/Bundles/Windows/"+name);
 }
 #include "eiem_entry_demand_bundle_handoff.h"
-void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,bool asynchronous,const char* boundary){
+// Recover completed EFF fallback requests whose native operation was cleared
+// before the game published the AssetBundle to its BundleProxy.
+struct SharedFallbackHandoff {
+  RuntimeShapes::Ref proxy;
+  std::atomic<void*> boundRequest{nullptr};
+};
+struct SharedFallbackCompletion {
+  std::shared_ptr<SharedFallbackHandoff> handoff;
+  RuntimeShapes::Ref bundle;
+  uint64_t key;
+  uint64_t deadline;
+};
+std::mutex sharedFallbackCompletionsMutex;
+std::vector<SharedFallbackCompletion> sharedFallbackCompletions;
+void PumpSharedFallbackCompletions(){
+  static thread_local bool pumping=false;
+  if(pumping)return;
+  std::vector<SharedFallbackCompletion> ready;
+  {
+    std::lock_guard<std::mutex> lock(sharedFallbackCompletionsMutex);
+    if(sharedFallbackCompletions.empty())return;
+    ready.swap(sharedFallbackCompletions);
+  }
+  struct PumpGuard {bool& active;~PumpGuard(){active=false;}} guard{pumping};
+  pumping=true;
+  const auto now=GetTickCount64();
+  for(auto& item:ready)try{
+    auto proxy=item.handoff->proxy.Get(),bundle=item.bundle.Get();
+    if(!proxy||!RuntimeShapes::Alive(bundle)||now>=item.deadline)continue;
+    const auto bound=item.handoff->boundRequest.load(std::memory_order_acquire);
+    if(!bound)continue;
+    void* request=nullptr,*currentBundle=nullptr;
+    int32_t operation=0;
+    il2cpp_field_get_value(proxy,sharedApi.proxyLoadRequestField,&request);
+    il2cpp_field_get_value(proxy,sharedApi.proxyAssetBundleField,&currentBundle);
+    il2cpp_field_get_value(proxy,sharedApi.proxyLoadingOperationField,&operation);
+    if(request!=bound||currentBundle||!RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyIsLoading,proxy)||
+        RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyIsSuccessToLoad,proxy)||
+        RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyIsFailedToLoad,proxy)||
+        RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyHasErrorOrUnloaded,proxy))continue;
+    if(operation){
+      std::lock_guard<std::mutex> lock(sharedFallbackCompletionsMutex);
+      sharedFallbackCompletions.push_back(std::move(item));
+      continue;
+    }
+    void* args[]={bundle};
+    RuntimeShapes::Call(sharedApi.proxyFinishWithBundle,proxy,args);
+  }catch(const std::exception& e){
+    Log("[DEMAND-SHARED-HANDOFF-ERROR] key=%016llX reason=%s",item.key,e.what());
+  }
+}
+void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,bool asynchronous,const char* boundary,
+    std::shared_ptr<SharedFallbackHandoff> handoff={}){
   auto started=std::chrono::steady_clock::now();if(asynchronous)++sharedPendingLoads;
 #if defined(EIEM_SCRIPT_BINDING_PROBE)
   EiemScriptBindingProbe::Input(0,input.key,input.cab.c_str(),false,input.versionedRoot);
@@ -482,7 +534,7 @@ void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,b
     // A cached root can outlive its previous observation token.
     const auto record=input.observationScope?registry.Find(input.observationScope,input.categorySource):Q::Record{};
     const auto token=record.name==input.cab?record.token:0;
-    auto completed=[key=input.key,cab=input.cab,token,started,asynchronous,boundary=std::string(boundary)](void* bundle){
+    auto completed=[key=input.key,cab=input.cab,token,started,asynchronous,boundary=std::string(boundary),handoff](void* bundle){
       Submitted(token,bundle,false);
       if(asynchronous)--sharedPendingLoads;++sharedLoadCompletions;if(!bundle)++sharedLoadFailures;
 #if defined(EIEM_SCRIPT_BINDING_PROBE)
@@ -490,7 +542,13 @@ void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,b
 #endif
       Log(bundle ? "[DEMAND-SHARED-COMPLETE] route=%s key=%016llX cab=%s async=%d bundle=%p elapsedMs=%.3f" :
                    "[DEMAND-SHARED-COMPLETE-FAIL] route=%s key=%016llX cab=%s async=%d bundle=%p elapsedMs=%.3f",
-        boundary.c_str(),key,cab.c_str(),int(asynchronous),bundle,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());};
+        boundary.c_str(),key,cab.c_str(),int(asynchronous),bundle,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+      if(handoff&&bundle){
+        auto root=RuntimeShapes::Ref::Make(bundle,false);
+        std::lock_guard<std::mutex> lock(sharedFallbackCompletionsMutex);
+        sharedFallbackCompletions.push_back({handoff,std::move(root),key,GetTickCount64()+5000});
+      }
+    };
     auto result=NativeBundle::LoadView(input.view,crc,asynchronous,asynchronous?std::move(completed):std::function<void(void*)>{},input.generationIsolated?input.name:input.cab);
     if(!result){if(asynchronous)--sharedPendingLoads;++sharedLoadFailures;}
     else{++sharedLoadSubmits;if(asynchronous)Submitted(token,result,true);else completed(result);}
@@ -1083,11 +1141,14 @@ uint8_t SharedProxyLoadAsync(void* proxy,void* info){
     auto failed=RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyIsFailedToLoad,proxy);
     auto invalid=RuntimeShapes::Scalar<uint8_t>(sharedApi.proxyHasErrorOrUnloaded,proxy);
     if(input.view&&loading&&!succeeded&&!failed&&!invalid&&!request&&!bundle){
-      request=SubmitSharedInput(input,0,true,"proxy-lifecycle-fallback");
+      auto handoff=std::make_shared<SharedFallbackHandoff>();
+      handoff->proxy=RuntimeShapes::Ref::Make(proxy,false);
+      request=SubmitSharedInput(input,0,true,"proxy-lifecycle-fallback",handoff);
       if(request){
         il2cpp_field_set_value_object(proxy,sharedApi.proxyLoadRequestField,request);
         void* retained=nullptr;il2cpp_field_get_value(proxy,sharedApi.proxyLoadRequestField,&retained);
         if(retained==request){
+          handoff->boundRequest.store(request,std::memory_order_release);
           result=1;auto fallback=++sharedProxyFallbackLoads;
           if(fallback<=64)Log("[DEMAND-PROXY-LOAD-FALLBACK] key=%016llX name=%s request=%p gameUpdateLoading=1",
             hash,input.name.c_str(),request);
