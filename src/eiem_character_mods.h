@@ -5,6 +5,7 @@
 namespace EiemCharacterMods {
 using namespace EiemDirectory;
 using Choices = std::map<std::string,std::string>;
+inline constexpr char Functions[]="@functions";
 
 // These keys are for Ins and its preferences. Native matching still uses the
 // complete logical path and asset, including cases with no known character.
@@ -88,7 +89,7 @@ inline Groups Build(const std::vector<Package>& packages) {
         member(effect.targetPrefab).additive=true;
       for(const auto& lod:effect.lodTargets)member(lod.path).additive=true;
     }
-    if(memberships.empty())memberships.emplace("",Member{i});
+    if(memberships.empty())memberships.emplace(p.functional?Functions:"",Member{i});
     for(const auto& [id,entry]:memberships)groups.try_emplace(id,Group{id}).first->second.members.push_back(entry);
   }
   return groups;

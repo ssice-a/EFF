@@ -6,6 +6,9 @@
 namespace EiemDdsTexture {
 using namespace EiemNativeInput;
 struct Layout {unsigned width=0,height=0,mips=0,format=0;bool linear=false,colorKnown=false;size_t offset=0,bytes=0;};
+inline bool NativeBaseSupported(unsigned width,unsigned height,unsigned format){
+ return format==4||(width>=4&&height>=4);
+}
 inline size_t MipBytes(unsigned width,unsigned height,unsigned mips,unsigned format){
  Require(width&&height&&width<=16384&&height<=16384&&mips,"DDS dimensions/mips invalid");
  unsigned maximum=1;for(auto n=std::max(width,height);n>1;n>>=1)++maximum;
@@ -29,11 +32,13 @@ inline Layout Parse(const Bytes& header,size_t fileBytes){
 }
 inline Layout LimitSize(Layout layout,unsigned maxSize){
  while(maxSize&&layout.mips>1&&std::max(layout.width,layout.height)>maxSize){
+  const auto width=std::max(1u,layout.width/2),height=std::max(1u,layout.height/2);
+  if(!NativeBaseSupported(width,height,layout.format))break;
   const auto skipped=MipBytes(layout.width,layout.height,1,layout.format);
   layout.offset+=skipped;
   layout.bytes-=skipped;
-  layout.width=std::max(1u,layout.width/2);
-  layout.height=std::max(1u,layout.height/2);
+  layout.width=width;
+  layout.height=height;
   --layout.mips;
  }
  return layout;

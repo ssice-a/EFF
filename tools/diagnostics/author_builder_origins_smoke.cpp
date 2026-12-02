@@ -13,7 +13,7 @@ void PhysicsNode(Bytes& bytes,const std::string& path,bool source){
 }
 std::shared_ptr<Resource> PhysicsResource(const Identity& target){
  Fixture donor;donor.cab="CAB-physics-template";donor.types={Schema(114,{Ref("m_GameObject"),Ref("m_Script"),
-  {"SerializeData","serializeData",{Arr("rootBones",Ref("data")),{"Collisions","colliderCollisionConstraint",{Arr("colliderList",Ref("data"))}}}},
+  {"SerializeData","serializeData",{Arr("rootBones",Ref("data")),Arr("ignoreFromRootBones",Ref("data")),{"Collisions","colliderCollisionConstraint",{Arr("colliderList",Ref("data"))}}}},
   {"SerializeData2","serializeData2",{{"SelectionData","selectionData",{Arr("positions",Vec("data")),Arr("attributes",{"Attribute","data",{{"int","Value",{}}}}),{"float","maxConnectionDistance",{}},{"bool","userEdit",{}}}}}},
   {"float","damping",{}}})};donor.objects.clear();donor.Add(900,0);
  SetReference(donor.T(900),Child(donor.T(900),donor.V(900),"m_Script"),{"CAB-MonoScript",123},donor.refs,donor.cab);
@@ -69,8 +69,8 @@ void PhysicsBuilderOrigins(){
  // compile; no byte search or resource-specific runtime code is needed.
  auto changedResource=std::make_shared<Resource>(resource);auto changedPackage=package;changedPackage.resources["resources/physics.bin"]=changedResource;
  const auto& templateType=donor.layout.types.at(donor.layout.objects.at(900).type);auto templateValue=ObjectValue(donor.bytes,donor.layout,900,&donor.origins);
- auto parameter=Child(templateType,templateValue,"damping").rawOrigins.front();float damping=0.5f;auto physicsBlock=changedResource->blocks.at("@physics");memcpy(changedResource->bytes.data()+physicsBlock.offset+parameter.offset,&damping,4);
- auto rebound=output;for(const auto& span:outputOrigins)if(span.resource=="resources/physics.bin")std::copy_n(changedResource->bytes.begin()+physicsBlock.offset+span.offset,span.size,rebound.begin()+span.output);
+ auto parameter=Child(templateType,templateValue,"damping").rawOrigins.front();float damping=0.5f;memcpy(changedResource->bytes.data()+parameter.offset,&damping,4);
+ auto rebound=output;for(const auto& span:outputOrigins)if(span.resource=="resources/physics.bin")std::copy_n(changedResource->bytes.begin()+span.offset,span.size,rebound.begin()+span.output);
  auto changedDocuments=EiemPhysicsInput::Documents(changedPackage);auto rebuilt=EiemPhysicsInput::MemberBuilder(before,source.cab,changedPackage,assets,changedDocuments).Build();
  Require(rebound==rebuilt,"Physics explicit payload replay differs from full compile");
  std::cout<<"PASS Physics author provenance: template decoding, both actor roots, remapped references and parameter replay/full-compile equality\n";
@@ -116,10 +116,19 @@ void PhysicsBuilderOrigins(){
   const auto& type=result.types.at(result.objects.at(component).type);
   auto value=ObjectValue(assembled,result,component);
   const auto& selection=Child(type,Child(type,value,"serializeData2"),"selectionData");
-  const auto& attributes=ConstArray(type,Child(type,selection,"attributes")).children;
-  Require(attributes.size()==2&&Integer(Child(type,attributes[0],"Value"))==1&&
-          Integer(Child(type,attributes[1],"Value"))==2,
-          "partial chain must retain its explicit selection attributes");
+  Require(ConstArray(type,Child(type,selection,"positions")).children.empty()&&
+          ConstArray(type,Child(type,selection,"attributes")).children.empty()&&
+          Integer(Child(type,selection,"userEdit"))==0,
+          "root-fixed chain with excluded children still uses bind-pose selection");
+  const auto& data=Child(type,value,"serializeData");
+  const auto& ignored=ConstArray(type,Child(type,data,"ignoreFromRootBones")).children;
+  std::set<NativeReference> exclusions;
+  for(const auto& pointer:ignored)exclusions.insert(NullableReference(type,pointer,result,source.cab));
+  const auto colliderBone=generated(anchor,":collider:collider");
+  const auto expectedMount=anchor==11?61:proxy;
+  Require(ignored.size()==1&&exclusions==std::set<NativeReference>{{source.cab,expectedMount}}&&
+          ref(colliderBone,"m_Father")==NativeReference{source.cab,expectedMount},
+          "cloth exclusion changed the chain or its collider mount");
  }
  document.groups.front().nodes.emplace_back(mount.path,false);
  bool rejected=false;

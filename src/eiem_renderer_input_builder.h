@@ -660,6 +660,37 @@ class RendererMemberBuilder {
     result.preloadReferences += preloads.count - originalCount;
     return expanded;
   }
+  void AddPartAnchor(int64_t rid,int64_t owner,int64_t tid,const std::string& part,
+                     const std::string& name,std::set<NativeReference>& dependencies) {
+    const auto childGo=Allocate("part-anchor-go",rid,part);
+    const auto childTransform=Allocate("part-anchor-transform",rid,part);
+    const auto& goType=Schema(owner);
+    auto go=Tree(owner);
+    SetString(goType,Child(goType,go,"m_Name"),name);
+    auto& components=ArrayValue(goType,Child(goType,go,"m_Component"));
+    auto component=ArrayElement(goType,components);
+    SetReference(goType,Child(goType,component,"component"),{cab,childTransform},layout,cab);
+    components.children={std::move(component)};components.count=1;
+    Add(childGo,owner,go);
+    const auto& transformType=Schema(tid);
+    auto transform=Tree(tid);
+    SetReference(transformType,Child(transformType,transform,"m_GameObject"),{cab,childGo},layout,cab);
+    SetReference(transformType,Child(transformType,transform,"m_Father"),{cab,tid},layout,cab);
+    auto& children=ArrayValue(transformType,Child(transformType,transform,"m_Children"));
+    children.children.clear();children.count=0;
+    SetVector(transformType,Child(transformType,transform,"m_LocalPosition"),{0,0,0});
+    SetVector(transformType,Child(transformType,transform,"m_LocalScale"),{1,1,1});
+    auto& rotation=Child(transformType,transform,"m_LocalRotation");
+    SetVector(transformType,rotation,{0,0,0});SetFloat(transformType,Child(transformType,rotation,"w"),1);
+    auto& parentChildren=ArrayValue(transformType,Child(transformType,Tree(tid),"m_Children"));
+    for(auto& field:transform.children)
+      if(transformType.nodes[field.node].name=="m_RootOrder")SetInteger(transformType,field,parentChildren.count);
+    auto child=ArrayElement(transformType,parentChildren);
+    SetReference(transformType,child,{cab,childTransform},layout,cab);
+    parentChildren.children.push_back(std::move(child));parentChildren.count=parentChildren.children.size();
+    changed.insert(tid);Add(childTransform,tid,transform);
+    dependencies.insert({cab,childGo});dependencies.insert({cab,childTransform});
+  }
 public:
   RendererMemberBuilder(const Bytes& bytes, const std::string& name, const Package& mod,
                           const AssetIndex& graph, const std::vector<BuiltMeshPart>& meshParts)
@@ -761,33 +792,7 @@ public:
         if(part.mesh.empty()){
           if(!skinned)continue;
           const auto marker=RuntimePartName(package,pid,target);
-          const auto childGo=Allocate("animation-go",rid,pid);
-          const auto childTransform=Allocate("animation-transform",rid,pid);
-          auto go=Tree(owner);
-          SetString(goType,Child(goType,go,"m_Name"),RendererPartTag(originalOwnerName,marker));
-          auto& components=ArrayValue(goType,Child(goType,go,"m_Component"));
-          auto component=ArrayElement(goType,components);
-          SetReference(goType,Child(goType,component,"component"),{cab,childTransform},layout,cab);
-          components.children={std::move(component)};components.count=1;
-          Add(childGo,owner,go);
-          const auto& transformType=Schema(tid);
-          auto transform=Tree(tid);
-          SetReference(transformType,Child(transformType,transform,"m_GameObject"),{cab,childGo},layout,cab);
-          SetReference(transformType,Child(transformType,transform,"m_Father"),{cab,tid},layout,cab);
-          auto& children=ArrayValue(transformType,Child(transformType,transform,"m_Children"));
-          children.children.clear();children.count=0;
-          SetVector(transformType,Child(transformType,transform,"m_LocalPosition"),{0,0,0});
-          SetVector(transformType,Child(transformType,transform,"m_LocalScale"),{1,1,1});
-          auto& rotation=Child(transformType,transform,"m_LocalRotation");
-          SetVector(transformType,rotation,{0,0,0});SetFloat(transformType,Child(transformType,rotation,"w"),1);
-          auto& parentChildren=ArrayValue(transformType,Child(transformType,Tree(tid),"m_Children"));
-          for(auto& field:transform.children)
-            if(transformType.nodes[field.node].name=="m_RootOrder")SetInteger(transformType,field,parentChildren.count);
-          auto child=ArrayElement(transformType,parentChildren);
-          SetReference(transformType,child,{cab,childTransform},layout,cab);
-          parentChildren.children.push_back(std::move(child));parentChildren.count=parentChildren.children.size();
-          changed.insert(tid);Add(childTransform,tid,transform);
-          dependencies.insert({cab,childGo});dependencies.insert({cab,childTransform});
+          AddPartAnchor(rid,owner,tid,pid,RendererPartTag(originalOwnerName,marker),dependencies);
           continue;
         }
         Require(skinned||part.gameSkeleton.empty(),"Part game_skeleton requires a native skinned Renderer: "+pid);
@@ -881,10 +886,10 @@ public:
           changed.insert(tid); Add(newTid, tid, transform);
           for (auto id : {gid, newTid, newRid}) dependencies.insert({cab, id});
           if(!skinned)dependencies.insert({cab,newFilter});
-        } else {
-          // Keep the native owner's name and hierarchy path stable. The first
-          // authored part is identified by its Mesh marker; only generated
-          // renderer owners need a provenance tag.
+        } else if(authorMetadata) {
+          // Keep both names and the native Renderer component intact for game
+          // lookups. This child carries only the exact matched Part identity.
+          AddPartAnchor(rid,owner,tid,pid,RendererPartTag("",rendererMarker),dependencies);
         }
         SetReference(type, Child(type, renderer, "m_GameObject"), {cab, gid}, layout, cab);
         if(skinned)SetReference(type, Child(type, renderer, "m_Mesh"), {nativeMesh->cab, nativeMesh->id}, layout, cab);

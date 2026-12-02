@@ -914,9 +914,11 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     std::string mod=root.filename().u8string();
     try{
       auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root,textureMaxSize,Log);
+      catalog->ReadLuaLogic();
       auto author=std::make_shared<N::Author>(std::move(catalog));author->InstallInstance();mod=author->package.id;author->package.root=root;
       EiemDemandGenerationDiff::Mod fingerprint;fingerprint.root=author->catalog->Root().generic_u8string();
       fingerprint.files=author->catalog->FileFingerprints();
+      fingerprint.luaScriptStamps=author->catalog->LuaStamps();
       fingerprint.resourceDeclarations=author->catalog->ResourceDeclarations();
       auto modTargets=author->catalog->Targets();
       for(auto& target:modTargets)target.mod=mod;
@@ -979,11 +981,11 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     result->packages=runtime;
   }
   auto standalone=std::make_shared<std::vector<Package>>();
-  for(const auto& row:result->authors)if(EiemCompiledModSet::StandaloneEffectRoot(row.second->catalog->Root()))standalone->push_back(row.second->package);
+  for(const auto& row:result->authors)if(row.second->catalog->Standalone())standalone->push_back(row.second->package);
   result->standalone=standalone;
   if(expectedPackages)result->packages=std::make_shared<std::vector<Package>>(*result->packages);
   else {auto runtime=std::make_shared<std::vector<Package>>();for(const auto& row:result->authors)
-    if(!EiemCompiledModSet::StandaloneEffectRoot(row.second->catalog->Root()))runtime->push_back(row.second->package);
+    if(!row.second->catalog->Standalone())runtime->push_back(row.second->package);
     result->packages=runtime;}
   result->declaredTargets=std::move(result->targets);
   result->appearanceChoices=choices;
@@ -1010,6 +1012,8 @@ bool InstalledGenerationFilesUnchanged(const InstalledGeneration& value){
         auto path=author->second->catalog->Root()/std::filesystem::u8path(file.first);
         if(EiemDemandGenerationDiff::FileFingerprint(path)!=file.second)return false;
       }
+      for(const auto& [path,stamp]:mod.second.luaScriptStamps)
+        if(EiemDemandGenerationDiff::FileFingerprint(author->second->catalog->Root()/std::filesystem::u8path(path))!=stamp)return false;
     }
     return true;
   }catch(...){return false;}

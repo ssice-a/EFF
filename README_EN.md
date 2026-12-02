@@ -50,7 +50,9 @@ Set `key_switch_enabled=0` or `1` under `[Mod]` in each `mod.ini`, then press F1
 
 DLL updates require a game restart. Wait for active model loads to finish before requesting reload. Global shortcuts and camera fade behavior are configured in `plugin/eff.ini`.
 
-For lower VRAM use, set `mod_texture_max_size=4096` or `2048` under `[Graphics]` in `plugin/eff.ini` and press F10. The default value, `0`, keeps the authored resolution. The limit skips larger levels from the Mod DDS's existing mip chain. A DDS with too few levels uses its smallest available mip and logs `insufficientMips=1`. Game-owned textures retain the game's settings.
+For lower VRAM use, set `mod_texture_max_size=4096` or `2048` under `[Graphics]` in `plugin/eff.ini` and press F10. The default value, `0`, keeps the authored resolution. The limit skips larger levels from the Mod DDS's existing mip chain. EFF keeps the smallest usable level and logs `capUnmet=1` if the chain is too short or the next level is smaller than a BC block. Game-owned textures retain the game's settings.
+
+For a BC5 or BC7 DDS whose base width or height is below four pixels, EFF uses the declared game texture and logs `[MOD-DDS-SOURCE-FALLBACK]`. Authors can re-export these textures with the updated Blender add-on or convert their DDS to RGBA8 with the original dimensions and mip levels.
 
 ## How to report an issue
 

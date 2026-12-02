@@ -2639,7 +2639,37 @@ def read_format3_directory(root, native_library=None):
     require(ini.get("Mod", "format", fallback="") == "3", "format-3 manifest is absent")
     require(ini.has_option("Mod", "id") and ini.get("Mod", "id").strip(), "format-3 Mod id is absent")
     mod_type = ini.get("Mod", "type", fallback="")
-    require(mod_type in ("", "effect"), "format-3 Mod type is invalid")
+    require(mod_type in ("", "effect", "logic"), "format-3 Mod type is invalid")
+    scripts = {}
+    if script := ini['Mod'].get('lua_script', ''):
+        scripts['Mod'] = (script, ini['Mod'].get('lua_enabled', '1'))
+    for section in ini.sections():
+        if not section.startswith('LuaScript'):
+            continue
+        fields = ini[section]
+        scope = fields.get('scope', 'mod')
+        enabled = fields.get('enabled', '1')
+        priority = fields.get('priority', '0')
+        require(len(section) > 9 and identifier(section) == section and
+                fields.get('path') and set(fields) <= {'path', 'enabled', 'scope', 'priority', 'environment'} and
+                enabled in ('0', '1', 'false', 'true') and scope in ('mod', 'global') and
+                re.fullmatch(r'[+-]?\d+', priority) and abs(int(priority)) <= 1000 and
+                ('environment' not in fields or (mod_type == 'logic' and scope == 'global' and
+                 fields['environment'].lower() in ('0', '1', 'false', 'true'))),
+                'invalid LuaScript declaration: ' + section)
+        scripts[section] = (fields['path'], enabled)
+    require(len(scripts) <= 32, 'too many Lua scripts in Mod')
+    for script, enabled in scripts.values():
+        require(script.endswith('.lua') and len(script.encode('utf-8')) <= 512 and
+                not re.search(r'[\\:\x00-\x1f]', script) and
+                all(part not in ('', '.', '..') for part in script.split('/')),
+                'invalid Mod-relative Lua path: ' + script)
+        if enabled not in ('0', 'false'):
+            script_path = (root / script).resolve()
+            require(root in script_path.parents, 'Lua script is outside the Mod: ' + script)
+            if mod_type == 'logic' or script_path.exists():
+                require(script_path.is_file() and script_path.stat().st_size <= 256*1024,
+                        'enabled Lua script is absent or too large: ' + script)
     referenced = {"mod.ini"}
     resources = {}
     dds_rows = {}
@@ -2665,6 +2695,15 @@ def read_format3_directory(root, native_library=None):
                         "Skeleton" + game_skeleton in ini and
                         (mesh not in ini or game_skeleton != ini[mesh].get("skeleton")),
                         "Format 3 Part game_skeleton requires an additive Part and a distinct Skeleton: " + section)
+        if section.startswith('LuaScript'):
+            continue
+        if section.startswith('LuaKey'):
+            fields = ini[section]
+            script = fields.get('script', next(iter(scripts)) if len(scripts) == 1 else 'Mod')
+            require(script in scripts and fields.get('key') and fields.get('action') and
+                    fields.get('trigger', 'press') in ('press', 'release', 'hold') and
+                    set(fields) <= {'key', 'action', 'trigger', 'script'}, 'invalid LuaKey declaration: ' + section)
+            continue
         if section in ("Mod", "Constants") or section.startswith(("Part", "Replace", "AttachEffect", "Key", "Control", "ShapeControl", "Animation", "MaterialTrack", "Parameter", "Action", "Event", "Binding", "UI", "Hierarchy")):
             continue
         expected_kind = None
@@ -2792,6 +2831,11 @@ def read_format3_directory(root, native_library=None):
     control_mode = ini.get('Mod', 'controls', fallback='resource' if 'ResourceControls' in ini else 'ini')
     require(control_mode in ('ini', 'resource') and (control_mode == 'ini' or 'ResourceControls' in ini),
             'format-3 controls mode or ResourceControls is invalid')
+    if mod_type == 'logic':
+        require(scripts, 'logic Mod needs a Lua script')
+        require(control_mode == 'ini' and not resources and not any(
+                section.startswith(('Part', 'Replace', 'EffectAttachment', 'AttachEffect', 'Texture')) for section in ini.sections()),
+                'logic Mod requires inline controls and cannot declare replacement resources')
     if control_mode == 'ini':
         controls = read_controls_ini(root, ini, native_library)
         _validate_retarget_animation_ownership(retargets_by_skeleton, controls["animations"])

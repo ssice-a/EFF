@@ -1,13 +1,24 @@
 #pragma once
 // Included in Entry after RuntimeShapes and native owner helpers.
+namespace RuntimeCharacterSurface {void MaterialsChanged(void*) noexcept;}
+namespace RuntimeMaterialOverrides {
+void Write(void*,void*,int);
+bool Read(void*,void*,int);
+void GlobalChanged(void*);
+void BeforeMaterials(void*);
+void MaterialsChanged(void*);
+}
 namespace RuntimeMaterials {
 using RuntimeShapes::Ref;using RuntimeShapes::Call;using RuntimeShapes::Scalar;
 using Components=std::array<float,4>;
 using Samples=std::map<std::string,double>;
 constexpr int authoredSlot=0; // PFB assembly places each authored Part's material in its own Renderer's first slot.
-struct Api {void *blockClass=nullptr,*ctor=nullptr,*copy=nullptr,*getSlot=nullptr,*getGlobal=nullptr,*empty=nullptr,*propertyId=nullptr,*has=nullptr,*materials=nullptr,*setFloat=nullptr,*setVector=nullptr,*setColor=nullptr,*getVector=nullptr;
+struct Api {void *blockClass=nullptr,*ctor=nullptr,*copy=nullptr,*clear=nullptr,*getSlot=nullptr,*getGlobal=nullptr,*empty=nullptr,*propertyId=nullptr,*has=nullptr,*hasFloat=nullptr,*hasColor=nullptr,*hasVector=nullptr,*materials=nullptr,*setFloat=nullptr,*setVector=nullptr,*setColor=nullptr,*getVector=nullptr;
  void *clone=nullptr,*sharedMaterial=nullptr,*setSharedMaterial=nullptr,*materialFloat=nullptr,*materialVector=nullptr,*materialColor=nullptr,*getMaterialVector=nullptr;
  void *getMaterialColor=nullptr,*hasBlockVector=nullptr,*getTag=nullptr,*copyMaterial=nullptr,*arraySet=nullptr;
+ void *keywordOn=nullptr,*keywordOff=nullptr,*keywordEnabled=nullptr,*keywordIndex=nullptr,*keywordCount=nullptr;
+ void *shadowMode=nullptr,*texture=nullptr;
+ void *blockTexture=nullptr,*rendererBounds=nullptr;
  bool(*emptyIcall)(void*)=nullptr;
  bool(*hasBlockVectorIcall)(void*,int)=nullptr;} api;
 using SlotSetter=void(*)(void*,void*,int);using GlobalSetter=void(*)(void*,void*);
@@ -21,6 +32,24 @@ struct DepthScope {
  ~DepthScope(){--depth;}
 };
 struct Property {std::string kind,name;int id=0;std::map<unsigned,std::string> channels;};
+struct Dissolve {
+ struct Cutoff {
+  int positionId,directionId;
+  float position=0;
+  Components direction{};
+ };
+ std::shared_ptr<const EiemLuaLogic::Dissolve> profile;
+ Ref keyword,texture;
+ int progress=0,mask=0;
+ std::vector<std::pair<int,float>> floats;
+ std::vector<std::pair<int,Components>> colors;
+ std::optional<Cutoff> cutoff;
+ float amount=0;
+ bool target=false;
+ uint64_t revision=0;
+ double maskWait=0;
+ bool WaitingForMask() const {return !profile->texture.empty()&&!texture.Get();}
+};
 struct Bound {
  Ref renderer,mesh,baseline,work,sourceMaterial,animatedMaterial;
  std::string package,marker,material;
@@ -31,8 +60,17 @@ struct Bound {
  bool installed=false,baseEmpty=true,baseSlot=true,suspended=false,retiring=false;
  ULONGLONG observeAt=0;
  bool observed=false;
+ std::optional<Dissolve> dissolve;
+ std::string appliedKeyword;
+ bool transient=false;
 };
 std::map<void*,Bound> bound;bool enabled=false;uint64_t revision=0;
+std::set<void*> dissolving;
+size_t transientMaterials=0;
+void CancelDissolve(void* renderer) noexcept;
+struct DissolveTextureLease {FullResourceReload::Lease lease;uint64_t revision;ULONGLONG lastUsed;};
+std::map<std::string,DissolveTextureLease> dissolveTextures;
+Ref dissolveTextureType;
 std::atomic<DWORD> unityThread{0};std::atomic<bool> hasBindings{false};
 thread_local unsigned releaseDepth=0;
 thread_local std::vector<void*> releasedRenderers;
@@ -50,7 +88,7 @@ void Assign(Bound& b,void* material){
 }
 void RestoreBlock(Bound& b){
  if(!b.installed)return;
- originalSlot(b.renderer.Get(),b.baseEmpty?nullptr:b.baseline.Get(),authoredSlot);
+ RuntimeMaterialOverrides::Write(b.renderer.Get(),b.baseEmpty?nullptr:b.baseline.Get(),authoredSlot);
  b.installed=false;
 }
 bool IsBaseSlot(const Bound& b,void* current){
@@ -59,9 +97,20 @@ bool IsBaseSlot(const Bound& b,void* current){
 void RestoreMaterial(Bound& b,void* current){
  if(current&&current==b.animatedMaterial.Get())Assign(b,b.sourceMaterial.Get());
 }
+void ClearDissolve(Bound& b) {
+ if(b.appliedKeyword.empty())return;
+ auto keyword=Ref::Make(il2cpp_string_new(b.appliedKeyword.c_str()),false);
+ void* args[]={keyword.Get()};Call(api.keywordOff,b.animatedMaterial.Get(),args);
+ b.appliedKeyword.clear();
+ // Another authored channel may still own this copy. Restore the game
+ // material's textures and constants before writing its next samples.
+ void* source[]={b.sourceMaterial.Get()};Call(api.copyMaterial,b.animatedMaterial.Get(),source);
+ b.lastValues.clear();
+}
 void Stop(Bound& b){
  if(!RuntimeShapes::Alive(b.renderer.Get()))return;
  RestoreBlock(b);
+ ClearDissolve(b);
  if(b.animatedMaterial.Get())RestoreMaterial(b,Call(api.sharedMaterial,b.renderer.Get()));
  b.lastValues.clear();
 }
@@ -111,7 +160,10 @@ Samples Current(const Bound& b){
  Samples samples;
  if(active&&!b.suspended&&!b.retiring&&b.definitionRevision==RuntimeControls::revision)
  for(const auto& property:b.properties)for(const auto& channel:property.channels){
-  double value=0;if(Channel(b.package,channel.second,value))samples.emplace(channel.second,value);
+  const auto tween=RuntimeControls::MaterialTweenValue(b.package,channel.second);
+  double value=0;
+  if(tween)samples.emplace(channel.second,*tween);
+  else if(Channel(b.package,channel.second,value))samples.emplace(channel.second,value);
  }
  return samples;
 }
@@ -154,17 +206,79 @@ void Values(Bound& b,const Samples& samples){
  }
 }
 void Capture(Bound& b){Read(api.getSlot,b.renderer.Get(),b.baseline.Get());b.baseEmpty=api.empty?Scalar<unsigned char>(api.empty,b.baseline.Get())!=0:api.emptyIcall(b.baseline.Get());Read(b.baseEmpty?api.getGlobal:api.getSlot,b.renderer.Get(),b.work.Get());}
+bool SampleCutoff(void* renderer,Dissolve& dissolve){
+ if(!dissolve.cutoff)return true;
+ const auto& recipe=*dissolve.profile->cutoff;
+ std::array<double,3> axis{recipe.axis[0],recipe.axis[1],recipe.axis[2]};
+ if(!recipe.worldSpace){
+  auto transform=Call(RuntimeShapes::api.transform,renderer);
+  if(!transform)return false;
+  const auto matrix=Scalar<std::array<float,16>>(RuntimeShapes::api.localToWorld,transform);
+  axis={};
+  for(size_t row=0;row<axis.size();++row)
+   for(size_t column=0;column<axis.size();++column)
+    axis[row]+=double(matrix[column*4+row])*recipe.axis[column];
+ }
+ const double length=std::hypot(axis[0],axis[1],axis[2]);
+ if(!(length>0)||!std::isfinite(length))return false;
+ for(auto& component:axis)component/=length;
+ struct Bounds {std::array<float,3> center,extents;};
+ const auto bounds=Scalar<Bounds>(api.rendererBounds,renderer);
+ // Project the world AABB onto the cutoff normal. This is equivalent to
+ // projecting all eight corners and taking the minimum and maximum.
+ double center=0,radius=0;
+ for(size_t i=0;i<axis.size();++i){
+  if(!(bounds.extents[i]>=0))return false;
+  center+=double(bounds.center[i])*axis[i];
+  radius+=double(bounds.extents[i])*std::abs(axis[i]);
+ }
+ const double paddedRadius=radius*(1+2*recipe.padding);
+ const double fraction=recipe.reverse?1.0-dissolve.amount:dissolve.amount;
+ const double position=center+(2*fraction-1)*paddedRadius;
+ if(!(radius>0)||!std::isfinite(position)||std::abs(position)>FLT_MAX)return false;
+ dissolve.cutoff->position=float(position);
+ dissolve.cutoff->direction={float(axis[0]),float(axis[1]),float(axis[2]),0};
+ return true;
+}
 void Apply(Bound& b,void* current,Samples samples){
  b.baseSlot=IsBaseSlot(b,current);
- if(!b.baseSlot||samples.empty()){
+ const bool transition=b.dissolve&&!b.dissolve->WaitingForMask();
+ if(!b.baseSlot||(samples.empty()&&!transition)){
   RestoreBlock(b);
+  ClearDissolve(b);
   RestoreMaterial(b,current);
   b.lastValues.clear();
   return;
  }
  PrepareMaterial(b,current,samples);
  Values(b,samples);
- originalSlot(b.renderer.Get(),b.work.Get(),authoredSlot);
+ if(transition){
+  auto& d=*b.dissolve;
+  if(b.appliedKeyword.empty()||!b.installed){
+   b.appliedKeyword=d.profile->keyword;
+   void* keyword[]={d.keyword.Get()};Call(api.keywordOn,b.animatedMaterial.Get(),keyword);
+  }
+  auto write=[&](int id,float value){
+   void* args[]={&id,&value};Call(api.materialFloat,b.animatedMaterial.Get(),args);Call(api.setFloat,b.work.Get(),args);
+  };
+  for(const auto& [id,value]:d.floats)write(id,value);
+  write(d.progress,d.profile->Value(d.amount));
+  if(d.cutoff){
+   auto& cutoff=*d.cutoff;
+   write(cutoff.positionId,cutoff.position);
+   void* args[]={&cutoff.directionId,cutoff.direction.data()};
+   Call(api.materialVector,b.animatedMaterial.Get(),args);Call(api.setVector,b.work.Get(),args);
+  }
+  for(auto& [id,color]:d.colors){
+   int property=id;void* args[]={&property,color.data()};
+   Call(api.materialColor,b.animatedMaterial.Get(),args);Call(api.setColor,b.work.Get(),args);
+  }
+  if(d.texture.Get()){
+   void* args[]={&d.mask,d.texture.Get()};
+   Call(api.texture,b.animatedMaterial.Get(),args);Call(api.blockTexture,b.work.Get(),args);
+  }
+ }
+ RuntimeMaterialOverrides::Write(b.renderer.Get(),b.work.Get(),authoredSlot);
  b.installed=true;b.lastValues=std::move(samples);
 }
 // One bounded readback after binding distinguishes an inactive sample source
@@ -193,6 +307,7 @@ Bound* Find(void* renderer){
 // and settings until the renderer receives its original slot back.
 void SetMaterials(void* renderer,void* input,GlobalSetter original){
  auto b=materialWriteDepth?nullptr:Find(renderer);
+ if(!materialWriteDepth)RuntimeMaterialOverrides::BeforeMaterials(renderer);
  if(!b){original(renderer,input);return;}
  try{RestoreBlock(*b);}catch(const std::exception& e){Failed(*b,"beforeMaterials",e);}
  {
@@ -201,17 +316,32 @@ void SetMaterials(void* renderer,void* input,GlobalSetter original){
  }
  try{
   auto current=Call(api.sharedMaterial,renderer);
-  auto samples=IsBaseSlot(*b,current)&&RuntimeShapes::SourceMesh(renderer)==b->mesh.Get()?Current(*b):Samples{};
-  if(!samples.empty())Capture(*b);
+  const bool original=IsBaseSlot(*b,current)&&RuntimeShapes::SourceMesh(renderer)==b->mesh.Get();
+  const bool endDissolve=!original&&b->dissolve.has_value();
+  if(endDissolve)b->dissolve.reset();
+  auto samples=original?Current(*b):Samples{};
+  if(!samples.empty()||(b->dissolve&&!b->dissolve->WaitingForMask()))Capture(*b);
   Apply(*b,current,std::move(samples));
- }catch(const std::exception& e){Failed(*b,"materials",e);}
+  if(endDissolve){
+   CancelDissolve(renderer);
+   auto shape=RuntimeShapes::bound.find(renderer);
+   if(shape!=RuntimeShapes::bound.end()&&shape->second.renderer.Get()==renderer&&
+      RuntimeShapes::SourceMesh(renderer)==shape->second.mesh.Get())RuntimeShapes::WriteVisibility(renderer,shape->second);
+  }
+ }catch(const std::exception& e){if(auto live=Find(renderer))Failed(*live,"materials",e);}
 }
-void SetMaterial(void* renderer,void* material){SetMaterials(renderer,material,originalSetMaterial);}
-void SetMaterialArray(void* renderer,void* materials){SetMaterials(renderer,materials,originalSetMaterialArray);}
+void SetMaterial(void* renderer,void* material){
+ SetMaterials(renderer,material,originalSetMaterial);
+ if(!materialWriteDepth){RuntimeCharacterSurface::MaterialsChanged(renderer);RuntimeMaterialOverrides::MaterialsChanged(renderer);}
+}
+void SetMaterialArray(void* renderer,void* materials){
+ SetMaterials(renderer,materials,originalSetMaterialArray);
+ if(!materialWriteDepth){RuntimeCharacterSurface::MaterialsChanged(renderer);RuntimeMaterialOverrides::MaterialsChanged(renderer);}
+}
 
 // Keep the most recent native block and only overlay the author's channels.
 void SetSlot(void* renderer,void* block,int slot){
- originalSlot(renderer,block,slot);
+ RuntimeMaterialOverrides::Write(renderer,block,slot);
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialSlot);
  auto b=slot==authoredSlot?Find(renderer):nullptr;
  if(!b||!b->installed)return;
@@ -223,16 +353,19 @@ void SetGlobal(void* renderer,void* block){
  originalGlobal(renderer,block);
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialGlobal);
  auto b=Find(renderer);
- if(!b||!b->installed||!b->baseEmpty)return;
+ if(!b||!b->installed||!b->baseEmpty){RuntimeMaterialOverrides::GlobalChanged(renderer);return;}
  performance.hit=true;
  try{Read(api.getGlobal,renderer,b->work.Get());Apply(*b,Call(api.sharedMaterial,renderer),Current(*b));}
  catch(const std::exception& e){Failed(*b,"gameGlobal",e);}
+ RuntimeMaterialOverrides::GlobalChanged(renderer);
 }
-void GetSlot(void* renderer,void* block,int slot){originalGetSlot(renderer,block,slot);EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRead);auto b=internalRead||slot!=authoredSlot?nullptr:Find(renderer);if(!b||!b->installed)return;performance.hit=true;
+void GetSlot(void* renderer,void* block,int slot){if(!RuntimeMaterialOverrides::Read(renderer,block,slot))originalGetSlot(renderer,block,slot);EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRead);auto b=internalRead||slot!=authoredSlot?nullptr:Find(renderer);if(!b||!b->installed)return;performance.hit=true;
  try{void* args[]={b->baseline.Get()};Call(api.copy,block,args);}catch(const std::exception& e){Log("[MATERIAL-ANIMATION-GAP] gameRead=%s",e.what());}}
 void Forget(void* renderer){
+ dissolving.erase(renderer);
  auto it=bound.find(renderer);
  if(it==bound.end())return;
+ it->second.dissolve.reset();
  if(releaseDepth){
   if(!it->second.retiring)releasedRenderers.push_back(renderer);
   it->second.retiring=true;
@@ -240,6 +373,7 @@ void Forget(void* renderer){
   return;
  }
  Retire(it->second);
+ if(it->second.transient)--transientMaterials;
  bound.erase(it);hasBindings.store(!bound.empty(),std::memory_order_relaxed);
 }
 ReleaseScope::ReleaseScope(){++releaseDepth;}
@@ -251,6 +385,7 @@ ReleaseScope::~ReleaseScope(){
 void Suspend(void* renderer){
  auto b=Find(renderer);
  if(!b)return;
+ dissolving.erase(renderer);b->dissolve.reset();
  b->suspended=true;
  try{Stop(*b);}catch(const std::exception& e){Failed(*b,"suspend",e);}
 }
@@ -296,6 +431,7 @@ void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec) try {
  std::map<std::string,Property> properties;for(const auto& row:owner->materialTracks)if(row.second.material==spec.material){const auto& t=row.second;auto& property=properties[t.property];Require(property.kind.empty()||property.kind==t.kind,"material animated property type differs");property.kind=t.kind;property.name=t.property;Require(property.channels.emplace(t.component,row.first).second,"material animated component duplicate");}
  if(prior!=bound.end()){
   auto& b=prior->second;
+  if(b.transient&&!properties.empty()){b.transient=false;--transientMaterials;}
   Define(b,*owner,Describe(b.sourceMaterial.Get(),std::move(properties),spec.part));return;
  }
  if(properties.empty())return;performance.hit=true;
@@ -320,6 +456,236 @@ void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec) try {
  // unavailable. Keep its mesh controls and continue registering siblings.
  Log("[MATERIAL-ANIMATION-GAP] package=%s part=%s renderer=%p registration=%s",spec.package.c_str(),spec.part.c_str(),renderer,error.what());
 }
+// Share a native asynchronous lease for each mask requested by a valid switch.
+const FullResourceReload::Lease* RequestDissolveTexture(const std::string& path){
+ if(!dissolveTextureType.Get()||!FullResourceReload::enabled)return nullptr;
+ const auto now=GetTickCount64();
+ auto found=dissolveTextures.find(path);
+ if(found!=dissolveTextures.end()){
+  found->second.lastUsed=now;
+  found->second.revision=RuntimeControls::revision;
+  return &found->second.lease;
+ }
+ if(dissolveTextures.size()>=16)return nullptr;
+ namespace R=FullResourceReload;
+ R::SourceReadScope scope;
+ R::Lease lease;
+ lease.pathHash=R::Path(path);
+ void* args[]={R::Self(lease.pathHash,R::api.pathClass),dissolveTextureType.Get(),R::api.rootCategory.Data(),R::api.priority.Data()};
+ lease.handle=Ref::Make(Call(R::api.load,nullptr,args),false);
+ if(!lease.handle.Get())return nullptr;
+ return &dissolveTextures.emplace(path,DissolveTextureLease{std::move(lease),RuntimeControls::revision,now}).first->second.lease;
+}
+void UpdateDissolveTextures(){
+ const auto now=GetTickCount64();
+ for(auto it=dissolveTextures.begin();it!=dissolveTextures.end();){
+  auto& lease=it->second.lease;
+  namespace R=FullResourceReload;
+  const bool stale=it->second.revision!=RuntimeControls::revision||RuntimeControls::panel.modsHidden;
+  if(lease.handle.Get()&&!lease.done){
+   auto self=R::Self(lease.handle,R::api.handleClass);
+   lease.done=Scalar<unsigned char>(R::api.done,self)!=0;
+   if(lease.done&&!stale&&!Scalar<unsigned char>(R::api.error,self)){
+    R::SourceReadScope scope;lease.source=Ref::Make(Call(R::api.get,self),false);
+   }
+   if(lease.done)
+    Log("[LUA-DISSOLVE-TEXTURE] path=%s ready=%d stale=%d",it->first.c_str(),int(bool(lease.source.Get())),int(stale));
+  }
+  if((stale||now-it->second.lastUsed>30000)&&lease.done){
+   R::Dispose(lease);it=dissolveTextures.erase(it);
+  }else ++it;
+ }
+}
+void WriteDissolve(Bound& b,void* current){
+ if(!b.installed)Capture(b);
+ else {
+  RuntimeMaterialOverrides::Write(b.renderer.Get(),b.baseEmpty?nullptr:b.baseline.Get(),authoredSlot);
+  Read(b.baseEmpty?api.getGlobal:api.getSlot,b.renderer.Get(),b.work.Get());
+ }
+ Apply(b,current,Current(b));
+}
+void CancelDissolve(void* renderer) noexcept {
+ if(!dissolving.erase(renderer))return;
+ auto it=bound.find(renderer);if(it==bound.end())return;
+ auto& b=it->second;b.dissolve.reset();
+ if(b.renderer.Get()!=renderer){Forget(renderer);return;}
+ try{
+  if(!RuntimeShapes::Alive(renderer))return;
+  RestoreBlock(b);
+  ClearDissolve(b);
+  auto current=Call(api.sharedMaterial,renderer);
+  auto samples=RuntimeShapes::SourceMesh(renderer)==b.mesh.Get()?Current(b):Samples{};
+  if(!samples.empty()&&IsBaseSlot(b,current))Capture(b);
+  Apply(b,current,std::move(samples));
+ }catch(const std::exception& error){
+  Log("[LUA-DISSOLVE-GAP] restore=%s",error.what());
+ }
+}
+std::optional<bool> DissolveVisibility(void* renderer) noexcept {
+ if(dissolving.empty()||RuntimeControls::panel.modsHidden)return std::nullopt;
+ auto found=bound.find(renderer);
+ if(found==bound.end()||!found->second.dissolve||found->second.renderer.Get()!=renderer||
+    found->second.dissolve->revision!=RuntimeControls::revision)return std::nullopt;
+ const auto& d=*found->second.dissolve;
+ return !d.WaitingForMask()||d.amount>0;
+}
+void RetireDissolve(void* renderer) noexcept {
+ auto entry=bound.find(renderer);
+ if(entry!=bound.end()&&entry->second.transient){Forget(renderer);return;}
+ CancelDissolve(renderer);
+}
+bool TryDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,float initial,bool target,
+                 const std::shared_ptr<const EiemLuaLogic::Dissolve>& profile,
+                 const Ref& source,const Ref& shader,Ref current) {
+ auto prior=bound.find(renderer);
+ if(initial==float(target)){CancelDissolve(renderer);return true;}
+ if(prior!=bound.end()&&prior->second.dissolve&&prior->second.dissolve->profile==profile&&
+    prior->second.dissolve->revision==RuntimeControls::revision){
+  prior->second.dissolve->target=target;return true;
+ }
+ auto keyword=Ref::Make(il2cpp_string_new(profile->keyword.c_str()),false);
+ void* keywordArgs[]={keyword.Get()};
+ // If the game or original material already drives this effect, preserve it.
+ if(Scalar<unsigned char>(api.keywordEnabled,source.Get(),keywordArgs))return false;
+ void* keywordLookup[]={shader.Get(),keyword.Get()};
+ if(Scalar<uint32_t>(api.keywordIndex,nullptr,keywordLookup)>=Scalar<uint32_t>(api.keywordCount,nullptr,keywordLookup))return false;
+ auto property=[&](const std::string& name)->std::optional<int>{
+  auto text=Ref::Make(il2cpp_string_new(name.c_str()),false);void* args[]={text.Get()};
+  if(!Scalar<unsigned char>(api.has,source.Get(),args))return {};
+  return Scalar<int>(api.propertyId,nullptr,args);
+ };
+ auto progress=property(profile->progress);
+ if(!progress)return false;
+ Dissolve d;d.profile=profile;d.keyword=std::move(keyword);d.progress=*progress;d.amount=initial;d.target=target;
+ d.revision=RuntimeControls::revision;
+ if(!profile->mask.empty()){
+  auto mask=property(profile->mask);if(!mask)return false;
+  d.mask=*mask;
+ }
+ for(const auto& [name,value]:profile->floats){auto id=property(name);if(!id)return false;d.floats.emplace_back(*id,value);}
+ for(const auto& [name,value]:profile->colors){auto id=property(name);if(!id)return false;d.colors.emplace_back(*id,value);}
+ if(profile->cutoff){
+  if(!api.rendererBounds||!api.materialVector||!api.setVector||
+     (!profile->cutoff->worldSpace&&(!RuntimeShapes::api.transform||!RuntimeShapes::api.localToWorld)))return false;
+  auto position=property(profile->cutoff->position),direction=property(profile->cutoff->direction);
+  if(!position||!direction)return false;
+  d.cutoff=Dissolve::Cutoff{*position,*direction};
+  if(!SampleCutoff(renderer,d))return false;
+ }
+ if(!profile->texture.empty()){
+  if(!api.blockTexture||!api.texture)return false;
+  const auto lease=RequestDissolveTexture(profile->texture);
+  if(!lease)return false;
+  d.texture=lease->source;
+  if(lease->done&&!RuntimeShapes::Alive(d.texture.Get()))return false;
+ }
+ if(prior!=bound.end()&&prior->second.dissolve){
+  CancelDissolve(renderer);
+  prior=bound.find(renderer);
+  current=Ref::Make(Call(api.sharedMaterial,renderer),false);
+  if(!RuntimeShapes::Alive(current.Get())||
+     (prior==bound.end()?current.Get()!=source.Get():!IsBaseSlot(prior->second,current.Get())))return false;
+ }
+ if(prior==bound.end()){
+  if(transientMaterials>=128)return false;
+  Bound b;b.renderer=Ref::Make(renderer,true);b.mesh=Ref::Make(mesh,false);
+  b.baseline=Block();b.work=Block();b.sourceMaterial=source;
+  b.package=spec.package;b.marker=spec.marker;b.material=spec.material;b.definitionRevision=RuntimeControls::revision;
+  b.transient=true;prior=bound.emplace(renderer,std::move(b)).first;
+  ++transientMaterials;
+  unityThread.store(GetCurrentThreadId(),std::memory_order_relaxed);hasBindings.store(true,std::memory_order_relaxed);
+ }
+ auto& b=prior->second;
+ if(b.mesh.Get()!=mesh||b.renderer.Get()!=renderer||b.suspended||b.retiring)return false;
+ b.definitionRevision=RuntimeControls::revision;
+ dissolving.insert(renderer);b.dissolve=std::move(d);
+ if(!b.dissolve->WaitingForMask()){
+  WriteDissolve(b,current.Get());
+  Log("[LUA-DISSOLVE] package=%s part=%s renderer=%p target=%d keyword=%s seconds=%.3f",spec.package.c_str(),
+      spec.part.c_str(),renderer,int(target),profile->keyword.c_str(),profile->seconds);
+ }
+ return true;
+}
+void BeginDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,bool previous,bool target) try {
+ if(!enabled||!api.keywordOn||!api.keywordOff||!api.keywordEnabled||!api.keywordIndex||!api.keywordCount||
+    !FullResourceReload::api.shader||!api.shadowMode||
+    !originalSetMaterial||!originalSetMaterialArray)return;
+ const auto entry=RuntimeControls::partTransitions.find({spec.package,spec.part});
+ if(entry!=RuntimeControls::partTransitions.end()&&entry->second.visible==target&&!entry->second.profiles->empty()&&
+    (dissolving.size()<64||dissolving.count(renderer))&&Scalar<int>(api.shadowMode,renderer)!=3){
+  auto prior=bound.find(renderer);
+  const float initial=prior!=bound.end()&&prior->second.dissolve&&
+      prior->second.dissolve->revision==RuntimeControls::revision?prior->second.dissolve->amount:float(previous);
+  auto current=Ref::Make(Call(api.sharedMaterial,renderer),false);
+  if(RuntimeShapes::Alive(current.Get())&&(prior==bound.end()||IsBaseSlot(prior->second,current.Get()))){
+   const auto source=prior==bound.end()?current:prior->second.sourceMaterial;
+   if(RuntimeShapes::Alive(source.Get())){
+    const auto shader=Ref::Make(Call(FullResourceReload::api.shader,source.Get()),false);
+    if(RuntimeShapes::Alive(shader.Get())){
+     const auto name=String(Call(RuntimeShapes::api.name,shader.Get()));
+     for(const auto& profile:*entry->second.profiles)
+      if(profile->shader==name&&TryDissolve(renderer,mesh,spec,initial,target,profile,source,shader,current))return;
+    }
+   }
+  }
+ }
+ CancelDissolve(renderer);
+} catch(const std::exception& error){
+ CancelDissolve(renderer);Log("[LUA-DISSOLVE-GAP] start=%s",error.what());
+}
+void DissolveFrame(double elapsed){
+ const auto generation=RuntimeControls::revision;
+ if(!dissolveTextures.empty())try{UpdateDissolveTextures();}
+ catch(const std::exception& error){Log("[LUA-DISSOLVE-GAP] texture=%s",error.what());}
+ for(auto it=dissolving.begin();it!=dissolving.end();){
+  auto renderer=*it++;
+  auto material=bound.find(renderer);
+  auto shape=RuntimeShapes::bound.find(renderer);
+  if(material==bound.end()||shape==RuntimeShapes::bound.end()||!material->second.renderer.Get()){
+   CancelDissolve(renderer);continue;
+  }
+  auto& b=material->second;auto& state=shape->second;
+  try{
+   if(!RuntimeShapes::Alive(renderer)||b.renderer.Get()!=renderer){CancelDissolve(renderer);continue;}
+   if(!RuntimeControls::panel.modsHidden&&state.nativeEnabled&&b.dissolve&&b.dissolve->revision==generation&&
+      state.authorVisible==b.dissolve->target&&
+      RuntimeShapes::SourceMesh(renderer)==b.mesh.Get()){
+    auto& d=*b.dissolve;
+    const auto current=Call(api.sharedMaterial,renderer);
+    if(IsBaseSlot(b,current)){
+     if(d.WaitingForMask()){
+      // A cold switch holds its prior visibility for up to 250 ms.
+      const auto request=dissolveTextures.find(d.profile->texture);
+      d.maskWait+=elapsed;
+      if(d.maskWait<=.25&&request!=dissolveTextures.end()){
+       if(!request->second.lease.done)continue;
+       auto texture=request->second.lease.source;
+       if(RuntimeShapes::Alive(texture.Get())&&SampleCutoff(renderer,d)){
+        d.texture=std::move(texture);
+        WriteDissolve(b,current);
+        RuntimeShapes::WriteVisibility(renderer,state);
+        Log("[LUA-DISSOLVE] package=%s renderer=%p target=%d keyword=%s seconds=%.3f maskWaitMs=%.0f",
+            b.package.c_str(),renderer,int(d.target),d.profile->keyword.c_str(),d.profile->seconds,d.maskWait*1000);
+        continue;
+       }
+      }
+     }else{
+      const float step=float(std::min(1.0,elapsed/d.profile->seconds));
+      d.amount=std::clamp(d.amount+(d.target?step:-step),0.f,1.f);
+      if(d.amount!=float(d.target)&&SampleCutoff(renderer,d)){WriteDissolve(b,current);continue;}
+     }
+    }
+   }
+   CancelDissolve(renderer);
+   if(RuntimeShapes::SourceMesh(renderer)==state.mesh.Get())RuntimeShapes::WriteVisibility(renderer,state);
+  }catch(const std::exception& error){
+   CancelDissolve(renderer);Log("[LUA-DISSOLVE-GAP] frame=%s",error.what());
+   try{if(state.renderer.Get()==renderer&&RuntimeShapes::Alive(renderer)&&
+          RuntimeShapes::SourceMesh(renderer)==state.mesh.Get())RuntimeShapes::WriteVisibility(renderer,state);}
+   catch(const std::exception& restore){Log("[LUA-DISSOLVE-GAP] visibility=%s",restore.what());}
+  }
+ }
+}
 void Frame(){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialFrame);
  if(!enabled)return;performance.hit=!bound.empty();
@@ -330,11 +696,12 @@ void Frame(){
  const bool assigned=originalSetMaterial&&originalSetMaterialArray;
  for(auto it=bound.begin();it!=bound.end();){
   auto entry=it++;auto& b=entry->second;
+  if(b.transient)continue;
   try{
    auto renderer=b.renderer.Get();
    if(!RuntimeShapes::Alive(renderer)){Forget(entry->first);continue;}
    if(b.definitionRevision!=revision){ClearDefinition(b);continue;}
-   if(b.properties.empty()||b.suspended||b.retiring)continue;
+   if((b.dissolve&&!b.dissolve->WaitingForMask())||b.properties.empty()||b.suspended||b.retiring)continue;
    if(RuntimeShapes::SourceMesh(renderer)!=b.mesh.Get()){
     if(b.installed)Stop(b);
     continue;
@@ -352,7 +719,7 @@ void Frame(){
    if(b.installed&&samples==b.lastValues&&current==b.animatedMaterial.Get())continue;
    if(!b.installed)Capture(b);
    else{
-    originalSlot(renderer,b.baseEmpty?nullptr:b.baseline.Get(),authoredSlot);
+    RuntimeMaterialOverrides::Write(renderer,b.baseEmpty?nullptr:b.baseline.Get(),authoredSlot);
     Read(b.baseEmpty?api.getGlobal:api.getSlot,renderer,b.work.Get());
    }
    Apply(b,current,std::move(samples));
@@ -364,11 +731,28 @@ void Install(void** assemblies,size_t count){try{
  api.arraySet=Exact(FindClass("System","Array",assemblies,count),"SetValue",{"System.Object","System.Int32"},"System.Void",false);
  api.ctor=method(api.blockClass,".ctor",{},"System.Void",false);api.empty=Exact(api.blockClass,"get_isEmpty",{},"System.Boolean",false);
  api.copy=method(api.blockClass,"CopyFrom",{"UnityEngine.MaterialPropertyBlock"},"System.Void",false);
+ api.clear=Exact(api.blockClass,"Clear",{},"System.Void",false);
  if(!api.empty)api.emptyIcall=(decltype(api.emptyIcall))il2cpp_resolve_icall("UnityEngine.MaterialPropertyBlock::get_isEmpty");
  Require(api.empty||api.emptyIcall,"material block emptiness engine binding absent");
  api.getSlot=method(renderer,"GetPropertyBlock",{"UnityEngine.MaterialPropertyBlock","System.Int32"},"System.Void",false);api.getGlobal=method(renderer,"GetPropertyBlock",{"UnityEngine.MaterialPropertyBlock"},"System.Void",false);
  api.materials=method(renderer,"get_sharedMaterials",{},"UnityEngine.Material[]",false);api.has=method(material,"HasProperty",{"System.String"},"System.Boolean",false);
+ api.hasFloat=Exact(material,"HasFloat",{"System.Int32"},"System.Boolean",false);
+ api.hasColor=Exact(material,"HasColor",{"System.Int32"},"System.Boolean",false);
+ api.hasVector=Exact(material,"HasVector",{"System.Int32"},"System.Boolean",false);
  api.getTag=Exact(material,"GetTag",{"System.String","System.Boolean","System.String"},"System.String",false);
+ api.keywordOn=Exact(material,"EnableKeyword",{"System.String"},"System.Void",false);
+ api.keywordOff=Exact(material,"DisableKeyword",{"System.String"},"System.Void",false);
+ api.keywordEnabled=Exact(material,"IsKeywordEnabled",{"System.String"},"System.Boolean",false);
+ auto shader=FindClass("UnityEngine","Shader",assemblies,count);
+ if(auto keyword=FindClass("UnityEngine.Rendering","LocalKeyword",assemblies,count)){
+  api.keywordIndex=Exact(keyword,"GetShaderKeywordIndex",{"UnityEngine.Shader","System.String"},"System.UInt32",true);
+  api.keywordCount=Exact(keyword,"GetShaderKeywordCount",{"UnityEngine.Shader"},"System.UInt32",true);
+ }
+ api.shadowMode=Exact(renderer,"get_shadowCastingMode",{},"UnityEngine.Rendering.ShadowCastingMode",false);
+ api.rendererBounds=Exact(renderer,"get_bounds",{},"UnityEngine.Bounds",false);
+ api.texture=Exact(material,"SetTexture",{"System.Int32","UnityEngine.Texture"},"System.Void",false);
+ api.blockTexture=Exact(api.blockClass,"SetTexture",{"System.Int32","UnityEngine.Texture"},"System.Void",false);
+ if(auto texture=FindClass("UnityEngine","Texture2D",assemblies,count))dissolveTextureType=FullResourceReload::Type(texture);
  api.sharedMaterial=method(renderer,"get_sharedMaterial",{},"UnityEngine.Material",false);api.setSharedMaterial=method(renderer,"set_sharedMaterial",{"UnityEngine.Material"},"System.Void",false);
  api.clone=method(FindClass("UnityEngine","Object",assemblies,count),"Instantiate",{"UnityEngine.Object"},"UnityEngine.Object",true);
  api.copyMaterial=method(material,"CopyPropertiesFromMaterial",{"UnityEngine.Material"},"System.Void",false);
@@ -377,7 +761,7 @@ void Install(void** assemblies,size_t count){try{
  if(!api.getMaterialVector)api.getMaterialVector=Exact(material,"GetColorImpl",{"System.Int32"},"UnityEngine.Color",false);
  api.getMaterialColor=Exact(material,"GetColor",{"System.Int32"},"UnityEngine.Color",false);
  if(!api.getMaterialColor)api.getMaterialColor=Exact(material,"GetColorImpl",{"System.Int32"},"UnityEngine.Color",false);
- api.propertyId=method(FindClass("UnityEngine","Shader",assemblies,count),"PropertyToID",{"System.String"},"System.Int32",true);
+ api.propertyId=method(shader,"PropertyToID",{"System.String"},"System.Int32",true);
  api.setFloat=method(api.blockClass,"SetFloat",{"System.Int32","System.Single"},"System.Void",false);api.setVector=method(api.blockClass,"SetVector",{"System.Int32","UnityEngine.Vector4"},"System.Void",false);api.setColor=method(api.blockClass,"SetColor",{"System.Int32","UnityEngine.Color"},"System.Void",false);
  api.getVector=Exact(api.blockClass,"GetVector",{"System.Int32"},"UnityEngine.Vector4",false);
  if(!api.getVector)api.getVector=Exact(api.blockClass,"GetVectorImpl",{"System.Int32"},"UnityEngine.Vector4",false);
@@ -395,5 +779,7 @@ void Install(void** assemblies,size_t count){try{
  if(nativeSet)Entry::InstallAddress(nativeSet,"Renderer.SetMaterial",(void*)SetMaterial,(void**)&originalSetMaterial);
  if(nativeArray)Entry::InstallAddress(nativeArray,"Renderer.SetMaterialArray",(void*)SetMaterialArray,(void**)&originalSetMaterialArray);
  Log("[MATERIAL-ANIMATION-READY] rendererSlotOwnership=1 gameBlockPreserved=1 slotAssignments=%d arrayAssignments=%d workerUnityCalls=0",int(originalSetMaterial!=nullptr),int(originalSetMaterialArray!=nullptr));
+ Log("[LUA-DISSOLVE-READY] keywordValidation=%d directionalCutoff=%d",
+     int(api.keywordIndex&&api.keywordCount),int(api.rendererBounds&&api.materialVector&&api.setVector));
  }catch(const std::exception& e){enabled=false;Log("[MATERIAL-ANIMATION-GAP] install=%s existingModStartupPreserved=1",e.what());}}
 }

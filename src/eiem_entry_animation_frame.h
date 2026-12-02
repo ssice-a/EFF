@@ -7,7 +7,9 @@ namespace RuntimeAnimations {
 void Frame(double elapsed,int frame) {
   {EiemLoadPerformance::Scope animation(EiemLoadPerformance::ShapeAnimation);
     RuntimeControls::AdvanceAnimations(elapsed);}
+  RuntimeMaterials::DissolveFrame(elapsed);
   RuntimeMaterials::Frame();
+  RuntimeControls::AdvanceMaterialTweens(elapsed);
   RuntimeShapes::ApplyOutputs(frame);
   RuntimeBones::Frame();
   RuntimeAttachments::Frame();

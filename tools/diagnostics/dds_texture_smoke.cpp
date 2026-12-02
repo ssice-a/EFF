@@ -22,7 +22,8 @@ int main(){try{
    Require(capped.offset+capped.bytes==layout.offset+layout.bytes&&
      capped.bytes==D::MipBytes(capped.width,capped.height,capped.mips,format)&&
      capped.format==layout.format&&capped.linear==layout.linear,"DDS cap changed the mip tail or color space");
-   Require(limit?std::max(capped.width,capped.height)<=limit:capped.offset==layout.offset,"DDS cap chose the wrong mip");
+   if(limit&&format==4)Require(std::max(capped.width,capped.height)<=limit,"RGBA8 cap chose the wrong mip");
+   else Require(capped.offset==layout.offset,"DDS cap discarded the only supported BC base or changed an uncapped mip chain");
   }
  }
  const auto header=D::Header(8192,8192,14,25,false);

@@ -72,6 +72,8 @@ struct Author {
       for(const auto& target:rule.targets)Require(package.targetIndex.emplace(target.second,rule.id).second,"native target belongs to multiple rules");}
     EiemAuthorControlMetadata::Apply(directory.runtime,package);catalog->BindEffects(package);
     package.customGui=catalog->CustomGui();
+    package.luaScripts=catalog->LuaScripts();
+    package.functional=catalog->Functional();
     catalogInstances[catalog->Root()]=package.id;
   }
   void InstallInstance(){EiemComposedPackage::AssignInstalledIdentity(package);catalogInstances[catalog->Root()]=package.id;}
@@ -165,7 +167,7 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
     if(std::any_of(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_BoneNameHashes";})){
       auto fields=reader.Fields(member,layout,asset.pathId,{"m_BoneNameHashes"});sourceHashes=BoneHashes(type,fields.at("m_BoneNameHashes"));}
     const auto replacement=std::find_if(rule.parts.begin(),rule.parts.end(),
-      [&](const auto& part){return !author.package.parts.at(part).additive;});
+      [&](const auto& part){return hasMesh(part)&&!author.package.parts.at(part).additive;});
     auto resourceOf=[&](const auto& part){return author.package.meshes.at(author.package.parts.at(part).mesh).resource;};
     const auto sourceResource=replacement==rule.parts.end()?std::string():resourceOf(*replacement);
     std::map<std::string,int64_t> meshIds;
@@ -176,14 +178,21 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
       auto& id=entry->second;
       if(inserted){
         const bool replacesSource=entry->first==sourceResource;
-        // The native Renderer has no Part tag. Its Mesh name identifies its
-        // Part even when an additive Part sharing the geometry comes first.
-        const auto& primary=replacesSource?*replacement:part;
-        auto node=std::find_if(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_Name";});
-        Require(node!=type.nodes[0].children.end(),"current Mesh name field absent");
-        auto marker=EmptyValue(type,*node);SetString(type,marker,RuntimePartName(author.package,primary,target.first));
-        auto payload=G::Compose(reader,memberIndex,layout,asset.pathId,mesh->object,{mesh->declaration.fields.begin(),mesh->declaration.fields.end()},{{"m_Name",std::move(marker)}});
-        id=replacesSource?asset.pathId:AllocateMeshId(member.name,author.package,target.first,primary);
+        std::set<std::string> fields(mesh->declaration.fields.begin(),mesh->declaration.fields.end());
+        std::map<std::string,Value> overrides;
+        if(replacesSource){
+          // NPC PostModel construction finds the source Renderer by Mesh.name.
+          // The consumer carries the EFF part identity in its own hierarchy.
+          fields.erase("m_Name");
+        }else{
+          auto node=std::find_if(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_Name";});
+          Require(node!=type.nodes[0].children.end(),"current Mesh name field absent");
+          auto marker=EmptyValue(type,*node);
+          SetString(type,marker,RuntimePartName(author.package,part,target.first));
+          overrides.emplace("m_Name",std::move(marker));
+        }
+        auto payload=G::Compose(reader,memberIndex,layout,asset.pathId,mesh->object,fields,overrides);
+        id=replacesSource?asset.pathId:AllocateMeshId(member.name,author.package,target.first,part);
         if(replacesSource){
           Require(changed.emplace(id,std::move(payload)).second,"native Mesh replacement aliases another target");
         }else{

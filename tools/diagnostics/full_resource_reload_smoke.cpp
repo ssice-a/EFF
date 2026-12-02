@@ -100,6 +100,7 @@ std::map<void*,std::pair<const unsigned char*,int64_t>> nativeStreams;
 bool managersStatic=true;
 bool hasInstance=true;unsigned instanceCalls=0;
 unsigned char yes=1,no=0,done=0;int two=2,zero=0,badVertex=7,id=0;
+RuntimeCharacterSurface::PerDraw weatherData{};
 bool rejectVertex=false,sourceAlive=true,throwDispose=false,hasHelper=true,hasEntity=true,hasModel=true,hasPart=true,released=false,helperMatches=true,rendererInside=true;
 std::string modelPath="assets/model.prefab";void* currentRoot=oldRoot;
 std::vector<std::unique_ptr<Bytes>> storage;
@@ -169,6 +170,8 @@ void* Invoke(void* method,void* self,void** args,void** exception){
  if(m==142){dependencyHash=dependencyNames.at(String(args[0]));if(dependencyHashDiffers)dependencyHash^=0x7000000000000000ULL;return &dependencyHash;}
  if(m==143){++dependencyNameChecks;for(const auto& row:dependencyNames)if(row.second==*(uint64_t*)args[0])return StringValue(row.first);return nullptr;}
  if(m==144)return dependencyManifest;
+ if(m==0xA101){Require(!self&&String(args[0])=="_DisableRainEffectOnMaterial","wrong weather compatibility property");return &two;}
+ if(m==0xA102){Require(self==material&&*(int*)args[0]==two,"weather checked an unrelated material property");return &yes;}
  if(m==1)return &yes;
  if(m==2){++aliveCalls;auto p=args[0];if(nativeAliveCallback){auto callback=std::move(nativeAliveCallback);callback(p);}return !p||(p==source&&!sourceAlive)||unloadedStreamBundles.count(p)?&no:&yes;}
  if(m==3){id=int(uintptr_t(self));return &id;}
@@ -409,6 +412,7 @@ void Reset(){
  parentWeaponFixture=false;weaponRoot=oldWeaponRoot;fixturePathHashes.clear();
  FullResourceReload::controlledPrefabSources.clear();FullResourceReload::pendingControlledClones.clear();
  FullResourceReload::controlledPrefabPaths.clear();FullResourceReload::pendingControlledClonePaths.clear();FullResourceReload::liveControlledClones.clear();
+ FullResourceReload::liveMaterialClones.clear();FullResourceReload::pendingMaterialClones.clear();
  FullResourceReload::rawPrefabsByPath.clear();
  nullDelegateTargetCalls=0;
  performActive=performPropAlive=stalePerformProp=unrelatedPerformActive=false;performStops=0;
@@ -785,12 +789,12 @@ void SyntheticDependenciesOutsideTreeRegression(){
 }
 void SyntheticProxySyncLifecycleRegression(){
  namespace D=DemandLoadingProbe;namespace G=EiemDemandSharedGraph;using namespace Test;
- struct Fixture {uint64_t hash=0x7801;int status=0;void* bundle=nullptr;void* request=nullptr;
+ struct Fixture {uint64_t hash=0x7801;int status=0,operation=0;bool done=false;void* bundle=nullptr;void* request=nullptr;
    void* nativeResult=(void*)0x7830;unsigned submits=0,finishes=0,files=0,pendingFinishes=0;} ;
  static Fixture fixture;fixture={};
  auto previous=std::make_tuple(D::sharedApi,StartupDependencies::api,NativeBundle::api,
    D::originalSharedProxyLoadSync,D::originalSharedProxyLoadImmediate,D::originalSharedProxyLoadAsync,
-   il2cpp_field_get_value,il2cpp_runtime_invoke,il2cpp_object_new,NativeBundle::viewCallbacksReady);
+   il2cpp_field_get_value,il2cpp_field_set_value_object,il2cpp_runtime_invoke,il2cpp_object_new,NativeBundle::viewCallbacksReady);
  auto oldEnabled=D::sharedInputsEnabled.exchange(true);
  auto state=std::make_shared<D::Manifest>();state->serial=7800;state->object=RuntimeShapes::Ref::Make(dependencyManifest,false);
  auto shared=std::make_shared<D::SharedScope>(state);
@@ -803,10 +807,12 @@ void SyntheticProxySyncLifecycleRegression(){
  shared->graph.Commit({input},{},{});
  D::manifests.emplace(dependencyManifest,state);D::sharedScopes.emplace(state->serial,shared);
  auto restore=[&]{D::sharedScopes.erase(state->serial);D::manifests.erase(dependencyManifest);
+   NativeBundle::memoryRequests.erase(createRequest);
+   NativeBundle::memoryWork=!NativeBundle::memoryRequests.empty()||!NativeBundle::memoryUnloads.empty();
    NativeBundle::memoryBundles.erase((void*)0x7830);D::sharedInputsEnabled=oldEnabled;
    std::tie(D::sharedApi,StartupDependencies::api,NativeBundle::api,
      D::originalSharedProxyLoadSync,D::originalSharedProxyLoadImmediate,D::originalSharedProxyLoadAsync,
-     il2cpp_field_get_value,il2cpp_runtime_invoke,il2cpp_object_new,NativeBundle::viewCallbacksReady)=previous;};
+     il2cpp_field_get_value,il2cpp_field_set_value_object,il2cpp_runtime_invoke,il2cpp_object_new,NativeBundle::viewCallbacksReady)=previous;};
  try{
   auto& a=D::sharedApi;a.proxyHashField=(void*)0x7810;a.proxyAssetBundleField=(void*)0x7811;
   a.proxyLoadRequestField=(void*)0x7812;a.proxyLoadingOperationField=(void*)0x7813;a.proxyLoadingGroupField=(void*)0x7814;
@@ -827,8 +833,11 @@ void SyntheticProxySyncLifecycleRegression(){
   il2cpp_field_get_value=[](void* self,void* field,void* out){
     switch(uintptr_t(field)){
     case 0x7810:*(uint64_t*)out=fixture.hash;return;case 0x7811:*(void**)out=fixture.bundle;return;
-    case 0x7812:*(void**)out=fixture.request;return;case 0x7813:case 0x7814:*(int*)out=0;return;
+    case 0x7812:*(void**)out=fixture.request;return;case 0x7813:*(int*)out=fixture.operation;return;case 0x7814:*(int*)out=0;return;
     case 0x7815:*(void**)out=manager;return;default:FieldValue(self,field,out);}
+  };
+  il2cpp_field_set_value_object=[](void* target,void* field,void* value){
+    Require(target==assetProxyObject&&uintptr_t(field)==0x7812,"unexpected game proxy field write");fixture.request=value;
   };
   il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void*{
     *exception=nullptr;switch(uintptr_t(method)){
@@ -836,7 +845,9 @@ void SyntheticProxySyncLifecycleRegression(){
       fixture.bundle=args[0];fixture.status=args[0]?2:3;fixture.request=nullptr;return nullptr;
     case 0x7821:return fixture.status==1?&yes:&no;case 0x7822:return fixture.status==2?&yes:&no;
     case 0x7823:return fixture.status==3?&yes:&no;case 0x7824:return fixture.status==3||fixture.status==4?&yes:&no;
-    case 0x7825:return &zero;default:return Invoke(method,self,args,exception);}
+    case 0x7825:return &zero;case 0x7826:return fixture.done?&yes:&no;
+    case 0x7827:Require(fixture.done&&self==createRequest,"read of unfinished Bundle request");return fixture.nativeResult;
+    default:return Invoke(method,self,args,exception);}
   };
   D::originalSharedProxyLoadImmediate=[](void*,void*){
     if(fixture.request){++fixture.pendingFinishes;fixture.request=nullptr;fixture.bundle=fixture.nativeResult;fixture.status=2;return;}
@@ -874,6 +885,79 @@ void SyntheticProxySyncLifecycleRegression(){
   fixture.hash=0x7809;fixture.status=0;
   Require(!D::SharedProxyLoadSync(assetProxyObject,(void*)0x7840)&&fixture.files==1&&fixture.submits==4,
     "unmatched native proxy was intercepted or prepared author resources");
+  fixture.hash=input.key;
+  NativeBundle::api.done=(void*)0x7826;NativeBundle::api.bundle=(void*)0x7827;
+  NativeBundle::api.streamAsyncIcall=[](void*,uint32_t,uint32_t)->void*{++fixture.submits;return createRequest;};
+  auto queue=[&]{fixture.status=0;fixture.request=nullptr;fixture.bundle=nullptr;fixture.done=false;
+    Require(D::SharedProxyLoadAsync(assetProxyObject,(void*)0x7840)&&fixture.request==createRequest,
+      "async fallback did not bind the native request");};
+  fixture.nativeResult=(void*)0x7830;
+  fixture.operation=71;queue();fixture.done=true;NativeBundle::CollectMemory();
+  Require(fixture.status==1&&fixture.finishes==4&&fixture.request==createRequest,
+    "async fallback took completion from an active game operation");
+  fixture.operation=0;NativeBundle::CollectMemory();
+  Require(fixture.status==2&&fixture.finishes==5&&!fixture.request,
+    "completed request was forgotten before the game dropped its operation");
+  NativeBundle::memoryBundles.erase(fixture.nativeResult);
+  fixture.operation=72;queue();NativeBundle::CollectMemory();
+  Require(fixture.status==1&&fixture.finishes==5,"async fallback finished an incomplete request");
+  fixture.operation=0;fixture.done=true;NativeBundle::CollectMemory();
+  Require(fixture.status==1&&fixture.finishes==5,"collector ran game completion inside the Bundle getter path");
+  NativeBundle::CollectMemory();
+  Require(fixture.status==2&&fixture.finishes==6&&fixture.bundle==fixture.nativeResult&&!fixture.request,
+    "completed async fallback without a game operation left the proxy loading");
+  NativeBundle::CollectMemory();Require(fixture.finishes==6,"game proxy completed twice");
+  NativeBundle::memoryBundles.erase(fixture.nativeResult);
+  queue();fixture.request=(void*)0x7831;fixture.done=true;NativeBundle::CollectMemory();
+  NativeBundle::CollectMemory();
+  Require(fixture.status==1&&fixture.finishes==6&&fixture.request==(void*)0x7831&&
+      !NativeBundle::memoryRequests.count(createRequest),
+    "obsolete completion was applied to a different request");
+  NativeBundle::memoryBundles.erase(fixture.nativeResult);
+  shared->vfsRoutes.emplace(0x7850,input.key);
+  D::originalSharedProxyLoadAsync=[](void*,void*)->uint8_t{
+    Require(D::SharedVfsLoad(0x7850,0,true,fixture.request)&&fixture.request==createRequest,
+      "game VFS load did not return the matched EFF request");
+    fixture.status=1;return 1;
+  };
+  for(bool cancelled:{true,false}){
+    fixture.operation=73;queue();fixture.done=true;NativeBundle::CollectMemory();
+    Require(fixture.status==1&&fixture.finishes==6,"EFF completed a VFS request with an active game operation");
+    fixture.operation=0;
+    if(cancelled)fixture.status=4;
+    NativeBundle::CollectMemory();
+    Require(cancelled?(fixture.status==4&&fixture.finishes==6):
+      (fixture.status==2&&fixture.finishes==7&&fixture.bundle==fixture.nativeResult),
+      "VFS completion did not honor proxy ownership and cancellation");
+    NativeBundle::memoryBundles.erase(fixture.nativeResult);
+  }
+  fixture.operation=0;queue();fixture.done=true;
+  CompleteRuleInput(createRequest,fixture.nativeResult);
+  Require(fixture.finishes==7&&fixture.status==1,
+    "reading the request result reentered the game's native completion");
+  fixture.bundle=fixture.nativeResult;
+  NativeBundle::CollectMemory();
+  Require(fixture.finishes==7&&!NativeBundle::memoryRequests.count(createRequest),
+    "handoff replaced a Bundle the game had already published");
+  NativeBundle::memoryBundles.erase(fixture.nativeResult);
+
+  queue();CompleteRuleInput(createRequest,nullptr);
+  NativeBundle::CollectMemory();
+  Require(fixture.finishes==7&&fixture.status==1,
+    "reading a null Bundle finished a request that was still pending");
+  fixture.done=true;fixture.nativeResult=nullptr;
+  NativeBundle::CollectMemory();
+  NativeBundle::CollectMemory();
+  Require(fixture.finishes==8&&fixture.status==3&&!fixture.request,
+    "completed request with no Bundle missed the native failure path");
+
+  fixture.nativeResult=(void*)0x7830;
+  fixture.operation=74;queue();fixture.done=true;CompleteRuleInput(createRequest,fixture.nativeResult);
+  NativeBundle::memoryRequests.at(createRequest).handoffDeadline=0;
+  NativeBundle::CollectMemory();
+  Require(fixture.finishes==8&&!NativeBundle::memoryRequests.count(createRequest),
+    "expired handoff retained a completed request owned by the native operation");
+  NativeBundle::memoryBundles.erase(fixture.nativeResult);
  }catch(...){restore();throw;}restore();
 }
 void PrefabProxyLookupGenerationRegression(){
@@ -1503,9 +1587,12 @@ void SharedMetadataAliasRouteRegression(){
   if(alias==fixture.expectedAliases.end()){
     Require(proxy==fixture.nativeProxy&&queuedKey==fixture.nativeBundleKey,
       "unmatched native operation identity was changed");
+    Require(!D::activeSharedLoadRoute,"an unmatched operation acquired an EFF request owner");
   }else{
     Require(queuedKey==alias->second&&fixture.proxyKeys.at(proxy)==queuedKey,
       "scheduler operation key did not match its generation-scoped BundleProxy key");
+    Require(D::activeSharedLoadRoute&&D::activeSharedLoadRoute->proxy==proxy&&
+      D::activeSharedLoadRoute->input.key==queuedKey,"inlined async operation lost its matched proxy owner");
     G::Input input;
     Require(D::SharedInput(fixture.manifest,queuedKey,input)&&input.key==alias->second,
       "scheduler-selected generation alias did not resolve to its EFF input");
@@ -2041,6 +2128,81 @@ void ControlProgramGenerationRegression(){
  auto repaired=D::BuildInstalledGeneration();Require(repaired->packages->front().loadError.empty()&&repaired->packages->front().program->ui.empty(),"repaired INI retained old program/error");
  D::PublishInstalledGeneration(repaired);std::filesystem::remove(root/"mod.ini");auto removed=D::BuildInstalledGeneration();Require(removed->delta.removedPackages.count(instance)&&removed->packages->empty(),"actual Mod removal retained invalid-edit fallback");
  std::cout<<"PASS installed INI controls: nested discovery, shared parser, UI-only delta, invalid edit retains last-good program, repaired edit and actual removal\n";
+}
+void LuaLogicGenerationRegression(){
+ namespace D=DemandLoadingProbe;
+ const auto example=std::filesystem::absolute("examples/EFF-Functions");
+ const auto fixture=std::filesystem::absolute("bin")/("eff-lua-catalog-"+std::to_string(GetCurrentProcessId()));
+ Require(std::filesystem::create_directory(fixture),"Lua generation fixture exists");
+ struct Restore {
+  std::filesystem::path game,fixture;
+  std::shared_ptr<const D::InstalledGeneration> generation;
+  ~Restore(){gameDirectory=game;std::atomic_store(&D::installedGeneration,generation);
+   std::error_code error;std::filesystem::remove_all(fixture,error);}
+ } restore{gameDirectory,fixture,D::CurrentInstalledGeneration()};
+ gameDirectory=fixture;const auto mods=fixture/"plugin/mods";
+ std::filesystem::create_directories(mods);
+ std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>{});
+ D::PublishInstalledGeneration(D::BuildInstalledGeneration());
+ const auto root=mods/"EFF-Functions";
+ std::filesystem::copy(example,root,std::filesystem::copy_options::recursive);
+ auto added=D::BuildInstalledGeneration();
+ Require(added->packages->empty()&&added->standalone->size()==1&&added->targets.empty(),"logic Mod entered model replacement graph");
+ const auto& owner=added->standalone->front();
+ const auto instance=owner.id;
+ Require(DeclaredId(owner)=="EFF_Functions"&&owner.functional&&owner.luaScripts.size()==2&&
+         owner.luaScripts[0].global&&owner.luaScripts[0].source&&owner.luaScripts[1].environment&&
+         owner.luaScripts[1].source&&owner.defaults.at("$weather_override")==0&&
+         added->delta.addedPackages.count(instance),"example lost a Lua declaration, script or parameter");
+ EiemLuaLogic::Script script;
+ Require(script.Load(*owner.luaScripts[0].source,owner.luaScripts[0].path)&&script.Observes(),"dissolve Lua callback failed to load");
+ EiemLuaLogic::Script weather;
+ Require(weather.Load(*owner.luaScripts[1].source,owner.luaScripts[1].path)&&weather.SetsEnvironment(),
+         "weather Lua callback failed to load");
+ auto values=owner.defaults;
+ const EiemLuaLogic::Playback playback;
+ const EiemLuaLogic::ListShortcuts shortcuts=[]()->const std::vector<EiemLuaLogic::Shortcut>&{
+  static const std::vector<EiemLuaLogic::Shortcut> empty;
+  return empty;
+ };
+ const auto evaluate=[&](){return weather.Run({values,owner.defaults,playback,shortcuts,nullptr,nullptr,true},{});};
+ auto native=evaluate();
+ Require(native&&native->environment.Empty(),"disabled character effects still returned a render override");
+ Require(owner.program&&owner.program->ui.count("UIWeatherOverride")&&
+         owner.program->ui.at("UISnowIntensity").enabled&&
+         !owner.program->ui.at("UISnowIntensity").enabled->Evaluate(values),
+         "snow slider was editable while character surface override was off");
+ values.at("$weather_override")=1;
+ values.at("$snow")=1;
+ values.at("$snow_intensity")=.25;
+ values.at("$wetness_intensity")=0;
+ auto forced=evaluate();
+ Require(forced&&forced->environment.snow==.25f&&forced->environment.wetness==0.f,
+         "character surface controls did not submit both selected channel values");
+ values.at("$wetness")=0;
+ forced=evaluate();
+ Require(forced&&forced->environment.snow==.25f&&!forced->environment.wetness&&
+         owner.program->ui.at("UISnowIntensity").enabled->Evaluate(values)&&
+         !owner.program->ui.at("UIWetnessIntensity").enabled->Evaluate(values),"individual effect toggles did not release channels and gate sliders");
+ D::PublishInstalledGeneration(added);
+ {std::ofstream out(root/"weather.lua",std::ios::binary|std::ios::trunc);out<<"return {on_environment=function() end}\n";}
+ Require(!D::InstalledGenerationFilesUnchanged(*added),"publishing changed script would accept a stale snapshot");
+ auto edited=D::BuildInstalledGeneration();
+ Require(edited->delta.controlOnlyPackages.count(instance)&&edited->delta.targets.empty()&&
+         *edited->standalone->front().luaScripts[1].source!=*owner.luaScripts[1].source&&
+         *edited->standalone->front().luaScripts[0].source==*owner.luaScripts[0].source&&D::InstalledGenerationFilesUnchanged(*edited),
+         "Lua-only edit ignored or rebuilt native targets");
+ D::PublishInstalledGeneration(edited);
+ std::filesystem::remove(root/"dissolve.lua");
+ auto missing=D::BuildInstalledGeneration();
+ Require(missing->delta.controlOnlyPackages.count(instance)&&!missing->standalone->front().luaScripts[0].source&&
+         !missing->standalone->front().luaScripts[0].error.empty()&&missing->standalone->front().luaScripts[1].source,
+         "missing script retained stale logic or removed its sibling");
+ D::PublishInstalledGeneration(missing);
+ std::filesystem::remove(root/"mod.ini");
+ auto removed=D::BuildInstalledGeneration();
+ Require(removed->delta.removedPackages.count(instance)&&removed->standalone->empty(),"removed Lua Mod remained installed");
+ std::cout<<"PASS real logic Mod discovery, Format 3 control-only script edits, missing script and removal\n";
 }
 void CharacterAppearanceRegression(){
  namespace D=DemandLoadingProbe;namespace G=DemandGenerationReload;namespace C=EiemCharacterMods;
@@ -2949,6 +3111,64 @@ void StoryCloneControlRegression(bool staticMesh=false,bool sharedInput=false,bo
  PollControlledClones();Require(cloneResultReads==1,"async clone completion registered twice");
  RuntimeShapes::bound.clear();Clone(material);Require(RuntimeShapes::bound.empty()&&!sceneQueries,"unrelated clone registered a model or scanned the scene");
  std::cout<<"PASS "<<(staticMesh?"static weapon":"skinned story")<<" sync/async clone controls without world/UI callbacks, shared Mod state, native hide, no scene scan\n";
+}
+void GlobalMaterialCloneRegression(){
+ using namespace FullResourceReload;
+ Reset();
+ RuntimeShapes::enabled=true;
+ RuntimeControls::environmentScripts={{0,0}};
+ const std::string character="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0040_sweetpie_postmodel.prefab";
+ const std::string scenery="assets/beyond/dynamicassets/gameplay/prefabs/scene/fixture.prefab";
+ const auto resourceRevision=ownerRevision;
+ const auto cloneRevision=materialCloneRevision;
+ modelPath=character;
+ fixtureProxyHash=0x4A11;
+ Require(RuntimeControls::materialOverrides.empty()&&!RuntimeControls::characterSurface,
+         "character fixture started with an active material override");
+ ProxyPreload(instance,false,nullptr);
+ Require(proxyCloneResult==restoredRoot&&liveMaterialClones.at(restoredRoot).path==character&&
+         liveControlledClones.empty()&&RuntimeShapes::bound.empty()&&materialCloneRevision==cloneRevision+1,
+         "original character instantiated before the weather switch was not tracked separately");
+ namespace Surface=RuntimeCharacterSurface;
+ const Surface::PerDraw native{0x312a0084,0,0,0};weatherData=native;
+ Surface::wetShift=16;Surface::snowShift=24;
+ Surface::propertyToId=(void*)0xA101;Surface::materialHasProperty=(void*)0xA102;
+ Surface::read=[](void* renderer,int,Surface::PerDraw* value){Require(renderer==oldRenderer,"unrelated weather Renderer read");*value=weatherData;};
+ Surface::originalWrite=[](void* renderer,int,const Surface::PerDraw* value){Require(renderer==oldRenderer,"unrelated weather Renderer write");weatherData=*value;};
+ const bool wasActive=active.exchange(true);
+ RuntimeControls::characterSurface=RuntimeControls::EnvironmentBits({1.f,.5f});
+ Surface::Frame();
+ Require(weatherData[0]==0x80ff0084,"global rain and snow did not affect the live original character");
+ ForgetControlledClone(restoredRoot);
+ Surface::Frame();
+ Require(weatherData==native&&Surface::outputs.empty(),"retired vanilla model retained an overridden weather block");
+ RuntimeControls::characterSurface=0;Surface::Frame();active=wasActive;
+ Surface::read=nullptr;Surface::originalWrite=nullptr;Surface::weatherProperty.reset();
+ Require(liveMaterialClones.empty()&&materialCloneRevision==cloneRevision+2,
+         "native owner release did not remove the original material target");
+ modelPath=scenery;
+ fixtureProxyHash=0x4A12;
+ ProxyPreload(instance,false,nullptr);
+ Require(liveMaterialClones.empty(),"unselected scene prefab was tracked");
+ EiemLuaLogic::MaterialOverride rule;
+ rule.path=scenery;
+ RuntimeControls::materialOverrides={rule};
+ api.cloneDone=(void*)31;api.cloneResults=(void*)182;scheduleDone[cloneOperation]=false;
+ originalInstantiateAsync=[](void*,int,void*,void*,void*)->void*{return cloneOperation;};
+ cloneResultReads=0;
+ ProxyPreload(instance,true,nullptr);
+ PollControlledClones();
+ Require(proxyCloneResult==cloneOperation&&pendingMaterialClones.count(cloneOperation)&&
+         !cloneResultReads&&liveMaterialClones.empty(),"pending scene instance was treated as a live target");
+ scheduleDone[cloneOperation]=true;
+ PollControlledClones();
+ Require(cloneResultReads==1&&pendingMaterialClones.empty()&&liveMaterialClones.at(restoredRoot).path==scenery&&
+         liveControlledClones.empty()&&RuntimeShapes::bound.empty()&&ownerRevision==resourceRevision&&
+         !leaseRequests&&!sceneQueries,"path-selected scene target bypassed native ownership or touched the resource selection");
+ RuntimeControls::materialOverrides.clear();RuntimeControls::environmentScripts.clear();
+ RuntimeShapes::enabled=false;
+ Reset();
+ std::cout<<"PASS global material ownership: original characters before enable, exact scene path, async completion and native release\n";
 }
 void UIControlCompletionRegression(){
  Reset();RuntimeShapes::enabled=true;
@@ -4243,19 +4463,205 @@ void ToggleModsRegression(){
  std::cout<<"PASS F11 releases independent native paths on separate frames and skips a retained path's retry delay\n";
 }
 #include "retarget_generation_checks.h"
+void PrimaryRendererPartRegression() {
+ using namespace Test;
+ const auto invoke=il2cpp_runtime_invoke;
+ const auto getter=RuntimeShapes::api.rendererGameObject;
+ auto meshNames=RuntimeControls::primaryMeshNames;
+ auto specs=RuntimeControls::specs;
+ RuntimeShapes::api.rendererGameObject=(void*)0x928F;
+ RuntimeControls::primaryMeshNames={"Body"};
+ RuntimeControls::Spec part{"npc-mod","BodyPart","exact-part-binding"};
+ part.vertices=2;
+ part.target={"assets/actor/body.mesh","Body"};
+ RuntimeControls::specs={{part.marker,part}};
+ auto parents=transformParents;
+ transformParents={{right,prefabTransform}};
+ il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
+  if(method==(void*)0x928F)return self==oldRenderer?oldRoot:nullptr;
+  if(method==(void*)4&&self==oldMesh)return StringValue("Body");
+  if(method==(void*)4&&self==right)return StringValue(RendererPartTag("","exact-part-binding"));
+  return Invoke(method,self,args,error);
+ };
+ auto found=RuntimeShapes::Match(oldRenderer,oldMesh);
+ Require(found&&found->package==part.package&&found->part==part.part,
+         "NPC native-named Mesh lost the exact Renderer binding");
+ auto& declared=RuntimeControls::specs.at(part.marker);
+ declared.vertices=3;
+ Require(!RuntimeShapes::Match(oldRenderer,oldMesh),"known Mesh size mismatch accepted the primary Part anchor");
+ declared.vertices=0; // Visibility-only Catalog metadata is left lazy.
+ declared.visible=EiemExpression::Make();
+ declared.visible->op=EiemExpression::Variable;
+ declared.visible->variable="shown";
+ const auto getEnabled=RuntimeShapes::api.getEnabled;
+ const auto setEnabled=RuntimeShapes::originalEnabledSetter;
+ const auto enabled=staticEnabled;
+ RuntimeShapes::api.getEnabled=(void*)110;
+ RuntimeShapes::originalEnabledSetter=[](void*,bool value){staticEnabled=value;};
+ staticEnabled=1;
+ RuntimeControls::variables[part.package]["shown"]=0;
+ RuntimeShapes::RegisterRenderer(oldRenderer,oldMesh);
+ Require(RuntimeShapes::bound.count(oldRenderer)&&!staticEnabled,
+         "native-named primary Part with lazy Mesh metadata ignored its visibility control");
+ RuntimeControls::variables[part.package]["shown"]=1;
+ RuntimeShapes::ApplyVisibility(oldRenderer,RuntimeShapes::bound.at(oldRenderer),declared);
+ Require(staticEnabled,"native-named primary Part did not become visible again");
+ RuntimeShapes::RetireRenderer(oldRenderer);
+ RuntimeShapes::retiredNativeIntents.erase(oldRenderer);
+ RuntimeControls::variables.erase(part.package);
+ RuntimeShapes::api.getEnabled=getEnabled;
+ RuntimeShapes::originalEnabledSetter=setEnabled;
+ staticEnabled=enabled;
+ Require(!RuntimeShapes::Match(unrelatedRenderer,oldMesh),"name alone matched a different Renderer");
+ transformParents.clear();
+ Require(!RuntimeShapes::Match(oldRenderer,oldMesh),"name matched a Renderer without assembly provenance");
+ transformParents=std::move(parents);
+ RuntimeControls::primaryMeshNames=std::move(meshNames);
+ RuntimeControls::specs=std::move(specs);
+ RuntimeShapes::api.rendererGameObject=getter;
+ il2cpp_runtime_invoke=invoke;
+ std::cout<<"PASS native-named NPC Mesh binds controls only through the matched Renderer\n";
+}
+void GameRigDisplayPaletteRegression() {
+ namespace Display=RuntimeGameBones::DisplayPose;
+ static struct Fixture {
+  void *actual=nullptr,*oldPalette=nullptr,*gameReplacement=nullptr;
+  void *rootBone=nullptr,*skinningRoot=nullptr;
+  int culling=2,destroyed=0;
+  unsigned char dynamicBounds=0;
+  float weight=20;
+  float displayedX=0;
+ } fixture;
+ fixture={};
+ auto previousApi=Display::api;
+ auto previousGet=Display::originalGet;
+ auto previousSet=Display::originalSet;
+ auto previousRoots=Display::rootApis;
+ auto previousGetWeight=Display::originalGetWeight;
+ auto previousSetWeight=Display::originalSetWeight;
+ auto previousInvoke=il2cpp_runtime_invoke;
+ auto previousThread=RuntimeShapes::visibilityThread.exchange(GetCurrentThreadId());
+ auto previousDestroy=RuntimeAuthorTransforms::api.destroy;
+ auto previousMethods=RuntimeBones::methods;
+ Display::api.cloneArray=(void*)0x9290;
+ Display::api.culling=(void*)0x9291;
+ Display::api.setCulling=(void*)0x9292;
+ RuntimeAuthorTransforms::api.destroy=(void*)0x9295;
+ RuntimeBones::methods.position=(void*)0x9296;
+ RuntimeBones::methods.rotation=(void*)0x9297;
+ RuntimeBones::methods.scale=(void*)0x9297;
+ il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
+  switch(uintptr_t(method)){
+   case 0x9290:return Test::Array(FullResourceReload::ReferenceArray(self));
+   case 0x9291:return &fixture.culling;
+   case 0x9292:fixture.culling=*static_cast<int*>(args[0]);return nullptr;
+   case 0x9295:++fixture.destroyed;return nullptr;
+   case 0x9296:
+    Require(self==Test::rightBone,"display pose wrote the native actor bone");
+    fixture.displayedX=*static_cast<float*>(args[0]);return nullptr;
+   case 0x9297:return nullptr;
+   default:return Test::Invoke(method,self,args,error);
+  }
+ };
+ Display::originalGet=[](void*){return fixture.actual;};
+ Display::originalSet=[](void*,void* value){fixture.actual=value;};
+ Display::rootApis[Display::RootBone]={[](void*){return fixture.rootBone;},[](void*,void* value){fixture.rootBone=value;}};
+ Display::rootApis[Display::SkinningRoot]={[](void*){return fixture.skinningRoot;},[](void*,void* value){fixture.skinningRoot=value;}};
+ Display::originalGetWeight=[](void*,int){return fixture.weight;};
+ Display::originalSetWeight=[](void*,int,float value){fixture.weight=value;};
+ const auto renderer=Test::oldRenderer;
+ fixture.oldPalette=Test::Array(Test::leftBone);
+ fixture.actual=fixture.oldPalette;
+ auto visualPalette=Test::Array(Test::rightBone);
+ fixture.gameReplacement=Test::Array(Test::bip);
+ {
+  RuntimeGameBones::Rig rig;
+  rig.display=std::make_unique<Display::Binding>();
+  auto& binding=*rig.display;
+  using RuntimeShapes::Ref;
+  rig.animator=Ref::Make(Test::animator,true);
+  binding.animator=Ref::Make(Test::animator,true);
+  binding.root=Ref::Make(Test::newRoot,false);
+  binding.palettes.emplace(renderer,Display::Palette{Ref::Make(renderer,true),Ref::Make(fixture.oldPalette,false),
+                           Ref::Make(visualPalette,false),Ref::Make(RuntimeShapes::SourceMesh(renderer),true)});
+  auto& roots=binding.palettes.at(renderer).roots;
+  fixture.rootBone=fixture.skinningRoot=Test::leftBone;
+  for(auto& root:roots)root={Ref::Make(Test::leftBone,true),Ref::Make(Test::rightBone,false)};
+  binding.Publish();
+  Require(binding.Current()&&fixture.actual==visualPalette&&fixture.culling==0,
+          "display palette did not reach the existing Renderer");
+  Require(!fixture.dynamicBounds,"display palette enabled offscreen skinning on an existing Renderer");
+  Require(fixture.rootBone==Test::rightBone&&fixture.skinningRoot==Test::rightBone&&
+          Display::GetNativeRoot<Display::RootBone>(renderer)==Test::leftBone&&
+          Display::GetNativeRoot<Display::SkinningRoot>(renderer)==Test::leftBone,
+          "display palette and skinning roots did not switch together while preserving native reads");
+  Display::SetNativeRoot<Display::SkinningRoot>(renderer,Test::leftBone);
+  Require(fixture.skinningRoot==Test::rightBone&&binding.Current(),"native root round trip changed the displayed pose");
+  const EiemAuthorBoneAnimation::TransformSample pose{2,0,0,0,0,0,1,1,1,1};
+  RuntimeGameBones::Bone bone{Ref::Make(Test::leftBone,true),true};
+  bone.bindPose=pose;
+  rig.plan.emplace_back(nullptr,&bone);
+  rig.nativePose=true;
+  rig.faceSkeletons["Native"]=1;
+  rig.displayKeyed.insert(Test::leftBone);
+  binding.nodes.emplace(Test::leftBone,Display::Node{Ref::Make(Test::leftBone,true),Ref::Make(Test::rightBone,false)});
+  ShapeAnimation clip;
+  clip.faceTracks.resize(1);
+  RuntimeGameBones::ApplyDisplay(rig,clip,nullptr,{});
+  Require(fixture.displayedX==2&&fixture.actual==visualPalette,
+          "an NPC without a ready face component could not play its body pose");
+  const auto gameRead=Display::GetNativeBones(renderer);
+  Require(gameRead!=fixture.oldPalette&&FullResourceReload::ReferenceArray(gameRead).front()==Test::leftBone,
+          "game received the display bones or could mutate the saved native palette");
+  Display::SetNativeBones(renderer,gameRead);
+  Require(binding.Current()&&fixture.actual==visualPalette,
+          "writing the unchanged native palette replaced the playing NPC's display palette");
+  binding.SetShape(renderer,0,75);
+  Display::SetNativeWeight(renderer,0,42);
+  Require(fixture.weight==75&&Display::GetNativeWeight(renderer,0)==42,
+          "display morph overwrote native morph intent");
+  Display::SetNativeBones(renderer,fixture.gameReplacement);
+  Display::SetNativeRoot<Display::SkinningRoot>(renderer,Test::bip);
+  Require(!binding.Current(),"display binding did not observe a game palette change");
+ }
+ Require(fixture.actual==fixture.gameReplacement&&fixture.weight==42&&fixture.culling==2&&
+         fixture.rootBone==Test::leftBone&&fixture.skinningRoot==Test::bip&&
+         !fixture.dynamicBounds&&fixture.destroyed==1&&Display::installed.empty(),
+         "display retirement lost current game inputs or retained its objects");
+ Display::api=previousApi;
+ Display::originalGet=previousGet;
+ Display::originalSet=previousSet;
+ Display::rootApis=previousRoots;
+ Display::originalGetWeight=previousGetWeight;
+ Display::originalSetWeight=previousSetWeight;
+ RuntimeShapes::visibilityThread=previousThread;
+ RuntimeAuthorTransforms::api.destroy=previousDestroy;
+ RuntimeBones::methods=previousMethods;
+ il2cpp_runtime_invoke=previousInvoke;
+ std::cout<<"PASS display palette and morph ownership preserve native reads, live writes and retirement\n";
+}
+
 void GameRigSkinBoundsRegression() {
  using namespace RuntimeGameBones;
  static auto unrelatedSkin=reinterpret_cast<void*>(0x9200);
  static auto solver=reinterpret_cast<void*>(0x9217);
+ static auto companionBone=reinterpret_cast<void*>(0x9219);
  struct Fixture {
   std::map<void*,unsigned char> dynamic;
   std::vector<void*> skins;
   std::array<float,3> position{};
+  std::array<float,3> companionPosition{};
   std::array<float,4> rotation{0,0,0,1};
   std::array<float,3> scale{1,1,1};
-  int frame=0,collections=0,writes=0,ikCalls=0;
+  int frame=0,collections=0,writes=0,ikCalls=0,clothCalls=0;
+  bool dialogSetup=false;
+  float sourceShape=10,authorShape=0;
+  std::array<float,3> physicsLocal{};
+  float simulate=.25f,blend=.5f,clothInput=0,displayedPhysics=0,previousSolve=4.f;
+  int clothCompletes=0;
+  bool animatorBuffer=false,fallbackCloth=false,failProjectionWrite=false,writeFirst=false;
   bool failPose=false;
-  unsigned char animatorEnabled=1,keepAnimatorState=0,otherAnimatorEnabled=1;
+  unsigned char animatorEnabled=1,keepAnimatorState=0,otherAnimatorEnabled=1,solverActive=0;
  };
  static Fixture fixture;
  fixture={};
@@ -4290,11 +4696,17 @@ void GameRigSkinBoundsRegression() {
    case 0x9206:return Test::prefabTransform;
    case 0x9207:
     if(std::exchange(fixture.failPose,false))throw std::runtime_error("fixture pose read failure");
-    return fixture.position.data();
+    if(self==Test::leftBone)return fixture.physicsLocal.data();
+    return (self==companionBone?fixture.companionPosition:fixture.position).data();
    case 0x9208:return fixture.rotation.data();
    case 0x9209:return fixture.scale.data();
-   case 0x920A:std::copy_n(static_cast<float*>(args[0]),3,fixture.position.begin());return nullptr;
-   case 0x920B:std::copy_n(static_cast<float*>(args[0]),4,fixture.rotation.begin());return nullptr;
+   case 0x920A:
+    if(self==Test::rightBone)fixture.displayedPhysics=*static_cast<float*>(args[0]);
+    else std::copy_n(static_cast<float*>(args[0]),3,(self==companionBone?fixture.companionPosition:fixture.position).begin());
+    return nullptr;
+   case 0x920B:
+    if(std::exchange(fixture.failProjectionWrite,false))throw std::runtime_error("fixture partial pose write failure");
+    std::copy_n(static_cast<float*>(args[0]),4,fixture.rotation.begin());return nullptr;
    case 0x920C:std::copy_n(static_cast<float*>(args[0]),3,fixture.scale.begin());return nullptr;
    case 0x920D:return &fixture.frame;
    case 0x920E:return self==Test::unrelatedRenderer?Test::foreignRoot:Test::skeletonRoot;
@@ -4310,15 +4722,28 @@ void GameRigSkinBoundsRegression() {
     fixture.animatorEnabled=*static_cast<unsigned char*>(args[0]);return nullptr;
    case 0x9214:return &fixture.keepAnimatorState;
    case 0x9215:fixture.keepAnimatorState=*static_cast<unsigned char*>(args[0]);return nullptr;
-   case 0x9216:{static unsigned char inactive=0;return &inactive;}
+   case 0x9216:return &fixture.solverActive;
+   case 0x9218:return nullptr;
+   case 0x921A:return *static_cast<int*>(args[0])==0?&fixture.sourceShape:&fixture.authorShape;
+   case 0x921B:(*static_cast<int*>(args[0])==0?fixture.sourceShape:fixture.authorShape)=*static_cast<float*>(args[1]);return nullptr;
+   case 0x9221:return self;
+   case 0x9222:return &fixture.animatorEnabled;
+   case 0x9223:return nullptr;
    default:return Test::Invoke(method,self,args,error);
   }
  };
  Package package;package.id="AnimationMod";package.defaults["$speed"]=1;
  const BoneTarget key{"Native","Root/Bip001/Left"};
+ const BoneTarget companionKey{"Companion","Root/Hip"};
  const TransformSample pose{1,0,0,0,0,0,1,1,1,1};
  ShapeAnimation clip;clip.id="Clip";clip.duration=4;clip.speedVariable="$speed";clip.clipClock=true;
  clip.boneTracks.push_back({key.first,key.second,{pose,pose}});
+ const TransformSample companionEnd{4,0,0,0,0,0,1,1,1,1};
+ clip.boneTracks.push_back({companionKey.first,companionKey.second,{pose,companionEnd}});
+ for(const auto* variable:{"$source_shape","$author_shape"}){
+  package.defaults[variable]=0;
+  clip.tracks[variable]={0,1};
+ }
  package.shapeAnimations[clip.id]=clip;
  auto synchronized=clip;
  synchronized.id="Synchronized";synchronized.clipClock=false;synchronized.gameClock=true;
@@ -4383,6 +4808,240 @@ void GameRigSkinBoundsRegression() {
  Require(!fixture.animatorEnabled&&RuntimeControls::animations.at(package.id).clips.at(clip.id).paused&&fixture.dynamic.at(Test::newRenderer)==1&&
          fixture.dynamic.at(Test::oldRenderer)==0,
          "control-only F10 did not rebuild bounds for the retained paused pose");
+ RuntimeStory::installed=true;
+ const auto previousInstance=std::exchange(FullResourceReload::api.instance,(void*)0x9218);
+ const auto previousGetWeight=std::exchange(RuntimeShapes::api.getWeight,(void*)0x921A);
+ const auto previousSetWeight=std::exchange(RuntimeShapes::api.setWeight,(void*)0x921B);
+ rig.bones.emplace(companionKey,Bone{Ref::Make(companionBone,true),false,1});
+ auto& storyShapes=rig.shapes[Test::newRenderer];
+ storyShapes.renderer=Ref::Make(Test::newRenderer,true);
+ storyShapes.mesh=Ref::Make(Test::newMesh,false);
+ BindShapeChannels(storyShapes,{{"Game",0}},{{"Game","$source_shape"}},{"$source_shape"},true);
+ BindShapeChannels(storyShapes,{{"Author",1}},{{"Author","$author_shape"}},{"$author_shape"});
+ shapeOwners[Test::newRenderer].insert(&rig);
+ rig.planDirty=true;
+ Require(RuntimeControls::SeekAnimation(graph->front(),clip,1),"pre-story pose seek failed");
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ RuntimeStory::originalMainPrepare=[](void*,void*,void*){
+  RuntimeStory::Refresh();
+  Require(RuntimeControls::storyOwnsAnimation&&fixture.animatorEnabled&&!fixture.keepAnimatorState&&
+          fixture.position[0]==0&&fixture.dynamic.at(Test::newRenderer)==0&&
+          fixture.companionPosition[0]==1.75f&&fixture.sourceShape==10&&fixture.authorShape==25,
+          "native story setup observed the paused Mod pose, Animator or bounds");
+  SolveIk(solver,nullptr);
+  Require(fixture.position[0]==2,"native solver was skipped inside story setup");
+  fixture.position[0]=0;
+ };
+ RuntimeStory::MainPrepare(nullptr,nullptr,nullptr);
+ auto& storyPlayer=RuntimeControls::animations.at(package.id);
+ Require(storyPlayer.clips.at(clip.id).playing&&storyPlayer.clips.at(clip.id).paused&&
+         storyPlayer.clips.at(clip.id).time==1,
+         "story reset the running animation group or its paused playhead");
+ std::set<std::string> changed;
+ fixture.position[0]=2;
+ fixture.sourceShape=80;
+ Require(RuntimeControls::SeekAnimation(graph->front(),clip,2),"story rejected animation scrubbing");
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.animatorEnabled&&fixture.position[0]==2&&fixture.sourceShape==80&&
+         fixture.companionPosition[0]==2.5f&&fixture.authorShape==50&&fixture.dynamic.at(Test::newRenderer)==0,
+         "story seek did not isolate the authored bone and shape from native output");
+ Require(RuntimeControls::SwitchAnimationGroup(graph->front(),clip,changed),"story rejected animation group selection");
+ RuntimeControls::AdvanceAnimations(3);
+ ++fixture.frame;
+ const auto previousCloth=originalCloth;
+ originalCloth=[](void*,void*){
+  Require(fixture.animatorEnabled&&fixture.position[0]==2&&fixture.companionPosition[0]==3.25f,
+          "the cloth solver observed a stale author pose or an overwritten native pose");
+  ++fixture.clothCalls;
+ };
+ UpdateCloth(nullptr,nullptr);
+ originalCloth=previousCloth;
+ DispatchAnimation(group,Stage::Tail);
+ Require(storyPlayer.clips.at(clip.id).time==3&&fixture.animatorEnabled&&fixture.position[0]==2&&
+         fixture.sourceShape==80&&fixture.companionPosition[0]==3.25f&&fixture.authorShape==75&&fixture.clothCalls==1,
+         "story playback did not advance author tracks independently of the native actor");
+ auto& pending=DemandGenerationReload::pending;
+ const auto queued=std::make_shared<DemandGenerationReload::Prepared>();
+ const auto previousPending=std::exchange(pending,queued);
+ const bool reloadActive=std::exchange(DemandGenerationReload::active,false);
+ DemandGenerationReload::Frame();
+ Require(pending==queued,"story consumed a queued resource reload");
+ std::vector<DemandGenerationReload::PathReload> previousPaths;
+ previousPaths.swap(DemandGenerationReload::reloads);
+ auto& dormant=DemandGenerationReload::reloads.emplace_back();
+ dormant.path="queued unrelated prefab";
+ const auto previousCursor=std::exchange(DemandGenerationReload::cursor,0);
+ DemandGenerationReload::active=true;
+ DemandGenerationReload::Frame();
+ Require(!dormant.rawCaptured&&dormant.lastError.empty()&&DemandGenerationReload::active,
+         "story began a new Prefab reload turn in an already published transaction");
+ previousPaths.swap(DemandGenerationReload::reloads);
+ DemandGenerationReload::cursor=previousCursor;
+ pending=previousPending;
+ DemandGenerationReload::active=reloadActive;
+ RuntimeStory::Refresh();
+ Require(!RuntimeControls::storyOwnsAnimation&&storyPlayer.clips.at(clip.id).time==3,
+         "story cleanup reset the author's playhead");
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ Require(!fixture.animatorEnabled&&fixture.position[0]==1&&fixture.sourceShape==75,
+         "native animation output did not return after story cleanup");
+ RuntimeStory::originalDialogSetup=[](void*,unsigned char synchronous,void*){
+  Require(synchronous&&RuntimeControls::storyOwnsAnimation&&fixture.animatorEnabled&&fixture.position[0]==2&&fixture.sourceShape==80,
+          "native dialog setup ran before Mod pose handoff");
+  fixture.dialogSetup=true;
+ };
+ RuntimeStory::DialogSetup(nullptr,1,nullptr);
+ Require(fixture.dialogSetup&&storyPlayer.clips.at(clip.id).time==3,
+         "native dialog interrupted the author's playhead");
+ RuntimeStory::Refresh();
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
+ RuntimeStory::originalMainStart=[](void*,void* handle,unsigned char force,void*){
+  Require(handle==Test::oldRoot&&force&&RuntimeControls::storyOwnsAnimation&&fixture.animatorEnabled&&
+          fixture.position[0]==2&&fixture.companionPosition[0]==3.25f,
+          "the deferred cutscene callback used the Mod pose or lost its original arguments");
+ };
+ RuntimeStory::MainStart(nullptr,Test::oldRoot,1,nullptr);
+ RuntimeStory::Refresh();
+ RuntimeStory::installed=false;
+ FullResourceReload::api.instance=previousInstance;
+ fixture.solverActive=1;
+ storyPlayer.Play(unmatched);
+ Require(RuntimeControls::SeekAnimation(graph->front(),unmatched,2),"author-only pose seek failed");
+ ++fixture.frame;
+ const auto ikCalls=fixture.ikCalls;
+ SolveIk(solver,nullptr);
+ Require(fixture.ikCalls==ikCalls+1&&fixture.companionPosition[0]==3.25f,
+         "native IK dispatched or changed the author-only animation");
+ originalCloth=[](void*,void*){
+  Require(fixture.animatorEnabled&&fixture.position[0]==2&&fixture.companionPosition[0]==2.5f,
+          "an active native solver prevented author-only pose input to cloth");
+  fixture.companionPosition[0]=2.75f;
+  ++fixture.clothCalls;
+ };
+ UpdateCloth(nullptr,nullptr);
+ originalCloth=previousCloth;
+ DispatchAnimation(group,Stage::Tail);
+ Require(fixture.clothCalls==2&&fixture.companionPosition[0]==2.75f,
+         "the animation tail discarded the cloth solver's output");
+ fixture.solverActive=0;
+ // Exercise display playback before the render tail can write the display rig.
+ // The native read job must see the author's pose without disabling the Animator.
+ const auto previousDisplayMode=std::exchange(useDisplayPlayback,true);
+ const auto previousDisplayEnabled=std::exchange(DisplayPose::enabled,true);
+ namespace Cloth=GameAnimationCloth;
+ const auto previousProjection=std::exchange(Cloth::projectionReady,true);
+ const auto previousClothApi=Cloth::api;
+ Cloth::api.process=(void*)0x9221;Cloth::api.running=(void*)0x9222;
+ Cloth::api.apply=(void*)0x9223;Cloth::api.simulate=(void*)0x9224;Cloth::api.blend=(void*)0x9225;
+ const auto previousField=il2cpp_field_get_value;
+ const auto previousSetField=il2cpp_field_set_value;
+ const auto previousStaticField=il2cpp_field_static_get_value;
+ il2cpp_field_get_value=[](void* self,void* field,void* out){
+  if(field==(void*)0x9224||field==(void*)0x9225){
+   *static_cast<float*>(out)=field==(void*)0x9224?fixture.simulate:fixture.blend;
+  }else Test::FieldValue(self,field,out);
+ };
+ il2cpp_field_set_value=[](void*,void* field,void* value){
+  (field==(void*)0x9224?fixture.simulate:fixture.blend)=*static_cast<float*>(value);
+ };
+ il2cpp_field_static_get_value=[](void*,void* out){*static_cast<unsigned char*>(out)=fixture.animatorBuffer;};
+ const auto previousRead=Cloth::originalRead;
+ const auto previousReadSchedule=Cloth::originalScheduleRead;
+ const auto previousWriteSchedule=Cloth::originalScheduleWrite;
+ const auto previousComplete=Cloth::complete;
+ Cloth::originalRead=[](void*,Cloth::JobHandle input,void*){
+  Cloth::JobHandle result{};
+  Cloth::ScheduleRead(&input,(void*)0x9230,8,&result);
+  return result;
+ };
+ Cloth::originalScheduleRead=[](void*,void*,int,Cloth::JobHandle* result){*result={1,0};};
+ Cloth::originalScheduleWrite=[](void*,void* array,Cloth::JobHandle* result){
+  *result={array==(void*)0x9230?2ull:3ull,0};
+ };
+ Cloth::complete=[](Cloth::JobHandle* handle){
+  ++fixture.clothCompletes;
+  if(handle->group==1)fixture.clothInput=fixture.position[0];
+  if(handle->group==2)fixture.physicsLocal[0]=fixture.previousSolve-fixture.position[0];
+ };
+ rig.clothBound=true;
+ auto& chain=rig.cloth.emplace_back();
+ chain.component=Ref::Make(Test::oldRoot,true);
+ chain.roots.push_back(Ref::Make(Test::left,true));
+ storyPlayer.Play(clip);
+ ++fixture.frame;
+ originalCloth=[](void*,void*){
+  Require(fixture.animatorEnabled&&fixture.position[0]==2,"cloth entry observed a modified story pose");
+  fixture.failProjectionWrite=fixture.fallbackCloth;
+  auto read=Cloth::ReadTransform(nullptr,{4,0},nullptr);
+  Cloth::Complete(read);
+  Require(fixture.position[0]==2,"cloth read leaked the displayed pose back to the game");
+  Cloth::JobHandle dependency{},write{};
+  Cloth::ScheduleWrite(&dependency,(void*)0x9231,&write);
+  Require(write.group==3,"unrelated Transform job was completed by the display animation");
+  if(!fixture.writeFirst)fixture.previousSolve=fixture.clothInput+3.f;
+  Cloth::ScheduleWrite(&dependency,(void*)0x9230,&write);
+  Cloth::Complete(write);
+  Require(fixture.position[0]==2,"cloth write leaked the displayed pose back to the game");
+  if(fixture.writeFirst)fixture.previousSolve=fixture.clothInput+3.f;
+ };
+ UpdateCloth(nullptr,nullptr);
+ Require(fixture.clothInput==1&&fixture.physicsLocal[0]==3&&fixture.clothCompletes==3,
+         "native cloth read or synchronous write used the game's pose instead of the displayed animation");
+ Require(fixture.simulate==.25f&&fixture.blend==.5f,"after cloth, gameplay weights did not restore");
+ fixture.writeFirst=true;
+ fixture.previousSolve=6;
+ ++fixture.frame;
+ rig.display=std::make_unique<DisplayPose::Binding>();
+ rig.display->nodes.emplace(Test::leftBone,DisplayPose::Node{Ref::Make(Test::leftBone,true),Ref::Make(Test::rightBone,false)});
+ rig.displayClothBones.push_back(Test::leftBone);
+ rig.lastDisplayFrame=fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ Require(fixture.clothInput==1&&fixture.physicsLocal[0]==5&&fixture.displayedPhysics==5,
+         "previous-frame native cloth output did not reach the display bone after the render tail");
+ fixture.animatorBuffer=true;
+ ++fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ Require(fixture.clothInput==2,"unsupported animator-buffer mode still borrowed the author pose");
+ fixture.animatorBuffer=false;
+ fixture.fallbackCloth=true;
+ ++fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ Require(fixture.clothInput==2&&fixture.position[0]==2&&fixture.simulate==.25f&&fixture.blend==.5f,
+         "a failed projection did not fall back to original reads and writes");
+ fixture.fallbackCloth=false;
+ storyPlayer.Stop(clip);
+ ++fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ Require(fixture.clothInput==2&&fixture.position[0]==2,"stopping playback left the cloth projection active");
+ originalCloth=previousCloth;
+ Cloth::originalRead=previousRead;
+ Cloth::originalScheduleRead=previousReadSchedule;
+ Cloth::originalScheduleWrite=previousWriteSchedule;
+ Cloth::complete=previousComplete;
+ Cloth::api=previousClothApi;
+ Cloth::projectionReady=previousProjection;
+ il2cpp_field_get_value=previousField;
+ il2cpp_field_set_value=previousSetField;
+ il2cpp_field_static_get_value=previousStaticField;
+ rig.cloth.clear();
+ DisplayPose::enabled=previousDisplayEnabled;
+ useDisplayPlayback=previousDisplayMode;
+ fixture.position[0]=0;
+ RestoreBone(rig.bones.at(companionKey));
+ rig.bones.erase(companionKey);
+ RestoreShapes(storyShapes);
+ rig.shapes.clear();
+ shapeOwners.erase(Test::newRenderer);
+ RuntimeShapes::api.getWeight=previousGetWeight;
+ RuntimeShapes::api.setWeight=previousSetWeight;
+ fixture.ikCalls=1;
+ RuntimeControls::animations.at(package.id).Play(clip);
+ ++fixture.frame;
+ DispatchAnimation(group,Stage::Tail);
  RuntimeControls::animations.at(package.id).Stop(clip);
  ++fixture.frame;
  DispatchAnimation(group,Stage::Tail);
@@ -4454,10 +5113,12 @@ void GameRigSkinBoundsRegression() {
  RuntimeShapes::api.bones=previousBones;
  FullResourceReload::api.components=previousComponents;
  api=previousApi;
- std::cout<<"PASS Animator suspension, IK suppression and skin bounds across Mods, pause, clip changes, retirement, F10, stop and failed pose\n";
+ std::cout<<"PASS Animator suspension, IK suppression and skin bounds across Mods, pause, clip changes, retirement, F10, story handoff, stop and failed pose\n";
+ std::cout<<"PASS display cloth samples the animation and delivers synchronous and cross-frame output with scoped native pose restoration\n";
 }
 void GameRigAnimationRegression(){
  using namespace RuntimeGameBones;
+ PrimaryRendererPartRegression();GameRigDisplayPaletteRegression();
  GameRigSkinBoundsRegression();
  {
   const auto previousGetter=RuntimeShapes::api.getEnabled;
@@ -4646,11 +5307,13 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--story-controls"){
    StoryCloneControlRegression(true,true);StoryCloneControlRegression(true,true,false);
    StoryCloneControlRegression(false,true,true,true);return 0;}
+  if(argc==2&&std::string(argv[1])=="--global-material-owners"){GlobalMaterialCloneRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--shared-world-ui-weapon"){Entry::logFile=stdout;SharedWorldUIWeaponGenerationRegression();Entry::logFile=nullptr;return 0;}
   if(argc==2&&std::string(argv[1])=="--weapon-owner-closure"){Entry::logFile=stdout;ParentWeaponGenerationRegression(true);ParentWeaponGenerationRegression(true,false);Entry::logFile=nullptr;std::cout<<"PASS weapon-only F10 uses native owner, detached weapon, absent observation, unrelated character isolation and retry\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--unloaded-prefab-proxy"){PrefabProxyAlreadyUnloadedRegression();std::cout<<"PASS historical unloaded prefab proxy retirement preserves the active-holder barrier\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--retained-world-owner"){PrefabProxyRetainedWorldOwnerRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--installed-controls"){StandaloneControlPublicationRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--lua-generation"){LuaLogicGenerationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--toggle-mods"){ToggleModsRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--character-appearance"){CharacterAppearanceRegression();return 0;}
   if(argc==3&&std::string(argv[1])=="--installed-character-appearance"){InstalledCharacterAppearanceRegression(argv[2]);return 0;}
@@ -4658,6 +5321,7 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--issue6-handoff"){NativeSourceHandoffRegression();std::cout<<"PASS issue6 native handoff\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--cross-group-root"){CrossGroupRootDeclarationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--synthetic-unload"){SyntheticUnloadDependencyRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--synthetic-proxy-lifecycle"){SyntheticProxySyncLifecycleRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--shared-metadata-alias"){SharedMetadataAliasRouteRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--demand-world-reload-turn"){DemandWorldReloadTurnRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--demand-ui-owner-retire"){DemandUIOwnerRetirementRegression();DemandUIPendingRequestRegression();return 0;}
@@ -4781,6 +5445,7 @@ int main(int argc,char** argv){
   check("other character without previous Mod bindings",OtherCharacterOwnerRegression);
   check("model completion control registration",ModelControlRegistrationRegression);
   check("Timeline clones inherit the shared Mod controls",[]{StoryCloneControlRegression();StoryCloneControlRegression(true);StoryCloneControlRegression(true,true);StoryCloneControlRegression(true,true,false);StoryCloneControlRegression(false,true,true,true);});
+  check("global material rules observe original native Prefab owners",GlobalMaterialCloneRegression);
   check("dependency-only weapon logical Bundle route",DependencyOnlyMeshRouteRegression);
   check("part callback binding",PartCallbackBindingRegression);
   check("add first/current vanilla character",[]{FullFrameRegression(false,true);});check("delete last world Mod",[]{FullFrameRegression(false,true,true);});

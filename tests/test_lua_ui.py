@@ -26,6 +26,27 @@ int main() {
   EiemLuaUi a("a/UI"), b("b/UI");
   EiemLuaUi reset("reset/UI");CHECK(reset.Load("return function() mod.set('$size',mod.default('$size')) end","reset.lua"));
   CHECK(frame(reset,vars,writes,{{"$size",.8}}) && writes.at("$size")==.8 && !writes.count("$other"));
+  EiemControlProgram::Program program;
+  program.parameters["$size"]={};
+  auto& material=program.bindings.emplace_back();
+  material.id="BindingBody";material.target="material.float";material.variable="$binding_BindingBody";
+  std::string expressionError;
+  material.value=EiemExpressionParser("$size",expressionError).Parse();
+  vars[material.variable]=.25;
+  EiemLuaUi shared("shared/UI");
+  CHECK(shared.Load(R"lua(return function()
+    assert(mod.get_material("BindingBody") == .25)
+    mod.set_material("BindingBody", .5)
+    assert(mod.get_material("BindingBody") == .5 and mod.get("$size") == .5)
+    mod.tween_material("BindingBody", .9, .4)
+    mod.clear_material("BindingBody")
+  end)lua","material.lua"));
+  io.DisplaySize={800,600};io.DeltaTime=1.f/60;
+  ImGui::NewFrame();const bool materialOk=shared.Draw(vars,writes,{},nullptr,{},&program);ImGui::Render();
+  auto materialRequests=shared.TakeRequests();
+  CHECK(materialOk&&writes.at("$size")==.5&&materialRequests.size()==3&&
+        materialRequests[1].operation==EiemCustomGui::Operation::TweenMaterial&&materialRequests[1].seconds==.4);
+  vars.erase(material.variable);
   const char *source=R"lua(
     local count=0
     return function()
@@ -65,7 +86,11 @@ int main() {
   EiemLuaUi playback("playback/UI");
   CHECK(playback.Load("return function() local state,time=mod.animation_state('clip'); "
                       "if state=='paused' then mod.set('$other',time) end end","playback.lua"));
-  CHECK(frame(playback,vars,writes,{},nullptr,{{"clip",{true,true,false,.75}}}));
+  EiemSampledAnimation::Playback paused;
+  paused.playing = true;
+  paused.paused = true;
+  paused.time = .75;
+  CHECK(frame(playback,vars,writes,{},nullptr,{{"clip",paused}}));
   CHECK(writes.at("$other")==.75);
 
   for (const char *bad : {

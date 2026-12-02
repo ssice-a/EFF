@@ -203,6 +203,24 @@ void TextureDdsResize(){
  auto save=[](const std::filesystem::path& path,const Bytes& bytes){
   std::ofstream file(path,std::ios::binary|std::ios::trunc);Require(bool(file),"Texture smoke output open failed");
   file.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));Require(bool(file),"Texture smoke output write failed");};
+ EiemRuntimeAuthorDirectory::TextureAsset ramp;
+ ramp.id="TextureRamp";ramp.ddsFile="textures/ramp.dds";ramp.source=setup.textureTarget;
+ for(unsigned format:{25u,27u,4u}){
+  auto data=EiemDdsTexture::Header(256,1,9,format,true);
+  data.resize(data.size()+EiemDdsTexture::MipBytes(256,1,9,format));
+  save(output/ramp.ddsFile,data);
+  auto opened=Demand::OpenTexture(output,ramp);
+  if(format==4)Require(opened->dds&&!opened->GameOwned()&&opened->replacement.mips==9,
+    "safe narrow RGBA8 DDS lost its mip chain");
+  else Require(opened->GameOwned()&&!opened->input&&!opened->dds&&
+    opened->source.path==ramp.source.path&&opened->source.asset==ramp.source.asset,
+    "narrow BC DDS reached native Texture2D instead of reusing the logical game source");
+ }
+ const auto bc=EiemDdsTexture::Header(256,4,9,25,true);
+ const auto layoutAtCap=EiemDdsTexture::LimitSize(EiemDdsTexture::Parse(bc,
+  bc.size()+EiemDdsTexture::MipBytes(256,4,9,25)),128);
+ Require(layoutAtCap.width==256&&layoutAtCap.height==4,
+  "DDS size cap made a sub-block BC mip the new base texture");
  save(output/"textures/body.effres",File::Encode(3,{},scaffold.bytes));
  auto dds=EiemDdsTexture::Header(8,8,1,25,false);Bytes ddsPixels(64,0x5A);dds.insert(dds.end(),ddsPixels.begin(),ddsPixels.end());
  save(output/"textures/body.dds",dds);

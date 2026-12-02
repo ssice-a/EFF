@@ -15,6 +15,7 @@ inline std::string ModLabel(const EiemDirectory::Package& p){
 }
 inline bool HasKeys(const EiemDirectory::Package& p){
   return p.customGui.key.vk||(p.program&&!p.program->events.empty())||!p.bindings.empty()||
+      std::any_of(p.luaScripts.begin(),p.luaScripts.end(),[](const auto& script){return !script.keys.empty();})||
     std::any_of(p.shapeAnimations.begin(),p.shapeAnimations.end(),[](const auto& row){return row.second.key.vk!=0;});
 }
 inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){
@@ -153,7 +154,8 @@ public:
       }
       if(command.action==Action::GuiRequests&&last.action==command.action&&last.revision==command.revision&&last.scope==command.scope&&
          last.package==command.package&&command.requests.size()==1&&last.requests.size()==1&&
-         command.requests[0].operation==EiemCustomGui::Operation::Set&&last.requests[0].operation==command.requests[0].operation&&
+         (command.requests[0].operation==EiemCustomGui::Operation::Set||command.requests[0].operation==EiemCustomGui::Operation::SetMaterial)&&
+         last.requests[0].operation==command.requests[0].operation&&
          last.requests[0].name==command.requests[0].name){
         last.requests[0].value=command.requests[0].value;return true;
       }

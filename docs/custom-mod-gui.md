@@ -12,7 +12,48 @@ gui_enabled=1
 
 把脚本和图片放在 Mod 目录内。路径以 `mod.ini` 所在目录为起点。`gui_key` 可省略，也可写 `Ctrl+F8` 等组合键。组合键会精确匹配修饰键，例如 `Ctrl+Insert` 不会触发普通 `Insert`。打开 Ins，在「手动调整」中选择 Mod，即可打开面板或更改「允许作者面板」。该开关即时生效并写入 `gui_enabled`。Ins 的 Mod 按键开关也控制 `gui_key`，仍可用 Ins 手动打开已允许的面板。修改脚本、图片或 INI 后按 F10。对同一 Mod 输出目录重新导出时，Blender 会保留这三个字段和作者的 GUI 文件。
 
-## 示例
+## 让快捷键和 Lua 按钮共用一个动作
+
+在使用 `controls=ini` 的 Format 3 Mod 的 `mod.ini` 中加入下面三个节，保留原有资源声明。设好本页开头的 `gui_script` 后，把对应脚本保存为 `ui/panel.lua`。
+
+```ini
+[ParameterOutfitStyle]
+variable=$outfit_style
+type=int
+default=0
+min=0
+max=1
+public=true
+ui.type=number
+label=服装款式
+
+[ActionToggleOutfitStyle]
+public=true
+label=切换服装款式
+code=
+    $outfit_style = 1 - $outfit_style
+
+[EventToggleOutfitStyle]
+key=F7
+trigger=press
+action=ActionToggleOutfitStyle
+```
+
+```lua
+return function()
+  if imgui.Begin("服装设置###OutfitSettings", true) then
+    imgui.Text(string.format("款式 %d", mod.get("$outfit_style")))
+    if imgui.Button("切换款式") then
+      mod.invoke("ActionToggleOutfitStyle")
+    end
+  end
+  imgui.End()
+end
+```
+
+按 F10 重新加载。关闭所有面板后用 F7 切换款式值，再按 F8 打开作者面板查看。Lua 按钮和 Ins 参数页操作的是同一个值。此例可独立验证控制链路，实际服装还需在对应 Part 上设置 `visible=$outfit_style == 0` 或 `visible=$outfit_style == 1`。已有 Blender 材质切换组也可直接复用其导出的变量或按键节。
+
+## 图片按钮、材质滑块与动画示例
 
 下面的脚本使用已经绑定到材质的 `$opacity`、作者动作 `ActionOutfit` 和动画 ID `Idle`。替换成你的 INI 使用的名称，并把预览图存为 `ui/outfit.png`。
 
@@ -48,12 +89,14 @@ end
 
 | 接口 | 用法 |
 | --- | --- |
-| `mod.api_version` | 当前为 `1` |
+| `mod.api_version` | 当前为 `2` |
 | `mod.get(name)`、`mod.default(name)` | 读取当前生效值和作者默认值。同一帧的 `mod.set` 可立即读回 |
 | `mod.set(name, value)` | 修改已声明的数值变量，布尔变量传 `0` 或 `1` |
+| `mod.get_material(binding)`、`mod.set_material(binding, value)` | 读取或修改当前 Mod 的材质绑定。写入和 Ins 参数共用同一状态 |
+| `mod.tween_material(binding, value, seconds)`、`mod.clear_material(binding)` | 开始或结束临时材质过渡。绑定使用 `[Binding…]` 的段名 |
 | `mod.invoke(actionId)` | 执行 INI 中的 `[Action…]`，参数为完整节名 |
 | `mod.trigger(keyId)` | 执行旧式 `[Key…]` 的 `press` 或 `cycle` 行为，参数为完整节名 |
-| `mod.play(clip)`、`mod.pause(clip)`、`mod.stop(clip)` | 控制当前 Mod 的动画，参数为动画 ID |
+| `mod.play(clip)`、`mod.pause(clip)`、`mod.stop(clip)` | 控制当前 Mod 的动画，参数为动画 ID。`pause` 在播放与暂停之间切换，`play` 可恢复暂停的动画 |
 | `mod.animation_state(clip)` | 返回 `"stopped"`、`"playing"` 或 `"paused"`，第二个返回值为当前播放时间（秒） |
 | `imgui.Image(path, width, height [, u0, v0, u1, v1])` | 显示 PNG、JPEG 或 DDS BC7。加载后，省略宽高时使用原始尺寸，只指定一边时保持比例 |
 | `imgui.ImageButton(id, path, width, height [, u0, v0, u1, v1])` | 绘制图片按钮并返回是否点击。每个按钮使用独立的 `id` |
@@ -68,6 +111,14 @@ end
 其余已开放控件包括文字、换行、分隔线、同一行布局、子窗口、组、表格、折叠标题、单选按钮、进度条、悬停提示和禁用区域。通过 `SetNextWindowSize`、`SetNextWindowPos`、`PushStyleColor`、`PushStyleVar` 等设置布局及样式。每次调用 `Begin` 和 `BeginChild` 都要调用对应的 `End` 和 `EndChild`。`Begin(title, true)` 显示关闭按钮。
 
 可用 Lua 的函数、条件、表、字符串和数学运算组合控件。同一帧的修改按调用顺序交给游戏线程，复用 INI 的变量范围、显隐、材质和动画逻辑。执行结果在后续帧反映到读取值。Lua 可用基础函数、`math`、`string`、`table` 和 `utf8`，文件读取限于 EFF 提供的脚本与图片加载接口。脚本出错会关闭该作者面板，错误显示在相应 Mod 的 Ins 页面和 `eff_log.txt`。
+
+### 脚本何时运行
+
+打开作者面板时执行脚本顶层，取得它返回的绘制函数。面板显示期间，宿主逐帧调用该函数，`mod` 和 `imgui` 的函数在这里使用。关闭面板会释放 Lua 状态，F10 会重建已打开面板的脚本状态。需要跨面板或跨会话保留的值应使用 INI 参数，跨游戏重启可为可写参数设置 `persist=true`。
+
+`gui_key` 用于打开和关闭面板。面板关闭时，`[Event…]`、`[Key…]`、动画快捷键以及配置了 `lua_script` 的 `[LuaKey…]` 仍由 EFF 处理。已启动的动画继续由 EFF 播放器推进。[Lua 逻辑入口与切换事件](lua-mod-logic.md)
+
+Lua 可以用函数、`math` 和多个数值参数做 HSL 到 RGB 等换算，结果通过现有的 `material.float`、`material.color`、`material.vector`、`part.visible` 或 `shape.weight` 绑定应用。更换贴图可通过选择已经导出的材质变体实现，面板图片接口只供 ImGui 绘制。材质纹理槽目前没有直接的 Lua 绑定。[INI 参数、动作与属性绑定](ini-control-program.md)
 
 关闭作者面板或按 F10 会回收旧面板的临时 ImGui 控件状态。窗口位置和尺寸保存在游戏目录的 `plugin/eff_ui.ini`，相同 Mod 与稳定窗口 ID 会恢复原来的几何尺寸。`SetNextWindowSize` 和 `SetNextWindowPos` 建议使用 `imgui.Cond.FirstUseEver`，这样作者提供默认布局，用户之后仍能移动或调整窗口。标题中的 `###` 后缀可为改名的窗口或控件保留相同的 ID。EFF 最多保存 512 个作者窗口的几何设置。
 

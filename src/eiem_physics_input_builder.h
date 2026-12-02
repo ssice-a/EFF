@@ -348,29 +348,53 @@ class MemberBuilder {
  void RemapScript(const Template& donor,const Type& type,Value& value){auto ref=NullableReference(type,Child(type,value,"m_Script"),donor.layout,donor.cab);Require(ref.second&&ref.first!=donor.cab,"Physics native script source unresolved");SetReference(type,Child(type,value,"m_Script"),ref,layout,cab);}
  int64_t Component(int64_t anchor,const std::string& identity,int64_t go,const Template& donor,int64_t donorId){auto object=donor.layout.objects.at(donorId);auto tree=ObjectValue(donor.bytes,donor.layout,donorId,&donor.origins);const auto& originalType=donor.layout.types.at(object.type);RemapScript(donor,originalType,tree);auto type=Import(donor,object.type);auto id=Allocate(anchor,identity,"physics-component");Add(id,type,std::move(tree));Reference(id,"m_GameObject",go);Append(go,"m_Component",id,"component");return id;}
  Vector3 TransformPoint(int64_t id,Vector3 point,int64_t stop){for(auto current=id;current&&current!=stop;current=parents.at(current)){const auto& t=Schema(current);auto& tree=Tree(current);auto s=ReadVector(t,Child(t,tree,"m_LocalScale"));for(size_t i=0;i<3;++i)point[i]*=s[i];auto& q=Child(t,tree,"m_LocalRotation");double x=FloatValue(t,Child(t,q,"x")),y=FloatValue(t,Child(t,q,"y")),z=FloatValue(t,Child(t,q,"z")),w=FloatValue(t,Child(t,q,"w"));auto tx=2*(y*point[2]-z*point[1]),ty=2*(z*point[0]-x*point[2]),tz=2*(x*point[1]-y*point[0]);Vector3 next{point[0]+w*tx+y*tz-z*ty,point[1]+w*ty+z*tx-x*tz,point[2]+w*tz+x*ty-y*tx};auto p=ReadVector(t,Child(t,tree,"m_LocalPosition"));for(size_t i=0;i<3;++i)point[i]=next[i]+p[i];}return point;}
- bool CanUseNativeBoneSelection(const ClothSelection& selection){
+ bool SetNativeBoneExclusions(const ClothSelection& selection, const Type& type, Value& component){
   std::set<int64_t> groupBones;
-  for(const auto& node:selection.nodes)groupBones.insert(node.second);
+  for(const auto& [path,bone]:selection.nodes)groupBones.insert(bone);
+  std::set<int64_t> excluded;
   if(groupBones.size()!=selection.group->nodes.size())return false;
   for(const auto& [path,move]:selection.group->nodes){
    const auto bone=selection.nodes.at(path);
    if(move!=(groupBones.count(parents.at(bone))!=0))return false;
-   const auto& type=Schema(bone);
-   for(const auto& child:ConstArray(type,Child(type,Tree(bone),"m_Children")).children){
-    const auto ref=NullableReference(type,child,layout,cab);
-    if(ref.first!=cab||!groupBones.count(ref.second))return false;
+   const auto& boneType=Schema(bone);
+   for(const auto& child:ConstArray(boneType,Child(boneType,Tree(bone),"m_Children")).children){
+    const auto ref=NullableReference(boneType,child,layout,cab);
+    if(ref.first!=cab||!parents.count(ref.second))return false;
+    if(!groupBones.count(ref.second))excluded.insert(ref.second);
    }
   }
+  if(excluded.empty())return true;
+  // A native exclusion prunes the whole subtree. A separately authored root
+  // inside an excluded branch may require the explicit selection instead.
+  for(const auto& [path,move]:selection.group->nodes){
+   if(move)continue;
+   for(auto ancestor=parents.at(selection.nodes.at(path));ancestor;ancestor=parents.at(ancestor))
+    if(excluded.count(ancestor))return false;
+  }
+  auto& data=Child(type,component,"serializeData");
+  auto ignoreField=std::find_if(data.children.begin(),data.children.end(),[&](const Value& field){
+   return type.nodes.at(field.node).name=="ignoreFromRootBones";
+  });
+  if(ignoreField==data.children.end())return false;
+  auto& ignored=ArrayValue(type,*ignoreField);
+  if(!ignored.children.empty())return false;
+  for(auto bone:excluded){
+   auto pointer=ArrayElement(type,ignored);
+   SetReference(type,pointer,{cab,bone},layout,cab);
+   ignored.children.push_back(std::move(pointer));
+  }
+  ignored.count=ignored.children.size();
   return true;
  }
  void PopulateClothSelections(){
   for(const auto& selection:clothSelections){
    const auto& t=Schema(selection.component);
-   auto& value=FieldPath(t,Tree(selection.component),{"serializeData2","selectionData"});
+   auto& component=Tree(selection.component);
+   auto& value=FieldPath(t,component,{"serializeData2","selectionData"});
    // Native BoneCloth builds an empty selection from the initialized bones
    // and marks rootBones fixed by Transform identity. Serialized bind-pose
    // positions can miss those same bones once the model is already posed.
-   if(CanUseNativeBoneSelection(selection)){
+   if(SetNativeBoneExclusions(selection,t,component)){
     value=EmptyValue(t,value.node);
     continue;
    }

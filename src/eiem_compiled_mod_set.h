@@ -17,7 +17,7 @@ inline Artifact ReadPublishedArtifact(const std::filesystem::path& root,const st
                                      const std::function<void(const char*,double)>& cost={}){
  return EiemPublishedCompiledMod::ReadArtifact(root,game,cost,true,true);
 }
-inline bool StandaloneEffectRoot(const std::filesystem::path& root){auto sections=EiemDirectory::ParseIni(EiemDirectory::Read(root/"mod.ini"));for(const auto& s:sections)if(s.id=="Mod")return s.values.count("type")&&s.values.at("type")=="effect";return false;}
+inline bool StandaloneRoot(const std::filesystem::path& root){auto sections=EiemDirectory::ParseIni(EiemDirectory::Read(root/"mod.ini"));for(const auto& s:sections)if(s.id=="Mod")return s.values.count("type")&&(s.values.at("type")=="effect"||s.values.at("type")=="logic");return false;}
 struct Catalog {EiemResourceReloadPlan::Source source;Input input;std::map<std::string,std::shared_ptr<const MemberProof>> members;std::vector<std::shared_ptr<const Root>> pristine;
  std::shared_ptr<const Artifact> proofArtifact;size_t proofInput=0;std::set<std::string> dependencyFiles;
 };
@@ -306,7 +306,7 @@ inline std::shared_ptr<Set> RefreshKeySwitches(const std::shared_ptr<const Set>&
 }
 inline std::shared_ptr<Set> Read(const std::filesystem::path& game,const std::shared_ptr<const Set>& previous={},const std::filesystem::path& modsDirectory={},const std::function<void(const char*,double)>& cost={}){
  auto started=std::chrono::steady_clock::now();auto report=[&](const char* stage,std::chrono::steady_clock::time_point begin){if(cost)cost(stage,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());};
- auto directory=modsDirectory.empty()?game/"plugin/mods":modsDirectory;auto roots=EiemComposedPackage::Roots(directory);roots.erase(std::remove_if(roots.begin(),roots.end(),StandaloneEffectRoot),roots.end());if(roots.empty()&&!previous)return {};
+ auto directory=modsDirectory.empty()?game/"plugin/mods":modsDirectory;auto roots=EiemComposedPackage::Roots(directory);roots.erase(std::remove_if(roots.begin(),roots.end(),StandaloneRoot),roots.end());if(roots.empty()&&!previous)return {};
  if(auto refreshed=RefreshKeySwitches(previous,directory))return refreshed;
  auto set=std::make_shared<Set>();if(previous)set->logicalSources=previous->logicalSources;std::string identity=structure;std::vector<Package> authors;
  // Independent Mod indexes and payloads can be verified concurrently. Source

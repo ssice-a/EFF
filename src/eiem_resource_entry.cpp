@@ -1326,7 +1326,7 @@ void *__fastcall StreamAsync(void *input, uint32_t crc, uint32_t bufferSize,
 #include "eiem_entry_loading_observation.h"
 #include "eiem_native_bundle_loader.h"
 #include "eiem_entry_bundle_dependencies.h"
-void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(request,bundle);}
+void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(request,bundle,true);}
 #include "eiem_entry_full_resource_reload.h"
 #include "eiem_entry_physics_runtime.h"
 #if defined(EIEM_DEMAND_LOADING_PROBE)
@@ -1343,6 +1343,7 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #endif
 #include "eiem_effect_debug.h"
 #include "eiem_entry_material_animation.h"
+#include "eiem_entry_material_overrides.h"
 #include "eiem_standalone_effect_mods.h"
 #include "eiem_entry_author_transforms.h"
 #include "eiem_entry_effect_attachments.h"
@@ -1350,6 +1351,8 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #include "eiem_entry_game_animation_cloth.h"
 #include "eiem_entry_game_face_animation.h"
 #include "eiem_entry_game_bone_animation.h"
+#include "eiem_entry_story.h"
+#include "eiem_entry_character_surface.h"
 #include "eiem_entry_animation_frame.h"
 #include "eiem_entry_demand_generation_reload.h"
 #if defined(EIEM_NATIVE_ANIMATION_PROBE) || defined(EIEM_MOD_ANIMATION_PROBE)
@@ -1557,6 +1560,8 @@ void InstallHooks(void **assemblies, size_t count) {
   LoadingObservation::InstallOptional(assemblies,count);
 #endif
   FullResourceReload::Install(assemblies,count);
+  RuntimeStory::Install(assemblies,count);
+  RuntimeCharacterSurface::Install(assemblies,count);
   RuntimeGameBones::Install(assemblies,count);
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::Install(assemblies,count);

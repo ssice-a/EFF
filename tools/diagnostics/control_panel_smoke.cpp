@@ -650,6 +650,309 @@ void KeySettingsChecks(){
   Require(EiemDirectory::KeySwitchEnabled("TRUE")&&!EiemDirectory::KeySwitchEnabled("0"),"INI key boolean parsing differs");
   std::cout<<"PASS per-Mod checkbox INI save, comments/BOM/CRLF preservation, restart/compiled control defaults, no resource rewrite, removed Mod save refusal\n";
 }
+void LuaLogicChecks(){
+  auto target=Make("LuaTarget"),newTarget=Make("LuaNewTarget"),local=Make("LuaLocal");
+  auto preferred=Make("LuaPreferred"),fallback=Make("LuaFallback"),broken=Make("LuaBroken");
+  auto disabled=Make("LuaDisabled"),invalid=Make("LuaInvalid");
+  std::string error;
+  for(auto* p:{&target,&newTarget}){
+    p->parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
+    p->bindings.resize(1);
+  }
+  const std::string profile=R"(mod.dissolve_profile("fade",{
+    shader="fixture", keyword="DISSOLVE", progress="_Progress", hidden=1, visible=0, seconds=0.25
+  })
+  )";
+  EiemLuaLogic::Script directional;
+  Require(directional.Load(R"(mod.dissolve_profile("sweep",{
+    shader="fixture", keyword="DISSOLVE", progress="_Progress", visible=0.5, hidden=0.5, seconds=0.25,
+    cutoff={position="_Cutoff", direction="_Direction", axis={0,-2,0}, space="world", padding=0.1}
+  })
+  return {on_switch=function() mod.transition("sweep") end})","directional.lua"),
+          "directional cutoff must allow a fixed noise threshold");
+  const EiemVariables emptyValues;
+  const EiemLuaLogic::Playback emptyPlayback;
+  const EiemLuaLogic::ListShortcuts shortcuts=[]()->const std::vector<EiemLuaLogic::Shortcut>&{
+    static const std::vector<EiemLuaLogic::Shortcut> empty;return empty;
+  };
+  auto applied=directional.Run({emptyValues,emptyValues,emptyPlayback,shortcuts},
+                               {{target.id,target.id,"Toggle","cycle","Num1",true},{},0});
+  Require(applied&&applied->dissolves.size()==1&&applied->dissolves.front()->cutoff.has_value(),
+          "directional cutoff did not survive Lua event dispatch");
+  const auto& cutoff=*applied->dissolves.front()->cutoff;
+  Require(cutoff.axis==std::array<float,3>{0,-1,0}&&cutoff.position=="_Cutoff"&&
+          cutoff.direction=="_Direction"&&cutoff.padding==.1f&&!cutoff.reverse&&cutoff.worldSpace,
+          "Lua cutoff fields or normalized axis differ");
+  for(const auto* invalidCutoff:{"position='_Progress', direction='_Direction', axis={0,1,0}",
+                                "position='_Cutoff', direction='_Direction', axis={0,0,0}",
+                                "position='_Cutoff', direction='_Direction', axis={0,1,0}, space='camera'",
+                                "position='_Cutoff', direction='_Direction', axis={0,1,0}, padding=-0.2"}){
+    EiemLuaLogic::Script rejected;
+    const auto source=std::string("mod.dissolve_profile('bad',{shader='fixture',keyword='DISSOLVE',")+
+      "progress='_Progress',hidden=1,visible=0,seconds=.25,cutoff={"+invalidCutoff+"}}) return {}";
+    Require(!rejected.Load(source,"bad-cutoff.lua"),"invalid dissolve cutoff accepted");
+  }
+  const auto configure=[&](Package& owner,std::string script,bool global,int priority,bool enabled=true){
+    auto& entry=owner.luaScripts.emplace_back();
+    entry.id="Mod";entry.path="logic.lua";entry.global=global;entry.priority=priority;entry.enabled=enabled;
+    entry.source=std::make_shared<const std::string>(std::move(script));
+    owner.defaults["$count"]=0;owner.bindings.clear();
+  };
+  configure(local,R"(return { on_switch=function() error("foreign event") end,
+    actions={ adjust=function()
+      mod.set_shape("PartOwn","Smile",0.75)
+      assert(mod.get_shape("PartOwn","Smile")==0.75)
+      mod.play("Test")
+    end } })",false,0);
+  local.parts["PartOwn"].shapes["Smile"]="$shape";
+  ShapeAnimation clip;clip.id="Test";clip.duration=1;clip.speedVariable="$speed";clip.tracks["$switch"]={0,1};
+  local.defaults["$speed"]=1;local.shapeAnimations.emplace(clip.id,clip);
+  local.luaScripts.front().keys.push_back({"LuaKeyAdjust","adjust","press",{VK_F8,0}});
+  configure(preferred,profile+R"(return {on_switch=function(e)
+    assert(e.source=="keyboard" and #e.parts==1 and e.parts[1].id=="PartOutfit")
+    local found=false
+    for _, binding in ipairs(mod.shortcuts()) do
+      if binding.mod==e.mod and binding.id==e.id and binding.enabled then found=true end
+    end
+    assert(found)
+    mod.set("$count",mod.get("$count")+1); mod.transition("fade")
+  end })",true,10);
+  configure(fallback,profile+R"(return {on_switch=function()
+    mod.set("$count",mod.get("$count")+1); mod.transition("fade")
+  end })",true,0);
+  configure(broken,R"(return {on_switch=function()
+    mod.set("$count",99); while true do end
+  end })",true,100);
+  configure(disabled,R"(return {on_switch=function() mod.set("$count",99) end})",true,100,false);
+  configure(invalid,profile+R"(return {on_switch=function()
+    mod.set("$count",99); mod.invoke("MissingAction"); mod.transition("fade")
+  end })",true,50);
+  panel.open=false;panel.modsHidden=false;physical=0;
+  Install({fallback,target,local,preferred,broken,disabled,invalid});
+  auto poll=[&](UINT key){physical=key;BeginLogicFrame();PollControls(true,0,Sample);};
+  poll(VK_NUMPAD1);
+  const auto& transitions=*partTransitions.at({target.id,"PartOutfit"}).profiles;
+  Require(transitions.size()==2&&transitions[0]!=transitions[1],"ordered Lua transition candidates");
+  Require(variables.at(preferred.id).at("$count")==1&&variables.at(fallback.id).at("$count")==1,
+          "both healthy observers should receive committed switch");
+  for(const auto* p:{&local,&broken,&disabled,&invalid})
+    Require(variables.at(p->id).at("$count")==0,"out-of-scope, disabled, or failed observer wrote values");
+  Require(!logicScripts.count({local.id,"Mod"})&&!logicScripts.count({disabled.id,"Mod"})&&!logicScripts.at({broken.id,"Mod"})->error.empty(),
+          "script scope or failure isolation");
+  Require(!logicScripts.at({invalid.id,"Mod"})->error.empty(),"rejected transaction left its Lua observer active");
+  poll(VK_NUMPAD1);Require(partTransitions.empty(),"held cycle key dispatched twice");
+  poll(VK_F8);Require(variables.at(local.id).at("$shape")==.75&&animations.at(local.id).clips.at(clip.id).playing,
+                        "Lua action did not drive its own shape and animation");
+  poll(0);keySwitchEnabled.at(target.id)=false;poll(VK_NUMPAD1);
+  Require(partTransitions.empty()&&variables.at(target.id).at("$switch")==1,"disabled Mod key dispatched");
+  physical=0;Install({preferred,newTarget},true);poll(0);Require(partTransitions.empty(),"generation migration dispatched");
+  poll(VK_NUMPAD1);
+  Require(partTransitions.count({newTarget.id,"PartOutfit"})&&variables.at(preferred.id).at("$count")==1,
+          "global Lua observer did not see newly installed Mod");
+  auto paged=Make("LuaPaged");
+  configure(paged,R"(return {actions={check=function()
+    local entries, next = mod.shortcuts(257)
+    assert(#entries > 0 and #entries <= 256 and next == nil)
+    mod.set("$count", #entries)
+  end}})",false,0);
+  paged.luaScripts.front().keys.push_back({"LuaKeyPage","check","press",{VK_F9,0}});
+  std::vector<Package> many{target,paged};
+  for(int i=0;i<90;++i){
+    auto observer=Make("Observer"+std::to_string(i));
+    configure(observer,R"(return { on_switch=function(e)
+      e.parts[1].id = "local copy"
+      mod.set("$count", mod.get("$count") + 1)
+    end })",true,0);
+    many.push_back(std::move(observer));
+    auto bindings=Make("Bindings"+std::to_string(i));
+    many.push_back(std::move(bindings));
+  }
+  auto last=Make("ObserverLast");
+  configure(last,R"(return {on_switch=function(e)
+    assert(e.parts[1].id == "PartOutfit")
+    mod.set("$count", mod.get("$count") + 1)
+  end})",true,-1);
+  many.push_back(last);
+  physical=0;Install(std::move(many));
+  for(int i=0;i<12&&variables.at(last.id).at("$count")==0;++i){
+    poll(0);physical=VK_NUMPAD1;BeginLogicFrame();observerBudget.calls=24;PollControls(true,0,Sample);
+  }
+  Require(variables.at(last.id).at("$count")>0,"cold observer budget permanently starved following scripts");
+  poll(VK_F9);
+  Require(variables.at(paged.id).at("$count")>0,"shortcut enumeration failed to paginate installed bindings");
+  std::vector<Package> competing{target};
+  for(int i=0;i<10;++i){
+    auto observer=Make("Transition"+std::to_string(i));
+    const std::string shader="fixture"+std::to_string(i);
+    configure(observer,"mod.dissolve_profile('fade',{shader='"+shader+
+      "',keyword='DISSOLVE',progress='_Progress',seconds=.25,hidden=1,visible=0})\n"
+      "return {on_switch=function() mod.transition('fade') end}",true,10-i);
+    competing.push_back(std::move(observer));
+  }
+  auto heldA=Make("LuaHeldA"),heldB=Make("LuaHeldB");
+  for(auto* owner:{&heldA,&heldB}){
+    configure(*owner,R"(return {actions={
+      count=function() mod.set("$count",mod.get("$count")+1) end,
+      other=function() mod.set("$other",mod.get("$other")+1) end
+    }})",false,0);
+    owner->defaults["$other"]=0;
+    owner->luaScripts.front().keys.push_back({"LuaKeyCount","count","hold",{VK_F7,0}});
+  }
+  heldA.luaScripts.front().keys.push_back({"LuaKeyOther","other","hold",{VK_F7,0}});
+  competing.push_back(heldA);competing.push_back(heldB);
+  physical=0;Install(std::move(competing));
+  poll(VK_NUMPAD1);
+  const auto& candidates=*partTransitions.at({target.id,"PartOutfit"}).profiles;
+  Require(candidates.size()==10&&candidates.front()->shader=="fixture0"&&candidates.back()->shader=="fixture9",
+          "observer arbitration truncated compatible fallbacks or changed priority order");
+  for(int frame=0;frame<5;++frame){
+    physical=VK_F7;BeginLogicFrame();actionBudget.calls=1;PollControls(true,0,Sample);
+  }
+  Require(variables.at(heldA.id).at("$count")==1&&variables.at(heldA.id).at("$other")==1&&variables.at(heldB.id).at("$count")==1,
+          "shared hold key permanently starved a Lua action under load");
+  auto functions=Make("Functions");
+  functions.functional=true;
+  functions.targetIndex.clear();
+  configure(functions,"return {on_switch=function() error('dissolve fixture') end}",true,0);
+  configure(functions,R"(local previous
+    return {on_environment=function()
+      local intensity=mod.get("$snow_intensity")
+      assert(previous ~= intensity)
+      previous=intensity
+      mod.set_environment("snow",intensity)
+      mod.set_environment("wetness",0)
+    end})",true,0);
+  auto& weather=functions.luaScripts.back();
+  weather.id="LuaScriptWeather";weather.environment=true;weather.path="weather.lua";
+  functions.defaults["$snow_intensity"]=.5;
+  physical=0;Install({functions,target});
+  Require(characterGroups->count(EiemCharacterMods::Functions)==1,"functional Mod leaked into the weapon group");
+  RefreshEnvironment();
+  auto initial=characterSurface.load();
+  Require(initial==EnvironmentBits({0.f,.5f}),"character surface overrides lost independent channels");
+  poll(VK_NUMPAD1);
+  RefreshEnvironment();
+  Require(characterSurface==initial&&!logicScripts.at({functions.id,"Mod"})->error.empty()&&
+       logicScripts.at({functions.id,weather.id})->error.empty(),"switch failure or unrelated parameter change affected character surface");
+  variables.at(functions.id).at("$snow_intensity")=.8;Changed(functions.id);RefreshEnvironment();
+  Require(characterSurface==EnvironmentBits({0.f,.8f}),"character surface did not follow parameter edits");
+  panel.modsHidden=true;RefreshEnvironment();Require(characterSurface==0,"F11 retained character surface");
+  panel.modsHidden=false;RefreshEnvironment();Require(characterSurface!=0,"F11 restore lost character surface");
+  physical=0;Install({},true);
+  Require(characterSurface==0,"removed surface Mod retained its override");
+  std::cout<<"PASS Lua logic scope, action, conflicts, isolation, and installed generation\n";
+}
+void LuaMaterialChecks(){
+  auto owner=Make("LuaMaterial"),other=Make("LuaOther");
+  auto program=std::make_shared<EiemControlProgram::Program>();
+  auto& parameter=program->parameters["$intensity"];
+  parameter.variable="$intensity";parameter.minimum=0;parameter.maximum=1;
+  EiemControlProgram::Binding binding;
+  binding.id="BindingWet";binding.target="material.float";binding.material="MaterialBody";
+  binding.property="_WetEffectIntensity";binding.variable="$binding_BindingWet";
+  std::string error;
+  binding.value=EiemExpressionParser("$intensity",error).Parse();
+  program->bindings.push_back(binding);
+  program->parameters[binding.variable].computed=binding.value;
+  program->derivedOrder.push_back(binding.variable);
+  owner.program=program;owner.defaults["$intensity"]=.2;owner.defaults[binding.variable]=0;
+  owner.materialTracks[binding.variable]={binding.material,binding.property,"FLOAT",0};
+  auto& entry=owner.luaScripts.emplace_back();
+  entry.path="material.lua";entry.id="material";
+  entry.source=std::make_shared<const std::string>(R"(return { actions = {
+    update = function()
+      assert(mod.get_material("BindingWet") == .2)
+      mod.set_material("BindingWet", .4)
+      assert(mod.get("$intensity") == .4 and mod.get_material("BindingWet") == .4)
+      mod.tween_material("BindingWet", 1, 2)
+    end,
+    reject = function()
+      mod.set_material("BindingWet", .9)
+      mod.invoke("absent")
+    end
+  }})");
+  entry.keys={{"LuaKeyMaterial","update","press",{VK_F8,0}},{"LuaKeyReject","reject","press",{VK_F9,0}}};
+  auto& global=other.luaScripts.emplace_back();
+  global.path="global.lua";global.id="global";global.environment=true;global.global=true;
+  global.source=std::make_shared<const std::string>(R"(return {on_environment=function()
+    mod.override_material{ shader="Fixture/Character", mesh="Body", property="_WetEffectIntensity", value=.75 }
+  end})");
+  panel.open=false;panel.modsHidden=false;physical=0;Install({owner,other});
+  auto poll=[&](UINT key){physical=key;BeginLogicFrame();PollControls(true,0,Sample);};
+  poll(VK_F8);
+  Require(EffectiveValues(owner.id).at(binding.variable)==.4&&MaterialTweenValue(owner.id,binding.variable)==.4,
+          "material write did not share the parameter or seed the transition");
+  AdvanceMaterialTweens(1);
+  Require(MaterialTweenValue(owner.id,binding.variable)==.7&&!MaterialTweenValue(other.id,binding.variable),
+          "material tween did not interpolate or escaped its Mod");
+  poll(VK_F9);
+  Require(variables.at(owner.id).at("$intensity")==.4&&MaterialTweenValue(owner.id,binding.variable)==.7,
+          "material transaction committed despite a failed action");
+  std::set<std::string> changed;
+  SubmitValues(owner,{{"$intensity",.6}},{},changed,"fixture slider");
+  AdvanceMaterialTweens(1);
+  Require(MaterialTweenValue(owner.id,binding.variable)==1,"material tween missed the endpoint");
+  AdvanceMaterialTweens(.01);
+  Require(!MaterialTweenValue(owner.id,binding.variable)&&EffectiveValues(owner.id).at(binding.variable)==.6,
+          "material tween did not restore the latest slider value");
+  RefreshEnvironment();
+  const auto revisionBefore=materialOverrideRevision;
+  Require(materialOverrides.size()==1&&materialOverrides.front().mesh=="Body"&&materialOverrides.front().values[0]==.75f,
+          "global Lua did not publish the material selector");
+  RefreshEnvironment();
+  Require(materialOverrideRevision==revisionBefore,"unchanged global parameters dirtied all material bindings");
+  panel.modsHidden=true;RefreshEnvironment();
+  Require(materialOverrides.empty(),"F11 did not remove the global override");
+  panel.modsHidden=false;RefreshEnvironment();Require(materialOverrides.size()==1,"F11 did not resume the global override");
+  Install({owner},true);
+  Require(materialOverrides.empty()&&materialTweens.empty(),"F10 retained temporary material state");
+  Install({});physical=0;
+  std::cout<<"PASS Lua material bindings, tween lifecycle, transaction isolation and global selectors\n";
+}
+void WeatherRenderingChecks(){
+  using namespace RuntimeCharacterSurface;
+  slot=2;component=0;wetShift=ChannelShift(24,8);snowShift=ChannelShift(32,8);
+  bool rejected=false;
+  try{ChannelShift(32,0);}catch(const std::exception&){rejected=true;}
+  Require(rejected,"out-of-range character surface channel accepted");
+  mainThread=GetCurrentThreadId();
+  std::array<PerDraw,3> character{},scenery{};
+  il2cpp_gchandle_get_target=[](uint32_t)->void*{return nullptr;};
+  // A deterministic weak reference lets the native setter seam identify the character.
+  static void* aliveRenderer=nullptr;aliveRenderer=&character;
+  il2cpp_gchandle_get_target=[](uint32_t handle)->void*{return handle==1?aliveRenderer:nullptr;};
+  RuntimeShapes::Ref reference;
+  reference.handle=std::make_shared<uint32_t>(1);
+  outputs.emplace(&character,Output{reference,0x2b352084});
+  RuntimeCharacterSurface::read=[](void* renderer,int index,PerDraw* value){
+    *value=(*static_cast<std::array<PerDraw,3>*>(renderer))[index];
+  };
+  originalWrite=[](void* renderer,int index,const PerDraw* value){
+    (*static_cast<std::array<PerDraw,3>*>(renderer))[index]=*value;
+  };
+  overlay=Decode(EnvironmentBits({1.f,0.f}));
+  const PerDraw native{0x2b352084,0x3f800000,0x40000000,0x40400000};
+  Set(&character,slot,&native);
+  Set(&character,1,&native);
+  Set(&scenery,slot,&native);
+  Require(character[slot]==PerDraw{0x00ff2084,native[1],native[2],native[3]}&&
+          character[1]==native&&scenery[slot]==native,"character overlay changed unrelated render data");
+  const PerDraw gameUpdate{0x9a76e502,native[1],native[2],0x40a00000};
+  Set(&character,slot,&gameUpdate);
+  auto snowOnly=Decode(EnvironmentBits({{},.5f}));
+  Apply(&character,outputs.at(&character),snowOnly,overlay.mask);
+  Require(character[slot]==PerDraw{0x8076e502,gameUpdate[1],gameUpdate[2],gameUpdate[3]},
+          "releasing wetness did not restore the latest native value");
+  Apply(&character,outputs.at(&character),{},snowOnly.mask);
+  Require(character[slot]==gameUpdate,"disabling the overlay did not restore the latest native draw data");
+  Require(IsCharacter("Assets/Beyond/DynamicAssets/Gameplay/Prefabs/UIModels/chr_0031_mifu_uimodel.prefab")&&
+          IsCharacter("Assets/Beyond/DynamicAssets/Gameplay/Actors/PostModels/Characters/chr_0031_mifu_postmodel.prefab")&&
+          !IsCharacter("Assets/Beyond/DynamicAssets/Gameplay/Prefabs/Effects/rain.prefab"),
+          "character owner scope differs between detail page, world and effects");
+  outputs.clear();overlay={};originalWrite=nullptr;RuntimeCharacterSurface::read=nullptr;
+  il2cpp_gchandle_get_target=nullptr;
+  std::cout<<"PASS character per-draw wetness and snow preserve and restore native values\n";
+}
 void CustomGuiChecks(){
   using Op=EiemCustomGui::Operation;
   Require(EiemKeyChordMatches({VK_INSERT,MOD_CONTROL},MOD_CONTROL)&&
@@ -1343,6 +1646,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");EiemOfflinePackage::Writer writer;EiemOfflinePackage::WriteAuthor(writer,p);EiemOfflinePackage::Reader reader{writer.b};auto roundtrip=EiemOfflinePackage::ReadAuthor(reader,p.root.parent_path());Require(reader.p==writer.b.size()&&roundtrip.shapeAnimations.size()==1&&roundtrip.shapeAnimations.begin()->second.tracks==clip.tracks,"compiled author animation roundtrip");std::cout<<"PASS Python/C++ animation package and offline author roundtrip\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--lua-logic"){TestPanel::LuaLogicChecks();TestPanel::LuaMaterialChecks();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::LuaLogicChecks();TestPanel::LuaMaterialChecks();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

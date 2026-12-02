@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_input_span_view.h"
 #include <functional>
+#include <optional>
 
 // Public AssetBundle bindings and file ownership used by the generation
 // transaction. Disk preparation never submits a native load; the caller owns
@@ -18,7 +19,18 @@ struct Api {
   StreamFn streamIcall=nullptr,streamAsyncIcall=nullptr;
 } api;
 std::atomic<bool> enabled{false};
-struct MemoryRequest {Ref request,stream;std::shared_ptr<const void> owner;std::shared_ptr<EiemInputSpanView::Cursor> view;std::shared_ptr<const EiemNativeInput::Bytes> bytes;std::function<void(void*)> completed;std::string fileIdentity;};
+using Handoff = std::function<bool(void* request,void* bundle)>;
+struct MemoryRequest {
+ Ref request,stream;
+ std::shared_ptr<const void> owner;
+ std::shared_ptr<EiemInputSpanView::Cursor> view;
+ std::shared_ptr<const EiemNativeInput::Bytes> bytes;
+ std::function<void(void*)> completed;
+ std::string fileIdentity;
+ Handoff handoff;
+ std::optional<Ref> loaded;
+ ULONGLONG handoffDeadline=0;
+};
 struct MemoryBundle {Ref bundle,stream;std::shared_ptr<const void> owner;std::shared_ptr<EiemInputSpanView::Cursor> view;std::shared_ptr<const EiemNativeInput::Bytes> bytes;std::string fileIdentity;};
 struct MemoryUnload {Ref request;void* bundle=nullptr;std::shared_ptr<uint32_t> identity;};
 std::mutex memoryMutex;
@@ -85,16 +97,44 @@ void* UnloadAsync(void* bundle,bool destroy){
   memoryUnloads.emplace(request,MemoryUnload{std::move(rooted),bundle,std::move(identity)});memoryWork=true;
  }return request;
 }
-void RetainMemory(void* request,const Ref& stream,std::shared_ptr<const void> owner={},std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={}){
- auto rooted=Ref::Make(request,false);std::lock_guard<std::mutex> lock(memoryMutex);memoryRequests.emplace(request,MemoryRequest{std::move(rooted),stream,std::move(owner),std::move(view),{},std::move(completed),std::move(fileIdentity)});memoryWork=true;
+void RetainMemory(void* request,const Ref& stream,std::shared_ptr<const void> owner={},std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
+ auto rooted=Ref::Make(request,false);std::lock_guard<std::mutex> lock(memoryMutex);
+ memoryRequests.emplace(request,MemoryRequest{std::move(rooted),stream,std::move(owner),std::move(view),{},
+  std::move(completed),std::move(fileIdentity),std::move(handoff),std::nullopt});
+ memoryWork=true;
 }
-void CompleteMemory(void* request,void* bundle){
+void DeliverMemory(const MemoryRequest& load){
+ auto request=load.request.Get();
+ if(GetTickCount64()<load.handoffDeadline){
+  try{if(!load.handoff(request,load.loaded->Get()))return;}
+  catch(...){Log("[NATIVE-BUNDLE-HANDOFF-FAILED] request=%p",request);}
+ }else Log("[NATIVE-BUNDLE-HANDOFF-EXPIRED] request=%p",request);
+ std::lock_guard<std::mutex> lock(memoryMutex);
+ auto found=memoryRequests.find(request);
+ if(found!=memoryRequests.end()&&found->second.request.handle==load.request.handle&&found->second.loaded)
+  memoryRequests.erase(found);
+ memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
+}
+void CompleteMemory(void* request,void* bundle,bool fromGetter=false){
  std::function<void(void*)> completed;
  {
-  std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryRequests.find(request);if(it==memoryRequests.end())return;
-  if(bundle)memoryBundles.emplace(bundle,MemoryBundle{Ref::Make(bundle,false),it->second.stream,it->second.owner,it->second.view,it->second.bytes,it->second.fileIdentity});
+  std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryRequests.find(request);if(it==memoryRequests.end()||it->second.loaded)return;
+  auto& load=it->second;
+  // A null result alone does not tell us whether a watched request is done.
+  if(!bundle&&load.handoff&&fromGetter)return;
+  Ref bundleRef;
+  if(bundle){bundleRef=Ref::Make(bundle,false);
+   memoryBundles.emplace(bundle,MemoryBundle{bundleRef,std::move(load.stream),std::move(load.owner),std::move(load.view),std::move(load.bytes),load.fileIdentity});}
   else Log("[ENTRY-RULE-LOAD-FAILED] request=%p archiveStream=1 nativeBundleNull=1",request);
-  completed=std::move(it->second.completed);memoryRequests.erase(it);memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
+  completed=std::move(load.completed);
+  if(load.handoff){
+   // The game may still be inside its own completion after reading this getter.
+   // Only a later main-thread collection can attempt to hand the result back.
+   load.loaded=std::move(bundleRef);
+   load.handoffDeadline=GetTickCount64()+5000;
+   load.stream={};load.owner.reset();load.view.reset();load.bytes.reset();
+  }else memoryRequests.erase(it);
+  memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
  }
  if(completed)try{completed(bundle);}catch(...){Log("[NATIVE-BUNDLE-COMPLETION-CALLBACK-FAILED] request=%p",request);}
 }
@@ -112,8 +152,9 @@ void CollectMemory(){
  auto& requests=scratch.requests;auto& unloads=scratch.unloads;
  {std::lock_guard<std::mutex> lock(memoryMutex);requests.reserve(memoryRequests.size());unloads.reserve(memoryUnloads.size());
   for(const auto& item:memoryRequests)requests.push_back(item);for(const auto& item:memoryUnloads)unloads.push_back(item);}
- for(const auto& item:requests){auto request=item.second.request.Get();
-  if(RuntimeShapes::Scalar<unsigned char>(api.done,request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
+ for(const auto& item:requests){const auto& load=item.second;auto request=load.request.Get();
+  if(load.loaded)DeliverMemory(load);
+  else if(RuntimeShapes::Scalar<unsigned char>(api.done,request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
  }
  for(const auto& item:unloads)if(RuntimeShapes::Scalar<unsigned char>(api.done,item.second.request.Get())){
   ReleasedMemory(item.second.bundle,item.second.identity);
@@ -147,7 +188,7 @@ void BindMemoryStream(void* bundle,void** assemblies,size_t count){
   if(!api.streamAsync)api.streamAsyncIcall=(Api::StreamFn)il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromStreamAsyncInternal");
  }
 }
-void* SubmitStream(Ref stream,std::shared_ptr<const void> owner,uint32_t crc,bool asynchronous,std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={}){
+void* SubmitStream(Ref stream,std::shared_ptr<const void> owner,uint32_t crc,bool asynchronous,std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
  Require(stream.Get()&&
              (asynchronous?(api.streamAsync||api.streamAsyncIcall):(api.stream||api.streamIcall)),"rule archive stream bindings absent");
  uint32_t bufferSize=0;auto icall=asynchronous?api.streamAsyncIcall:api.streamIcall;
@@ -155,7 +196,7 @@ void* SubmitStream(Ref stream,std::shared_ptr<const void> owner,uint32_t crc,boo
  // The archive stream entry preserves CAB members and external resource data.
  // LoadFromMemory eagerly decompresses through a different game reader.
  auto result=icall?icall(stream.Get(),crc,bufferSize):RuntimeShapes::Call(asynchronous?api.streamAsync:api.stream,nullptr,args);
- if(result){if(asynchronous)RetainMemory(result,stream,std::move(owner),std::move(view),std::move(completed),std::move(fileIdentity));else{
+ if(result){if(asynchronous)RetainMemory(result,stream,std::move(owner),std::move(view),std::move(completed),std::move(fileIdentity),std::move(handoff));else{
   auto rooted=Ref::Make(result,false);std::lock_guard<std::mutex> lock(memoryMutex);memoryBundles.emplace(result,MemoryBundle{std::move(rooted),std::move(stream),std::move(owner),std::move(view),{},std::move(fileIdentity)});
  }}return result;
 }
@@ -165,7 +206,7 @@ void* LoadMemory(void* array,uint32_t crc,bool asynchronous){
  bool writable=false;void* constructor[]={array,&writable};RuntimeShapes::Call(api.streamCtor,stream.Get(),constructor);
  return SubmitStream(std::move(stream),{},crc,asynchronous);
 }
-void* LoadView(const std::shared_ptr<const EiemInputSpanView::View>& view,uint32_t crc,bool asynchronous,std::function<void(void*)> completed={},std::string fileIdentity={}){
+void* LoadView(const std::shared_ptr<const EiemInputSpanView::View>& view,uint32_t crc,bool asynchronous,std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
  Require(viewCallbacksReady&&view&&view->Size()&&api.streamClass&&api.streamCtor&&il2cpp_object_new,"compiled native view stream bindings absent");
  // The facade is an empty readable MemoryStream. A missed callback returns
  // EOF, rather than exposing fabricated native pointers or a giant allocation.
@@ -175,7 +216,7 @@ void* LoadView(const std::shared_ptr<const EiemInputSpanView::View>& view,uint32
  {std::lock_guard<std::mutex> lock(viewMutex);for(auto it=viewStreams.begin();it!=viewStreams.end();)if(it->second.expired())it=viewStreams.erase(it);else ++it;
   Require(viewStreams.emplace(stream.Get(),cursor).second,"compiled view stream pointer reused before retirement");viewStreamsPresent=true;
  }
- auto result=SubmitStream(std::move(stream),{},crc,asynchronous,std::move(cursor),std::move(completed),std::move(fileIdentity));return result;
+ return SubmitStream(std::move(stream),{},crc,asynchronous,std::move(cursor),std::move(completed),std::move(fileIdentity),std::move(handoff));
 }
 void* LoadBytes(const unsigned char* data,size_t size,std::shared_ptr<const void> owner,uint32_t crc,bool asynchronous){
  Require(data&&owner&&size&&size<=INT64_MAX,"rule native stream byte extent differs");

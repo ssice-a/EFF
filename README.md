@@ -68,7 +68,9 @@ disable_camera_fade=true
 mod_texture_max_size=0
 ```
 
-`mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。若文件的 mip 链太短，则用最小可用级别，并在日志中标记 `insufficientMips=1`。此选项只作用于 Mod 自带的 DDS。
+`mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。如果 mip 链太短，或下一级的边长小于 BC 压缩块，EFF 会用最小可用级别并记录 `capUnmet=1`。此选项只作用于 Mod 自带的 DDS。
+
+旧 Mod 的 BC5／BC7 DDS 如果原始宽或高小于 4 像素，EFF 会使用其声明的游戏原贴图并记录 `[MOD-DDS-SOURCE-FALLBACK]`。作者可以用更新后的 Blender 插件重新导出这些贴图，或将 DDS 转为 RGBA8，保留原有尺寸和 mip。
 
 制作贴图时可以按用途选择分辨率、压缩格式和 mip 链，见 [DDS 制作与显存](docs/format3-ini-assembly.md#dds-制作与显存)。
 

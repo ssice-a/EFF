@@ -55,6 +55,7 @@ class Window {
   bool layoutsDrawn=false,regionApplied=false;
   bool english=false,showSettings=false;
   std::string savedCharacter,selectedTab="appearance";
+  std::string parameterPackage;
   bool restoreCharacter=false,restoreTab=false;
   ULONGLONG nextCharacterRestoreAt=0;
   UINT insWidth=604,insHeight=640;
@@ -431,7 +432,7 @@ class Window {
         return customImages.Load(device.Get(),editor.session,p.root,path,sampleSize);
       };
       EiemVariables writes;
-      if(editor.script.Draw(view->effective.at(p.id),writes,p.defaults,&images,view->animations.at(p.id))) {
+      if(editor.script.Draw(view->effective.at(p.id),writes,p.defaults,&images,view->animations.at(p.id),p.program.get())) {
         customErrors.erase(p.id);
         auto requests=editor.script.TakeRequests();
         if(!requests.empty()&&!store.Submit({view->revision,editor.session,Action::GuiRequests,p.id,{},0,std::move(requests)}))
@@ -630,6 +631,7 @@ class Window {
       }
       if(!restoreCharacter&&savedCharacter!=character){savedCharacter=character;saveLayoutAt=GetTickCount64()+500;}
       const auto groupLabel=[&](const std::string& id){
+        if(id==EiemCharacterMods::Functions)return std::string(Localized(u8"功能 Mod","Functional Mods"));
         return id.empty()?std::string(Localized(u8"武器与其它 Mod","Weapons and other Mods")):id;
       };
       ImGui::TextUnformatted(Localized(u8"替换角色","Character"));ImGui::SetNextItemWidth(-1);
@@ -666,6 +668,11 @@ class Window {
         if(!any)ImGui::TextDisabled("%s",Localized(u8"这个角色没有此类控件","No controls in this category for this character"));
       };
       const auto hasPanel=[](const auto& p){return !p.customGui.script.empty()||(p.program&&!p.program->ui.empty());};
+      const auto hasParameters=[](const auto& p){return !p.controls.empty()||(p.program&&
+        std::any_of(p.program->parameters.begin(),p.program->parameters.end(),[&](const auto& row){
+          return row.second.exposed&&(p.program->ui.empty()||
+            (!row.second.uiType.empty()&&!p.program->placedParameters.count(row.first)));
+        }));};
       const bool hasAuthorPanel=std::any_of(group.members.begin(),group.members.end(),[&](const auto& member){return hasPanel(view->graph->at(member.package));});
       const bool applyRestoredTab=restoreTab&&!restoreCharacter;
       if(applyRestoredTab&&selectedTab=="author"&&!hasAuthorPanel){selectedTab="appearance";saveLayoutAt=GetTickCount64()+500;}
@@ -687,7 +694,30 @@ class Window {
           drawMembers([](const auto& p){return HasKeys(p)||(p.program&&p.program->ui.empty()&&std::any_of(p.program->actions.begin(),
             p.program->actions.end(),[](const auto& action){return action.second.exposed;}));},[&](const auto& p){Keys(p,nextHold);});
         });
-        tab(Localized(u8"参数","Parameters"),"parameters",[&]{drawMembers([](const auto& p){return p.program||!p.controls.empty();},[&](const auto& p){Parameters(p);});});
+        tab(Localized(u8"参数","Parameters"),"parameters",[&]{
+          std::vector<const EiemDirectory::Package*> available;
+          for(const auto& member:group.members)if(const auto& p=view->graph->at(member.package);hasParameters(p))
+            available.push_back(&p);
+          if(available.empty()){
+            ImGui::TextDisabled("%s",Localized(u8"没有可调参数","No adjustable parameters"));
+            return;
+          }
+          auto chosen=std::find_if(available.begin(),available.end(),[&](const auto* p){return p->id==parameterPackage;});
+          auto current=chosen==available.end()?available.front():*chosen;
+          if(available.size()>1){
+            ImGui::SetNextItemWidth(-1);
+            if(ImGui::BeginCombo("##parameter-mod",Label(*current).c_str())){
+              ImGuiListClipper clipper;clipper.Begin(int(available.size()));
+              while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i){
+                const auto* p=available[i];ImGui::PushID(p->id.c_str());
+                if(ImGui::Selectable(Label(*p).c_str(),p==current)){parameterPackage=p->id;current=p;}
+                ImGui::PopID();
+              }
+              ImGui::EndCombo();
+            }
+          }
+          drawMembers([&](const auto& p){return &p==current;},[&](const auto& p){Parameters(p);});
+        });
         if(hasAuthorPanel)
           tab(Localized(u8"作者面板","Author panels"),"author",[&]{drawMembers(hasPanel,[&](const auto& p){
             if(!p.customGui.script.empty())CustomSettings(p);

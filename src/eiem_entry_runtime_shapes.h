@@ -4,6 +4,9 @@
 #include "eiem_entry_controls.h"
 namespace RuntimeMaterials {
 void Register(void*,void*,const RuntimeControls::Spec&);void Frame();void Forget(void*);void Suspend(void*);void Install(void**,size_t);
+void BeginDissolve(void*,void*,const RuntimeControls::Spec&,bool,bool);
+std::optional<bool> DissolveVisibility(void*) noexcept;
+void RetireDissolve(void*) noexcept;
 struct ReleaseScope {
  ReleaseScope();~ReleaseScope();
  ReleaseScope(const ReleaseScope&)=delete;
@@ -11,10 +14,16 @@ struct ReleaseScope {
 };
 }
 namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets();}
-namespace RuntimeGameBones {void Tail() noexcept;bool OwnsShape(void*,int);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
+namespace RuntimeGameBones {void Tail() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
 namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);void OwnerReleasing(void*) noexcept;void Frame();}
 namespace RuntimeAnimations {void Frame(double,int);}
-namespace FullResourceReload {void HelperReady(void*);}
+namespace RuntimeStory {void Refresh() noexcept;}
+namespace RuntimeCharacterSurface {void Frame() noexcept;}
+namespace RuntimeMaterialOverrides {void Frame() noexcept;}
+namespace FullResourceReload {
+void HelperReady(void*);
+const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName);
+}
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
 namespace GameAnimationOrderProbe {void Frame();}
 #endif
@@ -231,6 +240,7 @@ bool TakeRetiredNativeIntent(void* renderer,bool& nativeEnabled) {
   return true;
 }
 void RetireRenderer(void* renderer) {
+  RuntimeMaterials::RetireDissolve(renderer);
 #if defined(EIEM_MOD_ANIMATION_PROBE)
   ModAnimationProbe::Forget(renderer);
 #endif
@@ -311,9 +321,10 @@ void* SourceMesh(void* renderer) {
 }
 const Spec* Match(void* renderer,void* mesh) {
   const Spec* meshSpec=nullptr;
+  std::string meshName;
   if(mesh) {
-    auto marker=String(Call(api.name,mesh));
-    auto part=specs.find(marker);if(part!=specs.end())meshSpec=&part->second;
+    meshName=String(Call(api.name,mesh));
+    auto part=specs.find(meshName);if(part!=specs.end())meshSpec=&part->second;
   }
   if(renderer&&api.rendererGameObject&&api.name) {
     auto owner=Ref::Make(Call(api.rendererGameObject,renderer),false);
@@ -322,6 +333,8 @@ const Spec* Match(void* renderer,void* mesh) {
       auto part=specs.find(marker);
       if(part!=specs.end()&&(!meshSpec||(part->second.package==meshSpec->package&&
           part->second.meshResource==meshSpec->meshResource)))return &part->second;
+      if(!meshSpec&&primaryMeshNames.count(meshName))
+        return FullResourceReload::PrimaryRendererPart(owner.Get(),mesh,meshName);
     }
   }
   return meshSpec;
@@ -332,7 +345,7 @@ void Bind(void* renderer, void* mesh, const Spec& spec) {
   if (existing != bound.end() && existing->second.renderer.Get() == renderer && existing->second.mesh.Get() == mesh) return;
   if(existing!=bound.end()) {
     if(existing->second.renderer.Get()==renderer)RetireRenderer(renderer);
-    else {RuntimeBones::Forget(renderer);bound.erase(existing);boundCount.store(unsigned(bound.size()));}
+    else {RuntimeMaterials::RetireDissolve(renderer);RuntimeBones::Forget(renderer);bound.erase(existing);boundCount.store(unsigned(bound.size()));}
   }
   Require(Alive(renderer) && Alive(mesh), "runtime shape binding target is no longer alive");
   // A managed Mesh wrapper can be collected while its native Renderer still
@@ -691,8 +704,19 @@ void Reset(void* self, void* info) {
   if (retained) Log("[SHAPE-CAPTURE-RESET] controller=%p retained=%zu awaitingNativeRelease=1",self,retained);
   } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] reset=%s",e.what()); }
 }
-bool AllowsVisibility(const Bound& binding) {
-  return binding.authorVisible&&(!binding.animationCompanion||binding.animationVisible);
+bool AllowsVisibility(const Bound& binding,void* renderer=nullptr) {
+  const auto dissolve=renderer?RuntimeMaterials::DissolveVisibility(renderer):std::nullopt;
+  return dissolve.value_or(binding.authorVisible)&&
+         (!binding.animationCompanion||binding.animationVisible);
+}
+void UpdateAuthorVisibility(void* renderer,Bound& binding,const Spec& spec) {
+  const bool previous=binding.authorVisible;
+  binding.authorVisible=!spec.visible||spec.visible->Evaluate(EffectiveValues(spec.package))!=0;
+  // A native enable refresh can consume the same state change before ApplyOutputs.
+  // Arm the transition at either entry point before writing the rendered flag.
+  if(binding.visibilityRevision!=~uint64_t(0)&&!binding.animationCompanion&&
+     binding.nativeEnabled&&previous!=binding.authorVisible)
+    RuntimeMaterials::BeginDissolve(renderer,binding.mesh.Get(),spec,previous,binding.authorVisible);
 }
 // Native intent and author visibility are separate. A game request to disable
 // a controlled Renderer remains disabled even when the author's part is shown.
@@ -709,12 +733,12 @@ void SetEnabled(void* renderer,bool nativeRequest) {
         if (spec==specs.end()) {
           // F10 may leave this model in use until its native owner can release it.
           if (binding.tracksNativeEnabled && (binding.modelReady || binding.animationCompanion))
-            output=nativeRequest && AllowsVisibility(binding);
+            output=nativeRequest && AllowsVisibility(binding,renderer);
         } else if (binding.tracksNativeEnabled) {
           binding.nativeEnabled=nativeRequest;
           if (spec->second.visible && nativeRequest && binding.modelReady)
-            binding.authorVisible=spec->second.visible->Evaluate(EffectiveValues(spec->second.package))!=0;
-          output=nativeRequest && ((!binding.modelReady && !binding.animationCompanion) || AllowsVisibility(binding));
+            UpdateAuthorVisibility(renderer,binding,spec->second);
+          output=nativeRequest && ((!binding.modelReady && !binding.animationCompanion) || AllowsVisibility(binding,renderer));
         }
       } else {
         auto retired=retiredNativeIntents.find(renderer);
@@ -732,7 +756,7 @@ void SetEnabled(void* renderer,bool nativeRequest) {
   originalEnabledSetter(renderer,output);
 }
 bool WriteVisibility(void* renderer,const Bound& binding) {
-  const bool target=binding.nativeEnabled && AllowsVisibility(binding);
+  const bool target=binding.nativeEnabled && AllowsVisibility(binding,renderer);
   const bool changed=ActualEnabled(renderer)!=target;
   if(changed){
     struct Guard {bool old=visibilityWriting;Guard(){visibilityWriting=true;}~Guard(){visibilityWriting=old;}} guard;
@@ -745,7 +769,7 @@ void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfC
   if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion)) return;
   if(onlyIfChanged&&binding.visibilityRevision==RuntimeControls::valueRevision)return;
   const auto first=binding.visibilityRevision==~uint64_t(0);
-  binding.authorVisible=!spec.visible||spec.visible->Evaluate(EffectiveValues(spec.package))!=0;
+  UpdateAuthorVisibility(renderer,binding,spec);
   const bool changed=WriteVisibility(renderer,binding);
   binding.visibilityRevision=RuntimeControls::valueRevision;
   if(changed||(first&&binding.animationCompanion))
@@ -897,6 +921,7 @@ void Update() {
   ReloadObservation::Frame(frame);
   LoadingObservation::Frame(frame);
 #endif
+  if(CurrentGeneration())RuntimeStory::Refresh();
   CommitPendingReload();
   EiemLoadPerformance::Scope controls(EiemLoadPerformance::Controls);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
@@ -910,8 +935,11 @@ void Update() {
   EiemLoadPerformance::Frame(elapsed);
   auto window = GetForegroundWindow(); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
   bool focused = active.load() && pid == GetCurrentProcessId();
-  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);PanelCommands(focused);PollControls(focused,elapsed);}
+  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);BeginLogicFrame();PanelCommands(focused);PollControls(focused,elapsed);}
   RuntimeAnimations::Frame(elapsed,frame);
+  RuntimeControls::RefreshEnvironment();
+  RuntimeCharacterSurface::Frame();
+  RuntimeMaterialOverrides::Frame();
 }
 void ApplyOutputs(int frame) {
 #if defined(EIEM_MOD_ANIMATION_PROBE)

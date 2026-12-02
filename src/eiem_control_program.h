@@ -23,7 +23,7 @@ enum class Type { Float, Integer, Boolean };
 struct Parameter {
   std::string id,variable,label,description,group,uiType;
   Type type=Type::Float;
-  double initial=0,minimum=-std::numeric_limits<double>::max(),maximum=std::numeric_limits<double>::max(),softMin=0,softMax=1;
+  double initial=0,minimum=-(std::numeric_limits<double>::max)(),maximum=(std::numeric_limits<double>::max)(),softMin=0,softMax=1;
   bool exposed=false,persistent=false,retain=true;
   Expr computed;
   void Validate(double value)const{Check(std::isfinite(value)&&value>=minimum&&value<=maximum,"parameter outside domain: "+variable);Check(type==Type::Float||value==std::trunc(value),"parameter requires integral value: "+variable);Check(type!=Type::Boolean||value==0||value==1,"parameter requires boolean value: "+variable);}
@@ -47,6 +47,15 @@ struct Program {
   std::vector<std::string> derivedOrder;
   std::map<std::string,std::string> rawSections;
 };
+inline const Binding* MaterialBinding(const Program* program,const char* id){
+  if(!program)return nullptr;
+  for(const auto& binding:program->bindings)
+    if(binding.id==id&&Starts(binding.target,"material."))return &binding;
+  return nullptr;
+}
+inline const std::string* WritableMaterialVariable(const Binding& binding){
+  return binding.value&&binding.value->op==EiemExpression::Variable?&binding.value->variable:nullptr;
+}
 inline bool Boolean(const std::string& s){Check(s=="1"||s=="0"||s=="true"||s=="false","expected true/false: "+s);return s=="1"||s=="true";}
 inline double Number(const std::string& s){double n=0;Check(EiemNumber(s,&n),"expected finite number: "+s);return n;}
 template<class Section>std::shared_ptr<Program> Declare(const std::vector<Section>& sections,EiemVariables& defaults,std::set<std::string>& persistent){
@@ -104,7 +113,7 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
       }
       b.value=Expression(v.at("value"),defaults,section.id);b.variable="$binding_"+section.id;
       Check(!defaults.count(b.variable),"generated binding variable collision");defaults[b.variable]=0;Parameter d;d.variable=b.variable;d.computed=b.value;p.parameters.emplace(b.variable,std::move(d));p.bindings.push_back(std::move(b));
-    }else if(Starts(section.id,"UI")){Ui u;u.id=section.id;u.type=v.at("type");u.parent=get("parent");u.label=get("label",u.id);u.variable=get("variable");u.action=get("action");u.description=get("description");auto order=Number(get("order","0"));Check(order==std::trunc(order)&&order>=std::numeric_limits<int>::min()&&order<=std::numeric_limits<int>::max(),"UI order requires a 32-bit integer");u.order=int(order);u.expanded=Boolean(get("expanded","false"));
+    }else if(Starts(section.id,"UI")){Ui u;u.id=section.id;u.type=v.at("type");u.parent=get("parent");u.label=get("label",u.id);u.variable=get("variable");u.action=get("action");u.description=get("description");auto order=Number(get("order","0"));Check(order==std::trunc(order)&&order>=(std::numeric_limits<int>::min)()&&order<=(std::numeric_limits<int>::max)(),"UI order requires a 32-bit integer");u.order=int(order);u.expanded=Boolean(get("expanded","false"));
       Check(u.type=="group"||u.type=="row"||u.type=="tabs"||u.type=="tab"||u.type=="slider"||u.type=="number"||u.type=="checkbox"||u.type=="button"||u.type=="text","unsupported UI type: "+u.type);
       if(v.count("visible"))u.visible=Expression(v.at("visible"),defaults,section.id);if(v.count("enabled"))u.enabled=Expression(v.at("enabled"),defaults,section.id);p.ui.emplace(u.id,std::move(u));
     }

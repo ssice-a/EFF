@@ -727,8 +727,8 @@ void NativeCatalogAssembly() {
         sharedCarrier.parts[0].id==100&&sharedCarrier.parts[1].id==100,"one shared Mesh was emitted per Part");
       auto mesh=shared.Project(100,{"m_Name"});const auto& meshName=Child(mt,mesh,"m_Name").raw;
       const auto& targetIdentity=targets.begin()->first;
-      Require(Text(meshName.data(),meshName.size())==RuntimePartName(aliases.package,"PartP0",targetIdentity),
-        "native owner lost its Part marker to an additive alias");
+      Require(Text(meshName.data(),meshName.size())==targetIdentity.asset,
+        "native name lookup cannot find the replaced Mesh");
       const auto matches=N::MatchConsumers(shared,aliases,targets);
       const auto uses=EiemDemandMaterialAssembly::CollectUses(aliases,matches);
       Require(std::count_if(uses.begin(),uses.end(),[](const auto& use){return use.material=="MaterialAlternate";})==2&&
@@ -750,7 +750,9 @@ void NativeCatalogAssembly() {
     EiemNativeEditTransaction::Member transaction(current,0,layout);
     auto stagedCarrier=N::StageCarrier(transaction,current,0,author,targets);
     if(count){auto projected=transaction.Project(100,{"m_Name"});
-      Require(Text(Child(mt,projected,"m_Name").raw.data(),Child(mt,projected,"m_Name").raw.size())==RuntimePartName(author.package,"PartP0",targets.begin()->first),"range overlay projection returned the old Mesh");
+      const auto& replacedName=Child(mt,projected,"m_Name").raw;
+      Require(Text(replacedName.data(),replacedName.size())==targets.begin()->first.asset,
+        "primary replacement changed the native Mesh name");
       auto bounded=current.limits.fieldBytes;current.limits.fieldBytes=1024;
       Rejected([&]{transaction.Object(100);});current.limits.fieldBytes=bounded;
     }
@@ -773,6 +775,23 @@ void NativeCatalogAssembly() {
     Require(built.result.matches==2&&built.result.parts.size()==count*2,"native consumer 0/1/N did not cover both Prefab roots");
     std::map<std::string,NativeReference> shared;
     for(const auto& part:built.result.parts){auto inserted=shared.emplace(part.part,NativeReference{part.meshCab,part.mesh});Require(inserted.second||inserted.first->second==NativeReference{part.meshCab,part.mesh},"native consumers duplicated an authored Mesh");
+      if(part.renderer==part.sourceRenderer){
+        const auto& bytes=actual.members[0].bytes;
+        const auto& transformType=after.types.at(after.objects.at(part.transform).type);
+        const auto transform=ObjectValue(bytes,after,part.transform);
+        size_t markers=0;
+        for(const auto& ref:ConstArray(transformType,Child(transformType,transform,"m_Children")).children){
+          const auto child=NullableReference(transformType,ref,after,fixture.cab).second;
+          const auto& childType=after.types.at(after.objects.at(child).type);
+          const auto childTransform=ObjectValue(bytes,after,child);
+          const auto owner=NullableReference(childType,Child(childType,childTransform,"m_GameObject"),after,fixture.cab).second;
+          const auto& ownerType=after.types.at(after.objects.at(owner).type);
+          const auto go=ObjectValue(bytes,after,owner);
+          const auto& name=Child(ownerType,go,"m_Name").raw;
+          if(Text(name.data(),name.size())==RendererPartTag("",RuntimePartName(author.package,part.part,targets.begin()->first)))++markers;
+        }
+        Require(markers==1,"in-place replacement lost its exact Renderer part binding");
+      }
       const auto& type=after.types.at(after.objects.at(part.renderer).type);auto value=ObjectValue(actual.members[0].bytes,after,part.renderer);const auto& materials=ConstArray(type,Child(type,value,"m_Materials"));
       Require(NullableReference(type,materials.children[0],after,fixture.cab).second==(part.sourceRenderer==13?200:201),"source-material mode reused another renderer's Material: source="+std::to_string(part.sourceRenderer)+" renderer="+std::to_string(part.renderer)+" material="+std::to_string(NullableReference(type,materials.children[0],after,fixture.cab).second));}
     Require(shared.size()==count,"native carrier generated duplicate resources per consumer");
@@ -967,10 +986,16 @@ void InspectNativeAuthor(const std::filesystem::path& path,uint64_t offset,const
     auto prepared=S::BuildRanges(reader,{carrier.plan.rewrite});auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
     Require(!carrier.parts.empty()&&prepared.streamedAuthorBytes,"native carrier did not stream author data");
     auto actual=EndfieldInput::Decode(Materialize(prepared.Bind(read)));auto after=ParseSerialized(actual.members[mi].bytes);
+    std::map<int64_t,std::string> expectedNames;
     for(const auto& part:carrier.parts){auto mesh=catalog->GetMesh(part.part);const auto& type=after.types.at(after.objects.at(part.id).type);auto value=ObjectValue(actual.members[mi].bytes,after,part.id);
-      Require(Text(Child(type,value,"m_Name").raw.data(),Child(type,value,"m_Name").raw.size())==mesh->declaration.marker,"native carrier lost stable author marker");
+      const bool primary=part.id==part.sourceId;
+      auto [name,first]=expectedNames.try_emplace(part.id);
+      if(first)name->second=primary?part.target.asset:RuntimePartName(author.package,part.part,part.target);
+      const auto& actualName=Child(type,value,"m_Name").raw;
+      Require(Text(actualName.data(),actualName.size())==name->second,"native carrier changed Mesh identity");
       Require(type.nativeRecord==layout.types.at(layout.objects.at(part.sourceId).type).nativeRecord,"native carrier changed current game metadata");
       auto originalRanges=reader.Ranges(member,layout,part.sourceId);std::set<std::string> selected(mesh->declaration.fields.begin(),mesh->declaration.fields.end());
+      if(primary)selected.erase("m_Name");else selected.insert("m_Name");
       for(const auto& field:originalRanges)if(!selected.count(field.first)){
         auto original=reader.Fields(member,layout,part.sourceId,{field.first});
         Bytes a,e;WriteValue(type,Child(type,value,field.first),a);WriteValue(type,original.at(field.first),e);

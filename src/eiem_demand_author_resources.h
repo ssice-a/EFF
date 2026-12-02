@@ -167,35 +167,36 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
     const D::TextureAsset& declaration,
     const EiemRuntimeAuthorManifest::TextureSettings& settings = {},unsigned maxSize=0,
     void (*log)(const char*,...)=nullptr) {
-  auto readLayout=[&](const std::shared_ptr<R::File>& file){
-    Bytes header(std::min(file->Size(),size_t(148)));file->ReadAt(0,header.data(),header.size());
-    auto original=EiemDdsTexture::Parse(header,file->Size());
-    auto effective=EiemDdsTexture::LimitSize(original,maxSize);
-    const bool aboveLimit=maxSize&&std::max(effective.width,effective.height)>maxSize;
-    if(log&&(effective.offset!=original.offset||aboveLimit||std::max(original.width,original.height)>=8192))
-      log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u insufficientMips=%d",
-        root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,effective.width,effective.height,
-        effective.format,effective.mips,effective.bytes,original.bytes,maxSize,int(aboveLimit));
-    return std::make_pair(original,effective);
-  };
-  auto openDds=[&](){
-    auto file=std::make_shared<R::File>(AssetPath(root,declaration.ddsFile),0);
-    const auto [original,effective]=readLayout(file);
-    std::shared_ptr<R::File> snapshot;
-    size_t readOffset=effective.offset;
-    if(effective.offset!=original.offset){
-      snapshot=file->LeaseSnapshot(effective.offset,effective.bytes);
-      readOffset=0;
-    }else{
-      snapshot=file->LeaseSnapshot(0,file->Size());
-    }
-    return std::make_tuple(std::move(snapshot),effective,readOffset);
-  };
+  auto result=std::make_shared<Texture>();result->declaration=declaration;result->ownerRoot=root;
+  result->settings=settings;result->source=declaration.source;
+  if(result->GameOwned())return result;
+
+  auto file=std::make_shared<R::File>(AssetPath(root,declaration.ddsFile),0);
+  Bytes header(std::min(file->Size(),size_t(148)));file->ReadAt(0,header.data(),header.size());
+  const auto original=EiemDdsTexture::Parse(header,file->Size());
+  result->metadataReadBytes=header.size();
+  if(!EiemDdsTexture::NativeBaseSupported(original.width,original.height,original.format)){
+    // A BC mip tail can be smaller than a block, but Endfield may fail to
+    // create a Texture2D when such a mip is the base. Reuse its logical source.
+    Require(!declaration.source.path.empty(),"narrow BC DDS has no game source to fall back to: "+declaration.ddsFile);
+    if(log)log("[MOD-DDS-SOURCE-FALLBACK] root=%s file=%s size=%ux%u format=%u source=%s action=reexport-rgba8",
+      root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,original.format,
+      declaration.source.path.c_str());
+    result->declaration.file.clear();result->declaration.ddsFile.clear();
+    return result;
+  }
+  const auto ddsLayout=EiemDdsTexture::LimitSize(original,maxSize);
+  const bool capped=ddsLayout.offset!=original.offset;
+  const bool aboveLimit=maxSize&&std::max(ddsLayout.width,ddsLayout.height)>maxSize;
+  if(log&&(capped||aboveLimit||std::max(original.width,original.height)>=8192))
+    log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u capUnmet=%d",
+      root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,ddsLayout.width,ddsLayout.height,
+      ddsLayout.format,ddsLayout.mips,ddsLayout.bytes,original.bytes,maxSize,int(aboveLimit));
+  const auto ddsReadOffset=capped?0:ddsLayout.offset;
+  auto dds=capped?file->LeaseSnapshot(ddsLayout.offset,ddsLayout.bytes):file->LeaseSnapshot(0,file->Size());
+  result->replacement=ddsLayout;
   if(declaration.file.empty()){
-    auto result=std::make_shared<Texture>();result->declaration=declaration;result->ownerRoot=root;result->settings=settings;
-    if(declaration.ddsFile.empty())return result;
-    std::tie(result->dds,result->replacement,result->ddsReadOffset)=openDds();
-    result->metadataReadBytes=148;
+    result->dds=std::move(dds);result->ddsReadOffset=ddsReadOffset;
     return result;
   }
   auto textureFile=std::make_shared<R::File>(AssetPath(root,declaration.file),0,true);
@@ -217,7 +218,6 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   const auto& asset=names.front();
   Require(asset.classId==28,"native author Texture asset is not Texture2D");
 
-  auto [dds,ddsLayout,ddsReadOffset]=openDds();
   Require(ddsLayout.bytes<=INT_MAX&&asset.cab==member.name,
     "replacement DDS/Texture2D scaffold identity differs");
   std::set<std::string> mutableFields{"m_Width","m_Height","m_MipCount","m_TextureFormat",
@@ -231,7 +231,7 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   reader.ReadAt(image.offset,imageLength.data(),imageLength.size());
   Require(Le(imageLength,0,4)==0,"native author Texture scaffold image data is not empty");
   auto fields=reader.Fields(member,layout,asset.pathId,projected);
-  auto result=std::make_shared<Texture>();result->declaration=declaration;result->cab=member.name;result->id=asset.pathId;result->name=asset.asset;
+  result->cab=member.name;result->id=asset.pathId;result->name=asset.asset;
   const auto& textureType=layout.types.at(layout.objects.at(asset.pathId).type);
   SetInteger(textureType,fields.at("m_Width"),ddsLayout.width);
   SetInteger(textureType,fields.at("m_Height"),ddsLayout.height);
@@ -269,8 +269,8 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   if(type.nodes.at(0).align&&(output&3)){auto pad=std::make_shared<const Bytes>(4-(output&3),0);payload.pieces.push_back({0,pad->size(),pad,{}});output=AddSize(output,pad->size());}
   std::map<int64_t,P::RangePayload> edits;edits.emplace(asset.pathId,std::move(payload));
   auto plan=P::BuildRanges(reader,0,layout,edits);auto prepared=S::BuildRanges(reader,{plan.rewrite});
-  result->input=prepared.Bind(read);result->replacement=ddsLayout;
-  textureFile->VerifyStable();dds->VerifyStable();result->metadataReadBytes=reader.stats.encodedBytes;return result;
+  result->input=prepared.Bind(read);
+  textureFile->VerifyStable();dds->VerifyStable();result->metadataReadBytes+=reader.stats.encodedBytes;return result;
 }
 inline std::set<NativeReference> MaterialReferences(const Type& type,const Value& value,
     const SerializedLayout& layout,const std::string& cab,size_t depth=0) {
@@ -310,6 +310,7 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
 class Catalog {
   std::filesystem::path root_;
   EiemRuntimeAuthorManifest::Manifest manifest_;
+  std::map<std::string,std::string> luaStamps_;
   unsigned textureMaxSize_;
   void (*textureLog_)(const char*,...);
   D::Directory directory_;
@@ -526,6 +527,23 @@ public:
   const auto& Parts()const{return manifest_.parts;}
   const std::filesystem::path& Root()const{return root_;}
   const EiemCustomGui::Declaration& CustomGui()const{return manifest_.customGui;}
+  const auto& LuaScripts()const{return manifest_.luaScripts;}
+  bool Functional()const{return manifest_.functional;}
+  bool Standalone()const{return manifest_.standalone;}
+  void ReadLuaLogic(){
+    for(auto& script:manifest_.luaScripts){
+      if(script.path.empty()||!script.enabled||!script.error.empty())continue;
+      try{
+        auto path=AssetPath(root_,script.path);
+        auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+        luaStamps_[script.path]=stamp;
+        const auto bytes=EiemCustomGui::ReadFile(root_,script.path,256*1024);
+        Require(EiemDemandGenerationDiff::FileFingerprint(path)==stamp,"Lua script changed during generation preparation");
+        script.source=std::make_shared<const std::string>(bytes.begin(),bytes.end());
+      }catch(const std::exception& error){script.error=error.what();}
+    }
+  }
+  const auto& LuaStamps()const{return luaStamps_;}
   std::map<std::string,std::string> FileFingerprints()const {
     std::lock_guard<std::mutex> lock(mutex_);std::map<std::string,std::string> result;
     auto add=[&](const std::string& relative){
@@ -544,8 +562,8 @@ public:
   std::string ResourceDeclarations()const{
     std::string result="EFF_RESOURCE_DECLARATIONS/1\n";
     for(const auto& section:manifest_.sections){const auto& id=section.id;
-      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
-      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||EiemCustomGui::Declaration::Field(field.first)))continue;
+      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||Begins(id,"LuaKey")||Begins(id,"LuaScript")||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
+      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="lua_script"||field.first=="lua_enabled"||field.first=="lua_scope"||field.first=="lua_priority"||EiemCustomGui::Declaration::Field(field.first)))continue;
         if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")||Begins(field.first,"source_shape.")))continue;
         result+=field.first+"="+field.second+"\n";}
     }

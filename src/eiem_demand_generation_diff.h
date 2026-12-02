@@ -32,10 +32,11 @@ struct Mod {
   std::map<std::string, std::string> files;
   std::set<Target> targets;
   std::string resourceDeclarations;
+  std::map<std::string,std::string> luaScriptStamps;
 
   bool operator==(const Mod& other) const {
     return root == other.root && files == other.files && resourceDeclarations==other.resourceDeclarations &&
-           targets == other.targets;
+           targets == other.targets && luaScriptStamps == other.luaScriptStamps;
   }
 };
 

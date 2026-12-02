@@ -95,6 +95,7 @@ struct SharedScope {
   struct RetainedDependency {Ref proxy;uint64_t key=0;};
   std::map<uint64_t,std::vector<RetainedDependency>> retainedDependencies;
   std::map<uint64_t,std::shared_ptr<const SharedDependencySelection>> dependencySelections;
+  std::map<uint64_t,std::chrono::steady_clock::time_point> dependencyWaits;
   std::map<std::string,uint64_t> cabKeys;
   std::set<uint64_t> inspectedBundleDirectories;
   EiemNativeGenerationIdentity::Names generationNames;
@@ -124,7 +125,8 @@ struct SharedScope {
 struct SharedLoadRouteContext {
   void* manifest=nullptr;
   std::shared_ptr<SharedScope> shared;
-  EiemDemandSharedGraph::Input input;
+  const EiemDemandSharedGraph::Input& input;
+  void* proxy=nullptr;
   SharedLoadRouteContext* previous=nullptr;
 };
 struct SharedTreeMetadataContext {
@@ -167,8 +169,8 @@ thread_local SharedLoadRouteContext* activeSharedLoadRoute=nullptr;
 thread_local SharedTreeMetadataContext* activeSharedTreeMetadata=nullptr;
 struct SharedLoadRouteScope {
   SharedLoadRouteContext value;
-  SharedLoadRouteScope(void* manifest,std::shared_ptr<SharedScope> shared,const EiemDemandSharedGraph::Input& input)
-    :value{manifest,std::move(shared),input,activeSharedLoadRoute}{activeSharedLoadRoute=&value;}
+  SharedLoadRouteScope(void* manifest,std::shared_ptr<SharedScope> shared,const EiemDemandSharedGraph::Input& input,void* proxy=nullptr)
+    :value{manifest,std::move(shared),input,proxy,activeSharedLoadRoute}{activeSharedLoadRoute=&value;}
   ~SharedLoadRouteScope(){activeSharedLoadRoute=value.previous;}
 };
 std::map<uint64_t,std::shared_ptr<SharedScope>> sharedScopes;
@@ -473,6 +475,20 @@ uint64_t SharedVfsHash(const std::string& name){
   return SharedVfsPathHash("Data/Bundles/Windows/"+name);
 }
 #include "eiem_entry_demand_bundle_handoff.h"
+const std::string& SharedInputFileIdentity(const EiemDemandSharedGraph::Input& input){
+  return input.generationIsolated?input.name:input.cab;
+}
+bool DeliverSharedRequest(void* proxy,uint64_t hash,void* request,void* bundle);
+NativeBundle::Handoff SharedHandoff(const EiemDemandSharedGraph::Input& input){
+  const auto* route=activeSharedLoadRoute;
+  if(!route||!route->proxy||route->input.key!=input.key)return {};
+  try{
+    return [target=Ref::Make(route->proxy,true),key=input.key](void* completedRequest,void* completedBundle){
+      return DeliverSharedRequest(target.Get(),key,completedRequest,completedBundle);
+    };
+  }catch(const std::exception& e){Log("[DEMAND-SHARED-HANDOFF-GAP] phase=watch key=%016llX reason=%s",input.key,e.what());}
+  return {};
+}
 void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,bool asynchronous,const char* boundary){
   auto started=std::chrono::steady_clock::now();if(asynchronous)++sharedPendingLoads;
 #if defined(EIEM_SCRIPT_BINDING_PROBE)
@@ -490,10 +506,16 @@ void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,b
 #endif
       Log(bundle ? "[DEMAND-SHARED-COMPLETE] route=%s key=%016llX cab=%s async=%d bundle=%p elapsedMs=%.3f" :
                    "[DEMAND-SHARED-COMPLETE-FAIL] route=%s key=%016llX cab=%s async=%d bundle=%p elapsedMs=%.3f",
-        boundary.c_str(),key,cab.c_str(),int(asynchronous),bundle,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());};
-    auto result=NativeBundle::LoadView(input.view,crc,asynchronous,asynchronous?std::move(completed):std::function<void(void*)>{},input.generationIsolated?input.name:input.cab);
+        boundary.c_str(),key,cab.c_str(),int(asynchronous),bundle,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+    };
+    auto result=NativeBundle::LoadView(input.view,crc,asynchronous,asynchronous?std::move(completed):std::function<void(void*)>{},
+      SharedInputFileIdentity(input),asynchronous?SharedHandoff(input):NativeBundle::Handoff{});
     if(!result){if(asynchronous)--sharedPendingLoads;++sharedLoadFailures;}
-    else{++sharedLoadSubmits;if(asynchronous)Submitted(token,result,true);else completed(result);}
+    else{
+      ++sharedLoadSubmits;
+      if(asynchronous)Submitted(token,result,true);
+      else completed(result);
+    }
 #if defined(EIEM_SCRIPT_BINDING_PROBE)
     EiemScriptBindingProbe::Input(1,input.key,input.cab.c_str(),result!=nullptr);
 #endif
@@ -719,6 +741,7 @@ void SharedUnloadDependencies(void* manager,void* proxy,void* info){
   {
     std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
     shared->dependencySelections.erase(graphKey);
+    shared->dependencyWaits.erase(graphKey);
     auto retained=shared->retainedDependencies.extract(graphKey);
     if(retained)dependencies=std::move(retained.mapped());
   }
@@ -926,6 +949,49 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
     Log("[DEMAND-SHARED-PROXY-GAP] key=%016llX proxy=%p reason=%s",hash,result,e.what());}
   return result;
 }
+void ReportSharedDependencyWait(const std::shared_ptr<SharedScope>& shared,void* manager,void* manifest,
+    const EiemDemandSharedGraph::Input& input,bool ready,bool changed){
+  using Clock=std::chrono::steady_clock;
+  if(!settings.DetailedDiagnostics()||(ready&&!changed))return;
+  {
+    std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
+    if(ready){shared->dependencyWaits.erase(input.key);return;}
+    const auto now=Clock::now();
+    auto [wait,started]=shared->dependencyWaits.try_emplace(input.key,now);
+    if(started||wait->second==Clock::time_point::max()||now-wait->second<std::chrono::seconds(2))return;
+    wait->second=Clock::time_point::max();
+  }
+
+  const auto retained=SharedDependencyRetainScope::Read(shared,input.key);
+  auto scratch=StartupDependencies::NewListForManifest(manifest);
+  bool resolved=false;
+  SharedDependencies(manifest,input.key,scratch.Get(),false,resolved);
+  const auto keys=StartupDependencies::ReadList(scratch.Get());
+  size_t blocked=0;
+  for(auto key:keys){
+    void* args[]={&key};
+    auto dependency=Call(sharedApi.managerTryGetBundleProxy,manager,args);
+    using RuntimeShapes::Scalar;
+    if(dependency&&Scalar<uint8_t>(sharedApi.proxyIsSuccessToLoad,dependency))continue;
+    if(++blocked>12)continue;
+    int32_t operation=0;
+    if(dependency)il2cpp_field_get_value(dependency,sharedApi.proxyLoadingOperationField,&operation);
+    const bool loading=dependency&&Scalar<uint8_t>(sharedApi.proxyIsLoading,dependency);
+    const bool failed=dependency&&Scalar<uint8_t>(sharedApi.proxyIsFailedToLoad,dependency);
+    const bool invalid=dependency&&Scalar<uint8_t>(sharedApi.proxyHasErrorOrUnloaded,dependency);
+    EiemDemandSharedGraph::Input child;
+    const bool authored=SharedInput(manifest,key,child);
+    bool observedRetain=false;
+    if(retained)for(const auto& row:retained->keys){
+      if(std::find(row.second.begin(),row.second.end(),key)==row.second.end())continue;
+      observedRetain=true;break;
+    }
+    Log("[DEMAND-SHARED-WAIT-DEPENDENCY] parent=%016llX key=%016llX source=%016llX name=%s proxy=%p loading=%d failed=%d errorOrUnloaded=%d operation=%d observedRetain=%d",
+      input.key,key,authored?child.categorySource:key,authored?child.name.c_str():"native",dependency,int(loading),int(failed),int(invalid),operation,int(observedRetain));
+  }
+  Log("[DEMAND-SHARED-WAIT] key=%016llX name=%s resolved=%d checked=%zu blocked=%zu retainedDirect=%zu",
+    input.key,input.name.c_str(),int(resolved),keys.size(),blocked,retained?retained->direct.size():0);
+}
 bool SharedDependenciesReady(void* proxy,void* info){
   std::shared_ptr<const SharedDependencySelection> nativeBinding;
   void* nativeManifest=nullptr;uint64_t nativeKey=0;
@@ -955,6 +1021,7 @@ bool SharedDependenciesReady(void* proxy,void* info){
 #endif
     if(changed&&sequence<=128)Log("[DEMAND-SHARED-DEPENDENCIES] key=%016llX name=%s ready=%d transition=%u",
       hash,input.name.c_str(),int(result),sequence);
+    ReportSharedDependencyWait(shared,manager,manifest,input,result,changed);
   }catch(const std::exception& e){auto sequence=++sharedDependencyWaitObservations;if(sequence<=16)
     Log("[DEMAND-SHARED-DEPENDENCIES-GAP] reason=%s",e.what());}
   return result;
@@ -1011,6 +1078,8 @@ void SharedOperationUpdate(void* manager,void* operation,void* info){
     // the native update runs, then restore the game's original key.
     SharedOperationBundleKeyScope bundleKey(authored?operation:nullptr,
       sharedApi.operationBundleHashNameOffset,operationHash,hash);
+    std::optional<SharedLoadRouteScope> route;
+    if(authored)route.emplace(manifest,owner,input,proxy);
     originalSharedOperationUpdate(manager,operation,info);
   }
   performance.Resume();
@@ -1059,7 +1128,7 @@ bool CompleteSharedProxyImmediate(void* proxy,const EiemDemandSharedGraph::Input
 uint8_t SharedProxyLoadSync(void* proxy,void* info){
   uint64_t hash=0;EiemDemandSharedGraph::Input input;std::shared_ptr<SharedScope> owner;void* manifest=nullptr;
   if(!SharedProxyInput(proxy,hash,input,&owner,&manifest))return originalSharedProxyLoadSync(proxy,info);
-  SharedLoadRouteScope route(manifest,owner,input);
+  SharedLoadRouteScope route(manifest,owner,input,proxy);
   auto sequence=++sharedProxyLoadObservations;const bool report=sequence<=96;
   if(report)LogSharedProxyState("LoadSync","before",hash,input,proxy);
   CompleteSharedProxyImmediate(proxy,input);
@@ -1068,10 +1137,34 @@ uint8_t SharedProxyLoadSync(void* proxy,void* info){
   if(report)LogSharedProxyState("LoadSync","after",hash,input,proxy);
   return result;
 }
+bool DeliverSharedRequest(void* proxy,uint64_t hash,void* request,void* bundle){
+  if(!sharedInputsEnabled||!proxy||!request)return true;
+  uint64_t proxyKey=0;
+  int32_t operation=0;
+  void* currentRequest=nullptr,*currentBundle=nullptr;
+  il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&proxyKey);
+  il2cpp_field_get_value(proxy,sharedApi.proxyLoadingOperationField,&operation);
+  il2cpp_field_get_value(proxy,sharedApi.proxyLoadRequestField,&currentRequest);
+  il2cpp_field_get_value(proxy,sharedApi.proxyAssetBundleField,&currentBundle);
+  if(proxyKey!=hash||(currentRequest&&currentRequest!=request)||currentBundle)return true;
+
+  using RuntimeShapes::Scalar;
+  if(!Scalar<uint8_t>(sharedApi.proxyIsLoading,proxy)||
+      Scalar<uint8_t>(sharedApi.proxyIsSuccessToLoad,proxy)||
+      Scalar<uint8_t>(sharedApi.proxyIsFailedToLoad,proxy)||
+      Scalar<uint8_t>(sharedApi.proxyHasErrorOrUnloaded,proxy))return true;
+  if(operation||!currentRequest)return false;
+  // The game can drop its operation on either side of Unity completion.
+  // Only hand the result to the proxy that still owns this exact request.
+  void* args[]={RuntimeShapes::Alive(bundle)?bundle:nullptr};
+  Call(sharedApi.proxyFinishWithBundle,proxy,args);
+  Log("[DEMAND-PROXY-ASYNC-HANDOFF] key=%016llX request=%p bundle=%p gameFinishWithBundle=1",hash,request,args[0]);
+  return true;
+}
 uint8_t SharedProxyLoadAsync(void* proxy,void* info){
   uint64_t hash=0;EiemDemandSharedGraph::Input input;std::shared_ptr<SharedScope> owner;void* manifest=nullptr;
   if(!SharedProxyInput(proxy,hash,input,&owner,&manifest))return originalSharedProxyLoadAsync(proxy,info);
-  SharedLoadRouteScope route(manifest,owner,input);
+  SharedLoadRouteScope route(manifest,owner,input,proxy);
   auto sequence=++sharedProxyLoadObservations;const bool report=sequence<=96;
   if(report)LogSharedProxyState("LoadAsync","before",hash,input,proxy);
   auto result=originalSharedProxyLoadAsync(proxy,info);
@@ -1111,7 +1204,7 @@ uint8_t SharedProxyLoadAsync(void* proxy,void* info){
 void SharedProxyUpdateLoading(void* proxy,void* info){
   uint64_t hash=0;EiemDemandSharedGraph::Input input;std::shared_ptr<SharedScope> owner;void* manifest=nullptr;
   if(!SharedProxyInput(proxy,hash,input,&owner,&manifest)){originalSharedProxyUpdateLoading(proxy,info);return;}
-  SharedLoadRouteScope route(manifest,owner,input);
+  SharedLoadRouteScope route(manifest,owner,input,proxy);
   auto sequence=++sharedProxyPumpObservations;const bool report=sequence<=96;
   if(report)LogSharedProxyState("UpdateLoading","before",hash,input,proxy);
   originalSharedProxyUpdateLoading(proxy,info);
@@ -1120,7 +1213,7 @@ void SharedProxyUpdateLoading(void* proxy,void* info){
 void SharedProxyLoadImmediate(void* proxy,void* info){
   uint64_t hash=0;EiemDemandSharedGraph::Input input;std::shared_ptr<SharedScope> owner;void* manifest=nullptr;
   if(!SharedProxyInput(proxy,hash,input,&owner,&manifest)){originalSharedProxyLoadImmediate(proxy,info);return;}
-  SharedLoadRouteScope route(manifest,owner,input);
+  SharedLoadRouteScope route(manifest,owner,input,proxy);
   auto sequence=++sharedProxyLoadObservations;const bool report=sequence<=96;
   if(report)LogSharedProxyState("_LoadImmediate","before",hash,input,proxy);
   if(!CompleteSharedProxyImmediate(proxy,input))originalSharedProxyLoadImmediate(proxy,info);
@@ -1241,7 +1334,7 @@ void RetireSharedLocked(const std::shared_ptr<SharedScope>& shared,uint64_t hash
   bool nativeProxyActive=false;{std::lock_guard<std::mutex> lock(shared->lifetimeMutex);nativeProxyActive=shared->activeAuthorProxies.count(hash)!=0;}
   {std::lock_guard<std::mutex> lock(shared->usageMutex);if(!shared->effectRoots.count(rootHash)&&
     (proxyRetired||!nativeProxyActive))shared->rootUsage.erase(rootHash);}bool active=false;
-  {std::lock_guard<std::mutex> lock(shared->lifetimeMutex);if(proxyRetired){active=shared->activeAuthorProxies.erase(hash)!=0;shared->pendingRetires.erase(hash);shared->dependencySelections.erase(hash);}else active=shared->activeAuthorProxies.count(hash)!=0;}
+  {std::lock_guard<std::mutex> lock(shared->lifetimeMutex);if(proxyRetired){active=shared->activeAuthorProxies.erase(hash)!=0;shared->pendingRetires.erase(hash);shared->dependencySelections.erase(hash);shared->dependencyWaits.erase(hash);}else active=shared->activeAuthorProxies.count(hash)!=0;}
   if(!prepared&&!active&&!authored)return;
   std::vector<uint64_t> roots;roots.reserve(shared->preparedGroups.size());
   for(const auto& row:shared->preparedGroups)roots.push_back(row.first);

@@ -52,6 +52,8 @@ struct Manifest {
   std::vector<Section> sections;
   bool inlineControls = true;
   EiemCustomGui::Declaration customGui;
+  std::vector<EiemLuaLogic::Declaration> luaScripts;
+  bool standalone=false, functional=false;
 };
 
 inline void ResourcePath(const std::string& value) {
@@ -171,15 +173,54 @@ inline Manifest Read(const std::filesystem::path& root,
 
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
-  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled"});
+  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "lua_script", "lua_enabled", "lua_scope", "lua_priority"});
   Require(mod->second->values.at("format") == "3", "runtime accepts format 3 Mods only");
   Require(Identifier(mod->second->values.at("id")), "invalid format 3 Mod id");
   result.id = mod->second->values.at("id");
   result.customGui = EiemCustomGui::Declaration::Read(mod->second->values);
+  if(auto legacy=EiemLuaLogic::Declaration::Read(mod->second->values);!legacy.path.empty()){
+    legacy.id="Mod";
+    result.luaScripts.push_back(std::move(legacy));
+  }
+  const auto modType=mod->second->values.find("type");
+  Require(modType==mod->second->values.end()||modType->second.empty()||
+          modType->second=="effect"||modType->second=="logic","invalid format 3 Mod type");
+  result.standalone=modType!=mod->second->values.end()&&(modType->second=="effect"||modType->second=="logic");
+  result.functional=modType!=mod->second->values.end()&&modType->second=="logic";
+
+  for(const auto& section:sections)if(Begins(section.id,"LuaScript")){
+    Keys(section,{"path"},{"enabled","scope","priority","environment"});
+    Require(section.id.size()>9&&Identifier(section.id),"invalid Lua script section: "+section.id);
+    std::map<std::string,std::string> fields{{"lua_script",section.values.at("path")}};
+    for(const auto* field:{"enabled","scope","priority"})if(section.values.count(field))
+      fields.emplace(std::string("lua_")+field,section.values.at(field));
+    auto script=EiemLuaLogic::Declaration::Read(fields);
+    script.id=section.id;
+    if(section.values.count("environment")){
+      Require(result.functional&&script.global,"Lua environment control requires a global functional Mod script");
+      script.environment=KeySwitchEnabled(section.values.at("environment"));
+    }
+    Require(!script.path.empty()&&script.error.empty(),section.id+": invalid Lua declaration "+script.error);
+    result.luaScripts.push_back(std::move(script));
+  }
+  Require(result.luaScripts.size()<=32,"too many Lua scripts in Mod");
 
   std::string controlsPath;
   for (const auto& section : sections) {
     const auto& values = section.values;
+    if (Begins(section.id,"LuaKey")) {
+      Keys(section,{"key","action"},{"trigger","script"});
+      const auto target=values.count("script")?values.at("script"):result.luaScripts.size()==1?result.luaScripts.front().id:"Mod";
+      auto script=std::find_if(result.luaScripts.begin(),result.luaScripts.end(),[&](const auto& row){return row.id==target;});
+      Require(script!=result.luaScripts.end(),"LuaKey requires a declared script: "+section.id);
+      EiemLuaLogic::Declaration::Key key{section.id,values.at("action"),
+          values.count("trigger")?values.at("trigger"):"press",{}};
+      Require(Identifier(key.action)&&EiemParseKeyChord(values.at("key"),&key.chord)&&
+              (key.trigger=="press"||key.trigger=="release"||key.trigger=="hold"),
+              "invalid LuaKey action, shortcut or trigger: "+section.id);
+      script->keys.push_back(std::move(key));
+      continue;
+    }
     Resource resource;
     resource.id = section.id;
     bool isResource = false;
@@ -396,6 +437,11 @@ inline Manifest Read(const std::filesystem::path& root,
   auto meshSections=sections;meshSections.erase(std::remove_if(meshSections.begin(),meshSections.end(),[](const auto& section){
     return (Begins(section.id,"AttachEffect")||Begins(section.id,"ReplaceEffect"))&&section.values.count("effect");}),meshSections.end());
   result.targets = EiemMeshTargetDirectory::Read(result.root, meshSections);
+  if(modType!=mod->second->values.end()&&modType->second=="logic"){
+    Require(!result.luaScripts.empty(),"logic Mod requires a Lua script");
+    Require(result.inlineControls&&result.parts.empty()&&result.targets.empty()&&result.resources.empty(),
+      "logic Mod requires inline controls and cannot declare replacement resources");
+  }
   std::set<std::string> rules;
   for (const auto& target : result.targets) rules.insert(target.rule);
   for (const auto& row : result.resources)

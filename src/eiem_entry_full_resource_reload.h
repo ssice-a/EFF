@@ -106,6 +106,33 @@ struct Api {
  void *handleUntrackedField=nullptr,*handleUntrackedClass=nullptr,*untrackedAssetGet=nullptr;
  void *rawAssetUnloaded=nullptr,*rawAssetRefCount=nullptr;
 } api;
+const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName) {
+ if(!mesh||!api.goTransform||!api.childCount||!api.getChild)return nullptr;
+ using RuntimeShapes::Call;
+ using RuntimeShapes::Scalar;
+ auto transform=Ref::Make(Call(api.goTransform,owner),false);
+ if(!RuntimeShapes::Alive(transform.Get()))return nullptr;
+ const auto count=Scalar<int>(api.childCount,transform.Get());
+ const auto prefix=EiemDirectory::RendererPartTag("", "");
+ const RuntimeControls::Spec* result=nullptr;
+ for(int i=0;i<count;++i){
+  void* args[]={&i};
+  auto child=Call(api.getChild,transform.Get(),args);
+  if(!RuntimeShapes::Alive(child))continue;
+  const auto name=String(Call(RuntimeShapes::api.name,child));
+  if(name.compare(0,prefix.size(),prefix)!=0)continue;
+  auto part=RuntimeControls::specs.find(name.substr(prefix.size()));
+  if(part==RuntimeControls::specs.end()||part->second.additive||part->second.animationAnchor||
+     part->second.target.asset!=meshName)continue;
+  // Visibility-only Parts can leave geometry metadata unloaded. The exact
+  // anchor identifies the Part, so validate the vertex count when it is known.
+  if(part->second.vertices&&(!RuntimeShapes::api.vertexCount||
+     int(part->second.vertices)!=Scalar<int>(RuntimeShapes::api.vertexCount,mesh)))continue;
+  if(result)return nullptr;
+  result=&part->second;
+ }
+ return result;
+}
 std::map<uint64_t,std::vector<Ref>> prefabProxiesByPath;
 std::map<uint64_t,std::vector<Ref>> prefabProxySourcesByPath;
 struct RawPrefab {Ref proxy,source;};
@@ -231,6 +258,9 @@ std::map<void*,Ref> controlledPrefabSources,pendingControlledClones;
 std::map<void*,std::string> controlledPrefabPaths,pendingControlledClonePaths;
 struct ControlledCloneOwner {Ref root;std::string path;};
 std::map<void*,ControlledCloneOwner> liveControlledClones;
+std::map<void*,ControlledCloneOwner> liveMaterialClones;
+std::set<void*> pendingMaterialClones;
+uint64_t materialCloneRevision=0;
 bool Inherits(void* object,const char* ns,const char* name);
 void ObservePrefabSource(void* source,const std::string& path={}) noexcept {
  try{
@@ -257,10 +287,29 @@ bool ControlledCloneSource(void* source) noexcept {
  }catch(...){return false;}
 }
 std::string ControlledSourcePath(void* source){if(!RuntimeShapes::enabled||!RuntimeShapes::Main())return {};auto known=controlledPrefabSources.find(source);if(known==controlledPrefabSources.end()||known->second.Get()!=source)return {};auto found=controlledPrefabPaths.find(source);return found==controlledPrefabPaths.end()?std::string():found->second;}
-void ForgetControlledClone(void* root){liveControlledClones.erase(root);controlledPrefabSources.erase(root);controlledPrefabPaths.erase(root);}
+void ForgetControlledClone(void* root){
+ if(liveControlledClones.erase(root))++ownerRevision;
+ if(liveMaterialClones.erase(root))++materialCloneRevision;
+ controlledPrefabSources.erase(root);controlledPrefabPaths.erase(root);
+}
+std::string MaterialClonePath(void* source){
+ try{
+  if(!proxyContext||(source!=proxySource&&source!=proxyOriginalSource))return {};
+  if(!RuntimeShapes::enabled||RuntimeControls::environmentScripts.empty()||!RuntimeShapes::Main())return {};
+  const auto path=NormalizeAssetPath(proxyLogicalPath);
+  if(path.empty())return {};
+  // Keep the game's character instances discoverable while the weather switch
+  // is off. Other scene prefabs are observed only for an explicit path rule.
+  if(!EiemCharacterMods::Character(path).empty())return path;
+  for(const auto& rule:RuntimeControls::materialOverrides)
+   if(rule.path==path)return path;
+ }catch(const std::exception& error){Log("[LUA-MATERIAL-OVERRIDE-GAP] prefab=%s",error.what());}
+ return {};
+}
 void* CompleteControlledClone(void* instance,bool controlled,const std::string& path={}) noexcept {
- if(controlled)try{
+ if(controlled||!path.empty())try{
   if(RuntimeShapes::Alive(instance)&&Inherits(instance,"UnityEngine","GameObject")){
+   if(!controlled){liveMaterialClones[instance]={Ref::Make(instance,true),path};++materialCloneRevision;return instance;}
    auto previous=liveControlledClones.find(instance);bool added=previous==liveControlledClones.end()||previous->second.root.Get()!=instance;
    liveControlledClones[instance]={Ref::Make(instance,true),path};if(added)++ownerRevision;
    controlledPrefabSources[instance]=Ref::Make(instance,true);if(!path.empty())controlledPrefabPaths[instance]=path;
@@ -272,20 +321,32 @@ void* CompleteControlledClone(void* instance,bool controlled,const std::string& 
 }
 void PollControlledClones() noexcept {
  try{if(!RuntimeShapes::Main()||RuntimeShapes::registrationPaused)return;}catch(...){return;}
+ if(!liveMaterialClones.empty()){
+   static ULONGLONG nextPrune=0;
+   const auto now=GetTickCount64();
+   if(now>=nextPrune){
+     nextPrune=now+1000;
+     for(auto it=liveMaterialClones.begin();it!=liveMaterialClones.end();){
+       if(RuntimeShapes::Alive(it->second.root.Get())){++it;continue;}
+       it=liveMaterialClones.erase(it);++materialCloneRevision;
+     }
+   }
+ }
  for(auto it=pendingControlledClones.begin();it!=pendingControlledClones.end();){auto current=it++;auto key=current->first;try{
-   auto operation=current->second.Get();if(!operation){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);continue;}
+   auto operation=current->second.Get();if(!operation){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);pendingMaterialClones.erase(key);continue;}
    if(!RuntimeShapes::Scalar<unsigned char>(api.cloneDone,operation))continue;
    auto results=Ref::Make(RuntimeShapes::Call(api.cloneResults,operation),false);pendingControlledClones.erase(key);
    auto path=pendingControlledClonePaths[key];pendingControlledClonePaths.erase(key);
+   const bool controlled=!pendingMaterialClones.erase(key);
    if(!results.Get())continue;size_t count=0;Require(ArrayLength(results.Get(),&count),"completed clone result array absent");
-   for(size_t i=0;i<count;++i){void* instance=nullptr;Require(CopyRaw((char*)results.Get()+32+i*sizeof(void*),&instance,sizeof(instance)),"completed clone result element");CompleteControlledClone(instance,true,path);}
-  }catch(const std::exception& e){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);Log("[CONTROL-RUNTIME-GAP] asyncCloneCompletion=%s",e.what());}
-  catch(...){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);}
+   for(size_t i=0;i<count;++i){void* instance=nullptr;Require(CopyRaw((char*)results.Get()+32+i*sizeof(void*),&instance,sizeof(instance)),"completed clone result element");CompleteControlledClone(instance,controlled,path);}
+  }catch(const std::exception& e){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);pendingMaterialClones.erase(key);Log("[CONTROL-RUNTIME-GAP] asyncCloneCompletion=%s",e.what());}
+  catch(...){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);pendingMaterialClones.erase(key);}
  }
 }
-void* Clone(void* source){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):std::string();return CompleteControlledClone(originalClone(routed),controlled,path);}
-void* CloneParent(void* source,void* parent,bool world){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):std::string();return CompleteControlledClone(originalCloneParent(routed,parent,world),controlled,path);}
-void* Instantiate(void* source,void* position,void* rotation){auto routed=Routed(source,"position");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):std::string();return CompleteControlledClone(originalInstantiate(routed,position,rotation),controlled,path);}
+void* Clone(void* source){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalClone(routed),controlled,path);}
+void* CloneParent(void* source,void* parent,bool world){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalCloneParent(routed,parent,world),controlled,path);}
+void* Instantiate(void* source,void* position,void* rotation){auto routed=Routed(source,"position");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiate(routed,position,rotation),controlled,path);}
 void* InstantiateParent(void* source,void* parent,void* position,void* rotation){auto routed=Routed(source,"parent-position");
 #if defined(EIEM_PREFAB_ROUTE_PROBE)
  if(proxyContext&&(routed!=source||proxyLogicalPath.find("chr_0028_wulfa_postmodel.prefab")!=std::string::npos)){
@@ -297,11 +358,16 @@ void* InstantiateParent(void* source,void* parent,void* position,void* rotation)
   }
  }
 #endif
- auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):std::string();return CompleteControlledClone(originalInstantiateParent(routed,parent,position,rotation),controlled,path);}
-void* InstantiateImmediate(void* source,void* parent,bool world){auto routed=Routed(source,"immediate-parent");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):std::string();return CompleteControlledClone(originalInstantiateImmediate(routed,parent,world),controlled,path);}
+ auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiateParent(routed,parent,position,rotation),controlled,path);}
+void* InstantiateImmediate(void* source,void* parent,bool world){auto routed=Routed(source,"immediate-parent");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiateImmediate(routed,parent,world),controlled,path);}
 void* InstantiateAsync(void* source,int count,void* parent,void* position,void* rotation){
  auto routed=Routed(source,"async-parent");auto controlled=ControlledCloneSource(routed);auto operation=originalInstantiateAsync(routed,count,parent,position,rotation);
- if(controlled&&operation)try{pendingControlledClones[operation]=Ref::Make(operation,true);pendingControlledClonePaths[operation]=ControlledSourcePath(routed);}catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] asyncCloneTrack=%s",e.what());}
+ auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);
+ if(operation&&(controlled||!path.empty()))try{
+   if(!controlled)pendingMaterialClones.insert(operation);
+   pendingControlledClonePaths[operation]=std::move(path);
+   pendingControlledClones[operation]=Ref::Make(operation,true);
+ }catch(const std::exception& e){pendingControlledClonePaths.erase(operation);pendingMaterialClones.erase(operation);Log("[CONTROL-RUNTIME-GAP] asyncCloneTrack=%s",e.what());}
  return operation;
 }
 void* Call(void* m,void* self=nullptr,void** args=nullptr){return RuntimeShapes::Call(m,self,args);}

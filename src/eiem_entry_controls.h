@@ -3,6 +3,7 @@
 #include "eiem_shape_snapshot.h"
 #include "eiem_control_panel.h"
 #include "eiem_mod_key_settings.h"
+#include <chrono>
 // Numeric author state has no dependency on Unity Meshes or capture lifetime.
 namespace RuntimeControls {
 struct Spec {
@@ -22,6 +23,7 @@ struct Spec {
 };
 
 std::map<std::string,Spec> specs;
+std::set<std::string> primaryMeshNames;
 std::map<std::string,EiemVariables> variables;
 std::map<std::string,std::vector<Binding>> keys;
 std::map<std::string,EiemShapeAnimation::Player> animations;
@@ -33,6 +35,9 @@ EiemControlPanel::Store panel;
 struct AnimationKey {size_t package=0;EiemKeyChord chord;std::vector<std::string> groups;bool held=false;};
 std::vector<AnimationKey> animationKeys;
 std::vector<size_t> animationPackages;
+bool storyOwnsAnimation=false;
+bool storyAnimationContract=true;
+bool ProtectNativeAnimation() noexcept {return storyOwnsAnimation||!storyAnimationContract;}
 std::string selectedCharacter,uiHold;
 std::string uiHoldPackage;
 std::shared_ptr<const EiemCharacterMods::Groups> characterGroups;
@@ -48,6 +53,74 @@ std::map<std::string,std::string> effectiveErrors;
 std::map<std::string,std::string> animationErrors;
 std::map<std::string,uint64_t> stateRevisions,effectiveRevisions;
 std::map<std::string,const Package*> controlOwners;
+using LogicRoute=std::pair<size_t,size_t>;
+struct LogicKey {size_t package,script,key;};
+std::vector<LogicKey> logicKeys;
+std::vector<LogicRoute> globalLogicScripts,environmentScripts;
+struct LogicBudget {
+  using Clock=std::chrono::steady_clock;
+  int instructions,calls;
+  Clock::duration spent{};
+  bool Available(const char* queue)const{
+    // Reserve enough for one callback so a shared cutoff never interrupts
+    // Lua after it has already mutated its own state.
+    if(instructions>=100&&calls>0&&spent<std::chrono::milliseconds(2))return true;
+    auto now=GetTickCount64();static ULONGLONG logged=0;
+    if(!logged||now-logged>=5000){Log("[LUA-LOGIC-BUDGET] queue=%s instructions=%d callbacks=%d spent_us=%lld",queue,instructions,calls,
+      static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(spent).count()));logged=now;}
+    return false;
+  }
+  struct Charge {
+    LogicBudget& budget;
+    Clock::time_point start=Clock::now();
+    ~Charge(){budget.spent+=Clock::now()-start;}
+  };
+};
+LogicBudget observerBudget{500,128},actionBudget{500,128};
+size_t nextGlobalObserver=0;
+size_t nextLogicKey=0;
+std::optional<std::vector<EiemLuaLogic::Shortcut>> shortcutSnapshot;
+std::map<std::pair<std::string,std::string>,std::unique_ptr<EiemLuaLogic::Script>> logicScripts;
+struct EnvironmentCache {uint64_t revision;EiemLuaLogic::Environment output;};
+std::map<LogicRoute,EnvironmentCache> environmentCache;
+std::atomic<uint32_t> characterSurface{0};
+std::optional<uint64_t> environmentRevision;
+std::vector<EiemLuaLogic::MaterialOverride> materialOverrides;
+uint64_t materialOverrideRevision=0;
+struct MaterialTween {
+  double start,target,seconds,elapsed=0;
+  double Value()const{return start+(target-start)*std::min(elapsed/seconds,1.0);}
+};
+std::map<std::string,std::map<std::string,MaterialTween>> materialTweens;
+std::optional<double> MaterialTweenValue(const std::string& package,const std::string& variable){
+  if(materialTweens.empty())return {};
+  auto owner=materialTweens.find(package);
+  if(owner==materialTweens.end()||panel.modsHidden)return {};
+  auto tween=owner->second.find(variable);
+  if(tween==owner->second.end())return {};
+  return tween->second.Value();
+}
+void AdvanceMaterialTweens(double elapsed){
+  if(materialTweens.empty())return;
+  if(panel.modsHidden||panel.stopping){materialTweens.clear();return;}
+  for(auto owner=materialTweens.begin();owner!=materialTweens.end();){
+    for(auto row=owner->second.begin();row!=owner->second.end();){
+      auto& tween=row->second;
+      if(tween.elapsed>=tween.seconds)row=owner->second.erase(row);
+      else{tween.elapsed=std::min(tween.seconds,tween.elapsed+elapsed);++row;}
+    }
+    if(owner->second.empty())owner=materialTweens.erase(owner);else ++owner;
+  }
+}
+uint32_t EnvironmentBits(const EiemLuaLogic::Environment& value){
+  const auto pack=[](const auto& channel)->uint32_t{
+    return channel?0x100u+uint32_t(std::lround(*channel*255)):0;
+  };
+  return pack(value.wetness)|(pack(value.snow)<<9);
+}
+using DissolveProfiles=std::vector<std::shared_ptr<const EiemLuaLogic::Dissolve>>;
+struct PartTransition {bool visible;std::shared_ptr<const DissolveProfiles> profiles;};
+std::map<std::pair<std::string,std::string>,PartTransition> partTransitions;
 #if defined(EIEM_PANEL_TEST)
 std::map<std::string,size_t> effectiveEvaluations;
 #endif
@@ -69,8 +142,11 @@ const EiemVariables& EffectiveValues(const std::string& package){
   auto found=effectiveValues.find(package);return found==effectiveValues.end()?variables.at(package):found->second;
 }
 struct State {
+  std::vector<LogicKey> logicKeys;
+  std::vector<LogicRoute> globalLogicScripts,environmentScripts;
   std::string character;
   std::map<std::string,Spec> specs;
+  std::set<std::string> primaryMeshNames;
   std::map<std::string,EiemVariables> variables;
   std::map<std::string,std::vector<Binding>> keys;
   std::map<std::string,EiemShapeAnimation::Player> animations;
@@ -103,9 +179,17 @@ void PreparePanel(State& state) {
   if(!state.panelSnapshot->characters)state.panelSnapshot->characters=
     std::make_shared<const EiemCharacterMods::Groups>(EiemCharacterMods::Build(*state.graph));
   state.animationKeys.clear();state.animationPackages.clear();
+  state.logicKeys.clear();state.globalLogicScripts.clear();state.environmentScripts.clear();
   state.continuousChannels.clear();
   state.stateRevisions.clear();state.effectiveRevisions.clear();state.owners.clear();
   for(size_t i=0;i<state.graph->size();++i){const auto& p=state.graph->at(i);if(!p.shapeAnimations.empty())state.animationPackages.push_back(i);
+    if(p.loadError.empty())for(size_t script=0;script<p.luaScripts.size();++script){
+      const auto& entry=p.luaScripts[script];
+      if(!entry.enabled||entry.path.empty())continue;
+      for(size_t key=0;key<entry.keys.size();++key)state.logicKeys.push_back({i,script,key});
+      if(entry.environment)state.environmentScripts.emplace_back(i,script);
+      else if(entry.global)state.globalLogicScripts.emplace_back(i,script);
+    }
     state.owners.emplace(p.id,&p);state.stateRevisions.emplace(p.id,0);state.effectiveRevisions.emplace(p.id,0);
     if(p.program)for(const auto& row:p.program->parameters)state.continuousChannels[p.id].insert(row.first);
     std::map<std::pair<UINT,UINT>,size_t> shortcuts;
@@ -117,10 +201,19 @@ void PreparePanel(State& state) {
       state.animationKeys[entry->second].groups.push_back(row.first);
     }
   }
+  const auto order=[&](LogicRoute a,LogicRoute b){
+    const auto& left=state.graph->at(a.first);const auto& right=state.graph->at(b.first);
+    const auto& ls=left.luaScripts[a.second];const auto& rs=right.luaScripts[b.second];
+    if(ls.priority!=rs.priority)return ls.priority>rs.priority;
+    return std::tie(left.id,ls.id)<std::tie(right.id,rs.id);
+  };
+  std::sort(state.globalLogicScripts.begin(),state.globalLogicScripts.end(),order);
+  std::sort(state.environmentScripts.begin(),state.environmentScripts.end(),order);
   const auto& groups=*state.panelSnapshot->characters;
   state.character.clear();
   if(groups.count(selectedCharacter)&&controlGraph&&!controlGraph->empty())state.character=selectedCharacter;
-  else if(auto first=groups.upper_bound("");first!=groups.end())state.character=first->first;
+  else if(auto first=groups.upper_bound(EiemCharacterMods::Functions);first!=groups.end())state.character=first->first;
+  else if(groups.count(EiemCharacterMods::Functions))state.character=EiemCharacterMods::Functions;
   state.panelSnapshot->character=state.character;
   state.panelSnapshot->keySwitchEnabled=state.keySwitchEnabled;
   state.panelSnapshot->customGuiEnabled=state.customGuiEnabled;
@@ -176,6 +269,8 @@ State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const Eie
     for(const auto& key:package.bindings)validateKey(key.key);
     for(const auto& clip:package.shapeAnimations)validateKey(clip.second.key);
     if(package.program)for(const auto& event:package.program->events){validateKey(event.key);state.held[package.id+"/"+event.id]=Down(event.key);}
+    for(const auto& script:package.luaScripts)for(const auto& key:script.keys)
+      state.held[package.id+"/"+key.id]=ShortcutDown(key.chord);
     state.variables[package.id]=package.defaults;state.keys[package.id]=package.bindings;
     state.keySwitchEnabled[package.id]=keySettings.Preview(package);
     if(!package.customGui.script.empty())state.customGuiEnabled[package.id]=keySettings.Preview(package,true);
@@ -194,6 +289,7 @@ State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const Eie
           continue;
         }
         const auto& mesh=package.meshes.at(part.mesh);
+        if(!part.additive)state.primaryMeshNames.insert(target.second.asset);
         for(const auto& marker:{RuntimePartName(package,partId,target.second),LegacyRuntimePartName(package,partId,target.second)}) {
           Spec spec{package.id,partId,marker,mesh.resource,mesh.vertices,mesh.shapes,part.shapes,part.visible};
           spec.material=part.material;spec.skeleton=mesh.skeleton;
@@ -225,8 +321,14 @@ State PrepareInstalled(const std::shared_ptr<const std::vector<Package>>& models
 }
 void Swap(State& state) noexcept {
   specs.swap(state.specs);variables.swap(state.variables);keys.swap(state.keys);animations.swap(state.animations);
+  primaryMeshNames.swap(state.primaryMeshNames);
   held.swap(state.held);controlGraph.swap(state.graph);
   animationKeys.swap(state.animationKeys);animationPackages.swap(state.animationPackages);
+  logicKeys.swap(state.logicKeys);globalLogicScripts.swap(state.globalLogicScripts);environmentScripts.swap(state.environmentScripts);
+  logicScripts.clear();environmentCache.clear();environmentRevision.reset();characterSurface=0;partTransitions.clear();shortcutSnapshot.reset();
+  materialTweens.clear();materialOverrides.clear();++materialOverrideRevision;
+  nextGlobalObserver=0;
+  nextLogicKey=0;
   continuousChannels.swap(state.continuousChannels);
   selectedCharacter.swap(state.character);
   keySwitchEnabled.swap(state.keySwitchEnabled);customGuiEnabled.swap(state.customGuiEnabled);
@@ -279,6 +381,8 @@ void MergeLive(State& next,bool (*sample)(const EiemKeyChord&)=Down) {
     for(const auto& key:p.bindings) next.held[p.id+"/"+key.id]=sample(key.key);
     if(previous&&animations.count(p.id))next.animations.at(p.id).RetainCompatible(p,*previous,animations.at(p.id));
     if(p.program)for(const auto& event:p.program->events)next.held[p.id+"/"+event.id]=sample(event.key);
+    for(const auto& script:p.luaScripts)for(const auto& key:script.keys)
+      next.held[p.id+"/"+key.id]=AnimationKeyDown(key.chord,sample);
   }
   PreparePanel(next);
   for(auto& binding:next.animationKeys)binding.held=AnimationKeyDown(binding.chord,sample);
@@ -361,7 +465,8 @@ bool RunAction(const Package& p,const std::string& id,double elapsed,std::set<st
     return SubmitValues(p,updates,result.commands,changed,id);
   }catch(const std::exception& e){return ControlError(p,id,e);}
 }
-bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std::set<std::string>& changed) {
+bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std::set<std::string>& changed,
+                    const char* source="custom GUI",bool* committed=nullptr) {
   using Op=EiemCustomGui::Operation;
   using Instruction=EiemControlProgram::Instruction;
   try {
@@ -370,6 +475,8 @@ bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std
     auto effective=EffectiveValues(p.id);
     EiemVariables updates;
     std::vector<PlaybackCommand> playback;
+    auto tweenOwner=materialTweens.find(p.id);
+    std::optional<std::map<std::string,MaterialTween>> tweens;
     auto stage=[&](const std::string& name,double value){
       if(p.program) {
         auto parameter=p.program->parameters.find(name);
@@ -380,6 +487,30 @@ bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std
     };
     for(const auto& request:requests) {
       if(request.operation==Op::Set)stage(request.name,request.value);
+      else if(request.operation==Op::SetMaterial||request.operation==Op::TweenMaterial||request.operation==Op::ClearMaterial){
+        const auto binding=EiemControlProgram::MaterialBinding(p.program.get(),request.name.c_str());
+        Require(binding,"undeclared material binding: "+request.name);
+        Require(std::isfinite(request.value)&&std::abs(request.value)<=FLT_MAX,"invalid Shader float");
+        if(!tweens){
+          tweens.emplace();
+          if(tweenOwner!=materialTweens.end())*tweens=tweenOwner->second;
+        }
+        if(request.operation==Op::SetMaterial){
+          const auto variable=EiemControlProgram::WritableMaterialVariable(*binding);
+          Require(variable&&p.program->parameters.count(*variable),"material binding requires a writable parameter: "+request.name);
+          stage(*variable,request.value);
+          tweens->erase(binding->variable);
+        }else if(request.operation==Op::ClearMaterial)tweens->erase(binding->variable);
+        else{
+          Require(std::isfinite(request.seconds)&&request.seconds>0&&request.seconds<=60,"invalid material tween duration");
+          const auto prior=tweens->find(binding->variable);
+          const auto start=prior==tweens->end()?
+            binding->value->Evaluate(EiemControlProgram::Evaluate(*p.program,effective)):prior->second.Value();
+          Require(std::isfinite(start)&&std::abs(start)<=FLT_MAX,"invalid material tween start");
+          Require(prior!=tweens->end()||tweens->size()<64,"too many active material tweens");
+          tweens->insert_or_assign(binding->variable,MaterialTween{start,request.value,request.seconds});
+        }
+      }
       else if(request.operation==Op::Invoke) {
         Require(p.program&&p.program->actions.count(request.name),"GUI action absent: "+request.name);
         auto result=EiemControlProgram::Execute(*p.program,request.name,values,0,&effective);
@@ -397,8 +528,198 @@ bool RunGuiRequests(const Package& p,const EiemCustomGui::Requests& requests,std
       }
       Require(playback.size()<=256,"too many GUI playback operations");
     }
-    return SubmitValues(p,updates,playback,changed,"custom GUI");
-  } catch(const std::exception& e) {return ControlError(p,"custom GUI",e);}
+    // Allocate a new owner before publishing the numeric state. Operations
+    // after CommitValues can then only swap or erase.
+    std::map<std::string,std::map<std::string,MaterialTween>> newOwner;
+    if(tweens&&tweenOwner==materialTweens.end()&&!tweens->empty())newOwner.emplace(p.id,std::move(*tweens));
+    bool publish=CommitValues(p,updates,playback,changed);
+    if(!newOwner.empty())materialTweens.merge(newOwner);
+    else if(tweens&&tweenOwner!=materialTweens.end()){
+      if(tweens->empty())materialTweens.erase(tweenOwner);
+      else tweenOwner->second.swap(*tweens);
+    }
+    if(committed)*committed=true;
+    return programErrors.erase(p.id)!=0||publish;
+  } catch(const std::exception& e) {return ControlError(p,source,e);}
+}
+EiemLuaLogic::Shortcut Shortcut(const Package& p,const std::string& id,const char* kind,EiemKeyChord key) {
+  return {p.id,DeclaredId(p),id,kind,EiemFormatKeyChord(key),p.loadError.empty()&&
+      keySwitchEnabled.at(p.id)&&!(key==settings.Get().toggleMods)};
+}
+const std::vector<EiemLuaLogic::Shortcut>& LuaShortcuts(){
+  if(shortcutSnapshot)return *shortcutSnapshot;
+  auto& result=shortcutSnapshot.emplace();
+  if(!controlGraph)return result;
+  for(const auto& p:*controlGraph){
+    for(const auto& key:p.bindings)result.push_back(Shortcut(p,key.id,"key",key.key));
+    if(p.program)for(const auto& event:p.program->events)
+      result.push_back(Shortcut(p,event.id,"event",event.key));
+    for(const auto& script:p.luaScripts)for(const auto& key:script.keys){
+      auto entry=Shortcut(p,key.id,"lua",key.chord);
+      const auto config=settings.Get();
+      entry.enabled&=script.enabled&&bool(script.source)&&key.chord.vk!=config.reload.vk&&key.chord.vk!=config.gui.vk;
+      result.push_back(std::move(entry));
+    }
+    for(const auto& clip:p.shapeAnimations)if(clip.second.key.vk)
+      result.push_back(Shortcut(p,clip.first,"animation",clip.second.key));
+    if(p.customGui.key.vk){
+      auto entry=Shortcut(p,"gui","panel",p.customGui.key);
+      entry.enabled&=customGuiEnabled.at(p.id)&&p.customGui.error.empty();
+      result.push_back(std::move(entry));
+    }
+  }
+  return result;
+}
+EiemLuaLogic::Script* LogicScript(const Package& p,const EiemLuaLogic::Declaration& script,LogicBudget& budget){
+  auto [row,inserted]=logicScripts.try_emplace(std::make_pair(p.id,script.id));
+  if(inserted){
+    if(script.source){
+      LogicBudget::Charge charge{budget};
+      --budget.calls;
+      auto vm=std::make_unique<EiemLuaLogic::Script>();
+      if(vm->Load(*script.source,"@"+script.path,&budget.instructions))row->second=std::move(vm);
+      else Log("[LUA-LOGIC-GAP] mod=%s script=%s reason=%s",p.id.c_str(),script.path.c_str(),vm->error.c_str());
+    }else if(!script.error.empty())
+      Log("[LUA-LOGIC-GAP] mod=%s script=%s reason=%s",p.id.c_str(),script.path.c_str(),script.error.c_str());
+  }
+  return row->second.get();
+}
+std::optional<EiemLuaLogic::Result> RunLogic(const Package& p,EiemLuaLogic::Script& script,
+    const EiemLuaLogic::Event& event,LogicBudget& budget,const std::string* action=nullptr,
+    bool environment=false) {
+  if(!script.error.empty())return {};
+  LogicBudget::Charge charge{budget};
+  --budget.calls;
+  static const EiemLuaLogic::ListShortcuts list=LuaShortcuts;
+  const EiemLuaLogic::ShapeVariable findShape=[&](const std::string& id,const std::string& name)->const std::string*{
+    auto part=p.parts.find(id);
+    if(part==p.parts.end())return nullptr;
+    auto shape=part->second.shapes.find(name);
+    if(shape!=part->second.shapes.end())return &shape->second;
+    auto source=part->second.sourceShapes.find(name);
+    return source==part->second.sourceShapes.end()?nullptr:&source->second;
+  };
+  auto result=script.Run({EffectiveValues(p.id),p.defaults,animations.at(p.id).clips,list,
+      &budget.instructions,&findShape,environment,p.program.get()},event,action);
+  if(!result&&!script.error.empty())
+    Log("[LUA-LOGIC-GAP] mod=%s input=%s reason=%s",p.id.c_str(),
+        environment?"on_environment":event.shortcut.id.c_str(),script.error.c_str());
+  return result;
+}
+void RefreshEnvironment(){
+  if(environmentScripts.empty())return;
+  if(panel.modsHidden||panel.stopping){
+    if(environmentRevision||characterSurface.load(std::memory_order_relaxed)||!materialOverrides.empty()){
+      environmentRevision.reset();characterSurface=0;
+      if(!materialOverrides.empty()){materialOverrides.clear();++materialOverrideRevision;}
+    }
+    return;
+  }
+  if(environmentRevision==valueRevision)return;
+  LogicBudget budget{500,128};
+  EiemLuaLogic::Environment combined;
+  bool settled=true;
+  for(const auto& route:environmentScripts){
+    const auto& p=controlGraph->at(route.first);
+    const auto& entry=p.luaScripts[route.second];
+    const auto current=stateRevisions.at(p.id);
+    auto cached=environmentCache.find(route);
+    if(cached==environmentCache.end()||cached->second.revision!=current){
+      if(budget.Available("environment")){
+        const auto script=LogicScript(p,entry,budget);
+        EiemLuaLogic::Environment output;
+        const bool runs=script&&script->SetsEnvironment()&&script->error.empty();
+        if(!runs||budget.Available("environment")){
+          if(runs)if(auto result=RunLogic(p,*script,{},budget,nullptr,true))output=result->environment;
+          cached=environmentCache.insert_or_assign(route,EnvironmentCache{current,output}).first;
+        }
+      }
+      if(cached==environmentCache.end()||cached->second.revision!=current)settled=false;
+    }
+    if(cached==environmentCache.end())continue;
+    const auto& value=cached->second.output;
+    if(!combined.snow)combined.snow=value.snow;
+    if(!combined.wetness)combined.wetness=value.wetness;
+    const auto available=std::min<size_t>(128-combined.materials.size(),value.materials.size());
+    combined.materials.insert(combined.materials.end(),value.materials.begin(),value.materials.begin()+available);
+  }
+  if(settled)environmentRevision=valueRevision;
+  characterSurface.store(EnvironmentBits(combined),std::memory_order_relaxed);
+  const auto same=[](const auto& a,const auto& b){
+    return std::tie(a.shader,a.mesh,a.path,a.property,a.kind,a.values)==std::tie(b.shader,b.mesh,b.path,b.property,b.kind,b.values);
+  };
+  if(!std::equal(materialOverrides.begin(),materialOverrides.end(),combined.materials.begin(),combined.materials.end(),same)){
+    materialOverrides.swap(combined.materials);++materialOverrideRevision;
+  }
+}
+void BeginLogicFrame(){partTransitions.clear();shortcutSnapshot.reset();observerBudget={500,128};actionBudget={500,128};}
+template<class Submit> bool SwitchShortcut(const Package& p,const std::string& id,const char* kind,
+    EiemKeyChord chord,double elapsed,std::set<std::string>& changed,Submit submit){
+  const auto observes=[](const auto& script){return script.enabled&&!script.path.empty()&&!script.environment;};
+  const bool local=p.loadError.empty()&&std::any_of(p.luaScripts.begin(),p.luaScripts.end(),observes);
+  if((!local&&globalLogicScripts.empty())||p.parts.empty()||panel.modsHidden)return submit();
+  const auto before=EffectiveValues(p.id);
+  const auto stateBefore=stateRevisions.at(p.id);
+  bool publish=submit();
+  if(stateBefore==stateRevisions.at(p.id))return publish;
+  EiemLuaLogic::Event event{Shortcut(p,id,kind,chord),{},elapsed};
+  if(strcmp(kind,"panel")==0||strcmp(kind,"external")==0){event.source=kind;event.shortcut.kind="key";}
+  const auto& after=EffectiveValues(p.id);
+  for(const auto& [partId,part]:p.parts)if(part.visible){
+    try{
+      const bool oldVisible=part.visible->Evaluate(before)!=0;
+      const bool newVisible=part.visible->Evaluate(after)!=0;
+      if(oldVisible!=newVisible)event.parts.push_back({partId,newVisible});
+    }catch(const std::exception& error){publish=ControlError(p,id,error)||publish;}
+  }
+  if(event.parts.empty())return publish;
+  auto profiles=std::make_shared<DissolveProfiles>();
+  const auto notify=[&](const Package& owner,const EiemLuaLogic::Declaration& entry,DissolveProfiles& candidates){
+    auto existing=logicScripts.find({owner.id,entry.id});
+    if(existing!=logicScripts.end()&&(!existing->second||!existing->second->Observes()||!existing->second->error.empty()))return true;
+    if(!observerBudget.Available("observer"))return false;
+    auto script=LogicScript(owner,entry,observerBudget);
+    if(!script||!script->Observes())return true;
+    if(!observerBudget.Available("observer"))return false;
+    auto result=RunLogic(owner,*script,event,observerBudget);
+    if(!result)return true;
+    bool committed=result->requests.empty();
+    if(!committed){
+      LogicBudget::Charge charge{observerBudget};
+      publish=RunGuiRequests(owner,result->requests,changed,"Lua on_switch",&committed)||publish;
+      if(!committed)script->Disable(programErrors.at(owner.id));
+    }
+    if(committed)for(auto& profile:result->dissolves)candidates.push_back(std::move(profile));
+    return true;
+  };
+  bool budgetAvailable=true;
+  if(local){
+    std::vector<const EiemLuaLogic::Declaration*> ordered;
+    for(const auto& entry:p.luaScripts)if(observes(entry))ordered.push_back(&entry);
+    std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->priority!=b->priority?a->priority>b->priority:a->id<b->id;});
+    for(const auto* entry:ordered)if(!notify(p,*entry,*profiles)){budgetAvailable=false;break;}
+  }
+  const auto observers=globalLogicScripts.size();
+  if(budgetAvailable&&observers){
+    std::map<size_t,DissolveProfiles> globalCandidates;
+    for(size_t visited=0;visited<observers;++visited){
+      const auto slot=(nextGlobalObserver+visited)%observers;
+      const auto [package,script]=globalLogicScripts[slot];
+      const auto& owner=controlGraph->at(package);
+      if(owner.id==p.id)continue;
+      DissolveProfiles candidates;
+      if(!notify(owner,owner.luaScripts[script],candidates)){
+        nextGlobalObserver=slot;
+        break;
+      }
+      if(!candidates.empty())globalCandidates.emplace(slot,std::move(candidates));
+    }
+    for(auto& [slot,candidates]:globalCandidates)
+      for(auto& profile:candidates)profiles->push_back(std::move(profile));
+  }
+  for(const auto& part:event.parts)
+    partTransitions[{p.id,part.id}]={part.visible,profiles};
+  return publish;
 }
 bool QueueExternalControl(EiemControlPanel::Action action,const char* mod,const char* name,const char* root,double value) {
   if(!mod||!*mod||!name||!*name||!std::isfinite(value))return false;
@@ -457,7 +778,7 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       auto enabled=customGuiEnabled.find(owner->id);
       if(enabled==customGuiEnabled.end()||(command.value!=0&&command.value!=1))continue;
       if(enabled->second!=(command.value!=0)) {
-        enabled->second=command.value!=0;
+        enabled->second=command.value!=0;shortcutSnapshot.reset();
         if(!enabled->second)panel.CloseGui(owner->id);
         keySettings.Capture(*owner,enabled->second,true);publish=true;
       }
@@ -472,11 +793,13 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
     if(command.action==Action::Keyboard){
       if(!EiemControlPanel::HasKeys(*owner)||(command.value!=0&&command.value!=1))continue;
       bool enabled=command.value!=0;if(keySwitchEnabled.at(owner->id)!=enabled){
-        keySwitchEnabled.at(owner->id)=enabled;keySettings.Capture(*owner,enabled);publish=true;
+        keySwitchEnabled.at(owner->id)=enabled;shortcutSnapshot.reset();keySettings.Capture(*owner,enabled);publish=true;
         for(const auto& key:owner->bindings)held[owner->id+"/"+key.id]=sample(key.key);
         for(auto& binding:animationKeys)if(controlGraph->at(binding.package).id==owner->id)
           binding.held=AnimationKeyDown(binding.chord,sample);
          if(owner->program)for(const auto& event:owner->program->events)held[owner->id+"/"+event.id]=sample(event.key);
+        for(const auto& script:owner->luaScripts)for(const auto& key:script.keys)
+          held[owner->id+"/"+key.id]=AnimationKeyDown(key.chord,sample);
       }continue;
     }
     if(command.action==Action::InvokeAction){auto a=owner->program?owner->program->actions.find(command.name):std::map<std::string,EiemControlProgram::Action>::const_iterator{};
@@ -518,7 +841,10 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       }
       else if((command.action==Action::Invoke ||
               (command.action==Action::ExternalInvoke&&keySwitchEnabled.at(owner->id))) && binding->type!="hold") {
-        publish=SubmitValues(*owner,{{binding->variable,Advance(*binding,values.at(binding->variable),0)}},{},changed,binding->id)||publish;
+        publish=SwitchShortcut(*owner,binding->id,command.action==Action::ExternalInvoke?"external":"panel",
+          binding->key,0,changed,[&]{
+            return SubmitValues(*owner,{{binding->variable,Advance(*binding,values.at(binding->variable),0)}},{},changed,binding->id);
+          })||publish;
       }
     }
   }
@@ -530,11 +856,12 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   std::set<std::string> changed;bool publish=false;
   const bool editingText=panel.editingText;
   const bool panelVisible=panel.open||editingText;
-  const auto toggle=settings.Get().toggleMods;
-  const auto reserved=[&](const EiemKeyChord& chord){return chord==toggle;};
+  const auto config=settings.Get();
+  const auto reserved=[&](const EiemKeyChord& chord){return chord==config.toggleMods;};
   for (const auto& package:keys){
-    const Package* owner=nullptr;if(controlGraph)for(const auto& p:*controlGraph)if(p.id==package.first)owner=&p;
-    if(!owner)continue;
+    auto entry=controlOwners.find(package.first);
+    if(entry==controlOwners.end())continue;
+    const Package* owner=entry->second;
     for (const auto& key:package.second) {
     auto id=package.first+"/"+key.id;
     // Observe physical edges even while unfocused; returning to the game with
@@ -544,7 +871,9 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     bool uiDown=focused && panel.open && package.first==uiHoldPackage && key.type=="hold" && key.id==uiHold;
     double before=variables.at(package.first).at(key.variable);
     if (uiDown || down && (key.type=="hold" || !previous))
-      publish=SubmitValues(*owner,{{key.variable,Advance(key,before,elapsed)}},{},changed,key.id)||publish;
+      publish=SwitchShortcut(*owner,key.id,uiDown?"panel":"key",key.key,elapsed,changed,[&]{
+        return SubmitValues(*owner,{{key.variable,Advance(key,before,elapsed)}},{},changed,key.id);
+      })||publish;
     double value=variables.at(package.first).at(key.variable);
     if (physical!=previous || before!=value && key.type!="hold")
       Log("[CONTROL-RUNTIME-KEY] package=%s binding=%s vk=%u down=%d focused=%d enabled=%d panel=%d value=%.6g",package.first.c_str(),key.id.c_str(),key.key.vk,int(physical),int(focused),int(keySwitchEnabled.at(package.first)),int(panel.open.load()),value);
@@ -553,7 +882,11 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     const auto& p=controlGraph->at(binding.package);
     const bool physical=!reserved(binding.chord)&&AnimationKeyDown(binding.chord,sample),pressed=physical&&!binding.held;
     binding.held=physical;
-    if(!pressed||!focused||editingText||!keySwitchEnabled.at(p.id))continue;
+    if(!pressed)continue;
+    const bool enabled=keySwitchEnabled.at(p.id);
+    Log("[CONTROL-ANIMATION-KEY] mod=%s vk=%u focused=%d enabled=%d editing=%d story=%d",
+      p.id.c_str(),binding.chord.vk,int(focused),int(enabled),int(editingText),int(storyOwnsAnimation));
+    if(!focused||editingText||!enabled)continue;
     const auto& player=animations.at(p.id);
     if(binding.groups.size()==1){
       const auto& id=binding.groups.front();
@@ -572,7 +905,46 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   }
   if(controlGraph)for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events){auto& old=held[p.id+"/"+event.id];bool physical=!reserved(event.key)&&sample(event.key),before=old;old=physical;if(reserved(event.key))continue;
     bool fire=event.trigger=="hold"?physical:event.trigger=="release"?before&&!physical:!before&&physical;
-    if(focused&&!panelVisible&&keySwitchEnabled.at(p.id)&&fire)publish=RunAction(p,event.action,event.trigger=="hold"?elapsed:0,changed)||publish;
+    if(focused&&!panelVisible&&keySwitchEnabled.at(p.id)&&fire){
+      const double dt=event.trigger=="hold"?elapsed:0;
+      publish=SwitchShortcut(p,event.id,"event",event.key,dt,changed,[&]{return RunAction(p,event.action,dt,changed);})||publish;
+    }
+  }
+  const auto logicCount=logicKeys.size();
+  const auto firstLogic=nextLogicKey;
+  bool deferred=false;
+  if(controlGraph)for(size_t visited=0;visited<logicCount;++visited){
+    const auto slot=(firstLogic+visited)%logicCount;
+    const auto& binding=logicKeys[slot];
+    const auto& p=controlGraph->at(binding.package);
+    const auto& entry=p.luaScripts[binding.script];
+    const auto& key=entry.keys[binding.key];
+    if(key.chord.vk==config.reload.vk||key.chord.vk==config.gui.vk)continue;
+    auto& previous=held[p.id+"/"+key.id];
+    const bool physical=!reserved(key.chord)&&AnimationKeyDown(key.chord,sample);
+    const bool fire=key.trigger=="hold"?physical:key.trigger=="release"?previous&&!physical:!previous&&physical;
+    previous=physical;
+    if(!fire||!focused||panelVisible||panel.modsHidden||!keySwitchEnabled.at(p.id))continue;
+    auto existing=logicScripts.find({p.id,entry.id});
+    if(existing!=logicScripts.end()&&(!existing->second||!existing->second->error.empty()))continue;
+    if(deferred||!actionBudget.Available("action")){
+      if(!deferred)nextLogicKey=slot;
+      deferred=true;continue;
+    }
+    auto script=LogicScript(p,entry,actionBudget);if(!script)continue;
+    if(!actionBudget.Available("action")){nextLogicKey=slot;deferred=true;continue;}
+    const double dt=key.trigger=="hold"?elapsed:0;
+    EiemLuaLogic::Event event{Shortcut(p,key.id,"lua",key.chord),{},dt};
+    auto result=RunLogic(p,*script,event,actionBudget,&key.action);
+    if(result&&!result->requests.empty()){
+      publish=SwitchShortcut(p,key.id,"lua",key.chord,dt,changed,[&]{
+        LogicBudget::Charge charge{actionBudget};
+        bool committed=false;
+        const auto updated=RunGuiRequests(p,result->requests,changed,"Lua action",&committed);
+        if(!committed)script->Disable(programErrors.at(p.id));
+        return updated;
+      })||publish;
+    }
   }
   Capture(changed);if(publish||!changed.empty()) PublishPanel();
 }

@@ -1,3 +1,13 @@
+# EFF v2.0.23
+
+- Fixes missing modded models when the game drops an asynchronous Bundle operation before publishing the result. EFF hands the result back through the game's completion method once the original request is ready. Thanks to [Fall-of-Fall](https://github.com/Fall-of-Fall) for investigating the squad loading case in [#16](https://github.com/ssice-a/EFF/pull/16).
+- Fixes visibility controls when an already matched Part uses the original Mesh name, including Kay's outfit switch. Fixes authored cloth motion on character detail pages.
+- Lets authored animations play on matching NPCs and story models while dialogue, scene movement and facing stay under game control. The exported clip controls whether game IK can affect its pose.
+- Adds Lua logic scripts for shortcuts and live material, shape and animation controls. The sample functional Mod provides directional outfit dissolve and character-material wetness and snow. See the [Lua author guide](https://github.com/ssice-a/EFF/blob/v2.0.23/docs/lua-mod-logic.md).
+- Avoids submitting old BC5 and BC7 textures with a base side smaller than four pixels. The affected slot uses its declared game texture. The updated Blender exporter writes these narrow textures as RGBA8 with their original dimensions and mip levels.
+
+Download `EFF_v2.0.23_dll.zip` for Windows x64. Existing Format 3 packages can still be used. **Authors** can update EFF Blender through the continuous channel and re-export their original `.blend` projects to restore any narrow replacement DDS flagged by `[MOD-DDS-SOURCE-FALLBACK]` and enable the game's mip streaming for eligible textures.
+
 # EFF v2.0.22
 
 - Fixes a resource dependency lifetime issue that could leave a modded character missing after loading or pressing F10. Loaded bundles keep the dependency versions they acquired until the game releases them.

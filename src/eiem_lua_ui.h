@@ -10,9 +10,8 @@
 #include <stdexcept>
 #include "../deps/imgui/imgui.h"
 #include "../deps/imgui/imgui_internal.h"
-#include "../deps/lua/lua.h"
-#include "../deps/lua/lauxlib.h"
-#include "../deps/lua/lualib.h"
+#include "eiem_lua_sandbox.h"
+#include "eiem_lua_mod_api.h"
 #include <filesystem>
 #include <functional>
 
@@ -36,6 +35,7 @@ private:
   EiemCustomGui::Requests requests;
   const ImageLoader* images=nullptr;
   const Playback* playback=nullptr;
+  const EiemControlProgram::Program* program=nullptr;
   EiemGuiState* guiState;
   uint64_t session;
   std::string identity, sourceName;
@@ -48,16 +48,11 @@ private:
     GetItemRectMin, GetItemRectMax, IsItemHovered, SetTooltip,
     BeginTabBar, EndTabBar, BeginTabItem, EndTabItem, BeginCombo, EndCombo, Selectable,
     ProgressBar, Image, ImageButton, DrawListAddImage, GetWindowContentRect, TextWrapped, GetContentRegionAvail,
-    Get, Set, Default, Invoke, Trigger, Play, Pause, Stop, AnimationState };
+    Get, Set, Default, Invoke, Trigger, Play, Pause, Stop, AnimationState,
+    GetMaterial, SetMaterial, TweenMaterial, ClearMaterial };
   static void *Allocate(void *ud, void *ptr, size_t oldSize, size_t newSize) {
     auto &self = *static_cast<EiemLuaUi *>(ud);
-    if (!ptr) oldSize = 0;
-    if (!newSize) { self.memory -= oldSize; free(ptr); return nullptr; }
-    constexpr size_t limit = 16 * 1024 * 1024;
-    if (newSize > limit || self.memory - oldSize > limit - newSize) return nullptr;
-    void *next = realloc(ptr, newSize);
-    if (next) self.memory = self.memory - oldSize + newSize;
-    return next;
+    return EiemLuaSandbox::Allocate(self.memory,ptr,oldSize,newSize);
   }
   static EiemLuaUi &Self(lua_State *L) { return **static_cast<EiemLuaUi **>(lua_getextraspace(L)); }
   static void InstructionHook(lua_State *L, lua_Debug *) {
@@ -113,11 +108,14 @@ private:
       }
     }
   }
-  static int Dispatch(lua_State *L) {
+  static int Dispatch(lua_State *L) try {
     auto &s = Self(L);
     Op op = (Op)lua_tointeger(L, lua_upvalueindex(1));
     if (!s.drawing) return luaL_error(L, "UI APIs are only available inside the draw function");
     if (++s.calls>1024) return luaL_error(L,"GUI call budget exceeded");
+    if(op>=GetMaterial&&op<=ClearMaterial)
+      return EiemLuaModApi::Material(L,EiemLuaModApi::MaterialOp(op-GetMaterial),s.program,
+                                    *s.variables,s.pending,s.requests);
     auto boolean = [&](bool value) { lua_pushboolean(L, value); return 1; };
     auto changed = [&](bool yes, float value) { lua_pushboolean(L, yes); lua_pushnumber(L, value); return 2; };
     if (op == Get || op == Set || op == Default) {
@@ -385,18 +383,9 @@ private:
     default: return luaL_error(L,"Unknown UI API");
     }
     return 0;
-  }
+  } catch(const std::exception& error) {return luaL_error(L,"%s",error.what());}
   static int Initialize(lua_State *L) {
-    const struct { const char *name; lua_CFunction function; } libraries[] = {
-      {LUA_GNAME,luaopen_base}, {LUA_MATHLIBNAME,luaopen_math}, {LUA_STRLIBNAME,luaopen_string},
-      {LUA_TABLIBNAME,luaopen_table}, {LUA_UTF8LIBNAME,luaopen_utf8}
-    };
-    for (const auto &lib : libraries) { luaL_requiref(L, lib.name, lib.function, 1); lua_pop(L,1); }
-    // Don't expose Lua-side pcall/coroutines: they could repeatedly catch the
-    // instruction hook error. Only the host owns protected execution.
-    for (const char *name : {"dofile","loadfile","load","collectgarbage","pcall","xpcall","print","setmetatable","getmetatable","warn"}) {
-      lua_pushnil(L); lua_setglobal(L,name);
-    }
+    EiemLuaSandbox::Open(L);
     const struct { const char *name; Op op; } functions[] = {
 #define EIEM_UI_API(name) {#name,name}
       EIEM_UI_API(Begin), EIEM_UI_API(End), EIEM_UI_API(BeginChild), EIEM_UI_API(EndChild),
@@ -444,7 +433,12 @@ private:
                        {"animation_state",AnimationState}}){
       lua_pushinteger(L,f.second);lua_pushcclosure(L,Dispatch,1);lua_setfield(L,-2,f.first);
     }
-    lua_pushinteger(L,1);lua_setfield(L,-2,"api_version");
+    for(int i=0;i<4;++i){
+      lua_pushinteger(L,GetMaterial+i);lua_pushcclosure(L,Dispatch,1);
+      lua_setfield(L,-2,EiemLuaModApi::MaterialNames[i]);
+    }
+    lua_pushinteger(L,2);lua_setfield(L,-2,"api_version");
+    lua_pushliteral(L,"gui");lua_setfield(L,-2,"context");
     lua_setglobal(L,"mod"); return 0;
   }
   bool Call(int arguments, int results) {
@@ -484,7 +478,8 @@ public:
       error = lua_tostring(vm,-1); lua_pop(vm,1); return false;
     }
     if (!Call(0,1)) return false;
-    if (!lua_isfunction(vm,-1)) { error = "UI script must return a draw function"; lua_pop(vm,1); return false; }
+    if (lua_istable(vm,-1)) { lua_pushliteral(vm,"draw"); lua_rawget(vm,-2); lua_remove(vm,-2); }
+    if (!lua_isfunction(vm,-1)) { error = "UI script must return a draw function or a table with draw"; lua_pop(vm,1); return false; }
     drawRef = luaL_ref(vm,LUA_REGISTRYINDEX); return true;
   }
   bool LoadFile(const std::string &modIni, const std::string &relative) {
@@ -495,10 +490,11 @@ public:
     } catch (const std::exception &e) { error = relative + ": " + e.what(); return false; }
   }
   bool Draw(const EiemVariables &current, EiemVariables &writes, const EiemVariables &authorDefaults = {},
-            const ImageLoader* imageLoader=nullptr,const Playback& animationPlayback={}) {
+            const ImageLoader* imageLoader=nullptr,const Playback& animationPlayback={},
+            const EiemControlProgram::Program* authorProgram=nullptr) {
     writes.clear();requests.clear();closeRequested=false;
     if (!error.empty() || drawRef == LUA_NOREF) return false;
-    variables=&current; defaults=&authorDefaults;images=imageLoader;playback=&animationPlayback;
+    variables=&current; defaults=&authorDefaults;images=imageLoader;playback=&animationPlayback;program=authorProgram;
     pending.clear();scopes.clear();colors=styles=0;calls=0;
     ImGuiErrorRecoveryState base{}, after{};
     ImGui::ErrorRecoveryStoreState(&base);

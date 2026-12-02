@@ -292,7 +292,7 @@ struct DirectFacePose {
   }
 
   void Build(void* core,void* avatar,const Clip& clip,const std::vector<const Clip::FaceTrack*>& selected,
-             const std::set<void*>& authoredBones) {
+             const std::set<void*>& authoredBones,const std::function<void*(void*)>& targetFor={}) {
     if(!directFaceApi.complete)return;
     Call(directFaceApi.complete,core);
     const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,api.controlNames));
@@ -327,6 +327,8 @@ struct DirectFacePose {
           if(slot<0||size_t(slot)>=transforms.size()||!RuntimeShapes::Alive(transforms[slot]))continue;
           auto transform=transforms[slot];
           if(authoredBones.count(transform))continue;
+          if(targetFor)transform=targetFor(transform);
+          if(!RuntimeShapes::Alive(transform))continue;
           target=bones.emplace(id,Bone{Ref::Make(transform,true),Offset(base->second),{},Current(transform),{}}).first;
         }
         target->second.offsets.emplace_back(channel,offset);
@@ -337,13 +339,16 @@ struct DirectFacePose {
     Log("[GAME-FACE-BONES] core=%p clip=%s controls=%zu bones=%zu",core,clip.id.c_str(),tracks.size(),bones.size());
   }
 
-  void Apply(void* core,const Clip& clip,const EiemAnimationSamples::Data* data,double phase) {
+  void Apply(void* core,const Clip& clip,const EiemAnimationSamples::Data* data,double phase,
+             bool display=false,double next=0,double blend=0) {
     if(bones.empty())return;
     // Native jobs also own these transforms. Join them before writing our pose.
-    Call(directFaceApi.complete,core);
+    if(!display)Call(directFaceApi.complete,core);
     for(size_t i=0;i<tracks.size();++i){
       const auto& samples=clip.FaceSamples(clip.faceTracks[tracks[i]],data);
-      weights[i]=float(std::clamp(EiemSampledAnimation::Sample(samples,phase),0.0,1.0));
+      auto weight=EiemSampledAnimation::Sample(samples,phase);
+      if(blend>0)weight+=(EiemSampledAnimation::Sample(samples,next)-weight)*blend;
+      weights[i]=float(std::clamp(weight,0.0,1.0));
     }
     for(auto& [id,bone]:bones){
       auto transform=bone.transform.Get();
