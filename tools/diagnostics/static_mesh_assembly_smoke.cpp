@@ -227,7 +227,22 @@ int main(){try{
   auto value=ObjectValue(emptySkin.bytes,emptyLayout,part.renderer);
   Require(NullableReference(t,Child(t,value,"m_SkinningRoot"),emptyLayout,skin.cab).second==0,"null native skinning root was synthesized");
   checkBounds(t,value,{0,0.5,1},{2,1.5,3});}
- Require(buildSkin(true).bytes==emptySkin.bytes,"cached author bounds changed split Renderer assembly");
+ // Format 3 adds a Part anchor while keeping the native Mesh and Renderer identities.
+ const auto preparedSkin=buildSkin(true);
+ Require(preparedSkin.matches==emptySkin.matches&&preparedSkin.parts.size()==emptySkin.parts.size()&&
+         preparedSkin.addedObjects==emptySkin.addedObjects+2,"prepared metadata changed split Renderer membership");
+ const auto preparedLayout=ParseSerialized(preparedSkin.bytes);
+ for(const auto& part:emptySkin.parts){
+  const auto& type=emptyLayout.types.at(emptyLayout.objects.at(part.renderer).type);
+  const auto baseline=ObjectValue(emptySkin.bytes,emptyLayout,part.renderer);
+  const auto prepared=ObjectValue(preparedSkin.bytes,preparedLayout,part.renderer);
+  Require(EncodeValue(type,prepared)==EncodeValue(type,baseline),"prepared author bounds changed a split Renderer");
+ }
+ EiemRenderAssemblyDescription::Graph preparedGraph(preparedSkin.bytes,skin.cab,10);
+ const auto anchor=RendererObjectId(skin.cab,skinnedPackage,"part-anchor-transform",13,"P");
+ Require(preparedGraph.Contains(anchor)&&preparedGraph.Pointer(anchor,"m_Father")==11&&
+         preparedGraph.Name(preparedGraph.Pointer(anchor,"m_GameObject"))==
+         RendererPartTag("",RuntimePartName(skinnedPackage,"P",target)),"prepared Renderer is missing its exact Part anchor");
  SetInteger(skin.T(13),Child(skin.T(13),skin.V(13),"m_DirtyAABB"),1);
  const auto dirtySkin=buildSkin();
  const auto dirtyLayout=ParseSerialized(dirtySkin.bytes);
