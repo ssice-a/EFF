@@ -1,5 +1,7 @@
 # Mod 自定义面板
 
+本页适用于旧版 Lua 面板。新版默认使用 [INI 声明式面板](ini-control-program.md#声明式-ui)。在全局 `plugin/eff.ini` 的 `[Compatibility]` 节设 `legacy_lua_panels=true` 并按 F10，可启用独立的旧版 Lua 作者窗口。
+
 Lua 5.4 编写布局和交互，EFF 用 Dear ImGui 绘制控件。作者面板以独立窗口绘制，并与 Ins 面板共享 ImGui 上下文及 Mod 控制参数。只打开作者面板时，EFF 会去掉外层窗口边框和空白区域；打开 Ins 后仍使用原控制面板窗口。各个 Mod 安装实例拥有自己的 Lua 状态、图片和控制值。
 
 在已有 `mod.ini` 的 `[Mod]` 节加上以下字段。
@@ -116,7 +118,7 @@ end
 
 打开作者面板时执行脚本顶层，取得它返回的绘制函数。面板显示期间，宿主逐帧调用该函数，`mod` 和 `imgui` 的函数在这里使用。关闭面板会释放 Lua 状态，F10 会重建已打开面板的脚本状态。需要跨面板或跨会话保留的值应使用 INI 参数，跨游戏重启可为可写参数设置 `persist=true`。
 
-`gui_key` 用于打开和关闭面板。面板关闭时，`[Event…]`、`[Key…]`、动画快捷键以及配置了 `lua_script` 的 `[LuaKey…]` 仍由 EFF 处理。已启动的动画继续由 EFF 播放器推进。[Lua 逻辑入口与切换事件](lua-mod-logic.md)
+`gui_key` 用于打开和关闭面板。面板关闭时，`[Event…]`、`[Key…]` 和动画快捷键仍由 EFF 处理。已启动的动画继续由 EFF 播放器推进。
 
 Lua 可以用函数、`math` 和多个数值参数做 HSL 到 RGB 等换算，结果通过现有的 `material.float`、`material.color`、`material.vector`、`part.visible` 或 `shape.weight` 绑定应用。更换贴图可通过选择已经导出的材质变体实现，面板图片接口只供 ImGui 绘制。材质纹理槽目前没有直接的 Lua 绑定。[INI 参数、动作与属性绑定](ini-control-program.md)
 

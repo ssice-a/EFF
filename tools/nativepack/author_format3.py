@@ -855,7 +855,19 @@ def _readable_public_ini(root, ini):
     ini.clear()
     for section, values in rows:ini[section] = values
     def text_references(text):
-        return re.sub(r'\$?[A-Za-z0-9_.-]+', lambda m: aliases.get(m[0], m[0]), text)
+        def rewrite_clip(command):
+            name = 'Animation' + command[2]
+            return command[1] + aliases.get(name, name)[len('Animation'):]
+
+        def rewrite(token):
+            name, separator, suffix = token[0].rpartition('.material_slots')
+            if separator and not suffix:
+                return aliases.get(name, name) + separator
+            return aliases.get(token[0], token[0])
+
+        rewritten = re.sub(r'\$?[A-Za-z0-9_.-]+', rewrite, text)
+        return re.sub(r'(?m)^([ \t]*(?:do[ \t]*=[ \t]*)?(?:play|pause|stop)[ \t]+)([A-Za-z0-9_.-]+)(?=[ \t\r]*$)',
+                      rewrite_clip, rewritten)
     return text_references, aliases
 
 
@@ -1056,7 +1068,8 @@ def read_controls_ini(root, ini, native_library=None):
         defaults[variable] = number(value)
         if persist:
             persistent.add(variable)
-    if any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI')) for s in ini.sections()):
+    if any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
+                         'Dissolve', 'CharacterSurface', 'Rule', 'Transition')) for s in ini.sections()):
         from .control_program import describe
         source = (root / 'mod.ini').read_text(encoding='utf-8-sig')
         program = describe(source, native_library)
@@ -1330,11 +1343,13 @@ def read_controls_ini(root, ini, native_library=None):
                     'material.vector': ('VECTOR', 'xyzw'),
                 }[binding['target']]
                 component = channels.index(binding['channel']) if channels else 0
+                part = binding['part']
                 require(not any(t['material'] == material and t['property'] == binding['property'] and
+                                (not t.get('part') or not part or t['part'] == part) and
                                 (t['kind'] != kind or t['component'] == component)
                                 for t in material_tracks.values()), 'duplicate or incompatible material channel driver')
                 material_tracks[binding['variable']] = dict(material=material, property=binding['property'],
-                                                            kind=kind, component=component)
+                                                            kind=kind, component=component, part=part)
             else:
                 require(binding['part'] in parts, 'INI binding Part unresolved')
                 if binding['target'] == 'shape.weight':
@@ -1352,7 +1367,8 @@ def read_controls_ini(root, ini, native_library=None):
                 parts=parts, animations=animations, material_tracks=material_tracks, effects=effects,hierarchies=hierarchies,
                 program_source=program['source'] if program else {},
                 program_parameters=[p['variable'] for p in program['parameters']] if program else [],
-                program_bindings=[b['variable'] for b in program['bindings']] if program else [])
+                program_bindings=[b['variable'] for b in program['bindings']] if program else [],
+                program_rule_bindings=[b for b in program['bindings'] if b['id'].startswith('Rule')] if program else [])
 
 
 def _chord_text(vk, modifiers):
@@ -1920,6 +1936,10 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         require(target_rules, "Format 3 Physics has no declared Mesh targets: " + resource_id)
         ini[resource_id] = {"type": "physics", "path": relative,
                             "targets": ",".join(sorted(target_rules))}
+        if resource.get("skeleton"):
+            skeleton_id = _identifier(resource["skeleton"])
+            require(skeleton_id in skeleton_ids, "Physics references an undeclared Skeleton")
+            ini[resource_id]["skeleton"] = skeleton_id
         bindings = []
         for rule in rules:
             for target in rule["targets"]:
@@ -2009,12 +2029,14 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         extra = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         extra.optionxform = str
         extra.read_string(text)
-        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI')) for s in extra.sections()),
-                'Control program text may only declare Parameter/Action/Event/Binding/UI sections')
+        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile'))
+                    for s in extra.sections()),
+                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile sections')
         require(not set(extra.sections()) & set(ini.sections()), 'Control program section ID collision')
         text = _widget_control_program_source(text, extra, state)
         owned = {extra[s]['variable'] for s in extra.sections() if s.startswith('Parameter')}
-        generated = {'$binding_' + s for s in extra.sections() if s.startswith('Binding')}
+        generated = {'$binding_' + s for s in extra.sections() if s.startswith('Binding') or
+                     (s.startswith('Rule') and not extra[s].get('on') and extra[s].get('scope', 'mod') == 'mod')}
         for variable in generated:
             state['defaults'].pop(variable, None)
             state['controls'].pop(variable, None)
@@ -2042,8 +2064,9 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             resource["native"], resource["author"], resource["targets"]))
     _write_ini(root, ini)
     if text:
+        text = translate(text)
         with (root / 'mod.ini').open('a', encoding='utf-8', newline='\n') as stream:
-            stream.write('\n' + translate(text).rstrip('\r\n') + '\n')
+            stream.write('\n' + text.rstrip('\r\n') + '\n')
         ini.read_string(text)
     return dict(format=3, modId=mod_id, _ini=ini, _resourceLocations=resource_locations)
 
@@ -2640,36 +2663,8 @@ def read_format3_directory(root, native_library=None):
     require(ini.has_option("Mod", "id") and ini.get("Mod", "id").strip(), "format-3 Mod id is absent")
     mod_type = ini.get("Mod", "type", fallback="")
     require(mod_type in ("", "effect", "logic"), "format-3 Mod type is invalid")
-    scripts = {}
-    if script := ini['Mod'].get('lua_script', ''):
-        scripts['Mod'] = (script, ini['Mod'].get('lua_enabled', '1'))
-    for section in ini.sections():
-        if not section.startswith('LuaScript'):
-            continue
-        fields = ini[section]
-        scope = fields.get('scope', 'mod')
-        enabled = fields.get('enabled', '1')
-        priority = fields.get('priority', '0')
-        require(len(section) > 9 and identifier(section) == section and
-                fields.get('path') and set(fields) <= {'path', 'enabled', 'scope', 'priority', 'environment'} and
-                enabled in ('0', '1', 'false', 'true') and scope in ('mod', 'global') and
-                re.fullmatch(r'[+-]?\d+', priority) and abs(int(priority)) <= 1000 and
-                ('environment' not in fields or (mod_type == 'logic' and scope == 'global' and
-                 fields['environment'].lower() in ('0', '1', 'false', 'true'))),
-                'invalid LuaScript declaration: ' + section)
-        scripts[section] = (fields['path'], enabled)
-    require(len(scripts) <= 32, 'too many Lua scripts in Mod')
-    for script, enabled in scripts.values():
-        require(script.endswith('.lua') and len(script.encode('utf-8')) <= 512 and
-                not re.search(r'[\\:\x00-\x1f]', script) and
-                all(part not in ('', '.', '..') for part in script.split('/')),
-                'invalid Mod-relative Lua path: ' + script)
-        if enabled not in ('0', 'false'):
-            script_path = (root / script).resolve()
-            require(root in script_path.parents, 'Lua script is outside the Mod: ' + script)
-            if mod_type == 'logic' or script_path.exists():
-                require(script_path.is_file() and script_path.stat().st_size <= 256*1024,
-                        'enabled Lua script is absent or too large: ' + script)
+    for field in ('lua_script', 'lua_enabled', 'lua_scope', 'lua_priority'):
+        require(field not in ini['Mod'], 'Lua logic has been replaced by INI controls: ' + field)
     referenced = {"mod.ini"}
     resources = {}
     dds_rows = {}
@@ -2695,14 +2690,13 @@ def read_format3_directory(root, native_library=None):
                         "Skeleton" + game_skeleton in ini and
                         (mesh not in ini or game_skeleton != ini[mesh].get("skeleton")),
                         "Format 3 Part game_skeleton requires an additive Part and a distinct Skeleton: " + section)
-        if section.startswith('LuaScript'):
+        require(not section.startswith(('LuaScript', 'LuaKey')),
+                'Lua logic has been replaced by INI controls: ' + section)
+        if section.startswith(('Dissolve', 'CharacterSurface')):
+            require(mod_type == 'logic', 'global render rules require a functional Mod: ' + section)
             continue
-        if section.startswith('LuaKey'):
-            fields = ini[section]
-            script = fields.get('script', next(iter(scripts)) if len(scripts) == 1 else 'Mod')
-            require(script in scripts and fields.get('key') and fields.get('action') and
-                    fields.get('trigger', 'press') in ('press', 'release', 'hold') and
-                    set(fields) <= {'key', 'action', 'trigger', 'script'}, 'invalid LuaKey declaration: ' + section)
+        if section.startswith(('Rule', 'Transition')):
+            require(ini['Mod'].get('controls', 'ini') == 'ini', 'Rules require controls=ini: ' + section)
             continue
         if section in ("Mod", "Constants") or section.startswith(("Part", "Replace", "AttachEffect", "Key", "Control", "ShapeControl", "Animation", "MaterialTrack", "Parameter", "Action", "Event", "Binding", "UI", "Hierarchy")):
             continue
@@ -2832,7 +2826,6 @@ def read_format3_directory(root, native_library=None):
     require(control_mode in ('ini', 'resource') and (control_mode == 'ini' or 'ResourceControls' in ini),
             'format-3 controls mode or ResourceControls is invalid')
     if mod_type == 'logic':
-        require(scripts, 'logic Mod needs a Lua script')
         require(control_mode == 'ini' and not resources and not any(
                 section.startswith(('Part', 'Replace', 'EffectAttachment', 'AttachEffect', 'Texture')) for section in ini.sections()),
                 'logic Mod requires inline controls and cannot declare replacement resources')

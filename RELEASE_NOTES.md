@@ -1,3 +1,15 @@
+# EFF v2.0.24
+
+- Compiles Mod logic from INI rules for outfit switches, directional dissolve, character wetness and snow, and native secondary physics. To use existing Lua author windows, set `legacy_lua_panels=true` under `[Compatibility]` in `plugin/eff.ini`. Those windows can still read Mod parameters and invoke INI actions. Convert Lua gameplay logic using the [INI rules guide](https://github.com/ssice-a/EFF/blob/v2.0.24/docs/ini-rule-syntax.md).
+- Keeps outfit shortcuts scoped to Mods with a visible instance while instances of the same Mod share the selected state. Reused Renderers recover their native visibility when the previous Mod hid them.
+- Preserves native animation twist when the game's cloth solver writes to an EFF-created single-segment chain in character previews. Preview physics settings are validated when the Mod loads or reloads.
+- Finds actors embedded in cutscene prefabs through the game's Timeline animation bindings. Global secondary physics uses each bound actor's own skinned bones and releases chains when the actor leaves the Timeline.
+- Improves Ins recovery when Direct3D device initialization or readback fails.
+
+**Authors** can update EFF Blender through the continuous channel and re-export from their existing `.blend` projects to refresh exported resources and use the latest loading path.
+
+Cutscene physics passed offline binding, rebinding and retirement checks. The game confirmed both Timeline hooks at startup. Playback of an actual cutscene with an embedded actor is pending in-game verification.
+
 # EFF v2.0.23
 
 - Fixes missing modded models when the game drops an asynchronous Bundle operation before publishing the result. EFF hands the result back through the game's completion method once the original request is ready. Thanks to [Fall-of-Fall](https://github.com/Fall-of-Fall) for investigating the squad loading case in [#16](https://github.com/ssice-a/EFF/pull/16).

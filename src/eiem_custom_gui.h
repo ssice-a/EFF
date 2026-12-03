@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_file_io.h"
 #include "eiem_keys.h"
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <vector>

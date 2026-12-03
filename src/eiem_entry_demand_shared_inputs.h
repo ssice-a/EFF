@@ -43,11 +43,10 @@ std::shared_ptr<const SharedDependencySelection> NativeDependencySelection(void*
   std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
   auto found=nativeDependencyBindings.find(proxy);
   if(found==nativeDependencyBindings.end())return {};
-  auto selection=found->second.key==key&&found->second.parent.Get()==proxy?found->second.selection:nullptr;
-  if(!selection||(beginTree&&found->second.released)){
+  if(found->second.key!=key||found->second.parent.Get()!=proxy||(beginTree&&found->second.released)){
     nativeDependencyBindings.erase(found);hasNativeDependencyBindings=!nativeDependencyBindings.empty();return {};
   }
-  return found->second.released?nullptr:selection;
+  return found->second.selection;
 }
 void ForgetNativeDependencySelection(void* proxy) noexcept {
   if(!hasNativeDependencyBindings.load(std::memory_order_acquire))return;
@@ -60,7 +59,15 @@ bool ClaimNativeDependencyRelease(void* proxy,const std::shared_ptr<const Shared
   auto found=nativeDependencyBindings.find(proxy);
   if(found==nativeDependencyBindings.end()||found->second.selection!=selection||found->second.released)return false;
   found->second.released=true;
+  found->second.selection.reset();
   return true;
+}
+void PruneNativeDependencyBindings(){
+  if(!hasNativeDependencyBindings.load(std::memory_order_acquire))return;
+  std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
+  for(auto it=nativeDependencyBindings.begin();it!=nativeDependencyBindings.end();)
+    if(it->second.parent.Get()!=it->first)it=nativeDependencyBindings.erase(it);else ++it;
+  hasNativeDependencyBindings=!nativeDependencyBindings.empty();
 }
 struct NativeDependencyQueryScope {
   static thread_local NativeDependencyQueryScope* current;
@@ -1299,7 +1306,7 @@ void* AssetTree(void* self,void* asset,int32_t group,bool asynchronous,int32_t p
   auto ordinal=++sharedAssetTreeObservations;if(ordinal<=16)Log("[DEMAND-SHARED-REQUEST] ordinal=%u group=%d async=%d nativeAssetProxy=%p",ordinal,group,int(asynchronous),asset);
   performance.Pause();return originalAssetTree(self,asset,group,asynchronous,priority,info);}
 void ReportGameTextureMemory(int frame) noexcept {
-  if(!settings.Get().detailedDiagnostics||!textureMemoryApi.current)return;
+  if(!textureMemoryApi.current)return;
   try{
     using RuntimeShapes::Scalar;
     auto bytes=[](void* method){return method?Scalar<uint64_t>(method):uint64_t(0);};
@@ -1323,19 +1330,40 @@ void ReportShared(int frame){
     sharedNativeCacheHits.load(),sharedNativeCacheMisses.load(),sharedReadyCalls.load(),sharedReadyTrueCalls.load(),sharedReadyFalseCalls.load(),sharedDependencyWaitObservations.load(),
      sharedLoadTreeMatches.load(),sharedAssetTreeCalls.load(),sharedProxyLoadObservations.load(),sharedProxyPumpObservations.load(),sharedOperationUpdateCalls.load(),sharedProxyRetireObservations.load(),sharedFlagQueries.load(),sharedCategoryQueries.load(),sharedVfsRouteMatches.load(),sharedLoadAttempts.load(),sharedLoadMatches.load(),sharedLoadSubmits.load(),
     sharedLoadCompletions.load(),sharedLoadFailures.load(),sharedPendingLoads.load());
-  ReportGameTextureMemory(frame);
+  if(settings.Get().detailedDiagnostics)ReportGameTextureMemory(frame);
 }
-void RetireSharedLocked(const std::shared_ptr<SharedScope>& shared,uint64_t hash,bool proxyRetired=true) {
-  uint64_t rootHash=hash;shared->bundleNamespace.Source(hash,rootHash);
-  uint64_t alias=0;
-  if(rootHash==hash&&PublishedRootAlias(*shared,hash,alias))return;
-  const auto before=shared->graph.Size();const bool authored=shared->graph.Contains(hash);
-  const bool prepared=shared->preparedGroups.erase(rootHash)!=0;
-  bool nativeProxyActive=false;{std::lock_guard<std::mutex> lock(shared->lifetimeMutex);nativeProxyActive=shared->activeAuthorProxies.count(hash)!=0;}
-  {std::lock_guard<std::mutex> lock(shared->usageMutex);if(!shared->effectRoots.count(rootHash)&&
-    (proxyRetired||!nativeProxyActive))shared->rootUsage.erase(rootHash);}bool active=false;
-  {std::lock_guard<std::mutex> lock(shared->lifetimeMutex);if(proxyRetired){active=shared->activeAuthorProxies.erase(hash)!=0;shared->pendingRetires.erase(hash);shared->dependencySelections.erase(hash);shared->dependencyWaits.erase(hash);}else active=shared->activeAuthorProxies.count(hash)!=0;}
-  if(!prepared&&!active&&!authored)return;
+void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const uint64_t* hashes,size_t count,
+    bool proxyRetired,bool queued) {
+  size_t retired=0,prepared=0,active=0,authored=0;
+  uint64_t first=0;
+  for(size_t i=0;i<count;++i){
+    const auto hash=hashes[i];
+    uint64_t rootHash=hash,alias=0;
+    shared->bundleNamespace.Source(hash,rootHash);
+    const bool originalOfPublishedRoot=rootHash==hash&&PublishedRootAlias(*shared,hash,alias);
+    bool wasActive=false;
+    {
+      std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
+      if(queued&&!shared->pendingRetires.erase(hash))continue; // A new load cancelled this clear.
+      if(originalOfPublishedRoot)continue;
+      wasActive=shared->activeAuthorProxies.count(hash)!=0;
+      if(proxyRetired){
+        shared->activeAuthorProxies.erase(hash);
+        shared->pendingRetires.erase(hash);
+        shared->dependencySelections.erase(hash);
+        shared->dependencyWaits.erase(hash);
+      }
+    }
+    const bool wasPrepared=shared->preparedGroups.erase(rootHash)!=0;
+    const bool wasAuthored=shared->graph.Contains(hash);
+    {std::lock_guard<std::mutex> lock(shared->usageMutex);
+      if(!shared->effectRoots.count(rootHash)&&(proxyRetired||!wasActive))shared->rootUsage.erase(rootHash);}
+    if(!wasPrepared&&!wasActive&&!wasAuthored)continue;
+    if(!retired)first=hash;
+    ++retired;prepared+=wasPrepared;active+=wasActive;authored+=wasAuthored;
+  }
+  if(!retired)return;
+  const auto before=shared->graph.Size();
   std::vector<uint64_t> roots;roots.reserve(shared->preparedGroups.size());
   for(const auto& row:shared->preparedGroups)roots.push_back(row.first);
   for(const auto& row:shared->effectRoots)roots.push_back(row.first);
@@ -1411,10 +1439,13 @@ void RetireSharedLocked(const std::shared_ptr<SharedScope>& shared,uint64_t hash
   EiemDemandAuthorResources::Catalog::CacheCounts cached;
   for(const auto& catalog:catalogs){auto counts=catalog->TrimUnusedAssetCaches();cached.meshes+=counts.meshes;cached.textures+=counts.textures;
     cached.materials+=counts.materials;cached.physics+=counts.physics;}
-  const auto sequence=++sharedProxyRetireObservations;
-  if(sequence<=256)Log("[DEMAND-LIFETIME-RECLAIM] scope=%llu key=%016llX authoredInput=%d preparedRoot=%d activeProxy=%d liveRoots=%zu graphInputs=%zu->%zu evictedViews=%zu evictedViewBytes=%zu evictedDependencyNodes=%zu releasedMods=%zu catalogMeshes=%zu catalogTextures=%zu catalogMaterials=%zu catalogPhysics=%zu materialVariants=%zu logicalDependencies=%zu",
-    shared->serial,hash,int(authored),int(prepared),int(active),roots.size(),before,shared->graph.Size(),evicted.inputs,evicted.viewBytes,evicted.dependencyNodes,
+  const auto sequence=sharedProxyRetireObservations.fetch_add(retired,std::memory_order_relaxed);
+  if(sequence<256)Log("[DEMAND-LIFETIME-RECLAIM] scope=%llu key=%016llX retired=%zu authoredInput=%zu preparedRoot=%zu activeProxy=%zu liveRoots=%zu graphInputs=%zu->%zu evictedViews=%zu evictedViewBytes=%zu evictedDependencyNodes=%zu releasedMods=%zu catalogMeshes=%zu catalogTextures=%zu catalogMaterials=%zu catalogPhysics=%zu materialVariants=%zu logicalDependencies=%zu",
+    shared->serial,first,retired,authored,prepared,active,roots.size(),before,shared->graph.Size(),evicted.inputs,evicted.viewBytes,evicted.dependencyNodes,
     removedMods,cached.meshes,cached.textures,cached.materials,cached.physics,materialCacheEvictions,logicalCacheEvictions);
+}
+void RetireSharedLocked(const std::shared_ptr<SharedScope>& shared,uint64_t hash,bool proxyRetired=true){
+  RetireSharedRootsLocked(shared,&hash,1,proxyRetired,false);
 }
 void DrainPendingSharedRetiresLocked(const std::shared_ptr<SharedScope>& shared,uint64_t requestedSource=0) noexcept {
   try{
@@ -1422,11 +1453,9 @@ void DrainPendingSharedRetiresLocked(const std::shared_ptr<SharedScope>& shared,
     if(requestedSource)shared->bundleNamespace.Alias(requestedSource,requestedAlias);
     std::vector<uint64_t> pending;
     {std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
-      for(auto it=shared->pendingRetires.begin();it!=shared->pendingRetires.end();){
-        if(*it==requestedSource||*it==requestedAlias){++it;continue;}
-        pending.push_back(*it);it=shared->pendingRetires.erase(it);
-      }}
-    for(auto hash:pending)RetireSharedLocked(shared,hash);
+      pending.reserve(shared->pendingRetires.size());
+      for(auto hash:shared->pendingRetires)if(hash!=requestedSource&&hash!=requestedAlias)pending.push_back(hash);}
+    RetireSharedRootsLocked(shared,pending.data(),pending.size(),true,true);
   }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=deferred-retire reason=%s",e.what());}
    catch(...){Log("[DEMAND-LIFETIME-GAP] phase=deferred-retire reason=unknown");}
 }
@@ -1468,9 +1497,7 @@ void QueueSharedRetire(const std::shared_ptr<SharedScope>& shared,uint64_t hash)
 }
 void ObserveSharedRetire(void* manifest,uint64_t hash) noexcept {
   if(!sharedInputsEnabled)return;
-  try{auto shared=ExistingShared(manifest,hash);if(!shared)return;std::unique_lock<std::mutex> serial(shared->preparation,std::try_to_lock);
-    if(!serial.owns_lock()){QueueSharedRetire(shared,hash);return;}
-    RetireSharedLocked(shared,hash);
+  try{if(auto shared=ExistingShared(manifest,hash))QueueSharedRetire(shared,hash);
   }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=retire-observation reason=%s",e.what());}
    catch(...){Log("[DEMAND-LIFETIME-GAP] phase=retire-observation reason=unknown");}
 }
@@ -1521,6 +1548,7 @@ struct DependencyGroup {
   EiemDemandSharedGraph::PreparedRootViews prepared;
   std::set<uint64_t> pendingTokens;
   std::set<std::string> usedMods,usedMaterials;
+  std::map<std::string,EiemNativeStandaloneInput::Input> newMaterialVariants;
   std::map<std::string,uint64_t> materialSourceBundles;
   std::set<Identity> usedLogicalDependencies;
   size_t headerReads=0,materials=0;
@@ -1876,9 +1904,12 @@ struct DependencyGroup {
         shadowQueue=M::LegacyShadowQueue(queued,donorInfo.second,slotInfo.second);
       if(shadowQueue)cacheKey+="\nshadow.queue="+std::to_string(*shadowQueue);
     }
-    usedMaterials.insert(cacheKey);auto prior=shared->materialVariants.find(cacheKey);
-    if(prior!=shared->materialVariants.end()){
-      materialSourceBundles.emplace(prior->second.cab,binding.bundle);return prior->second;
+    usedMaterials.insert(cacheKey);
+    for(const auto* variants:{&shared->materialVariants,&newMaterialVariants}){
+      auto prior=variants->find(cacheKey);
+      if(prior!=variants->end()){
+        materialSourceBundles.emplace(prior->second.cab,binding.bundle);return prior->second;
+      }
     }
     Open(binding.bundle);
     auto source=cabs.find(binding.reference.first);Require(source!=cabs.end(),"current logical Material CAB was not opened");
@@ -1890,7 +1921,7 @@ struct DependencyGroup {
       scoped?M::scopedMaterialTag:nullptr);
     input.origin=binding.reference;
     materialSourceBundles.emplace(input.cab,binding.bundle);
-    shared->materialVariants.emplace(std::move(cacheKey),input);return input;
+    newMaterialVariants.emplace(std::move(cacheKey),input);return input;
   }
   uint64_t Key(const std::string& name){Bytes identity(name.begin(),name.end());auto digest=Sha(identity.data(),identity.size());uint64_t key=0;memcpy(&key,digest.data(),8);
     Require(key&&std::find(keys.begin(),keys.end(),key)==keys.end(),"shared native bundle key collides with requested game bundle");return key;}
@@ -2063,6 +2094,7 @@ void CommitDependencyInputs(DependencyGroup& group){
       shared->graph.Commit(group.inputs,group.edges,verified);
     }
     shared->generationNames.swap(generationNames);
+    shared->materialVariants.merge(group.newMaterialVariants);
     shared->vfsRoutes.merge(stagedVfsRoutes);routeLock.unlock();
     sharedVfsRouteIndex.merge(stagedRouteIndex);routeIndexLock.unlock();
     if(!group.inputs.empty())sharedTreeRawArmed=true;

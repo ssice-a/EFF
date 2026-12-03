@@ -110,7 +110,7 @@ void SplitOwnerChecks(){
  ownerRenderers[Test::oldRoot].pop_back();
  RuntimeControls::controlGraph=std::make_shared<const std::vector<Package>>(std::vector<Package>{p});
  A::ModelReady(Test::oldRoot);
- auto& world=A::bindings.at({Test::oldRoot,p.id,effect.id,Test::right});Require(world.renderers.size()==1&&world.renderers.front().Get()==Test::newRenderer&&world.parent.Get()==Test::right,"explicit effect Part matched a sibling from its source rule");
+ auto& world=A::bindings.at(A::KeyFor(p.id,effect.id,Test::oldRoot,Test::right));Require(world.renderers.size()==1&&world.renderers.front().Get()==Test::newRenderer&&world.parent.Get()==Test::right,"explicit effect Part matched a sibling from its source rule");
  // The real NPC reaches helper completion with authored Meshes but never a
  // BaseModelViewPart/UI callback. Exercise that same production entry.
  auto previousHelper=RuntimeShapes::originalHelperInit;auto previousHelperField=RuntimeShapes::helperRenderersField;auto previousComponentGo=FullResourceReload::api.componentGo;auto previousReloadEnabled=FullResourceReload::enabled.load();FullResourceReload::enabled=true;
@@ -144,10 +144,17 @@ void SplitOwnerChecks(){
  EffectTest::rejectNextUIRenderSet=true;Test::uiOwned.insert(Test::newRoot);FullResourceReload::RecordUIModel(Test::uiLoader,Test::newRoot,"assets/ui-model.prefab",nullptr,nullptr);
  Require(A::bindings.size()==3,"world/NPC/UI roots did not receive independent effect bindings");
  auto tick=[](){for(unsigned i=0;i<12;++i){for(auto& r:Test::scheduleDone)r.second=true;Test::done=1;A::Frame();D::Collect();}};tick();
- auto& npc=A::bindings.at({Test::unrelatedRoot,p.id,effect.id,Test::left});auto& ui=A::bindings.at({Test::newRoot,p.id,effect.id,Test::bip});
+ auto& npc=A::bindings.at(A::KeyFor(p.id,effect.id,Test::unrelatedRoot,Test::left));
+ auto& ui=A::bindings.at(A::KeyFor(p.id,effect.id,Test::newRoot,Test::bip));
  Require(world.instance&&npc.instance&&ui.instance&&world.generation==npc.generation&&npc.generation==ui.generation,"model instances failed to share native resources with independent playback");
  Require(world.instance->object.Get()!=npc.instance->object.Get()&&npc.instance->object.Get()!=ui.instance->object.Get()&&npc.parent.Get()==Test::left&&ui.parent.Get()==Test::bip,"effect used another model instance's skeleton or clone");
  Require(EffectTest::renderInUI[EffectTest::particleRenderers.at(ui.instance->particles.front().Get())],"UI render flag did not recover after activation retry");
+
+ RuntimeControls::panel.modsHidden=true;tick();
+ Require(!world.instance&&!npc.instance&&!ui.instance,"F11 retained live effects");
+ RuntimeControls::panel.modsHidden=false;tick();
+ Require(world.instance&&npc.instance&&ui.instance,"F11 restore failed to resume mounted effects");
+
  auto uiObject=ui.instance->object.Get();auto oldUi=ui.instance;auto writes=EffectTest::layerWrites;A::Frame();A::Frame();Require(EffectTest::layerWrites==writes,"unchanged effect layers were rewritten every frame");
  auto uiParticle=ui.instance->particles.front().Get(),worldParticle=world.instance->particles.front().Get(),npcParticle=npc.instance->particles.front().Get();
  Require(EffectTest::renderInUI[EffectTest::particleRenderers.at(uiParticle)]&&!EffectTest::renderInUI[EffectTest::particleRenderers.at(worldParticle)]&&!EffectTest::renderInUI[EffectTest::particleRenderers.at(npcParticle)],"UI render retry changed the world/NPC renderer or failed to enable the UI renderer");
@@ -221,7 +228,7 @@ void SplitOwnerChecks(){
  rendererBones[copyRenderer]={copyBone,copyMount};rendererBones[lodRenderer]={Test::bone,Test::right};
  EffectTest::layers[copyRenderer]=22;EffectTest::layers[lodRenderer]=8;
  A::ModelReady(Test::oldRoot);tick();Require(A::bindings.size()==3,"two skeletons under one model root collapsed into one effect binding");
- auto& copy=A::bindings.at({Test::oldRoot,p.id,effect.id,copyMount});auto copyInstance=copy.instance;
+ auto& copy=A::bindings.at(A::KeyFor(p.id,effect.id,Test::oldRoot,copyMount));auto copyInstance=copy.instance;
  Require(copyInstance&&copyInstance!=world.instance&&copy.parent.Get()==copyMount&&world.renderers.size()==2&&copy.renderers.size()==1,"LOD grouping duplicated effects or selected another skeleton");
  hiddenRenderers.insert(Test::newRenderer);hiddenRenderers.insert(lodRenderer);A::Frame();
  Require(!world.instance&&copy.instance==copyInstance&&ui.instance==uiInstance,"skeleton copy visibility was coupled to another copy");hiddenRenderers.clear();tick();

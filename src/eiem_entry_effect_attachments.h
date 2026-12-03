@@ -12,7 +12,10 @@ bool DeclaredRendererMatches(const EffectAttachment& e,const std::string& actual
 }
 // LOD renderers sharing a bone use one instance; separate skeleton copies
 // under the same model root need their own instance and visibility state.
-using BindingKey=std::tuple<void*,std::string,std::string,void*>;
+using BindingKey=std::tuple<std::string,std::string,uintptr_t,uintptr_t>;
+BindingKey KeyFor(const std::string& package,const std::string& effect,void* owner,void* parent){
+ return {package,effect,reinterpret_cast<uintptr_t>(owner),reinterpret_cast<uintptr_t>(parent)};
+}
 std::map<BindingKey,Binding> bindings;
 uint64_t revision=0;
 bool needed=false;unsigned cleanupTick=0;
@@ -166,8 +169,10 @@ void ModelReadyDetails(void* root,bool audit){
    for(const auto& r:matched){auto target=e;if(e.part.empty()&&!e.lodTargets.empty()){auto actual=rendererPath(r);for(const auto& lod:e.lodTargets)if(lod.renderer==actual)target.targetBones=lod.bones;}
     groups[staticAnchor?staticAnchor:Parent(root,r.Get(),p,target)].push_back(r);}}
   catch(const std::exception& error){retry=true;Log("[EFFECT-ATTACHMENT-GAP] package=%s effect=%s reason=%s previousInstanceRetained=1",p.id.c_str(),e.id.c_str(),error.what());continue;}
-  for(auto it=bindings.begin();it!=bindings.end();)if(std::get<0>(it->first)==root&&std::get<1>(it->first)==p.id&&std::get<2>(it->first)==e.id&&!groups.count(std::get<3>(it->first))){Release(it->second);it=bindings.erase(it);}else ++it;
-  for(auto& group:groups){auto key=std::make_tuple(root,p.id,e.id,group.first);auto& matched=group.second;auto existing=bindings.find(key);
+  const auto ownerKey=reinterpret_cast<uintptr_t>(root);
+  for(auto it=bindings.lower_bound({p.id,e.id,ownerKey,0});it!=bindings.end()&&std::get<0>(it->first)==p.id&&std::get<1>(it->first)==e.id&&std::get<2>(it->first)==ownerKey;)
+   if(!groups.count(reinterpret_cast<void*>(std::get<3>(it->first)))){Release(it->second);it=bindings.erase(it);}else ++it;
+  for(auto& group:groups){auto key=KeyFor(p.id,e.id,root,group.first);auto& matched=group.second;auto existing=bindings.find(key);
   if(existing!=bindings.end()){auto& old=existing->second;const auto& a=old.attachment;bool same=old.generation&&old.generation->manifest->key==e.native->key&&!old.failed&&a.part==e.part&&a.bone==e.bone&&a.variable==e.variable&&a.targetPrefab==e.targetPrefab&&a.rendererPath==e.rendererPath&&a.targetPath==e.targetPath&&a.targetAsset==e.targetAsset&&a.targetBones==e.targetBones&&a.position==e.position&&a.rotation==e.rotation&&a.scale==e.scale&&a.autoplay==e.autoplay;
    if(same){same=EffectLodIdentity(a)==EffectLodIdentity(e)&&a.node==e.node&&bool(a.hierarchy)==bool(e.hierarchy)&&(!e.hierarchy||(old.mount&&old.mount->signature==RuntimeAuthorTransforms::Signature(p,*e.hierarchy)));}
    if(same){bool sameRenderers=old.renderers.size()==matched.size();for(size_t i=0;sameRenderers&&i<matched.size();++i)sameRenderers=old.renderers[i].Get()==matched[i].Get();
@@ -229,11 +234,14 @@ void Frame(){
  // missing bindings against tracked game-owned models; never query the scene.
  if(NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry)if(RuntimeShapes::Alive(owner.first))ModelReadyDetails(owner.first,false);}
  if(bindings.empty())return;performance.hit=true;auto clock=NativeBundle::Clock();std::set<Native::Generation*> stepped;++cleanupTick;
+ const bool shown=active&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping;
  for(auto it=bindings.begin();it!=bindings.end();){auto& b=it->second;
-  const EiemVariables* values=RuntimeControls::variables.count(b.package)?&RuntimeControls::EffectiveValues(b.package):nullptr;bool desired=active&&(!values||!values->count(b.variable)?b.attachment.autoplay:values->at(b.variable)>=.5);bool visible=false;Ref layerSource;
-  if(!desired&&!b.instance&&(uintptr_t(std::get<0>(it->first))>>4)%64!=cleanupTick%64){++it;continue;}
+  const EiemVariables* values=RuntimeControls::variables.count(b.package)?&RuntimeControls::EffectiveValues(b.package):nullptr;
+  bool desired=shown&&(!values||!values->count(b.variable)?b.attachment.autoplay:values->at(b.variable)>=.5);
+  bool visible=false;Ref layerSource;
+  if(!desired&&!b.instance&&(std::get<2>(it->first)>>4)%64!=cleanupTick%64){++it;continue;}
   auto owner=b.owner.Get();bool ownerAlive=RuntimeShapes::Alive(owner);
-  if(!ownerAlive||!RuntimeShapes::Alive(b.parent.Get())){if(ownerAlive)retryOwners[owner]=Ref::Make(owner,true);else FullResourceReload::ForgetControlledClone(std::get<0>(it->first));Release(b);it=bindings.erase(it);continue;}
+  if(!ownerAlive||!RuntimeShapes::Alive(b.parent.Get())){if(ownerAlive)retryOwners[owner]=Ref::Make(owner,true);else FullResourceReload::ForgetControlledClone(reinterpret_cast<void*>(std::get<2>(it->first)));Release(b);it=bindings.erase(it);continue;}
   // The game's scene cleanup can retire an unmanaged effect independently of
   // its model. A strong managed handle does not keep the Unity object alive.
   if(b.instance&&(!RuntimeShapes::Alive(b.instance->object.Get())||!RuntimeShapes::Scalar<unsigned char>(Native::api.activeSelf,b.instance->object.Get()))){Stop(b);b.failed=false;b.changed=true;Log("[EFFECT-ATTACHMENT-RECOVER] package=%s effect=%s owner=%p reason=clone-retired-or-disabled",b.package.c_str(),b.id.c_str(),b.owner.Get());}

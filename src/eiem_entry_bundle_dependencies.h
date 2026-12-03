@@ -182,10 +182,24 @@ void VerifyListApi(void* prototype=nullptr){
 }
 std::atomic<bool> listVerified{false};
 std::shared_ptr<const Names> CurrentGraph(){auto rules=std::atomic_load(&resourceRules);return rules?rules->addedDependencies:nullptr;}
+void ForgetSnapshotKey(void* proxy,const Snapshot& snapshot){
+ auto key=snapshotKeys.find({snapshot.manifest.Get(),snapshot.hash});
+ if(key!=snapshotKeys.end()&&key->second==proxy)snapshotKeys.erase(key);
+}
+void PruneProxySnapshots(){
+ std::lock_guard<std::mutex> lock(mutex);
+ for(auto it=snapshots.begin();it!=snapshots.end();)
+  if(it->second.proxy.Get()!=it->first||!it->second.manifest.Get())it=snapshots.erase(it);else ++it;
+ for(auto it=snapshotKeys.begin();it!=snapshotKeys.end();){
+  auto snapshot=snapshots.find(it->second);
+  if(snapshot==snapshots.end()||snapshot->second.hash!=it->first.second||
+     snapshot->second.manifest.Get()!=it->first.first)it=snapshotKeys.erase(it);else ++it;
+ }
+}
 void RecordInit(void* proxy,uint64_t hash,void* manager){
  auto manifest=Call(api.managerManifest,manager);Require(manifest,"game dependency manifest absent");
  Snapshot snapshot{Ref::Make(proxy,true),Ref::Make(manifest,true),hash,CurrentGraph()};
- std::lock_guard<std::mutex> lock(mutex);auto old=snapshots.find(proxy);if(old!=snapshots.end())snapshotKeys.erase({old->second.manifest.Get(),old->second.hash});snapshotKeys[{manifest,hash}]=proxy;snapshots[proxy]=std::move(snapshot);
+ std::lock_guard<std::mutex> lock(mutex);auto old=snapshots.find(proxy);if(old!=snapshots.end())ForgetSnapshotKey(proxy,old->second);snapshotKeys[{manifest,hash}]=proxy;snapshots[proxy]=std::move(snapshot);
 }
 std::vector<BundleProxyLease> ProxiesForBundle(uint64_t hash){
  std::vector<BundleProxyLease> result;std::lock_guard<std::mutex> lock(mutex);
@@ -236,12 +250,12 @@ void Clear(void* self,void* info){
  if(clearedManifest.Get())DemandLoadingProbe::Retire(clearedManifest.Get(),clearedHash);
 #endif
 #endif
- std::lock_guard<std::mutex> lock(mutex);auto old=snapshots.find(self);if(old!=snapshots.end()){snapshotKeys.erase({old->second.manifest.Get(),old->second.hash});snapshots.erase(old);}
+ std::lock_guard<std::mutex> lock(mutex);auto old=snapshots.find(self);if(old!=snapshots.end()){ForgetSnapshotKey(self,old->second);snapshots.erase(old);}
 }
 std::shared_ptr<const Names> GraphFor(void* manifest,uint64_t hash){
  std::lock_guard<std::mutex> lock(mutex);
- auto key=snapshotKeys.find({manifest,hash});if(key!=snapshotKeys.end()){auto found=snapshots.find(key->second);if(found!=snapshots.end()&&found->second.proxy.Get()==found->first&&found->second.manifest.Get()==manifest)return found->second.graph;
-  if(found!=snapshots.end())snapshots.erase(found);snapshotKeys.erase(key);}
+ auto key=snapshotKeys.find({manifest,hash});if(key!=snapshotKeys.end()){auto found=snapshots.find(key->second);if(found!=snapshots.end()&&found->second.proxy.Get()==found->first&&found->second.manifest.Get()==manifest&&found->second.hash==hash)return found->second.graph;
+  snapshotKeys.erase(key);}
  return CurrentGraph();
 }
 std::shared_ptr<Index> GetIndex(void* manifest,const std::shared_ptr<const Names>& graph){

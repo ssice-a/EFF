@@ -5,7 +5,6 @@
 #include "../deps/imgui/imgui_impl_win32.h"
 #include "../deps/imgui/imgui_impl_dx11.h"
 #include <d3d11.h>
-#include <dxgi1_2.h>
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <limits>
@@ -19,20 +18,26 @@
 #pragma comment(lib,"bin/imgui/eiem_lua.lib")
 #endif
 #pragma comment(lib,"d3d11.lib")
-#pragma comment(lib,"dxgi.lib")
 #pragma comment(lib,"dwmapi.lib")
 #pragma comment(lib,"gdi32.lib")
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 
-// A separate Win32 window works with both game render backends.
-// Only this UI thread owns ImGui/D3D; immutable Store messages reach Unity.
+// Only the UI thread owns ImGui and its offscreen D3D device. GDI paints the
+// window without advertising a second game swap chain to process-wide hooks.
 namespace EiemControlPanel {
 class Window {
   template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
   Store& store;HWND hwnd=nullptr;bool shown=false,win32Ready=false,rendererReady=false;
   ImGuiContext* gui=nullptr;
-  Ptr<ID3D11Device> device;Ptr<ID3D11DeviceContext> context;Ptr<IDXGISwapChain1> swap;
+  D3D_DRIVER_TYPE graphicsDriver=D3D_DRIVER_TYPE_WARP;
+  Ptr<ID3D11Device> device;
+  Ptr<ID3D11DeviceContext> context;
+  Ptr<ID3D11Texture2D> surface,readback;
   Ptr<ID3D11RenderTargetView> target;
+  UINT surfaceWidth=0,surfaceHeight=0;
+  std::vector<uint32_t> pixels;
+  BITMAPINFO bitmap{};
+  bool paintFailed=false;
   bool drewIns=false,authorOnly=false;
   std::shared_ptr<const Snapshot> view;
   std::weak_ptr<const std::vector<EiemDirectory::Package>> shapeVisibilityGraph;
@@ -278,22 +283,16 @@ class Window {
       return 0;
     }
     if(msg==WM_ERASEBKGND)return 1;
-    if(msg==WM_PAINT){PAINTSTRUCT paint{};BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);return 0;}
+    if(msg==WM_PAINT){self->Paint();return 0;}
     return DefWindowProcW(hwnd,msg,wp,lp);
   }
+  static const char* DriverName(D3D_DRIVER_TYPE driver){return driver==D3D_DRIVER_TYPE_WARP?"warp":"hardware";}
+  static D3D_DRIVER_TYPE OtherDriver(D3D_DRIVER_TYPE driver){
+    return driver==D3D_DRIVER_TYPE_WARP?D3D_DRIVER_TYPE_HARDWARE:D3D_DRIVER_TYPE_WARP;
+  }
   void Graphics(D3D_DRIVER_TYPE driver) {
-    store.Report(std::string("stage=device-create backend=hwnd driver=")+(driver==D3D_DRIVER_TYPE_WARP?"warp":"hardware"));
+    store.Report(std::string("stage=device-create backend=gdi driver=")+DriverName(driver));
     Check(D3D11CreateDevice(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"device-create");
-    Ptr<IDXGIDevice> dxgi;Ptr<IDXGIAdapter> adapter;Ptr<IDXGIFactory2> factory;
-    Check(device.As(&dxgi),"dxgi-device");Check(dxgi->GetAdapter(&adapter),"adapter");Check(adapter->GetParent(IID_PPV_ARGS(&factory)),"factory");
-    DXGI_ADAPTER_DESC adapterInfo{};Check(adapter->GetDesc(&adapterInfo),"adapter-info");
-    store.Report("stage=device-ready vendor="+std::to_string(adapterInfo.VendorId)+" device="+std::to_string(adapterInfo.DeviceId)+" driver="+std::to_string(driver));
-    DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
-    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
-    desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
-    store.Report("stage=hwnd-swap-create");
-    Check(factory->CreateSwapChainForHwnd(device.Get(),hwnd,&desc,nullptr,nullptr,&swap),"hwnd-swap");
-    factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
   }
   void ReleaseGraphics() {
     custom.clear();
@@ -301,13 +300,53 @@ class Window {
     if(gui)ImGui::SetCurrentContext(gui);
     if(rendererReady){ImGui_ImplDX11_Shutdown();rendererReady=false;}
     if(context){context->ClearState();}
-    target.Reset();swap.Reset();context.Reset();device.Reset();
+    target.Reset();readback.Reset();surface.Reset();context.Reset();device.Reset();
   }
-  bool RenderTarget() {
-    DXGI_SWAP_CHAIN_DESC1 desc{};Check(swap->GetDesc1(&desc),"swap-description");
-    if(desc.Width!=width||desc.Height!=height){context->OMSetRenderTargets(0,nullptr,nullptr);target.Reset();Check(swap->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,0),"resize");}
-    if(!target){Ptr<ID3D11Texture2D> buffer;Check(swap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"backbuffer");Check(device->CreateRenderTargetView(buffer.Get(),nullptr,&target),"render-target");}
-    return true;
+  void RenderTarget() {
+    if(target&&surfaceWidth==width&&surfaceHeight==height)return;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width=width;desc.Height=height;desc.MipLevels=1;desc.ArraySize=1;
+    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
+    desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+    Ptr<ID3D11Texture2D> nextSurface,nextReadback;
+    Ptr<ID3D11RenderTargetView> nextTarget;
+    Check(device->CreateTexture2D(&desc,nullptr,&nextSurface),"offscreen-texture");
+    Check(device->CreateRenderTargetView(nextSurface.Get(),nullptr,&nextTarget),"render-target");
+    desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    Check(device->CreateTexture2D(&desc,nullptr,&nextReadback),"readback-texture");
+    pixels.resize(size_t(width)*height);
+    bitmap={};bitmap.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bitmap.bmiHeader.biWidth=LONG(width);bitmap.bmiHeader.biHeight=-LONG(height);
+    bitmap.bmiHeader.biPlanes=1;bitmap.bmiHeader.biBitCount=32;bitmap.bmiHeader.biCompression=BI_RGB;
+    target=std::move(nextTarget);surface=std::move(nextSurface);readback=std::move(nextReadback);
+    surfaceWidth=width;surfaceHeight=height;
+  }
+  void ReadFrame(){
+    context->OMSetRenderTargets(0,nullptr,nullptr);
+    context->CopyResource(readback.Get(),surface.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const auto result=context->Map(readback.Get(),0,D3D11_MAP_READ,0,&mapped);
+    struct Unmap {
+      ID3D11DeviceContext* context;
+      ID3D11Texture2D* texture;
+      ~Unmap(){if(texture)context->Unmap(texture,0);}
+    } unmap{context.Get(),SUCCEEDED(result)?readback.Get():nullptr};
+    Check(result,"frame-readback");
+    const auto stride=size_t(surfaceWidth)*sizeof(uint32_t);
+    if(!mapped.pData||mapped.RowPitch<stride)throw std::runtime_error("stage=frame-readback reason=invalid-row-pitch");
+    const auto* source=static_cast<const unsigned char*>(mapped.pData);
+    for(UINT y=0;y<surfaceHeight;++y)
+      std::memcpy(pixels.data()+size_t(y)*surfaceWidth,source+size_t(y)*mapped.RowPitch,stride);
+  }
+  void Paint(){
+    PAINTSTRUCT paint{};
+    const auto dc=BeginPaint(hwnd,&paint);
+    if(dc&&!pixels.empty()){
+      const auto rows=StretchDIBits(dc,0,0,int(surfaceWidth),int(surfaceHeight),0,0,int(surfaceWidth),int(surfaceHeight),
+        pixels.data(),&bitmap,DIB_RGB_COLORS,SRCCOPY);
+      paintFailed=rows==int(GDI_ERROR);
+    }
+    EndPaint(hwnd,&paint);
   }
   static std::string Label(const EiemDirectory::Package& p){return ModLabel(p);}
   static bool EffectToggle(const EiemDirectory::Package& p,const std::string& variable){
@@ -631,10 +670,10 @@ class Window {
       }
       if(!restoreCharacter&&savedCharacter!=character){savedCharacter=character;saveLayoutAt=GetTickCount64()+500;}
       const auto groupLabel=[&](const std::string& id){
-        if(id==EiemCharacterMods::Functions)return std::string(Localized(u8"功能 Mod","Functional Mods"));
+        if(id==EiemCharacterMods::GlobalRules)return std::string(Localized(u8"全局规则","Global Rules"));
         return id.empty()?std::string(Localized(u8"武器与其它 Mod","Weapons and other Mods")):id;
       };
-      ImGui::TextUnformatted(Localized(u8"替换角色","Character"));ImGui::SetNextItemWidth(-1);
+      ImGui::TextUnformatted(Localized(u8"适用范围","Scope"));ImGui::SetNextItemWidth(-1);
       const bool opened=ImGui::BeginCombo("##character",groupLabel(character).c_str());
       Item(Action::BrowseCharacter,"");
       if(opened){
@@ -706,11 +745,14 @@ class Window {
           auto current=chosen==available.end()?available.front():*chosen;
           if(available.size()>1){
             ImGui::SetNextItemWidth(-1);
-            if(ImGui::BeginCombo("##parameter-mod",Label(*current).c_str())){
+            const bool choosing=ImGui::BeginCombo("##parameter-mod",Label(*current).c_str());
+            Item(Action::BrowseCharacter,"parameter-mod");
+            if(choosing){
               ImGuiListClipper clipper;clipper.Begin(int(available.size()));
               while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i){
                 const auto* p=available[i];ImGui::PushID(p->id.c_str());
                 if(ImGui::Selectable(Label(*p).c_str(),p==current)){parameterPackage=p->id;current=p;}
+                Item(Action::BrowseCharacter,"parameter-mod",p->id);
                 ImGui::PopID();
               }
               ImGui::EndCombo();
@@ -761,14 +803,18 @@ public:
   HWND Handle()const{return hwnd;}
 #ifdef EIEM_PANEL_TEST
   ID3D11Device* TestDevice()const{return device.Get();}
-  RECT TestRect(Action action,const std::string& package,const std::string& name={})const{return testItems.at({action,package,name});}
-  std::pair<UINT,UINT> TestBufferSize()const{DXGI_SWAP_CHAIN_DESC1 desc{};if(FAILED(swap->GetDesc1(&desc)))throw std::runtime_error("test swap-chain unavailable");return {desc.Width,desc.Height};}
+  RECT TestRect(Action action,const std::string& package,const std::string& name={})const{
+    auto item=testItems.find({action,package,name});
+    if(item==testItems.end())throw std::runtime_error("panel fixture widget missing action="+std::to_string(int(action))+" package="+package+" name="+name);
+    return item->second;
+  }
+  std::pair<UINT,UINT> TestBufferSize()const{return {surfaceWidth,surfaceHeight};}
   void TestCaptureBackgroundAlpha(UINT x,UINT y){testBackgroundX=x;testBackgroundY=y;testCaptureBackground=true;}
   UINT TestBackgroundAlpha()const{return testBackgroundAlpha;}
   float TestScrollMax()const{return testScrollMax;}
   void TestMouse(int x,int y,bool down){testMouse.emplace_back(x,y,down);}
 #endif
-  bool Create(bool softwareOnly=false) {
+  bool Create(D3D_DRIVER_TYPE preferred=D3D_DRIVER_TYPE_WARP) {
     store.Report("stage=window-create");
     WNDCLASSW wc{};wc.lpfnWndProc=Procedure;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"EFF_ResourceControls";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
@@ -798,16 +844,13 @@ public:
     styleSettings.Colors[ImGuiCol_Button]={.16f,.26f,.38f,.9f};styleSettings.Colors[ImGuiCol_ButtonHovered]={.22f,.37f,.54f,1.f};styleSettings.Colors[ImGuiCol_FrameBg]={.12f,.16f,.23f,.85f};
     store.Report("stage=imgui-win32-init");
     win32Ready=ImGui_ImplWin32_Init(hwnd);if(!win32Ready)throw std::runtime_error("stage=imgui-win32");
-    // DirectComposition initialization can fault inside the game process
-    // before returning an HRESULT. Use the HWND swap chain on both drivers.
-    for(auto driver:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP}){
-      if(softwareOnly&&driver==D3D_DRIVER_TYPE_HARDWARE)continue;
+    for(auto driver:{preferred,OtherDriver(preferred)}){
       try{
         Graphics(driver);store.Report("stage=imgui-dx11-init");rendererReady=ImGui_ImplDX11_Init(device.Get(),context.Get());
         if(!rendererReady)throw std::runtime_error("stage=imgui-dx11");
         if(!ImGui_ImplDX11_CreateDeviceObjects())throw std::runtime_error("stage=imgui-device-objects");
-        store.failed=false;store.window=hwnd;
-        store.Report(std::string("stage=ready backend=hwnd driver=")+(driver==D3D_DRIVER_TYPE_WARP?"warp":"hardware"));
+        graphicsDriver=driver;store.failed=false;store.window=hwnd;
+        store.Report(std::string("stage=ready backend=gdi driver=")+DriverName(driver));
         return true;
       }catch(const std::exception& error){store.Report(std::string("fallback=1 ")+error.what());ReleaseGraphics();}
     }return false;
@@ -850,9 +893,9 @@ public:
       if((shown&&layoutsDrawn)||saveLayoutAt)SaveGuiSettings();
       Visible(false);return;
     }
-    if(!authorOnly)Visible(true);
     if(firstFrame)store.Report("stage=first-frame-begin");
-    if(!width||!height||!RenderTarget())throw std::runtime_error("control panel graphics target unavailable");
+    if(!width||!height)return;
+    RenderTarget();
     ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
 #ifdef EIEM_PANEL_TEST
     if(!testMouse.empty()){auto& io=ImGui::GetIO();io.ConfigInputTrickleEventQueue=false;io.AddFocusEvent(true);for(const auto& event:testMouse){io.AddMousePosEvent(float(std::get<0>(event)),float(std::get<1>(event)));io.AddMouseButtonEvent(0,std::get<2>(event));}testMouse.clear();}
@@ -876,31 +919,36 @@ public:
     ApplyAuthorRegion();
     const float clear[4]={0,0,0,0};auto rt=target.Get();context->OMSetRenderTargets(1,&rt,nullptr);context->ClearRenderTargetView(rt,clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    if(firstFrame)store.Report("stage=first-frame-readback");
+    ReadFrame();
 #ifdef EIEM_PANEL_TEST
     if(testCaptureBackground){
-      context->OMSetRenderTargets(0,nullptr,nullptr);Ptr<ID3D11Texture2D> buffer,staging;
-      if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&buffer))))throw std::runtime_error("test backbuffer unavailable");
-      D3D11_TEXTURE2D_DESC desc{};buffer->GetDesc(&desc);desc.Width=desc.Height=1;desc.MipLevels=desc.ArraySize=1;desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;
-      if(FAILED(device->CreateTexture2D(&desc,nullptr,&staging)))throw std::runtime_error("test staging texture unavailable");
-      D3D11_BOX box{testBackgroundX,testBackgroundY,0,testBackgroundX+1,testBackgroundY+1,1};context->CopySubresourceRegion(staging.Get(),0,0,0,0,buffer.Get(),0,&box);
-      D3D11_MAPPED_SUBRESOURCE mapped{};if(FAILED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))throw std::runtime_error("test staging texture map failed");
-      testBackgroundAlpha=static_cast<const unsigned char*>(mapped.pData)[3];context->Unmap(staging.Get(),0);testCaptureBackground=false;
+      if(testBackgroundX>=surfaceWidth||testBackgroundY>=surfaceHeight)throw std::runtime_error("test pixel outside panel frame");
+      testBackgroundAlpha=pixels[size_t(testBackgroundY)*surfaceWidth+testBackgroundX]>>24;
+      testCaptureBackground=false;
     }
 #endif
-    if(firstFrame)store.Report("stage=first-present");
-    Check(swap->Present(1,0),"present");
-    if(authorOnly)Visible(!appliedRegion.empty());
-    if(firstFrame)store.Report("stage=first-present-returned");
+    Visible(!authorOnly||!appliedRegion.empty());
+    if(shown){
+      if(firstFrame)store.Report("stage=first-paint");
+      if(!RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_NOERASE)||paintFailed)
+        throw std::runtime_error("stage=gdi-paint");
+      if(firstFrame)store.Report("stage=first-paint-returned");
+    }
   }
   static DWORD WINAPI Run(void* arg) {
     auto& store=*static_cast<Store*>(arg);
-    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;bool softwareOnly=false;
+    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;auto preferred=D3D_DRIVER_TYPE_WARP;
     while(!store.stopping){
       while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
       try{
-        if(!panel){if(!store.Visible()||GetTickCount64()<retryAt){Sleep(60);continue;}panel=std::make_unique<Window>(store);if(!panel->Create(softwareOnly))throw std::runtime_error("stage=graphics-unavailable");}
-        panel->Tick();Sleep(store.Visible()?8:60);
-      }catch(const std::exception& error){store.Report(std::string("retryMs=3000 ")+error.what());store.failed=true;softwareOnly=true;panel.reset();retryAt=GetTickCount64()+3000;}
+        if(!panel){if(!store.Visible()||GetTickCount64()<retryAt){Sleep(60);continue;}panel=std::make_unique<Window>(store);if(!panel->Create(preferred))throw std::runtime_error("stage=graphics-unavailable");}
+        panel->Tick();Sleep(store.Visible()?16:60);
+      }catch(const std::exception& error){
+        store.Report(std::string("retryMs=3000 ")+error.what());store.failed=true;
+        if(panel&&panel->rendererReady)preferred=OtherDriver(panel->graphicsDriver);
+        panel.reset();retryAt=GetTickCount64()+3000;
+      }
     }
     store.Close();return 0;
   }

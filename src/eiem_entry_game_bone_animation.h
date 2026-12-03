@@ -1,6 +1,10 @@
 #pragma once
 #include "eiem_entry_animation_display.h"
 
+namespace RuntimeGlobalCloth {
+void UpdateNative(void* self,void* info,void (*update)(void*,void*));
+}
+
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
 namespace GameAnimationOrderProbe {
 struct Watch;
@@ -70,6 +74,8 @@ struct Rig {
   GameFaceAnimation::DirectFacePose displayFace;
   std::set<void*> displayKeyed;
   std::vector<void*> displayClothBones;
+  std::map<void*,TransformSample> displaySolved;
+  std::map<void*,std::vector<size_t>> displayClothOutputs;
   const Clip* faceClip=nullptr;
   std::optional<Phase> facePhase;
   uint64_t faceRevision=0;
@@ -889,6 +895,8 @@ void BuildPlan(Rig& rig,const Clip* clip) {
     });
   }
   rig.lastFrame=-1;
+  rig.displaySolved.clear();
+  rig.displayClothOutputs.clear();
   rig.nativePose=false;
   if(!changingProtection)UpdateCompanions(rig,false);
   rig.visibilityRevision=~uint64_t(0);
@@ -931,13 +939,19 @@ void BuildPlan(Rig& rig,const Clip* clip) {
       });
     } catch(const std::exception& error) {Log("[GAME-ANIMATION-CLOTH-GAP] collect=%s",error.what());}
   }
-  for(auto& chain:rig.cloth) {
+  for(size_t i=0;i<rig.cloth.size();++i) {
+    auto& chain=rig.cloth[i];
     chain.affected=native&&displayMode&&std::any_of(keyed.begin(),keyed.end(),[&](void* transform){
       return GameAnimationCloth::ReadsPose(chain,transform);
     });
-    chain.eligible=native&&!chain.authored&&(!displayMode||chain.affected)&&std::none_of(keyed.begin(),keyed.end(),[&](void* transform){
-      return GameAnimationCloth::MayMove(chain,transform);
-    });
+    bool hasKeys=false;
+    if(native&&(!displayMode||chain.affected))for(const auto& [track,bone]:rig.plan){
+      auto transform=bone->transform.Get();
+      if(!transform||!GameAnimationCloth::MayMove(chain,transform))continue;
+      hasKeys|=track!=nullptr;
+      if(displayMode&&bone->source)rig.displayClothOutputs[transform].push_back(i);
+    }
+    chain.eligible=native&&!chain.authored&&(!displayMode||chain.affected)&&!hasKeys;
     if(!chain.eligible)RestoreCloth(chain);
   }
 }
@@ -1106,6 +1120,8 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
   if(avatar&&!rig.displayFace.bones.empty())try{
     rig.displayFace.Apply(core,clip,data,phase.current,true,phase.next,phase.blend);
   }catch(const std::exception& error){rig.displayFace={};Log("[GAME-ANIMATION-DISPLAY-GAP] apply face=%s",error.what());}
+  for(const auto& [source,pose]:rig.displaySolved)
+    if(auto target=rig.display->Target(source);Alive(target))RuntimeBones::Write(target,pose);
   const bool first=!rig.display->palettes.begin()->second.installed;
   rig.display->Publish();
   if(first)Log("[GAME-ANIMATION-DISPLAY] package=%s clip=%s skins=%zu bones=%zu facialBones=%zu",
@@ -1128,6 +1144,7 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
     const bool replacePose=clip->clipClock&&rig.nativePose&&!rig.displayMode;
     // Unity can evaluate the graph again after the cloth or IK boundary.
     const bool firstSample=rig.lastFrame!=frame;
+    if(firstSample)rig.displaySolved.clear();
     if(!firstSample&&!(replacePose&&stage==Stage::Graph)&&!(display&&stage==Stage::Tail))return;
     auto animator=rig.animator.Get();
     if(!Alive(animator)){ClearDisplay(rig);ReleaseSkinBounds(rig);return;}
@@ -1146,6 +1163,8 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
     const auto& phase=*rig.phase;
     if(firstSample||!display)for(const auto& [track,bone]:rig.plan) {
       if(display&&bone->source)continue;
+      // The companion pose is already the cloth input for this frame.
+      if(!bone->source&&!firstSample)continue;
       auto transform=bone->transform.Get();
       if(!Alive(transform))continue;
       const auto pose=SamplePose(*clip,track,*bone,data,phase);
@@ -1384,18 +1403,35 @@ void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection)
   using namespace GameAnimationCloth;
   if(!rig.nativePose||!rig.phase)return;
   std::vector<const Chain*> running;
-  for(const auto& chain:rig.cloth)if(chain.affected&&Running(chain))running.push_back(&chain);
+  std::vector<bool> activeChains(rig.cloth.size());
+  for(size_t i=0;i<rig.cloth.size();++i){
+    const auto& chain=rig.cloth[i];
+    if(chain.affected&&Running(chain)){
+      running.push_back(&chain);
+      activeChains[i]=true;
+    }
+  }
   if(running.empty())return;
   auto& player=RuntimeControls::animations.at(rig.package);
   const auto* data=player.Samples(*rig.clip);
   const auto animatorRoot=Call(api.componentTransform,rig.animator.Get());
   const auto inputCount=projection.inputs.size();
   try {
-    for(const auto& [track,bone]:rig.plan)
-      if(bone->source&&bone->transform.Get()!=animatorRoot)
-        projection.inputs.push_back({bone->transform,SamplePose(*rig.clip,track,*bone,data,*rig.phase)});
+    for(const auto& [track,bone]:rig.plan)if(bone->source){
+      auto transform=bone->transform.Get();
+      if(!Alive(transform)||transform==animatorRoot)continue;
+      projection.inputs.push_back({bone->transform,SamplePose(*rig.clip,track,*bone,data,*rig.phase)});
+    }
   }catch(...){projection.inputs.resize(inputCount);throw;}
   if(projection.inputs.size()==inputCount)return;
+  for(size_t i=inputCount;i<projection.inputs.size();++i){
+    const auto& input=projection.inputs[i];
+    const auto transform=input.transform.Get();
+    const auto found=rig.displayClothOutputs.find(transform);
+    if(found!=rig.displayClothOutputs.end()&&std::any_of(found->second.begin(),found->second.end(),
+        [&](size_t index){return activeChains[index];}))
+      projection.outputs.try_emplace(transform,input.pose);
+  }
   for(const auto* chain:running)if(chain->eligible){
     const auto previous=Read(chain->component.Get());
     if(!std::isfinite(previous.simulate)||!std::isfinite(previous.blend)||
@@ -1441,15 +1477,25 @@ void UpdateCloth(void* self,void* info) {
         prior(std::exchange(GameAnimationCloth::projection,next.inputs.empty()?nullptr:&next)){}
       ~Scope(){GameAnimationCloth::projection=prior;}
     } scope(next);
-    originalCloth(self,info);
+    if(scope.prior)originalCloth(self,info);
+    else RuntimeGlobalCloth::UpdateNative(self,info,originalCloth);
   }
   if(next.wrote){
-    // When the game runs cloth after LateUpdate, the display palette has
-    // already published its keyed pose for this frame. Refresh just the
-    // unkeyed cloth bones before rendering consumes the palette.
     for(auto& row:rigs)try {
       auto rig=row.second.active;
-      if(!rig||!rig->display||rig->lastDisplayFrame!=frame)continue;
+      if(!rig||!rig->displayMode||rig->lastFrame!=frame)continue;
+      const bool displayPublished=rig->display&&rig->lastDisplayFrame==frame;
+      // Keep the result for LateUpdate, or update the already published skin.
+      if(!next.outputs.empty())for(const auto& [track,bone]:rig->plan){
+        auto source=bone->transform.Get();
+        auto solved=next.outputs.find(source);
+        if(!bone->source||solved==next.outputs.end())continue;
+        rig->displaySolved.insert_or_assign(source,solved->second);
+        if(displayPublished)
+          if(auto target=rig->display->Target(source);Alive(target))RuntimeBones::Write(target,solved->second);
+      }
+      // Unkeyed cloth outputs can be read directly from the native pose.
+      if(!displayPublished)continue;
       for(auto source:rig->displayClothBones){
         const auto& node=rig->display->nodes.at(source);
         if(node.source.Get()==source&&Alive(source)&&Alive(node.display.Get()))

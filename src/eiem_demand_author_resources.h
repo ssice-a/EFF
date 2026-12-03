@@ -310,7 +310,6 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
 class Catalog {
   std::filesystem::path root_;
   EiemRuntimeAuthorManifest::Manifest manifest_;
-  std::map<std::string,std::string> luaStamps_;
   unsigned textureMaxSize_;
   void (*textureLog_)(const char*,...);
   D::Directory directory_;
@@ -527,23 +526,8 @@ public:
   const auto& Parts()const{return manifest_.parts;}
   const std::filesystem::path& Root()const{return root_;}
   const EiemCustomGui::Declaration& CustomGui()const{return manifest_.customGui;}
-  const auto& LuaScripts()const{return manifest_.luaScripts;}
   bool Functional()const{return manifest_.functional;}
   bool Standalone()const{return manifest_.standalone;}
-  void ReadLuaLogic(){
-    for(auto& script:manifest_.luaScripts){
-      if(script.path.empty()||!script.enabled||!script.error.empty())continue;
-      try{
-        auto path=AssetPath(root_,script.path);
-        auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
-        luaStamps_[script.path]=stamp;
-        const auto bytes=EiemCustomGui::ReadFile(root_,script.path,256*1024);
-        Require(EiemDemandGenerationDiff::FileFingerprint(path)==stamp,"Lua script changed during generation preparation");
-        script.source=std::make_shared<const std::string>(bytes.begin(),bytes.end());
-      }catch(const std::exception& error){script.error=error.what();}
-    }
-  }
-  const auto& LuaStamps()const{return luaStamps_;}
   std::map<std::string,std::string> FileFingerprints()const {
     std::lock_guard<std::mutex> lock(mutex_);std::map<std::string,std::string> result;
     auto add=[&](const std::string& relative){
@@ -562,8 +546,8 @@ public:
   std::string ResourceDeclarations()const{
     std::string result="EFF_RESOURCE_DECLARATIONS/1\n";
     for(const auto& section:manifest_.sections){const auto& id=section.id;
-      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||Begins(id,"LuaKey")||Begins(id,"LuaScript")||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
-      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="lua_script"||field.first=="lua_enabled"||field.first=="lua_scope"||field.first=="lua_priority"||EiemCustomGui::Declaration::Field(field.first)))continue;
+      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
+      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||EiemCustomGui::Declaration::Field(field.first)))continue;
         if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")||Begins(field.first,"source_shape.")))continue;
         result+=field.first+"="+field.second+"\n";}
     }
@@ -701,7 +685,7 @@ public:
         "native/editable Physics resource declaration differs from mod.ini");
       auto found=physics_.find(entry.id);if(found==physics_.end()){
         auto bytes=std::make_shared<Bytes>(entry.bytes);file->ReadAt(layout.payloadOffset,bytes->data(),bytes->size());file->VerifyStable();auto hash=Sha(bytes->data(),bytes->size());Require(Hex(hash.data(),hash.size())==entry.hash,"native Physics content checksum differs");
-        auto asset=std::make_shared<Physics>();asset->document=EiemPhysicsInput::DecodePayload(bytes,entry.file);
+        auto asset=std::make_shared<Physics>();asset->document=EiemPhysicsInput::DecodePayload(bytes,entry.file,declaration.skeleton);
         std::set<Identity> actual;for(const auto& group:asset->document.groups)actual.insert(group.targets.begin(),group.targets.end());
         Require(actual.size()==entry.targets.size()&&std::equal(actual.begin(),actual.end(),entry.targets.begin(),[](const auto& a,const auto& b){return !(a<b)&&!(b<a);}),"native Physics target declaration differs");
         RebindPhysics(asset->document,actual,declaration,manifest_.targets);

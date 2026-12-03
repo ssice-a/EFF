@@ -24,7 +24,7 @@ struct Node {std::string path,parent;bool source=false,hasParent=false;std::arra
 struct Template {std::string cab;Bytes bytes;SerializedLayout layout;AuthorByteSpans origins;};
 struct Collider {std::string id,name,bone,cab;int64_t object=0;Vector3 position;std::array<double,4> rotation;};
 struct Group {std::string id,name,cab;int64_t object=0;std::set<Identity> targets;std::vector<std::pair<std::string,bool>> nodes;std::vector<std::string> colliders;};
-struct Document {std::string id;std::map<std::string,Node> nodes;std::map<std::string,Template> templates;std::map<std::string,Collider> colliders;std::vector<Group> groups;};
+struct Document {std::string id;std::map<std::string,Node> nodes;std::map<std::string,Template> templates;std::map<std::string,Collider> colliders;std::vector<Group> groups;std::string animationSkeleton;};
 struct SkeletonUse {
  std::string id,part;
  std::shared_ptr<const EiemAuthorBoneAnimation::Skeleton> skeleton;
@@ -32,11 +32,13 @@ struct SkeletonUse {
  bool additive=false;
 };
 using SkeletonUses=std::map<int64_t,std::vector<SkeletonUse>>;
-inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& source,const std::string& resourceName){
+inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& source,const std::string& resourceName,
+    const std::string& animationSkeleton={}){
  Document d;
+ d.animationSkeleton=animationSkeleton;
  Require(r.S()==structure,"new Physics input structure differs");d.id=r.S();Require(!d.id.empty(),"Physics identity absent");
  auto n=r.Count();for(size_t i=0;i<n;++i){Node v;v.path=r.S();v.parent=r.S();v.source=r.B();v.hasParent=r.B();for(auto& x:v.position)x=r.D();for(auto& x:v.rotation)x=r.D();for(auto& x:v.scale)x=r.D();Require(d.nodes.emplace(v.path,v).second,"duplicate Physics bone path");}
- for(const auto& node:d.nodes){const auto& v=node.second;Require(!v.hasParent||d.nodes.count(v.parent),"Physics bone parent absent");Require(v.source||v.hasParent,"new Physics bone lacks parent");}
+ for(const auto& node:d.nodes){const auto& v=node.second;Require(!v.hasParent||d.nodes.count(v.parent),"Physics bone parent absent");}
  n=r.Count();for(size_t i=0;i<n;++i){Template v;v.cab=r.S();auto blobOffset=AddSize(r.p,8);v.bytes=r.Blob();v.layout=ParseSerialized(v.bytes);if(!resourceName.empty())v.origins=EiemAuthorBytes::MakeRange(resourceName,source,blobOffset,v.bytes.size());auto cab=v.cab;Require(d.templates.emplace(cab,std::move(v)).second,"duplicate Physics template CAB");}
  n=r.Count();for(size_t i=0;i<n;++i){Collider v;v.id=r.S();v.name=r.S();v.bone=r.S();v.cab=r.S();v.object=int64_t(r.N());for(auto& x:v.position)x=r.D();for(auto& x:v.rotation)x=r.D();Require(d.nodes.count(v.bone)&&d.templates.count(v.cab)&&d.templates.at(v.cab).layout.objects.count(v.object),"Physics collider dependency absent");Require(d.colliders.emplace(v.id,v).second,"duplicate Physics collider");}
  n=r.Count();for(size_t i=0;i<n;++i){Group g;g.id=r.S();g.name=r.S();g.cab=r.S();g.object=int64_t(r.N());auto count=r.Count();for(size_t j=0;j<count;++j){auto path=r.S(),asset=r.S();Require(g.targets.insert({path,asset}).second,"duplicate Physics Mesh target");}
@@ -44,11 +46,18 @@ inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& sour
   count=r.Count();for(size_t j=0;j<count;++j){auto id=r.S();Require(d.colliders.count(id),"Physics collider binding absent");g.colliders.push_back(id);}
   Require(!g.targets.empty()&&g.nodes.size()>1&&d.templates.count(g.cab)&&d.templates.at(g.cab).layout.objects.count(g.object),"incomplete new Physics group");d.groups.push_back(std::move(g));
  }
- Require(r.p==r.end,"Physics input trailing bytes");return d;
+ Require(r.p==r.end,"Physics input trailing bytes");
+ for(const auto& [path,node]:d.nodes){
+  Require(node.source||node.hasParent||!d.animationSkeleton.empty(),"new Physics bone lacks parent");
+  Require(d.animationSkeleton.empty()||!node.source||(path.empty()&&!node.hasParent),
+          "independent Physics Skeleton references a game bone");
+ }
+ return d;
 }
-inline Document DecodePayload(std::shared_ptr<const Bytes> source,const std::string& resourceName={}){
+inline Document DecodePayload(std::shared_ptr<const Bytes> source,const std::string& resourceName={},
+    const std::string& animationSkeleton={}){
  Require(bool(source),"Physics input payload is absent");
- return DecodeDocument(Reader(*source),source,resourceName);
+ return DecodeDocument(Reader(*source),source,resourceName,animationSkeleton);
 }
 inline Document DecodePayload(const Bytes& bytes,const std::string& resourceName={}){
  return DecodePayload(std::make_shared<const Bytes>(bytes),resourceName);
@@ -459,12 +468,32 @@ class MemberBuilder {
     if(refs.count(CanonicalSerializedAssetReference(consumer.mesh)))consumers.push_back(consumer);
   }else consumers=ProjectedMeshConsumers(layout,cab,refs,[&](int64_t id,const std::set<std::string>& fields){return project?project(id,fields):ObjectFields(bytes,layout,id,fields);},SerializedAssetCabKey);
   if(consumers.empty()&&(!skeletonUses||skeletonUses->empty())){if(outputOrigins)*outputOrigins=inputOrigins?*inputOrigins:AuthorByteSpans{};return bytes;}Hierarchy();CollectNativePalettes();
-  for(const auto& d:documents){std::map<int64_t,std::pair<int64_t,std::vector<const Group*>>> scopes;
+  for(const auto& d:documents){if(!d.animationSkeleton.empty())continue;std::map<int64_t,std::pair<int64_t,std::vector<const Group*>>> scopes;
    auto mounts=OptionalColliderMounts(d);
    for(const auto& consumer:consumers)for(const auto& g:d.groups)if(g.targets.count(targets.at(CanonicalSerializedAssetReference(consumer.mesh)))){auto anchor=Anchor(consumer.renderer,d,g,mounts);auto& scope=scopes[anchor];if(!scope.first)scope.first=consumer.renderer;if(std::find(scope.second.begin(),scope.second.end(),&g)==scope.second.end())scope.second.push_back(&g);}
    for(const auto& scope:scopes)Populate(scope.first,scope.second.first,d,scope.second.second,mounts);
   }
   if(skeletonUses)for(const auto& row:*skeletonUses)for(const auto& use:row.second)PopulateSkeleton(row.first,use);
+  for(const auto& d:documents){
+   if(d.animationSkeleton.empty())continue;
+   Require(skeletonUses,"animation Physics requires the assembled Skeleton");
+   std::map<int64_t,std::pair<int64_t,std::vector<const Group*>>> scopes;
+   for(const auto& consumer:consumers){
+    auto uses=skeletonUses->find(consumer.renderer);
+    if(uses==skeletonUses->end())continue;
+    const auto& target=targets.at(CanonicalSerializedAssetReference(consumer.mesh));
+    for(const auto& use:uses->second){
+     if(use.id!=d.animationSkeleton||!use.additive)continue;
+     const auto root=authorRigRoots.find({consumer.renderer,use.part});
+     Require(root!=authorRigRoots.end(),"animation Physics must target an independent Skeleton");
+     auto& [renderer,groups]=scopes[root->second];
+     if(!renderer)renderer=consumer.renderer;
+     for(const auto& group:d.groups)
+      if(group.targets.count(target)&&std::find(groups.begin(),groups.end(),&group)==groups.end())groups.push_back(&group);
+    }
+   }
+   for(const auto& [anchor,scope]:scopes)if(!scope.second.empty())Populate(anchor,scope.first,d,scope.second,{});
+  }
   PublishRetargetRoutes();
   PopulateClothSelections();
   for(auto& row:preloads){auto& dependencies=row.second;std::sort(dependencies.begin(),dependencies.end());dependencies.erase(std::unique(dependencies.begin(),dependencies.end()),dependencies.end());}

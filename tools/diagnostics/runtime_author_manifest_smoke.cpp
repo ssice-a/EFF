@@ -32,6 +32,13 @@ int main() {
     Require(manifest.id == "FormatThree" && manifest.resources.size() == 9 &&
                 manifest.parts.size() == 1 && manifest.targets.size() == 1,
             "format 3 relationships differ");
+    {
+      const auto invalid=ini+"\n[LuaScriptColor]\npath=logic.lua\n";
+      bool rejected=false;
+      try{(void)EiemRuntimeAuthorManifest::Read(root,ParseIni(Bytes(invalid.begin(),invalid.end())));}
+      catch(const std::exception& error){rejected=std::string(error.what()).find("replaced by INI")!=std::string::npos;}
+      Require(rejected,"retired Lua logic declaration accepted");
+    }
     Require(manifest.targets.front().source.path ==
                 "packages/com.hg.game/runtime/characters/body.asset",
             "Format 3 Mesh package target identity was not preserved");

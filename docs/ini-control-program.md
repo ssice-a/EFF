@@ -2,7 +2,27 @@
 
 `mod.ini` 是资源装配与控制逻辑的入口。DLL 编译其中的声明，按键和 Ins 面板调用同一个执行器；材质、显隐、形态键和已有动画播放器使用同一套 Mod 变量。Blender 导出、导入和再次导出保留这些声明，不生成另一份 `controls.effres`。
 
+触发、匹配、目标和动作语法见 [INI 规则](ini-rule-syntax.md)。
+
 本轮提供的是通用执行层。强度、UV 速度等是作者选用的参数名称，不是独立的控制器类型。需要随时间变化的数值交给已有动画时间轴；按键动作适合切换、赋值、运算及播放控制。
+
+## 复杂逻辑与运行成本
+
+用变量保存状态，用条件和可复用的 Action 描述状态变化。按键和 Ins 控件共用同一控制状态。材质、显隐和形态键通过绑定消费生效值，时间相关的变化通过现有动画播放器求值。
+
+打开游戏或按 F10 时，DLL 解析逻辑并校验动作、依赖和目标。运行时执行已准备的动作，只返回本次写入和播放器命令。合并生效值与校验成功后才提交。原 `[LuaScript…]` 和 `[LuaKey…]` 逻辑入口已移除。独立的旧版作者窗口可用 `legacy_lua_panels=true` 启用。
+
+动作在编译阶段把变量、跳转、调用目标和动画 ID 转为索引，运行时按数字操作数执行。已登记的事件可以读取上下文和变量，目标加载仍沿用逻辑 Mesh 命中和 PFB 生命周期。动画、材质过渡和特效由各自的执行器推进。
+
+目前跨 Mod 的 INI 渲染规则支持换装消融和角色表面湿润、积雪。INI 面板的控件见下文，旧版图片按钮仍由可选作者窗口提供。后续扩展应分别量测控制计算、资源准备和 Unity 提交，并用同一逻辑的原生 C++ 实现作为对照。
+
+## 全局换装消融与角色表面
+
+在功能 Mod 的 `[Mod]` 中设置 `format=3`、`type=logic` 和 `controls=ini`。作者可用 `[Rule…]` 和 `[Transition…]` 配置换装消融、湿润和积雪，游戏启动或 F10 时编译。已有 `[Dissolve…]` 与 `[CharacterSurface…]` 配置仍可读取。 [EFF-Functions](../examples/EFF-Functions/mod.ini)
+
+- `[Dissolve…]` 根据 `shaders` 列表匹配当前材质。`trigger=keyboard` 针对键盘切换，`trigger=shortcut` 也接受面板及外部的切换请求。`seconds` 为过渡时长，范围 0.05–2 秒。`keyword`、`progress`、`visible`、`hidden`、`float.*` 和 `color.*` 定义 Shader 属性。`mask` 与 `texture` 可指定原生遮罩，`texture` 使用游戏的 `assets/…` 逻辑路径。`cutoff.position`、`cutoff.direction`、`cutoff.space`、`cutoff.axis` 和 `cutoff.padding` 配置扫过网格的平面。`cutoff.space=world` 和 `cutoff.axis=0, -1, 0` 配合示例中的 Shader 让隐藏从底部开始。
+- `[CharacterSurface…]` 选择 `channel=wetness` 或 `channel=snow`，由 `enabled` 表达式决定是否覆盖当前通道，`value` 表达式提供 0–1 的强度。可通过 `[Parameter…]` 和 `[UI…]` 暴露开关及滑块。规则应用于游戏支持该表面通道的角色材质，包括未安装角色 Mod 的模型；两个效果各自决定是否覆盖。
+- 多条规则适用时，`priority` 高的先应用。同优先级按加载顺序处理。F11 暂停全局效果，重新启用后按当前控制值恢复。
 
 ## Blender 作者操作
 
@@ -172,7 +192,7 @@ code=
 
 ## 属性绑定
 
-本轮提供三个适配器：
+属性绑定适配器见下表。
 
 | `target` | 其他字段 | 用途 |
 | --- | --- | --- |
@@ -184,7 +204,7 @@ code=
 
 绑定的 `value` 可以是变量或表达式。同一个属性不能同时声明多个写入者。内部合成通道由编译器生成，不是作者要维护的变量，也不会再导出为另一套声明。
 
-新增适配器应扩展绑定目标解析、目标校验和现有运行时写入接口，复用同一套表达式、事件与 UI 执行逻辑。当前没有宣称已经支持任意 Unity 字段、向量/颜色参数、材质纹理切换或特效组件全部属性。已有 EffectAttachment 的启用变量继续读统一生效值；特效时序仍用原有挂载与动画机制。
+已有 EffectAttachment 的启用变量继续读取统一生效值。特效时序使用原有挂载与动画机制。
 
 ## 声明式 UI
 

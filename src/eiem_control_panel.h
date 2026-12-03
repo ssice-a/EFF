@@ -15,7 +15,6 @@ inline std::string ModLabel(const EiemDirectory::Package& p){
 }
 inline bool HasKeys(const EiemDirectory::Package& p){
   return p.customGui.key.vk||(p.program&&!p.program->events.empty())||!p.bindings.empty()||
-      std::any_of(p.luaScripts.begin(),p.luaScripts.end(),[](const auto& script){return !script.keys.empty();})||
     std::any_of(p.shapeAnimations.begin(),p.shapeAnimations.end(),[](const auto& row){return row.second.key.vk!=0;});
 }
 inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){

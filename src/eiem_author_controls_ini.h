@@ -317,17 +317,18 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       const std::string kind=binding.target=="material.float"?"FLOAT":binding.target=="material.color"?"COLOR":"VECTOR";
       for(const auto& existing:state.materialTracks){
         const auto& track=existing.second;
-        if(track.material==binding.material&&track.property==binding.property)
+        if(track.material==binding.material&&track.property==binding.property&&
+           (track.part.empty()||binding.part.empty()||track.part==binding.part))
           Require(track.kind==kind&&track.component!=binding.component,binding.id+": material channel already has a driver or uses a different type");
       }
-      state.materialTracks.emplace(binding.variable,MaterialTrack{binding.material,binding.property,kind,binding.component});
+      state.materialTracks.emplace(binding.variable,MaterialTrack{binding.material,binding.property,kind,binding.component,binding.part});
     }else{
       Require(state.parts.count(binding.part),binding.id+": Part absent");auto& part=state.parts.at(binding.part);
       if(binding.target=="part.visible"){auto gate=EiemExpression::Make();gate->op=EiemExpression::And;gate->left=part.visible;gate->right=binding.value;part.visible=gate;}
       else{Require(!binding.channel.empty()&&!part.shapes.count(binding.channel),binding.id+": duplicate/empty shape channel");part.shapes.emplace(binding.channel,binding.variable);}
     }
   }
-  if(!program->parameters.empty()||!program->actions.empty()||!program->ui.empty()||!program->events.empty())state.program=std::move(program);
+  if(!program->rawSections.empty())state.program=std::move(program);
   C::Validate(state);return state;
 }
 } // namespace EiemAuthorControlsIni

@@ -5,7 +5,7 @@ using RuntimeMaterials::Call;
 using RuntimeMaterials::Ref;
 using RuntimeMaterials::Scalar;
 using RuntimeMaterials::api;
-using Rule=EiemLuaLogic::MaterialOverride;
+using Rule=EiemControlRenderRules::MaterialOverride;
 
 struct Property {int id;size_t rule;};
 struct Slot {
@@ -27,7 +27,7 @@ struct Root {
 std::unordered_map<void*,Root> roots;
 std::unordered_map<void*,Renderer> renderers;
 std::atomic<DWORD> gameThread{0};
-uint64_t ruleRevision=0,ownerRevision=0,cloneRevision=0;
+uint64_t ruleRevision=0,ownerRevision=0,cloneRevision=0,controlRevision=0;
 std::set<void*> dirtyRenderers;
 std::vector<Rule> appliedRules;
 bool SameTarget(const Rule& left,const Rule& right){
@@ -75,7 +75,7 @@ void Write(void* renderer,void* block,int index){
       return;
     }catch(const std::exception& error){
       owner->slots.erase(found);
-      Log("[LUA-MATERIAL-OVERRIDE-GAP] write=%s",error.what());
+      Log("[MATERIAL-OVERRIDE-GAP] write=%s",error.what());
     }
   }
   RuntimeMaterials::originalSlot(renderer,block,index);
@@ -88,7 +88,7 @@ bool Read(void* renderer,void* block,int index){
   try{
     void* args[]={found->second.baseline.Get()};Call(api.copy,block,args);
     return true;
-  }catch(const std::exception& error){Log("[LUA-MATERIAL-OVERRIDE-GAP] read=%s",error.what());return false;}
+  }catch(const std::exception& error){Log("[MATERIAL-OVERRIDE-GAP] read=%s",error.what());return false;}
 }
 void GlobalChanged(void* renderer){
   if(auto owner=Find(renderer))for(auto it=owner->slots.begin();it!=owner->slots.end();){
@@ -97,17 +97,17 @@ void GlobalChanged(void* renderer){
     try{Render(renderer,current->first,current->second);}
     catch(const std::exception& error){
       RuntimeMaterials::originalSlot(renderer,nullptr,current->first);owner->slots.erase(current);
-      Log("[LUA-MATERIAL-OVERRIDE-GAP] global=%s",error.what());
+      Log("[MATERIAL-OVERRIDE-GAP] global=%s",error.what());
     }
   }
 }
 void BeforeMaterials(void* renderer){
   try{if(auto owner=Find(renderer))Restore(renderer,*owner);}
-  catch(const std::exception& error){Log("[LUA-MATERIAL-OVERRIDE-GAP] restore=%s",error.what());}
+  catch(const std::exception& error){Log("[MATERIAL-OVERRIDE-GAP] restore=%s",error.what());}
 }
 void MaterialsChanged(void* renderer){
   try{if(Find(renderer))dirtyRenderers.insert(renderer);}
-  catch(const std::exception& error){Log("[LUA-MATERIAL-OVERRIDE-GAP] materials=%s",error.what());}
+  catch(const std::exception& error){Log("[MATERIAL-OVERRIDE-GAP] materials=%s",error.what());}
 }
 bool MatchesMesh(const Rule& rule,const Renderer& renderer){
   return (rule.mesh.empty()||rule.mesh==renderer.mesh||rule.mesh==renderer.sourceMesh)&&
@@ -162,29 +162,31 @@ void Frame() noexcept {
     return;
   }
   const bool ownersChanged=ownerRevision!=R::ownerRevision||cloneRevision!=R::materialCloneRevision;
-  if(ruleRevision==materialOverrideRevision&&!ownersChanged&&dirtyRenderers.empty())return;
+  const bool controlsChanged=controlRevision!=revision;
+  if(ruleRevision==materialOverrideRevision&&!ownersChanged&&!controlsChanged&&dirtyRenderers.empty())return;
   gameThread.store(GetCurrentThreadId(),std::memory_order_relaxed);
   try{
-    const bool valuesOnly=!ownersChanged&&
-      std::equal(appliedRules.begin(),appliedRules.end(),materialOverrides.begin(),materialOverrides.end(),SameTarget);
+    const bool sameTargets=!controlsChanged&&std::equal(appliedRules.begin(),appliedRules.end(),
+      materialOverrides.begin(),materialOverrides.end(),SameTarget);
     const bool changedValues=ruleRevision!=materialOverrideRevision;
-    ruleRevision=materialOverrideRevision;ownerRevision=R::ownerRevision;cloneRevision=R::materialCloneRevision;
+    ruleRevision=materialOverrideRevision;ownerRevision=R::ownerRevision;cloneRevision=R::materialCloneRevision;controlRevision=revision;
     appliedRules=materialOverrides;
-    if(valuesOnly){
+    const auto reconfigure=[&](void* object,Renderer& owner){
+      try{Restore(object,owner);Configure(object,owner,appliedRules);}
+      catch(const std::exception& error){Restore(object,owner);Log("[MATERIAL-OVERRIDE-GAP] renderer=%s",error.what());}
+    };
+    if(sameTargets&&!ownersChanged){
       if(changedValues)for(auto& [object,owner]:renderers)
         if(!dirtyRenderers.count(object)&&owner.object.Get()==object&&RuntimeShapes::Alive(object))
           for(auto& [index,slot]:owner.slots)Render(object,index,slot);
-      for(auto object:dirtyRenderers)if(auto owner=Find(object);owner&&RuntimeShapes::Alive(object)){
-        try{Restore(object,*owner);Configure(object,*owner,appliedRules);}
-        catch(const std::exception& error){Restore(object,*owner);Log("[LUA-MATERIAL-OVERRIDE-GAP] renderer=%s",error.what());}
-      }
+      for(auto object:dirtyRenderers)if(auto owner=Find(object);owner&&RuntimeShapes::Alive(object))reconfigure(object,*owner);
       dirtyRenderers.clear();
       return;
     }
-    dirtyRenderers.clear();
-    for(auto& [object,owner]:renderers)Restore(object,owner);
-    renderers.clear();
-    if(materialOverrides.empty()){roots.clear();return;}
+    if(materialOverrides.empty()){
+      for(auto& [object,owner]:renderers)Restore(object,owner);
+      renderers.clear();roots.clear();dirtyRenderers.clear();return;
+    }
     struct Owner {Ref root;std::set<std::string> paths;};
     std::unordered_map<void*,Owner> owners;
     const auto add=[&](const Ref& ref,const std::string& path){
@@ -200,6 +202,7 @@ void Frame() noexcept {
     for(const auto& [key,model]:R::liveHelperModels)if(model.helper.Get())add(model.root,{});
     for(auto it=roots.begin();it!=roots.end();)
       if(!owners.count(it->first))it=roots.erase(it);else ++it;
+    std::unordered_map<void*,Renderer> wanted;
     for(const auto& [root,owner]:owners){
       auto found=roots.find(root);
       if(found==roots.end()||found->second.object.Get()!=root){
@@ -214,18 +217,32 @@ void Frame() noexcept {
       for(const auto& component:found->second.renderers){
         auto object=component.Get();
         if(!RuntimeShapes::Alive(object))continue;
-        auto& entry=renderers.try_emplace(object,Renderer{component,{},{},{},{}}).first->second;
+        auto& entry=wanted.try_emplace(object,Renderer{component,{},{},{},{}}).first->second;
         entry.paths.insert(owner.paths.begin(),owner.paths.end());
       }
     }
-    for(auto& [object,owner]:renderers)try{Configure(object,owner,appliedRules);}
-    catch(const std::exception& error){
-      Restore(object,owner);Log("[LUA-MATERIAL-OVERRIDE-GAP] renderer=%s",error.what());
+    for(auto it=renderers.begin();it!=renderers.end();){
+      auto& [object,owner]=*it;
+      auto found=wanted.find(object);
+      if(found==wanted.end()||owner.object.Get()!=object){
+        Restore(object,owner);it=renderers.erase(it);continue;
+      }
+      if(!sameTargets||owner.paths!=found->second.paths||dirtyRenderers.count(object)){
+        owner.paths=std::move(found->second.paths);reconfigure(object,owner);
+      }else if(changedValues){
+        for(auto& [index,slot]:owner.slots)Render(object,index,slot);
+      }
+      wanted.erase(found);++it;
     }
+    while(!wanted.empty()){
+      auto inserted=renderers.insert(wanted.extract(wanted.begin())).position;
+      reconfigure(inserted->first,inserted->second);
+    }
+    dirtyRenderers.clear();
   }catch(const std::exception& error){
     for(auto& [object,owner]:renderers)Restore(object,owner);
     renderers.clear();roots.clear();appliedRules.clear();dirtyRenderers.clear();
-    Log("[LUA-MATERIAL-OVERRIDE-GAP] frame=%s",error.what());
+    Log("[MATERIAL-OVERRIDE-GAP] frame=%s",error.what());
   }
 }
 }

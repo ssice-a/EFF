@@ -52,7 +52,6 @@ struct Manifest {
   std::vector<Section> sections;
   bool inlineControls = true;
   EiemCustomGui::Declaration customGui;
-  std::vector<EiemLuaLogic::Declaration> luaScripts;
   bool standalone=false, functional=false;
 };
 
@@ -173,54 +172,26 @@ inline Manifest Read(const std::filesystem::path& root,
 
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
-  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "lua_script", "lua_enabled", "lua_scope", "lua_priority"});
+  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled"});
+  for(const auto* legacy:{"lua_script","lua_enabled","lua_scope","lua_priority"})
+    Require(!mod->second->values.count(legacy),"Lua logic has been replaced by INI controls: "+std::string(legacy));
   Require(mod->second->values.at("format") == "3", "runtime accepts format 3 Mods only");
   Require(Identifier(mod->second->values.at("id")), "invalid format 3 Mod id");
   result.id = mod->second->values.at("id");
   result.customGui = EiemCustomGui::Declaration::Read(mod->second->values);
-  if(auto legacy=EiemLuaLogic::Declaration::Read(mod->second->values);!legacy.path.empty()){
-    legacy.id="Mod";
-    result.luaScripts.push_back(std::move(legacy));
-  }
   const auto modType=mod->second->values.find("type");
   Require(modType==mod->second->values.end()||modType->second.empty()||
           modType->second=="effect"||modType->second=="logic","invalid format 3 Mod type");
   result.standalone=modType!=mod->second->values.end()&&(modType->second=="effect"||modType->second=="logic");
   result.functional=modType!=mod->second->values.end()&&modType->second=="logic";
 
-  for(const auto& section:sections)if(Begins(section.id,"LuaScript")){
-    Keys(section,{"path"},{"enabled","scope","priority","environment"});
-    Require(section.id.size()>9&&Identifier(section.id),"invalid Lua script section: "+section.id);
-    std::map<std::string,std::string> fields{{"lua_script",section.values.at("path")}};
-    for(const auto* field:{"enabled","scope","priority"})if(section.values.count(field))
-      fields.emplace(std::string("lua_")+field,section.values.at(field));
-    auto script=EiemLuaLogic::Declaration::Read(fields);
-    script.id=section.id;
-    if(section.values.count("environment")){
-      Require(result.functional&&script.global,"Lua environment control requires a global functional Mod script");
-      script.environment=KeySwitchEnabled(section.values.at("environment"));
-    }
-    Require(!script.path.empty()&&script.error.empty(),section.id+": invalid Lua declaration "+script.error);
-    result.luaScripts.push_back(std::move(script));
-  }
-  Require(result.luaScripts.size()<=32,"too many Lua scripts in Mod");
-
   std::string controlsPath;
   for (const auto& section : sections) {
     const auto& values = section.values;
-    if (Begins(section.id,"LuaKey")) {
-      Keys(section,{"key","action"},{"trigger","script"});
-      const auto target=values.count("script")?values.at("script"):result.luaScripts.size()==1?result.luaScripts.front().id:"Mod";
-      auto script=std::find_if(result.luaScripts.begin(),result.luaScripts.end(),[&](const auto& row){return row.id==target;});
-      Require(script!=result.luaScripts.end(),"LuaKey requires a declared script: "+section.id);
-      EiemLuaLogic::Declaration::Key key{section.id,values.at("action"),
-          values.count("trigger")?values.at("trigger"):"press",{}};
-      Require(Identifier(key.action)&&EiemParseKeyChord(values.at("key"),&key.chord)&&
-              (key.trigger=="press"||key.trigger=="release"||key.trigger=="hold"),
-              "invalid LuaKey action, shortcut or trigger: "+section.id);
-      script->keys.push_back(std::move(key));
-      continue;
-    }
+    Require(!Begins(section.id,"LuaScript")&&!Begins(section.id,"LuaKey"),
+            "Lua logic has been replaced by INI controls: "+section.id);
+    Require(result.functional||!EiemControlRenderRules::IsSection(section.id),
+            "global render rules require a functional Mod: "+section.id);
     Resource resource;
     resource.id = section.id;
     bool isResource = false;
@@ -307,7 +278,7 @@ inline Manifest Read(const std::filesystem::path& root,
         Require(!values.count(setting),"game Texture sampling is owned by the game");
       isResource = true;
     } else if (Begins(section.id, "Resource")) {
-      Keys(section, {"type", "path"}, {"targets"});
+      Keys(section, {"type", "path"}, {"targets", "skeleton"});
       const auto& type = values.at("type");
       Require(type == "physics" || type == "effect" || type == "controls" || type == "effect-author" || type == "animation-samples" || type == "animation-clip",
               "unknown format 3 resource type");
@@ -320,6 +291,10 @@ inline Manifest Read(const std::filesystem::path& root,
         controlsPath = resource.path;
       }
       if (values.count("targets")) resource.targetRules = Split(values.at("targets"));
+      if (auto skeleton=values.find("skeleton");skeleton!=values.end()){
+        Require(type=="physics"&&Identifier(skeleton->second),"animation Physics Skeleton id differs");
+        resource.skeleton=skeleton->second;
+      }
       std::set<std::string> bindings;
       for(const auto& field:values)if(Begins(field.first,"bind.")){auto end=field.first.find('.',5);Require(end!=field.first.npos,"Physics binding field is incomplete");bindings.insert(field.first.substr(0,end+1));}
       for(const auto& prefix:bindings){Require(type=="physics","target bindings require Physics");
@@ -371,8 +346,11 @@ inline Manifest Read(const std::filesystem::path& root,
     Require(controlMode->second=="ini"||controlMode->second=="resource","unknown format 3 controls mode");
     result.inlineControls=controlMode->second=="ini";
   }
-  if(!result.inlineControls)
+  if(!result.inlineControls){
     Require(!controlsPath.empty(), "format 3 controls=resource requires ResourceControls");
+    for(const auto& section:sections)
+      Require(!EiemControlRenderRules::IsRuleSection(section.id),"Rules require controls=ini: "+section.id);
+  }
   std::map<std::string, Resource> textureFiles;
   for (const auto& row : result.resources) {
     const auto& resource = row.second;
@@ -438,7 +416,6 @@ inline Manifest Read(const std::filesystem::path& root,
     return (Begins(section.id,"AttachEffect")||Begins(section.id,"ReplaceEffect"))&&section.values.count("effect");}),meshSections.end());
   result.targets = EiemMeshTargetDirectory::Read(result.root, meshSections);
   if(modType!=mod->second->values.end()&&modType->second=="logic"){
-    Require(!result.luaScripts.empty(),"logic Mod requires a Lua script");
     Require(result.inlineControls&&result.parts.empty()&&result.targets.empty()&&result.resources.empty(),
       "logic Mod requires inline controls and cannot declare replacement resources");
   }
@@ -450,6 +427,18 @@ inline Manifest Read(const std::filesystem::path& root,
   for (const auto& target : result.targets)
     for (const auto& part : target.partIds)
       Require(result.parts.count(part), "Replace target Part is unresolved: " + target.rule);
+  for(const auto& [id,resource]:result.resources)if(resource.type=="physics"&&!resource.skeleton.empty()){
+    Require(skeletonIds.count(resource.skeleton)&&!resource.targetRules.empty(),
+            "animation Physics requires a declared Skeleton and target rules: "+id);
+    for(const auto& rule:resource.targetRules)
+      Require(std::any_of(result.targets.begin(),result.targets.end(),[&](const auto& target){
+        return target.rule==rule&&std::any_of(target.partIds.begin(),target.partIds.end(),[&](const auto& partId){
+          const auto& part=result.parts.at(partId);
+          return part.additive&&!part.gameSkeleton.empty()&&!part.mesh.empty()&&
+                 result.resources.at(part.mesh).skeleton==resource.skeleton;
+        });
+      }),"animation Physics target has no Part using its companion Skeleton: "+rule);
+  }
   for (const auto& row : result.parts)
     Require((row.second.mesh.empty()||result.resources.count(row.second.mesh)) &&
                 (row.second.material.empty() || result.resources.count(row.second.material)),

@@ -91,7 +91,7 @@ void BundleRequest(void*,uint64_t,const char*) noexcept;
 void RememberListPool(void*,void*) noexcept;
 void Dependencies(void*,uint64_t,void*,bool,bool) noexcept;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(unsigned textureMaxSize);
+std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(const EiemGlobalConfig& config);
 struct InstalledGeneration;
 std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(
     const std::shared_ptr<const std::vector<Package>>&);
@@ -669,7 +669,7 @@ bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
 }
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory);
-  auto next=DemandLoadingProbe::ReadInstalledPackages(config.modTextureMaxSize);
+  auto next=DemandLoadingProbe::ReadInstalledPackages(config);
   for(const auto& p:*next) for(const auto& key:p.bindings)
     Require(key.key.vk!=config.reload.vk && key.key.vk!=config.gui.vk,"Mod key overlaps reserved global shortcut: "+p.id+"/"+key.id);
   settings.Publish(config);
@@ -1351,6 +1351,7 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #include "eiem_entry_game_animation_cloth.h"
 #include "eiem_entry_game_face_animation.h"
 #include "eiem_entry_game_bone_animation.h"
+#include "eiem_entry_global_cloth.h"
 #include "eiem_entry_story.h"
 #include "eiem_entry_character_surface.h"
 #include "eiem_entry_animation_frame.h"
@@ -1563,6 +1564,7 @@ void InstallHooks(void **assemblies, size_t count) {
   RuntimeStory::Install(assemblies,count);
   RuntimeCharacterSurface::Install(assemblies,count);
   RuntimeGameBones::Install(assemblies,count);
+  RuntimeGlobalCloth::Bind(assemblies,count);
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::Install(assemblies,count);
 #endif

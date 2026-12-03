@@ -295,15 +295,16 @@ void ForgetControlledClone(void* root){
 std::string MaterialClonePath(void* source){
  try{
   if(!proxyContext||(source!=proxySource&&source!=proxyOriginalSource))return {};
-  if(!RuntimeShapes::enabled||RuntimeControls::environmentScripts.empty()||!RuntimeShapes::Main())return {};
+  if(!RuntimeShapes::enabled||!RuntimeShapes::Main()||
+      (RuntimeControls::renderRules.surfaces.empty()&&RuntimeControls::materialOverrides.empty()&&
+       RuntimeControls::globalCloths.empty()))return {};
   const auto path=NormalizeAssetPath(proxyLogicalPath);
   if(path.empty())return {};
-  // Keep the game's character instances discoverable while the weather switch
-  // is off. Other scene prefabs are observed only for an explicit path rule.
+  // Character paths and explicit scene paths establish the material owner.
   if(!EiemCharacterMods::Character(path).empty())return path;
   for(const auto& rule:RuntimeControls::materialOverrides)
    if(rule.path==path)return path;
- }catch(const std::exception& error){Log("[LUA-MATERIAL-OVERRIDE-GAP] prefab=%s",error.what());}
+ }catch(const std::exception& error){Log("[MATERIAL-OVERRIDE-GAP] prefab=%s",error.what());}
  return {};
 }
 void* CompleteControlledClone(void* instance,bool controlled,const std::string& path={}) noexcept {

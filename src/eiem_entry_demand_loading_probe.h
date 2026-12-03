@@ -107,6 +107,7 @@ using ScopeAuthors=std::map<std::string,AuthorRuntime>;
 struct InstalledGeneration {
   uint64_t serial=0;
   uint64_t comparedWith=0;
+  bool legacyLuaPanels=false;
   std::map<std::string,std::shared_ptr<N::Author>> authors;
   std::vector<EiemMeshTargetDirectory::Target> declaredTargets;
   std::vector<EiemMeshTargetDirectory::Target> targets;
@@ -365,8 +366,10 @@ void VerifyAsset(uint64_t token,void* object){
 }
 #endif
 void PruneSharedLocked();
+void PruneNativeDependencyBindings();
 void PruneLocked() {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  PruneNativeDependencyBindings();
   PruneSharedLocked();
   for(auto it=scopes.begin();it!=scopes.end();)if(it->second.expired()){registry.RetireScope(it->first);it=scopes.erase(it);}else ++it;
   for(auto it=preparedInputs.begin();it!=preparedInputs.end();)if(!registry.Get(it->first).token){it->second->blocked=true;it->second->ready=true;it=preparedInputs.erase(it);preparedReady.notify_all();}else ++it;
@@ -906,7 +909,7 @@ void ApplyAppearance(InstalledGeneration& next){
 }
 std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     const std::shared_ptr<const std::vector<Package>>& expectedPackages={},unsigned textureMaxSize=0,
-    const EiemCharacterMods::Choices& choices={}){
+    const EiemCharacterMods::Choices& choices={},bool legacyLuaPanels=false){
   auto begin=std::chrono::steady_clock::now();std::map<std::string,std::shared_ptr<N::Author>> next;auto graph=std::make_shared<std::vector<Package>>();std::vector<EiemMeshTargetDirectory::Target> selected;
   EiemDemandGenerationDiff::Snapshot snapshot;
   auto previous=std::atomic_load(&installedGeneration);
@@ -914,11 +917,10 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     std::string mod=root.filename().u8string();
     try{
       auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root,textureMaxSize,Log);
-      catalog->ReadLuaLogic();
       auto author=std::make_shared<N::Author>(std::move(catalog));author->InstallInstance();mod=author->package.id;author->package.root=root;
+      if(!legacyLuaPanels)author->package.customGui={};
       EiemDemandGenerationDiff::Mod fingerprint;fingerprint.root=author->catalog->Root().generic_u8string();
       fingerprint.files=author->catalog->FileFingerprints();
-      fingerprint.luaScriptStamps=author->catalog->LuaStamps();
       fingerprint.resourceDeclarations=author->catalog->ResourceDeclarations();
       auto modTargets=author->catalog->Targets();
       for(auto& target:modTargets)target.mod=mod;
@@ -940,6 +942,7 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       bool retained=false;if(previous)for(const auto& old:previous->authors)if(old.second->catalog->Root()==std::filesystem::weakly_canonical(root)){
         auto stamp=previous->snapshot.at(old.first);for(const auto& file:stamp.files)if(file.first!="mod.ini")Require(EiemDemandGenerationDiff::FileFingerprint(root/std::filesystem::u8path(file.first))==file.second,"invalid edited Mod also changed resource files; previous generation retained");
         stamp.files["mod.ini"]=EiemDemandGenerationDiff::FileFingerprint(root/"mod.ini");auto author=std::make_shared<N::Author>(*old.second);author->package.loadError=error.what();
+        if(!legacyLuaPanels)author->package.customGui={};
         Require(!next.count(old.first),"duplicate native Mod id while retaining invalid edit");next.emplace(old.first,author);graph->push_back(author->package);snapshot.emplace(old.first,std::move(stamp));
         auto targets=author->catalog->Targets();for(auto& target:targets)target.mod=old.first;selected.insert(selected.end(),targets.begin(),targets.end());retained=true;
         Log("[DEMAND-AUTHOR-MOD-RETAIN] mod=%s root=%s reason=%s previousDeclarationsRetained=1",old.first.c_str(),root.u8string().c_str(),error.what());break;
@@ -948,7 +951,7 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       Log("[DEMAND-AUTHOR-MOD-SKIP] mod=%s root=%s reason=%s otherModsContinue=1",mod.c_str(),root.u8string().c_str(),error.what());
     }
   }
-  auto result=std::make_shared<InstalledGeneration>();result->serial=++installedGenerationSerial;result->authors=std::move(next);result->targets=std::move(selected);result->packages=graph;result->snapshot=std::move(snapshot);
+  auto result=std::make_shared<InstalledGeneration>();result->serial=++installedGenerationSerial;result->legacyLuaPanels=legacyLuaPanels;result->authors=std::move(next);result->targets=std::move(selected);result->packages=graph;result->snapshot=std::move(snapshot);
   if(expectedPackages){
     std::set<std::string> expectedIds;
     for(const auto& package:*expectedPackages){
@@ -977,7 +980,10 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       result->snapshot.erase(it->first);it=result->authors.erase(it);
     }else ++it;
     auto runtime=std::make_shared<std::vector<Package>>();
-    for(const auto& package:*expectedPackages)if(result->authors.count(package.id))runtime->push_back(package);
+    for(const auto& package:*expectedPackages)if(result->authors.count(package.id)){
+      runtime->push_back(package);
+      if(!legacyLuaPanels)runtime->back().customGui={};
+    }
     result->packages=runtime;
   }
   auto standalone=std::make_shared<std::vector<Package>>();
@@ -1012,8 +1018,6 @@ bool InstalledGenerationFilesUnchanged(const InstalledGeneration& value){
         auto path=author->second->catalog->Root()/std::filesystem::u8path(file.first);
         if(EiemDemandGenerationDiff::FileFingerprint(path)!=file.second)return false;
       }
-      for(const auto& [path,stamp]:mod.second.luaScriptStamps)
-        if(EiemDemandGenerationDiff::FileFingerprint(author->second->catalog->Root()/std::filesystem::u8path(path))!=stamp)return false;
     }
     return true;
   }catch(...){return false;}
@@ -1028,11 +1032,12 @@ bool SameTargetDeclarations(const InstalledGeneration& a,const InstalledGenerati
 std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(
     const std::shared_ptr<const std::vector<Package>>& expectedPackages){
   auto current=CurrentInstalledGeneration();
-  return BuildInstalledGeneration(expectedPackages,settings.Get().modTextureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{});
+  const auto config=settings.Get();
+  return BuildInstalledGeneration(expectedPackages,config.modTextureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{},config.legacyLuaPanels);
 }
 std::shared_ptr<const InstalledGeneration> PrepareInstalledGeneration(unsigned textureMaxSize){
   auto current=CurrentInstalledGeneration();
-  return BuildInstalledGeneration({},textureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{});
+  return BuildInstalledGeneration({},textureMaxSize,current?current->appearanceChoices:EiemCharacterMods::Choices{},settings.Get().legacyLuaPanels);
 }
 std::shared_ptr<const InstalledGeneration> PrepareHiddenGeneration(EiemCharacterMods::Choices choices){
   auto next=std::make_shared<InstalledGeneration>();next->serial=++installedGenerationSerial;
@@ -1047,18 +1052,18 @@ void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next)
   if(next)std::atomic_store(&installedGeneration,std::move(next));
 }
 std::shared_ptr<const std::vector<Package>> StandalonePackages(const std::shared_ptr<const InstalledGeneration>& value){return value?value->standalone:nullptr;}
-std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(unsigned textureMaxSize){
+std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(const EiemGlobalConfig& config){
   EiemCharacterMods::Choices choices;
   try{choices=EiemCharacterMods::ReadChoices(gameDirectory/"plugin"/"eff_appearance.ini");}
   catch(const std::exception& error){Log("[EFF-APPEARANCE] settings=%s",error.what());}
-  auto next=BuildInstalledGeneration({},textureMaxSize,choices);
+  auto next=BuildInstalledGeneration({},config.modTextureMaxSize,choices,config.legacyLuaPanels);
   RuntimeControls::panel.PublishAppearance(std::make_shared<const EiemCharacterMods::Choices>(next->appearance));
   auto packages=next->packages;PublishInstalledGeneration(std::move(next));return packages;
 }
 #endif
 void ReadInstalledTargets(){auto begin=std::chrono::steady_clock::now();size_t mods=0;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  auto current=std::atomic_load(&installedGeneration);if(!current){ReadInstalledPackages(settings.Get().modTextureMaxSize);current=std::atomic_load(&installedGeneration);}Require(bool(current),"format 3 runtime generation is absent");mods=current->packages->size();
+  auto current=std::atomic_load(&installedGeneration);if(!current){ReadInstalledPackages(settings.Get());current=std::atomic_load(&installedGeneration);}Require(bool(current),"format 3 runtime generation is absent");mods=current->packages->size();
   const auto& selectedTargets=current->targets;
 #else
   targets.clear();for(const auto& root:DiscoverModRoots()){auto rows=EiemMeshTargetDirectory::Read(root);targets.insert(targets.end(),rows.begin(),rows.end());++mods;}

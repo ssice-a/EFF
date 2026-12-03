@@ -361,7 +361,7 @@ void Prepare(bool toggle=false,bool readConfig=true) {
         DemandLoadingProbe::ApplyAppearance(*selected);
         DemandLoadingProbe::RefreshGenerationDelta(*selected,previous.get());
         candidate->generation=std::move(selected);
-      }else candidate->generation=DemandLoadingProbe::BuildInstalledGeneration({},candidate->config.modTextureMaxSize,choices);
+      }else candidate->generation=DemandLoadingProbe::BuildInstalledGeneration({},candidate->config.modTextureMaxSize,choices,candidate->config.legacyLuaPanels);
     }
     Require(bool(candidate->generation),"Format 3 F10 candidate generation is absent");
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
@@ -537,6 +537,7 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   auto installed=DemandLoadingProbe::CurrentInstalledGeneration();
   const bool reuseResources=installed&&!candidate->generation->delta.changed&&
     installed->snapshot==candidate->generation->snapshot&&
+    installed->legacyLuaPanels==candidate->generation->legacyLuaPanels&&
     installed->appearanceChoices==candidate->generation->appearanceChoices;
   const auto& resources=reuseResources?installed:candidate->generation;
   RuntimeControls::State controls=RuntimeControls::PrepareInstalled(candidate->generation->packages,candidate->generation->standalone,candidate->config);

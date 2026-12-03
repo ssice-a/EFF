@@ -1,5 +1,30 @@
 #pragma once
 
+void ReportRuntimeMemory() noexcept {
+  static ULONGLONG next=0;
+  const auto now=GetTickCount64();
+  if(now<next)return;
+  next=now+30000;
+  try{
+    StartupDependencies::PruneProxySnapshots();
+    using MemoryFn=BOOL(WINAPI*)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
+    static const auto query=reinterpret_cast<MemoryFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
+    PROCESS_MEMORY_COUNTERS_EX memory{};memory.cb=sizeof(memory);
+    const bool measured=query&&query(GetCurrentProcess(),reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&memory),sizeof(memory));
+    size_t bundleRequests=0,bundles=0,bundleUnloads=0;
+    {std::lock_guard<std::mutex> lock(NativeBundle::memoryMutex);
+      bundleRequests=NativeBundle::memoryRequests.size();bundles=NativeBundle::memoryBundles.size();
+      bundleUnloads=NativeBundle::memoryUnloads.size();}
+    Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu materialOverrideRenderers=%zu dissolveMasks=%zu",
+      RuntimeShapes::lastFrame,int(measured),(unsigned long long)memory.PrivateUsage,
+      (unsigned long long)memory.WorkingSetSize,bundleRequests,bundles,bundleUnloads,
+      RuntimeMaterialOverrides::renderers.size(),RuntimeMaterials::dissolveTextures.size());
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    if(!settings.Get().detailedDiagnostics)DemandLoadingProbe::ReportGameTextureMemory(RuntimeShapes::lastFrame);
+#endif
+  }catch(const std::exception& error){Log("[EFF-RUNTIME-MEMORY-GAP] reason=%s",error.what());}
+}
+
 void CommitPendingReload() {
   FullResourceReload::PollControlledClones();
   DemandGenerationReload::Frame();
@@ -8,6 +33,7 @@ void CommitPendingReload() {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   DemandLoadingProbe::PumpSharedRetirements();
 #endif
+  ReportRuntimeMemory();
 #if defined(EIEM_NATIVE_ANIMATION_PROBE)
   ::Entry::NativeAnimationProbe::Frame();
 #endif

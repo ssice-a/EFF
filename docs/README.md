@@ -22,6 +22,7 @@
 - [ADR-0001](adr/0001-authoritative-mod-directory.md)：Mod 目录权威与按需资源。
 - [ADR-0002](adr/0002-runtime-resource-files.md)：Format 3 文件、DDS-only 与兼容读取。
 - [INI 装配](format3-ini-assembly.md)、[通用 INI 控制程序](ini-control-program.md)。
+- [Lua 逻辑迁移](lua-mod-logic.md)、[可选旧版作者面板](custom-mod-gui.md)。
 - [实现状态与未验收边界](format3-transition-status.md)、[近期架构修复](architecture-repairs-20261112.md)。
 - [DLL / Blender 架构审查](architecture-audit-20261115.md)：F10 控制与动画、作者资源复制/往返、缓存权威和预览失效的当前问题及复现。
 - [面板兼容、Issue 7 与资源架构审查](architecture-review-20261116.md)：AMD/Proton 的证据范围、图形失败退出、多目标重复读取、材质多 Action 与 INI 新增 DDS 往返的实证问题。

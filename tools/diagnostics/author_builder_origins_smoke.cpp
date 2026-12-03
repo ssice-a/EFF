@@ -7,11 +7,11 @@ namespace {
 void S(Bytes& bytes,const std::string& value){N(bytes,value.size(),8);bytes.insert(bytes.end(),value.begin(),value.end());}
 void D(Bytes& bytes,double value){uint64_t bits;memcpy(&bits,&value,8);N(bytes,bits,8);}
 void Blob(Bytes& bytes,const Bytes& value){N(bytes,value.size(),8);bytes.insert(bytes.end(),value.begin(),value.end());}
-void PhysicsNode(Bytes& bytes,const std::string& path,bool source){
- S(bytes,path);S(bytes,source?"":"spine");N(bytes,source?1:0,8);N(bytes,source?0:1,8);
- for(double value:Vector3{0,0,source?0.0:-0.2})D(bytes,value);for(double value:std::array<double,4>{0,0,0,1})D(bytes,value);for(double value:Vector3{1,1,1})D(bytes,value);
+void PhysicsNode(Bytes& bytes,const std::string& path,bool source,bool hasParent){
+ S(bytes,path);S(bytes,hasParent?"spine":"");N(bytes,source?1:0,8);N(bytes,hasParent?1:0,8);
+ for(double value:Vector3{0,0,hasParent?-0.2:0.0})D(bytes,value);for(double value:std::array<double,4>{0,0,0,1})D(bytes,value);for(double value:Vector3{1,1,1})D(bytes,value);
 }
-std::shared_ptr<Resource> PhysicsResource(const Identity& target){
+std::shared_ptr<Resource> PhysicsResource(const Identity& target,bool independent=false){
  Fixture donor;donor.cab="CAB-physics-template";donor.types={Schema(114,{Ref("m_GameObject"),Ref("m_Script"),
   {"SerializeData","serializeData",{Arr("rootBones",Ref("data")),Arr("ignoreFromRootBones",Ref("data")),{"Collisions","colliderCollisionConstraint",{Arr("colliderList",Ref("data"))}}}},
   {"SerializeData2","serializeData2",{{"SelectionData","selectionData",{Arr("positions",Vec("data")),Arr("attributes",{"Attribute","data",{{"int","Value",{}}}}),{"float","maxConnectionDistance",{}},{"bool","userEdit",{}}}}}},
@@ -20,7 +20,7 @@ std::shared_ptr<Resource> PhysicsResource(const Identity& target){
  SetFloat(donor.T(900),Child(donor.T(900),donor.V(900),"damping"),0.125);
  auto templateBytes=donor.BytesOf();auto templateLayout=ParseSerialized(templateBytes);templateLayout.externals=donor.refs.externals;
  templateBytes=BuildSerialized(templateBytes,templateLayout,{});
- Bytes block;S(block,EiemPhysicsInput::structure);S(block,"ribbon-physics");N(block,2,8);PhysicsNode(block,"spine",true);PhysicsNode(block,"spine/ribbon",false);
+ Bytes block;S(block,EiemPhysicsInput::structure);S(block,"ribbon-physics");N(block,2,8);PhysicsNode(block,"spine",!independent,false);PhysicsNode(block,"spine/ribbon",false,true);
  N(block,1,8);S(block,donor.cab);Blob(block,templateBytes);N(block,0,8);
  N(block,1,8);S(block,"ribbon-group");S(block,"Ribbon");S(block,donor.cab);N(block,900,8);
  N(block,1,8);S(block,target.path);S(block,target.asset);N(block,2,8);S(block,"spine");N(block,0,8);S(block,"spine/ribbon");N(block,1,8);N(block,0,8);
@@ -74,6 +74,41 @@ void PhysicsBuilderOrigins(){
  auto changedDocuments=EiemPhysicsInput::Documents(changedPackage);auto rebuilt=EiemPhysicsInput::MemberBuilder(before,source.cab,changedPackage,assets,changedDocuments).Build();
  Require(rebound==rebuilt,"Physics explicit payload replay differs from full compile");
  std::cout<<"PASS Physics author provenance: template decoding, both actor roots, remapped references and parameter replay/full-compile equality\n";
+
+ // The same paths can exist on the actor and its additional animation rig.
+ auto scoped=PhysicsResource(target,true);
+ auto payload=std::make_shared<const Bytes>(scoped->bytes.begin()+13,scoped->bytes.end());
+ std::vector<EiemPhysicsInput::Document> companion{
+    EiemPhysicsInput::DecodePayload(payload,"physics/companion.effres","RigCompanion")};
+ auto rig=std::make_shared<EiemAuthorBoneAnimation::Skeleton>();
+ EiemAuthorBoneAnimation::Node spine,ribbon;
+ spine.path="spine";spine.source=false;
+ ribbon.path="spine/ribbon";ribbon.parent=0;ribbon.source=false;ribbon.position[2]=-0.2f;
+ rig->nodes={spine,ribbon};
+ const std::vector<std::string> palette{"spine","spine/ribbon"};
+ EiemPhysicsInput::SkeletonUses uses;
+ for(int64_t renderer:{13,23}){
+  uses[renderer].push_back({"RigCompanion","PartCoat",rig,&palette,true});
+  uses[renderer].push_back({"RigCompanion","PartCoatTrim",rig,&palette,true});
+ }
+ EiemPhysicsInput::MemberBuilder companionBuilder(before,source.cab,package,assets,companion);
+ companionBuilder.SetSkeletonUses(uses);
+ const auto companionBytes=companionBuilder.Build();
+ const auto companionLayout=ParseSerialized(companionBytes);
+ const auto companionRoots=companionBuilder.TakeAuthorRigRoots();
+ const auto companionSlots=companionBuilder.TakeAuthorBoneSlots();
+ for(const int64_t renderer:{13,23}){
+  const auto anchor=companionRoots.at({renderer,"PartCoat"});
+  const auto component=RendererObjectId(source.cab,package,"physics-component",anchor,"ribbon-physics:group:ribbon-group");
+  const auto& type=companionLayout.types.at(companionLayout.objects.at(component).type);
+  const auto value=ObjectValue(companionBytes,companionLayout,component);
+  const auto& roots=ConstArray(type,Child(type,Child(type,value,"serializeData"),"rootBones")).children;
+  const auto spineSlot=companionSlots.at({renderer,"PartCoat"}).at(0);
+  Require(roots.size()==1&&spineSlot!=renderer+28&&
+          NullableReference(type,roots.front(),companionLayout,source.cab)==NativeReference{source.cab,spineSlot},
+          "companion cloth overwrote the actor bone or duplicated the fixed root");
+ }
+ std::cout<<"PASS animation companion cloth: per-instance native roots shared across companion Parts\n";
 
  // The world actor has the native collider mount; the UI actor omits it.
  auto& document=documents.front();

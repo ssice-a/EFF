@@ -15,6 +15,7 @@ unsigned char mainThread=1;
 struct ArrayHeader {void *klass=nullptr,*monitor=nullptr,*bounds=nullptr;uint64_t count=2;};
 template<class T> struct PaletteArray {ArrayHeader header;T values[2]{};};
 PaletteArray<void*> boneArray;
+PaletteArray<void*> companionBoneArray;
 PaletteArray<Matrix4x4> poseArray;
 std::map<void*,Matrix4x4> worlds;
 Matrix4x4 rendererInverse{},transformInverse{},captureInverse{};
@@ -30,9 +31,54 @@ std::map<void*,unsigned char> renderEnabled;
 unsigned enabledWrites=0,meshReads=0,enabledReads=0,modelReads=0;
 unsigned char enabledReadResult=0;
 unsigned cachedAliveReads=0;
+struct ClothFixture {
+  enum Method { Construct=0x490, SetActive, SetParent, AddComponent, Configure, AddLink,
+    SetData, GetData, DisableAutoBuild, InitProperties, Build, Process, Running, Team,
+    Destroy, Apply, ChildCount, GetChild, SetParameterChange, AnimatorActive,
+    TeamManager, TryGetTeamAnimator, GetComponent, InstanceId, ModelRoot, ModelEntity,
+    EntityReleased, AnimationComponent, AnimationValid, AnimationAnimator, PerformAnimator,
+    PosePosition=0x480, PoseRotation, PoseScale, SetPoseRotation };
+  enum Field { Roots=0x4B0, Excluded, DampingData, ClothType, Connection, Mode, RootRotation,
+    Gravity, CurveValue, UsesCurve, PoseRatio, Simulate, Blend, ComponentSimulate, ComponentBlend,
+    TeamAnimators, RestorationData, RestorationEnabled, StiffnessData,
+    AngleLimitData, AngleLimitEnabled, LimitAngleData, AngleLimitStiffness,
+    InertiaData, WorldInertia, LocalInertia, WorldInertiaSmoothing, PreviewAnimator,
+    MotionLimitData, MotionLimitEnabled, MaxDistanceData };
+  void *host=nullptr,*component=nullptr,*data=(void*)0x4C2,*team=(void*)0x4C3;
+  unsigned builds=0,destroys=0,updates=0,parameterChanges=0;
+  unsigned clothTicks=0,rotationWrites=0;
+  EiemAuthorBoneAnimation::TransformSample bonePose{};
+  bool nativeActive=false,destroyed=false,disabledAutoBuild=false,configured=false,started=false;
+  bool animatorActive=true;
+  int teamId=12;
+  void* teamAnimator=(void*)0x444;
+  unsigned teamReads=0,previewReads=0,worldReads=0,performReads=0;
+  bool restorationEnabled=false;
+  bool angleLimitEnabled=false,angleUsesCurve=true;
+  bool motionLimitEnabled=false,distanceUsesCurve=true;
+  float blend=0,damping=0,stiffness=0;
+  float angleLimit=0,angleLimitStiffness=0;
+  float maxDistance=.3f;
+  float worldInertia=1,localInertia=1,worldInertiaSmoothing=.4f;
+  float animatedWorldInertia=1,animatedLocalInertia=1,animatedDamping=0;
+  std::vector<void*> anchors,excluded;
+} clothFixture;
+constexpr auto motionPath="ReorganizedRig/Spine/Accessory";
+std::string motionLookup;
+std::map<void*,void*> motionParents;
+std::map<void*,std::vector<unsigned char>> motionNames;
 struct RendererArray {ArrayHeader header;void* values[128]{};} modelRenderers[2];
+RendererArray motionSkins,motionCloth;
 unsigned controllerModel=0,helperCompletions=0,helperListReads=0;
 bool helperHasList=true;
+void MotionNode(void* node,void* parent,const std::wstring& name){
+  motionParents[node]=parent;
+  auto& managed=motionNames[node];
+  int length=int(name.size());
+  managed.resize(20+name.size()*sizeof(wchar_t));
+  std::memcpy(managed.data()+16,&length,4);
+  std::memcpy(managed.data()+20,name.data(),name.size()*sizeof(wchar_t));
+}
 void HelperInit(void* self,void* info) {
   Require(self==(void*)0x321 && info==(void*)0x326,"helper completion changed original arguments");
   ++helperCompletions;
@@ -50,7 +96,7 @@ void MakeMesh(void* mesh,const RuntimeShapes::Spec& spec) {
 void* Invoke(void* method,void* self,void** args,void** exception) {
   *exception=nullptr;
   if(method==(void*)1&&args&&RuntimeShapes::cached.count(args[0]))++cachedAliveReads;
-  if (method==(void*)0x210) return &boneArray;
+  if (method==(void*)0x210) return self==(void*)0x45B?&companionBoneArray:&boneArray;
   if (method==(void*)0x211) return &poseArray;
   if (method==(void*)0x212) return (void*)0xA0;
   if (method==(void*)0x213) return (void*)0xA0;
@@ -66,6 +112,148 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
   if (method==(void*)0x308) {++enabledReads;enabledReadResult=RuntimeShapes::originalEnabledGetter?RuntimeShapes::GetEnabled(self):renderEnabled.at(self);return &enabledReadResult;}
   if (method==(void*)0x309) return &meshes.at(self).shapes;
   if (method==(void*)0x318) return meshes.at(self).channels.at(*(int*)args[0]).data();
+  if(method==(void*)1&&args&&args[0]==clothFixture.host&&clothFixture.destroyed){
+    static unsigned char dead=0;
+    return &dead;
+  }
+  if(uintptr_t(method)>=ClothFixture::PosePosition&&uintptr_t(method)<=ClothFixture::PerformAnimator){
+    auto& fixture=clothFixture;
+    switch(uintptr_t(method)){
+    case ClothFixture::Construct:
+      Require(self==fixture.host&&!fixture.nativeActive,"cloth host construction mismatch");
+      return nullptr;
+    case ClothFixture::SetActive:
+      fixture.nativeActive=*static_cast<unsigned char*>(args[0])!=0;
+      Require(!fixture.nativeActive||(fixture.configured&&fixture.disabledAutoBuild),
+              "cloth host activated before native config");
+      return nullptr;
+    case ClothFixture::SetParent:
+      Require(!fixture.nativeActive&&args[0]==(void*)0x443,"cloth host is not below its Animator");
+      return nullptr;
+    case ClothFixture::AddComponent:
+      Require(!fixture.nativeActive&&args[0]==(void*)0x447,"cloth AddComponent ran on an active host or wrong type");
+      fixture.component=reinterpret_cast<void*>(uintptr_t(0x4E1)+fixture.destroys);
+      return fixture.component;
+    case ClothFixture::Configure:
+      fixture.anchors.clear();fixture.excluded.clear();
+      fixture.angleLimitEnabled=false;
+      fixture.angleUsesCurve=true;
+      fixture.motionLimitEnabled=false;
+      fixture.distanceUsesCurve=true;
+      fixture.maxDistance=.3f;
+      fixture.worldInertia=fixture.localInertia=1;
+      fixture.worldInertiaSmoothing=.4f;
+      Require(self==fixture.data,"native cloth configuration constructor mismatch");
+      return nullptr;
+    case ClothFixture::AddLink:
+      (self==(void*)0x4C4?fixture.anchors:fixture.excluded).push_back(args[0]);
+      return nullptr;
+    case ClothFixture::DisableAutoBuild:
+      fixture.disabledAutoBuild=true;
+      return nullptr;
+    case ClothFixture::SetData:
+      Require(args[0]==fixture.data&&!fixture.nativeActive&&fixture.disabledAutoBuild,
+              "native data was assigned after host activation");
+      fixture.configured=true;
+      return nullptr;
+    case ClothFixture::GetData:
+      return fixture.configured?fixture.data:nullptr;
+    case ClothFixture::InitProperties:
+      Require(fixture.configured,"native weights initialized before configuration");
+      fixture.animatedWorldInertia=fixture.worldInertia;
+      fixture.animatedLocalInertia=fixture.localInertia;
+      fixture.animatedDamping=fixture.damping;
+      return nullptr;
+    case ClothFixture::Build:
+      Require(fixture.nativeActive&&fixture.anchors==std::vector<void*>{(void*)0x441}&&
+              fixture.excluded==std::vector<void*>{(void*)0x453,(void*)0x454}&&
+              fixture.restorationEnabled,"native solve got unrelated bone branches or missing restoration");
+      ++fixture.builds;
+      return &mainThread;
+    case ClothFixture::Process: return fixture.team;
+    case ClothFixture::Running: {
+      static unsigned char running;running=fixture.started;
+      return &running;
+    }
+    case ClothFixture::Team: {
+      return &fixture.teamId;
+    }
+    case ClothFixture::Destroy:
+      Require(!fixture.nativeActive&&args[0]==fixture.host,"native host destroyed before being deactivated");
+      ++fixture.destroys;
+      return nullptr;
+    case ClothFixture::Apply:
+      ++fixture.updates;
+      return nullptr;
+    case ClothFixture::SetParameterChange:
+      Require(self==fixture.component&&fixture.started&&fixture.nativeActive,
+              "cloth settings were committed outside the active native team");
+      ++fixture.parameterChanges;
+      return nullptr;
+    case ClothFixture::ChildCount: {
+      static int count;count=self==(void*)0x441?2:self==(void*)0x440?1:0;
+      return &count;
+    }
+    case ClothFixture::GetChild:
+      return self==(void*)0x441?(*static_cast<int*>(args[0])==0?(void*)0x440:(void*)0x453):(void*)0x454;
+    case ClothFixture::AnimatorActive: {
+      static unsigned char active;active=fixture.animatorActive;
+      return &active;
+    }
+    case ClothFixture::TeamManager: return (void*)0x4C0;
+    case ClothFixture::TryGetTeamAnimator: {
+      Require(self==(void*)0x4C1&&*static_cast<int*>(args[0])==fixture.teamId,
+              "native lookup did not use the assigned team ID");
+      ++fixture.teamReads;
+      *static_cast<void**>(args[1])=fixture.teamAnimator;
+      static unsigned char found;found=fixture.teamAnimator!=nullptr;
+      return &found;
+    }
+    case ClothFixture::GetComponent:
+      Require(self==(void*)0x442,"Animator lookup left its game instance");
+      return args[0]==(void*)0x455?(void*)0x456:(void*)0x444;
+    case ClothFixture::InstanceId: {
+      static int id;id=int(uintptr_t(self));return &id;
+    }
+    case ClothFixture::ModelRoot:
+      Require(self==(void*)0x457,"world lookup ignored the recorded model owner");
+      return (void*)0x442;
+    case ClothFixture::ModelEntity: return (void*)0x458;
+    case ClothFixture::EntityReleased: {
+      static unsigned char released=0;return &released;
+    }
+    case ClothFixture::AnimationComponent: return (void*)0x459;
+    case ClothFixture::AnimationValid: return &mainThread;
+    case ClothFixture::AnimationAnimator: ++fixture.worldReads;return (void*)0x444;
+    case ClothFixture::PerformAnimator:
+      Require(self==(void*)0x45A,"performance lookup ignored the recorded object");
+      ++fixture.performReads;
+      return (void*)0x444;
+    case ClothFixture::PosePosition: return fixture.bonePose.data();
+    case ClothFixture::PoseRotation: return fixture.bonePose.data()+3;
+    case ClothFixture::PoseScale: return fixture.bonePose.data()+7;
+    case ClothFixture::SetPoseRotation:
+      Require(self==(void*)0x440,"preview cloth wrote to the wrong Transform");
+      std::copy_n(static_cast<float*>(args[0]),4,fixture.bonePose.begin()+3);
+      ++fixture.rotationWrites;
+      return nullptr;
+    }
+  }
+  if (method==(void*)0x413) return motionLookup==motionPath?(void*)0x440:nullptr;
+  if (method==(void*)0x414) return (void*)0x443;
+  if (method==(void*)0x415) return motionParents.count(self)?motionParents.at(self):
+    self==(void*)0x440?(void*)0x441:(void*)0x443;
+  if (method==(void*)0x416) Require(false,"global cloth guessed an Animator by walking bone ancestors");
+  if (method==(void*)0x417) return (void*)0x442;
+  if (method==(void*)0x418) return args[0]==(void*)0x445?&motionSkins:&motionCloth;
+  if (method==(void*)0x419) return motionNames.at(self).data();
+  if (method==(void*)0x41A) {
+    static unsigned char descendant;
+    auto node=self;
+    while(motionParents.count(node)&&(node=motionParents.at(node))&&node!=args[0]){}
+    descendant=node==args[0];
+    return &descendant;
+  }
   if (method==(void*)0x310) {++modelReads;Require((self==(void*)0x312||self==(void*)0x313)&&args&&args[0]==(void*)0x311&&*(unsigned char*)args[1]==1,"controls queried outside the completed model or omitted inactive children");return &modelRenderers[self==(void*)0x313?1:0];}
   if (method==(void*)0x304) return &weight;
   if (method==(void*)0x305) {weight=*(float*)args[1];++weightWrites;return nullptr;}
@@ -121,11 +309,528 @@ uint32_t RENDERDOC_CC GpuSaved(uint32_t index,char* path,uint32_t* length,uint64
   return 1;
 }
 #endif
+
+void TimelineClothRegression(const char* worldPath) {
+  using namespace RuntimeGlobalCloth;
+  namespace Story=RuntimeStory;
+  namespace Models=FullResourceReload;
+  enum : uintptr_t {
+    World=0x700,CutsceneField,DialogTimelineField,DialogField,Manager,GetHandle,Handle,Stopped,
+    Ready,GetDirector,GetRoot,Director,RootMarker,RootObject,DirectorType,GetAsset,Asset,
+    TrackCount,TrackAt,TrackBinding,TrackA,TrackB,PropTrack,ActorB,AnimatorB,RigB,BoneB,SpineB,SkinB,
+    NestedDirector,NestedAsset
+  };
+  static PaletteArray<void*> directors,skinsB,paletteB;
+  static unsigned char ready=0,stopped=0;
+  static bool boundB=true;
+  static unsigned reads=0;
+  directors.header.count=2;
+  directors.values[0]=(void*)Director;
+  directors.values[1]=(void*)NestedDirector;
+  skinsB.header.count=paletteB.header.count=1;
+  skinsB.values[0]=(void*)SkinB;
+  paletteB.values[0]=(void*)BoneB;
+  motionSkins.values[1]=(void*)SkinB;
+  boneArray.header.count=1;
+  MotionNode((void*)RigB,(void*)0x443,L"NestedRig");
+  MotionNode((void*)SpineB,(void*)RigB,L"Spine");
+  MotionNode((void*)BoneB,(void*)SpineB,L"Accessory");
+
+  roots.clear();
+  bindings.clear();
+  Models::liveControlledClones.clear();
+  ++Models::ownerRevision;
+  clothFixture.animatorActive=false;
+  Story::api.cutscene={(void*)CutsceneField,false};
+  Story::api.dialogTimeline={(void*)DialogTimelineField,false};
+  Story::api.dialog={(void*)DialogField,false};
+  Story::api.mainHandle=Story::api.dialogHandle=(void*)GetHandle;
+  Story::timelineClothApi={(void*)Ready,(void*)Stopped,(void*)GetDirector,(void*)GetRoot,(void*)GetAsset,
+                          (void*)TrackCount,(void*)TrackAt,(void*)TrackBinding,Ref::Make((void*)DirectorType,false)};
+  Story::originalAnimationTrackBinding=[](void* self,void* descriptor,void* id,void* track,void* director,void* info){
+    Require(self==(void*)Manager&&!descriptor&&!id&&track==(void*)TrackB&&director==(void*)NestedDirector&&!info,
+            "the animation track binding hook changed native arguments");
+  };
+  il2cpp_field_get_value=[](void* self,void* field,void* out){
+    if(field==(void*)Stopped){Require(self==(void*)Handle,"read stop outside the Timeline");*static_cast<unsigned char*>(out)=stopped;return;}
+    Require(self==(void*)World,"read the Timeline manager outside the world");
+    *static_cast<void**>(out)=field==(void*)CutsceneField?(void*)Manager:nullptr;
+  };
+  il2cpp_object_get_class=[](void* object)->void*{return object;};
+  il2cpp_class_get_parent=[](void*)->void*{return nullptr;};
+  il2cpp_class_get_namespace=[](void* klass){return klass==(void*)RootMarker?"UnityEngine":"UnityEngine.Timeline";};
+  il2cpp_class_get_name=[](void* klass){
+    if(klass==(void*)RootMarker)return "Component";
+    if(klass==(void*)Asset||klass==(void*)NestedAsset)return "TimelineAsset";
+    return klass==(void*)PropTrack?"ActivationTrack":"AnimationTrack";
+  };
+  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void* {
+    if(method==(void*)GetHandle)return (void*)Handle;
+    if(method==(void*)Ready)return &ready;
+    if(method==(void*)GetDirector)return (void*)Director;
+    if(method==(void*)GetRoot)return (void*)RootMarker;
+    if(method==(void*)GetAsset){++reads;return self==(void*)NestedDirector?(void*)NestedAsset:(void*)Asset;}
+    if(method==(void*)TrackCount){static int mainCount=3,nestedCount=1;return self==(void*)NestedAsset?&nestedCount:&mainCount;}
+    if(method==(void*)TrackAt){
+      void* tracks[]={(void*)TrackA,(void*)PropTrack,(void*)TrackA};
+      return self==(void*)NestedAsset?(void*)TrackB:tracks[*static_cast<int*>(args[0])];
+    }
+    if(method==(void*)TrackBinding){
+      const auto director=self==(void*)TrackB?NestedDirector:Director;
+      Require(args[0]==(void*)director&&self!=(void*)PropTrack,"queried a non-animation track or wrong Director");
+      return self==(void*)TrackA?(void*)0x444:boundB?(void*)AnimatorB:nullptr;
+    }
+    if(method==(void*)0x417){
+      if(self==(void*)RootMarker)return (void*)RootObject;
+      if(self==(void*)AnimatorB)return (void*)ActorB;
+    }
+    if(method==(void*)0x418){
+      if(args[0]==(void*)DirectorType){Require(self==(void*)RootObject,"scanned directors outside the current Timeline");return &directors;}
+      if(self==(void*)ActorB&&args[0]==(void*)0x445)return &skinsB;
+    }
+    if(method==(void*)0x414&&(self==(void*)ActorB||self==(void*)AnimatorB))return (void*)RigB;
+    if(method==(void*)0x210&&self==(void*)SkinB)return &paletteB;
+    if(method==(void*)0x416){
+      Require((self==(void*)0x443||self==(void*)RigB)&&args[0]==(void*)0x446,"Timeline inferred Animator outside its skin hierarchy");
+      return self==(void*)RigB?(void*)AnimatorB:(void*)0x444;
+    }
+    if(method==(void*)0x412)return self==(void*)SkinB?(void*)RigB:(void*)0x443;
+    return Invoke(method,self,args,exception);
+  };
+  RuntimeShapes::api.rootBone=(void*)0x412;
+  const auto frame=[] {Story::RefreshTimelineCloth((void*)World);RuntimeShapes::lastFrame+=8;Frame();};
+  frame();
+  Require(timelineActors.empty()&&reads==0,"Timeline cloth read animation bindings before native bind completion");
+  ready=1;
+  frame();
+  Require(timelineActors.size()==2&&reads==2&&roots.size()==2&&bindings.size()==2&&
+          bindings.at((void*)0x440).target.animator.Get()==(void*)0x444&&
+          bindings.at((void*)BoneB).target.animator.Get()==(void*)AnimatorB,
+          "embedded actors did not bind independently to their own skin bones");
+  frame();
+  Require(reads==2,"steady Timeline playback repeated the output scan");
+  boundB=false;
+  Story::AnimationTrackBinding((void*)Manager,nullptr,nullptr,(void*)TrackB,(void*)NestedDirector,nullptr);
+  frame();
+  Require(timelineActors.size()==1&&reads==4&&bindings.size()==1,"deferred track replacement retained an unbound actor");
+  ++RuntimeControls::revision;
+  frame();
+  Require(reads==4&&bindings.size()==1,"F10 dropped the still bound actor or rescanned the Timeline");
+  ready=0;
+  frame();
+  Require(timelineActors.empty()&&bindings.empty()&&reads==4,"an incomplete rebind retained stale Timeline actors");
+  ready=1;
+  frame();
+  Require(timelineActors.size()==1&&bindings.size()==1&&reads==6,"the Timeline did not recover after a rebind");
+  Models::liveParts[(void*)0x449]={Ref::Make((void*)0x449,true),Ref::Make((void*)0x442,true),worldPath};
+  Models::liveParts.at((void*)0x449).model=Ref::Make((void*)0x457,true);
+  ++Models::ownerRevision;
+  stopped=1;
+  frame();
+  Require(timelineActors.empty()&&Story::timelineClothHandles.empty()&&bindings.size()==1&&
+          roots.at((void*)0x442).source.kind==OwnerKind::World,"Timeline stop removed a still-live world actor");
+  Models::liveParts.clear();
+  ++Models::ownerRevision;
+  frame();
+  Require(bindings.empty()&&roots.empty(),"released actors remained in global cloth");
+  Story::timelineClothApi={};
+}
+
+void GlobalClothRegression() {
+  using RuntimeShapes::Ref;
+  using namespace RuntimeGlobalCloth;
+  using namespace EiemControlProgram;
+  using F=ClothFixture;
+  struct Cleanup {
+    ~Cleanup(){
+      roots.clear();
+      performance.clear();
+      bindings.clear();
+      api.previewType={};
+      RuntimeControls::globalCloths.clear();
+      FullResourceReload::liveParts.clear();
+      FullResourceReload::liveUIModels.clear();
+      FullResourceReload::liveControlledClones.clear();
+      FullResourceReload::liveMaterialClones.clear();
+      RuntimeGameBones::api.animatorType={};
+      RuntimeGameBones::api.skinType={};
+      GameAnimationCloth::api.type={};
+      RuntimeShapes::bound.erase((void*)0x45B);
+      RuntimeControls::specs.erase("cloth-companion-fixture");
+    }
+  } cleanup;
+  il2cpp_runtime_invoke=Invoke;
+  il2cpp_object_unbox=Unbox;
+  il2cpp_gchandle_new=NewHandle;
+  il2cpp_gchandle_get_target=HandleTarget;
+  il2cpp_gchandle_free=FreeHandle;
+  il2cpp_object_new=[](void* klass)->void*{
+    if(klass==(void*)0x4D1)return clothFixture.data;
+    clothFixture.destroyed=false;
+    clothFixture.configured=false;
+    clothFixture.disabledAutoBuild=false;
+    clothFixture.started=false;
+    clothFixture.host=reinterpret_cast<void*>(uintptr_t(0x4E0)+clothFixture.destroys);
+    return clothFixture.host;
+  };
+  il2cpp_field_get_value=[](void* self,void* field,void* out){
+    switch(uintptr_t(field)){
+      case F::Roots: *static_cast<void**>(out)=(void*)0x4C4;return;
+      case F::Excluded: *static_cast<void**>(out)=(void*)0x4C5;return;
+      case F::DampingData: *static_cast<void**>(out)=(void*)0x4C6;return;
+      case F::RestorationData: *static_cast<void**>(out)=(void*)0x4C7;return;
+      case F::StiffnessData: *static_cast<void**>(out)=(void*)0x4C8;return;
+      case F::AngleLimitData: *static_cast<void**>(out)=(void*)0x4C9;return;
+      case F::LimitAngleData: *static_cast<void**>(out)=(void*)0x4CA;return;
+      case F::InertiaData: *static_cast<void**>(out)=(void*)0x4CB;return;
+      case F::MotionLimitData: *static_cast<void**>(out)=(void*)0x4CC;return;
+      case F::MaxDistanceData: *static_cast<void**>(out)=(void*)0x4CD;return;
+      case F::ComponentSimulate: *static_cast<float*>(out)=1;return;
+      case F::ComponentBlend: *static_cast<float*>(out)=clothFixture.blend;return;
+      case F::TeamAnimators:
+        Require(self==(void*)0x4C0,"team registry was read outside its manager");
+        *static_cast<void**>(out)=(void*)0x4C1;return;
+      case F::PreviewAnimator:
+        Require(self==(void*)0x456,"preview lookup ignored the game controller");
+        ++clothFixture.previewReads;
+        *static_cast<void**>(out)=(void*)0x444;return;
+    }
+    Require(false,"unexpected native cloth field read");
+  };
+  il2cpp_field_set_value=[](void* object,void* field,void* value){
+    switch(uintptr_t(field)){
+      case F::ClothType: Require(*static_cast<int*>(value)==1,"expected native BoneCloth");break;
+      case F::Connection: Require(*static_cast<int*>(value)==0,"expected native Line connection");break;
+      case F::Mode: Require(*static_cast<int*>(value)==10,"expected native AnimatorLinkage");break;
+      case F::RootRotation: Require(*static_cast<float*>(value)==0,"cloth may rotate its fixed parent");break;
+      case F::CurveValue:
+        if(object==(void*)0x4C6)clothFixture.damping=*static_cast<float*>(value);
+        else if(object==(void*)0x4C8)clothFixture.stiffness=*static_cast<float*>(value);
+        else if(object==(void*)0x4CA)clothFixture.angleLimit=*static_cast<float*>(value);
+        else if(object==(void*)0x4CD)clothFixture.maxDistance=*static_cast<float*>(value);
+        else Require(false,"unexpected native curve object");
+        break;
+      case F::UsesCurve:
+        if(object==(void*)0x4CA)clothFixture.angleUsesCurve=*static_cast<uint8_t*>(value)!=0;
+        if(object==(void*)0x4CD)clothFixture.distanceUsesCurve=*static_cast<uint8_t*>(value)!=0;
+        break;
+      case F::RestorationEnabled: clothFixture.restorationEnabled=*static_cast<uint8_t*>(value)!=0;break;
+      case F::AngleLimitEnabled:
+        Require(object==(void*)0x4C9,"angle limit enabled on wrong object");
+        clothFixture.angleLimitEnabled=*static_cast<uint8_t*>(value)!=0;
+        break;
+      case F::AngleLimitStiffness:
+        Require(object==(void*)0x4C9,"angle limit stiffness written to wrong object");
+        clothFixture.angleLimitStiffness=*static_cast<float*>(value);
+        break;
+      case F::MotionLimitEnabled:
+        Require(object==(void*)0x4CC,"motion limit enabled on wrong object");
+        clothFixture.motionLimitEnabled=*static_cast<uint8_t*>(value)!=0;
+        break;
+      case F::WorldInertia: case F::LocalInertia: case F::WorldInertiaSmoothing:
+        Require(object==(void*)0x4CB,"inertia written to wrong object");
+        if(uintptr_t(field)==F::WorldInertia)clothFixture.worldInertia=*static_cast<float*>(value);
+        else if(uintptr_t(field)==F::LocalInertia)clothFixture.localInertia=*static_cast<float*>(value);
+        else clothFixture.worldInertiaSmoothing=*static_cast<float*>(value);
+        break;
+      case F::Blend: case F::ComponentBlend: clothFixture.blend=*static_cast<float*>(value);break;
+    }
+  };
+  RuntimeShapes::Ref::weakHandle=NewHandle;
+  il2cpp_string_new=[](const char* value)->void*{motionLookup=value;return &motionLookup;};
+  RuntimeShapes::api.main=RuntimeShapes::api.alive=RuntimeShapes::api.activeInHierarchy=(void*)1;
+  RuntimeShapes::api.bones=(void*)0x210;
+  RuntimeShapes::api.name=(void*)0x419;
+  RuntimeShapes::api.destroy=(void*)F::Destroy;
+  RuntimeShapes::enabled=true;
+  findTransform=(void*)0x413;
+  FullResourceReload::api.goTransform=(void*)0x414;
+  FullResourceReload::api.parent=(void*)0x415;
+  FullResourceReload::api.isChild=(void*)0x41A;
+  FullResourceReload::api.componentGo=(void*)0x417;
+  FullResourceReload::api.components=(void*)0x418;
+  FullResourceReload::api.childCount=(void*)F::ChildCount;
+  FullResourceReload::api.getChild=(void*)F::GetChild;
+  FullResourceReload::api.instanceId=(void*)F::InstanceId;
+  FullResourceReload::api.getModel=(void*)F::ModelRoot;
+  FullResourceReload::api.modelEntity=(void*)F::ModelEntity;
+  FullResourceReload::api.released=(void*)F::EntityReleased;
+  FullResourceReload::api.animationCom=(void*)F::AnimationComponent;
+  FullResourceReload::api.animationValid=(void*)F::AnimationValid;
+  FullResourceReload::api.animationAnimator=(void*)F::AnimationAnimator;
+  RuntimeGameBones::api.animatorType=Ref::Make((void*)0x446,true);
+  RuntimeGameBones::api.skinType=Ref::Make((void*)0x445,true);
+  RuntimeGameBones::api.parentComponent=(void*)0x416;
+  RuntimeGameBones::api.componentTransform=(void*)0x414;
+  RuntimeGameBones::api.active=(void*)F::AnimatorActive;
+  GameAnimationCloth::api={Ref::Make((void*)0x447,true),(void*)F::GetData,(void*)F::Process,
+    (void*)F::Running,(void*)F::Apply,(void*)F::Roots,(void*)F::Excluded,
+    (void*)F::ComponentSimulate,(void*)F::ComponentBlend};
+  api={(void*)0x4D0,(void*)F::Construct,(void*)F::SetActive,(void*)F::SetParent,(void*)F::AddComponent,
+       (void*)0x4D1,(void*)F::Configure,(void*)F::AddLink,(void*)F::SetData,
+       (void*)F::DisableAutoBuild,(void*)F::InitProperties,(void*)F::Build,(void*)F::SetParameterChange,
+       (void*)F::ClothType,(void*)F::Connection,(void*)F::Mode,(void*)F::RootRotation,
+       (void*)F::Gravity,(void*)F::DampingData,(void*)F::CurveValue,(void*)F::UsesCurve,
+       (void*)F::RestorationData,(void*)F::RestorationEnabled,(void*)F::StiffnessData,
+       (void*)F::PoseRatio,(void*)F::Simulate,(void*)F::Blend,(void*)F::Team,(void*)F::TeamManager,
+       (void*)F::TeamAnimators,(void*)F::TryGetTeamAnimator,(void*)F::GetComponent,
+       (void*)F::PreviewAnimator,nullptr,(void*)F::PerformAnimator,Ref::Make((void*)0x455,true),
+       {(void*)F::AngleLimitData,(void*)F::AngleLimitEnabled,(void*)F::LimitAngleData,(void*)F::AngleLimitStiffness},
+       {(void*)F::InertiaData,(void*)F::WorldInertia,(void*)F::LocalInertia,(void*)F::WorldInertiaSmoothing},
+       {(void*)F::MotionLimitData,(void*)F::MotionLimitEnabled,(void*)F::MaxDistanceData}};
+  motionSkins.header.count=2;
+  boneArray.header.count=companionBoneArray.header.count=1;
+  motionSkins.values[0]=(void*)0x448;
+  motionSkins.values[1]=(void*)0x45B;
+  boneArray.values[0]=(void*)0x440;
+  companionBoneArray.values[0]=(void*)0x45C;
+  motionCloth.header.count=0;
+  MotionNode((void*)0x440,(void*)0x441,L"Accessory");
+  MotionNode((void*)0x441,(void*)0x450,L"Spine");
+  MotionNode((void*)0x450,(void*)0x443,L"ReorganizedRig");
+  MotionNode((void*)0x45C,(void*)0x45D,L"Accessory");
+  MotionNode((void*)0x45D,(void*)0x45E,L"Spine");
+  MotionNode((void*)0x45E,(void*)0x443,L"CompanionRig");
+  auto& companion=RuntimeShapes::bound[(void*)0x45B];
+  companion.renderer=Ref::Make((void*)0x45B,true);
+  companion.animationCompanion=true;
+  companion.marker="cloth-companion-fixture";
+  auto& companionSpec=RuntimeControls::specs[companion.marker];
+  companionSpec.package="fixture";
+  companionSpec.skeleton="companion";
+
+  Package package;
+  package.id="fixture";
+  auto& state=RuntimeControls::variables[package.id];
+  state={{"$enabled",1},{"$blend",.75},{"$damping",.04},{"$restoration",.22},{"$maxAngle",12},
+         {"$worldInertia",0},{"$previewWorldInertia",.35},{"$localInertia",.65},{"$worldInertiaSmoothing",.65},
+         {"$previewMaxDistance",.012}};
+  const auto profile=ReadClothProfile({{"damping","$damping"},{"angle_restoration","$restoration"},
+                                     {"angle_limit","$maxAngle"},{"angle_limit_stiffness","0.5"},
+                                     {"world_inertia","$worldInertia"},{"local_inertia","$localInertia"},
+                                     {"preview_world_inertia","$previewWorldInertia"},
+                                     {"world_inertia_smoothing","$worldInertiaSmoothing"},
+                                     {"preview_max_distance","$previewMaxDistance"}},state,"fixture");
+  GlobalCloth rule{profile,Expression("$enabled",state,"fixture"),Expression("$blend",state,"fixture"),
+                   {"**/Spine/Accessory","**/WrongSpine/Accessory"},1,"RuleCloth"};
+  auto exactRule=rule;
+  exactRule.paths={motionPath,"ReorganizedRig/Spine/Missing"};
+  exactRule.settings.damping=Expression("0.4",state,"fixture");
+  exactRule.priority=0;
+  RuntimeControls::globalCloths={{&package,&rule},{&package,&exactRule}};
+  RuntimeControls::globalClothOwners={package.id};
+  const auto owner=Ref::Make((void*)0x442,true);
+  const char* logical="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0001_fixture_postmodel.prefab";
+  const char* preview="assets/beyond/dynamicassets/gameplay/prefabs/uimodels/chr_0001_fixture_uimodel.prefab";
+  FullResourceReload::liveUIModels[owner.Get()]={Ref::Make((void*)0x44B,true),owner,{},{},preview,{}};
+  auto& part=FullResourceReload::liveParts[(void*)0x449];
+  part={Ref::Make((void*)0x449,true),owner,logical};
+  part.model=Ref::Make((void*)0x457,true);
+  Require(InstanceAnimator(ModelSource{owner,part.model,logical,OwnerKind::World})==(void*)0x444&&clothFixture.worldReads==1,
+          "world did not resolve its owning animation component");
+  Require(InstanceAnimator(ModelSource{owner,Ref::Make((void*)0x45A,true),logical,OwnerKind::Performance})==(void*)0x444&&
+          clothFixture.performReads==1,"performance did not resolve its game object's Animator");
+  FullResourceReload::liveControlledClones[owner.Get()]={owner,logical};
+  auto unrelated=Ref::Make((void*)0x44A,true);
+  FullResourceReload::liveMaterialClones[unrelated.Get()]={unrelated,"assets/beyond/arts/effects/fixture.prefab"};
+
+  RuntimeShapes::lastFrame=0;
+  const auto frame=[] {RuntimeShapes::lastFrame+=8;RuntimeGlobalCloth::Frame();};
+  frame();
+  Frame();
+  Require(roots.size()==1&&bindings.size()==1&&clothFixture.builds==1&&!bindings.begin()->second.ready&&clothFixture.previewReads==1&&
+          clothFixture.damping==.04f&&clothFixture.stiffness==.22f&&bindings.begin()->second.target.profiles.size()==2,
+          "cloth failed to match native palette, deduplicate owners, or honor priority");
+  Require(clothFixture.angleLimitEnabled&&!clothFixture.angleUsesCurve&&
+          clothFixture.angleLimit==12&&clothFixture.angleLimitStiffness==.5f,
+          "native cloth angle constraint did not receive the initial profile");
+  Require(clothFixture.worldInertia==.35f&&clothFixture.localInertia==.65f&&clothFixture.worldInertiaSmoothing==.65f,
+          "preview did not receive its separate native inertia");
+  Require(clothFixture.motionLimitEnabled&&!clothFixture.distanceUsesCurve&&clothFixture.maxDistance==.012f,
+          "preview did not activate the native maximum distance constraint");
+  Require(roots.begin()->second.targets.size()==2&&!bindings.count((void*)0x45C),
+          "hidden companion competed for the character bone or scheduled its own solver");
+  clothFixture.animatorActive=false;
+  companion.animationVisible=true;
+  ++RuntimeShapes::companionVisibilityRevision;
+  frame();
+  Require(bindings.count((void*)0x440)&&bindings.count((void*)0x45C)&&clothFixture.builds==1,
+          "a playing companion did not resolve in its own skeleton");
+  companion.animationVisible=false;
+  ++RuntimeShapes::companionVisibilityRevision;
+  frame();
+  Require(bindings.size()==1&&bindings.count((void*)0x440)&&clothFixture.destroys==0,
+          "stopping the companion disturbed the character's solver");
+  clothFixture.started=true;
+  clothFixture.animatorActive=false;
+  clothFixture.teamAnimator=nullptr;
+  frame();
+  Require(!bindings.begin()->second.ready&&!bindings.begin()->second.failed&&clothFixture.destroys==0,
+          "a deactivated preview poisoned its pending native team");
+  clothFixture.animatorActive=true;
+  clothFixture.teamAnimator=(void*)0x444;
+  clothFixture.teamId=0;
+  frame();
+  Require(!bindings.begin()->second.ready&&!bindings.begin()->second.failed,
+          "an unregistered native team was treated as ready");
+  clothFixture.teamId=12;
+  frame();
+  Require(bindings.begin()->second.ready&&clothFixture.updates==1&&clothFixture.blend==.75f,
+          "native running team did not activate its verified output");
+  RuntimeShapes::visibilityThread=GetCurrentThreadId();
+  RuntimeGameBones::api.position=(void*)F::PosePosition;
+  RuntimeGameBones::api.rotation=(void*)F::PoseRotation;
+  RuntimeGameBones::api.scale=(void*)F::PoseScale;
+  RuntimeBones::methods.parent=(void*)0x415;
+  RuntimeBones::methods.rotation=(void*)F::SetPoseRotation;
+  RuntimeGameBones::originalCloth=[](void* self,void* info){
+    Require(self==(void*)0x4820&&info==(void*)0x4821,"native cloth dispatch changed its arguments");
+    ++clothFixture.clothTicks;
+    clothFixture.bonePose={0,.008f,0,.7071068f,0,0,.7071068f,1,1,1};
+  };
+  const auto animated=EiemAuthorBoneAnimation::TransformSample{.008f,0,0,.5f,0,0,.8660254f,1,1,1};
+  const auto tickCloth=[&]{
+    clothFixture.bonePose=animated;
+    RuntimeGameBones::UpdateCloth((void*)0x4820,(void*)0x4821);
+  };
+  tickCloth();
+  const auto& pose=clothFixture.bonePose;
+  Require(clothFixture.clothTicks==1&&clothFixture.rotationWrites==1&&pose[0]==0&&pose[1]==.008f&&
+          RuntimeBones::SameRotation({pose[3],pose[4],pose[5],pose[6]},
+                                     {.3535534f,.3535534f,.6123724f,.6123724f}),
+          "preview output lost the animation twist, native swing, or solved position");
+  state["$blend"]=.25;
+  RuntimeControls::Changed(package.id);
+  frame();
+  Require(clothFixture.updates==2&&clothFixture.blend==.25f&&clothFixture.builds==1,
+          "cloth blend should update the native component in place");
+  state["$damping"]=.06;
+  state["$restoration"]=.35;
+  state["$previewMaxDistance"]=.009;
+  RuntimeControls::Changed(package.id);
+  frame();
+  Require(clothFixture.parameterChanges==1&&clothFixture.damping==.06f&&clothFixture.stiffness==.35f&&
+          clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.009f&&
+          clothFixture.builds==1&&clothFixture.destroys==0,"cloth tuning should update the same native team");
+  state["$maxAngle"]=8.5;
+  RuntimeControls::Changed(package.id);
+  frame();
+  Require(clothFixture.parameterChanges==2&&clothFixture.angleLimit==8.5f&&
+          clothFixture.builds==1&&clothFixture.destroys==0,"angle-only edit should update the existing native team");
+  state["$worldInertia"]=.12;
+  RuntimeControls::Changed(package.id);
+  frame();
+  Require(clothFixture.parameterChanges==2&&clothFixture.worldInertia==.35f,
+          "editing scene inertia changed the preview");
+  state["$previewWorldInertia"]=.42;
+  state["$localInertia"]=.5;
+  state["$worldInertiaSmoothing"]=.4;
+  RuntimeControls::Changed(package.id);
+  frame();
+  Require(clothFixture.parameterChanges==3&&clothFixture.worldInertia==.42f&&
+          clothFixture.localInertia==.5f&&clothFixture.worldInertiaSmoothing==.4f&&
+          clothFixture.builds==1&&clothFixture.destroys==0,"inertia-only edit should update the existing native team");
+  Require(clothFixture.animatedWorldInertia==.42f&&clothFixture.animatedLocalInertia==.5f&&
+          clothFixture.animatedDamping==.06f,"live tuning left stale native animation properties");
+  ++RuntimeControls::revision;
+  frame();
+  Require(clothFixture.builds==1&&clothFixture.destroys==0&&clothFixture.parameterChanges==3,
+          "unchanged F10 modified native cloth");
+
+  RuntimeControls::panel.modsHidden=true;
+  frame();
+  Require(clothFixture.destroys==1&&!clothFixture.nativeActive&&bindings.begin()->second.destroying,
+          "F11 left the native cloth running");
+  tickCloth();
+  Require(clothFixture.clothTicks==2&&clothFixture.rotationWrites==1,
+          "hidden Mods still applied the preview correction");
+  RuntimeControls::panel.modsHidden=false;
+  frame();
+  Require(clothFixture.builds==1,"native cloth was duplicated while old host was pending destruction");
+  clothFixture.destroyed=true;
+  frame();
+  Require(clothFixture.builds==2&&clothFixture.nativeActive,"F11 could not re-enable the native cloth");
+
+  FullResourceReload::liveParts.clear();
+  FullResourceReload::liveUIModels.clear();
+  FullResourceReload::liveControlledClones.clear();
+  ++FullResourceReload::ownerRevision;
+  frame();
+  Require(clothFixture.destroys==2&&roots.empty(),"retired model retained its native cloth host");
+  clothFixture.destroyed=true;
+  frame();
+  Require(bindings.empty(),"native cloth identity remained after Unity destroyed its host");
+
+  FullResourceReload::liveControlledClones[owner.Get()]={owner,logical};
+  ++FullResourceReload::ownerRevision;
+  MotionNode((void*)0x451,(void*)0x452,L"Accessory");
+  MotionNode((void*)0x452,(void*)0x443,L"Spine");
+  boneArray.header.count=2;
+  boneArray.values[1]=(void*)0x451;
+  frame();
+  Require(bindings.size()==1&&bindings.begin()->second.target.profiles.size()==1&&clothFixture.damping==.4f&&
+          clothFixture.worldInertia==.12f&&!clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.3f,
+          "scene rules did not retain their own settings and unique exact selector");
+
+  exactRule.settings.angleLimit={};
+  exactRule.settings.angleLimitStiffness={};
+  ++RuntimeControls::revision;
+  frame();
+  Require(clothFixture.destroys==3&&clothFixture.builds==3,
+          "removing angle limit must retire the configured native host");
+  clothFixture.destroyed=true;
+  frame();
+  Require(clothFixture.builds==4&&!clothFixture.angleLimitEnabled&&clothFixture.angleUsesCurve,
+          "reloaded profile did not restore the native angle defaults");
+
+  exactRule.settings.worldInertia={};
+  ++RuntimeControls::revision;
+  frame();
+  Require(clothFixture.destroys==4&&clothFixture.builds==4,
+          "removing a single inertia override must retire the configured native host");
+  clothFixture.destroyed=true;
+  frame();
+  Require(clothFixture.builds==5&&clothFixture.worldInertia==1&&clothFixture.localInertia==.5f&&
+          clothFixture.worldInertiaSmoothing==.4f,
+          "inertia reload must restore only the omitted field to its native default");
+
+  clothFixture.teamAnimator=nullptr;
+  clothFixture.started=true;
+  frame();
+  frame();
+  Require(clothFixture.destroys==4&&clothFixture.builds==5&&bindings.begin()->second.pendingTeam==12&&
+          !bindings.begin()->second.ready&&clothFixture.nativeActive&&clothFixture.blend==0.f,
+          "a running team with pending registration must keep its original native host");
+  clothFixture.teamAnimator=(void*)0x444;
+  frame();
+  Require(bindings.begin()->second.ready&&clothFixture.builds==5&&clothFixture.destroys==4,
+          "the original team did not become ready after registration");
+  const auto reads=clothFixture.teamReads;
+  frame();
+  Require(clothFixture.teamReads==reads,"ready cloth kept querying the team registry");
+
+  auto& binding=bindings.begin()->second;
+  binding.ready=false;
+  clothFixture.teamAnimator=(void*)0x499;
+  ++FullResourceReload::ownerRevision;
+  frame();
+  Require(binding.failed&&!binding.ready&&clothFixture.destroys==4,
+          "a team from a different instance was accepted");
+  frame();
+  Require(clothFixture.destroys==5,"mismatched team did not retire its host");
+  TimelineClothRegression(logical);
+}
 }
 int main(int argc,char** argv) {
   using namespace Entry;
   const char* stage="capture callbacks";
   try {
+    if(argc==2&&std::string_view(argv[1])=="--global-cloth"){
+      stage="global cloth";
+      Test::GlobalClothRegression();
+      std::cout<<"PASS global cloth: native lifecycle, live tuning, F10/F11, embedded Timeline actor isolation, rebinding and retirement\n";
+      return 0;
+    }
     RuntimeShapes::originalCapture=Test::Capture;RuntimeShapes::originalRelease=Test::Release;
     RuntimeShapes::originalReset=Test::Reset;RuntimeShapes::originalTick=Test::Tick;
     RuntimeShapes::originalFrameTick=Test::FrameTick;
@@ -476,7 +1181,19 @@ int main(int argc,char** argv) {
       state(0,0);state(1,0);
       Require(!RuntimeShapes::ActualEnabled(hidden)&&RuntimeShapes::GetEnabled(hidden),"visibility readback contaminated native intent");
       Test::renderMeshes[hidden]=(void*)0x73080;
-      Require(!RuntimeShapes::GetEnabled(hidden),"stale Mesh binding virtualized an unrelated replacement");Test::renderMeshes[hidden]=mesh;
+      Require(RuntimeShapes::GetEnabled(hidden),"Mesh handoff exposed the previous author's visibility");
+      RuntimeShapes::SetEnabled(hidden,false);
+      Test::Enabled(hidden,true);
+      Require(RuntimeShapes::GetEnabled(hidden),"stale Mesh binding shadowed the replacement's native flag");
+      RuntimeShapes::SetEnabled(hidden,false);
+      RuntimeShapes::RetireRenderer(hidden);
+      Test::Enabled(hidden,true);
+      Require(RuntimeShapes::GetEnabled(hidden),"retired Mesh intent shadowed the replacement's native flag");
+      Test::renderMeshes[hidden]=mesh;
+      Require(!RuntimeShapes::GetEnabled(hidden),"returning Mesh lost the native disable");
+      RuntimeShapes::RegisterRenderer(hidden,mesh,true);
+      RuntimeShapes::SetEnabled(hidden,true);
+      state(1,0);
       bool otherThread=true;std::thread reader([&]{otherThread=RuntimeShapes::GetEnabled(hidden);});reader.join();
       Require(!otherThread,"off-thread getter read main-thread-owned visibility bindings");
       auto unrelated=(void*)0x74000;Test::renderEnabled[unrelated]=0;

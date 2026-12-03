@@ -2118,91 +2118,76 @@ void ControlProgramGenerationRegression(){
  auto withGui=source;
  withGui.insert(withGui.find("[ParameterMode]"),"gui_script=ui/panel.lua\ngui_key=F8\ngui_enabled=0\n");
  write(withGui);
- auto gui=D::BuildInstalledGeneration();const auto& declared=gui->packages->front().customGui;
+ auto disabledGui=D::BuildInstalledGeneration();
+ Require(disabledGui->packages->front().customGui.script.empty()&&
+         disabledGui->packages->front().program->actions.count("ActionToggle")&&
+         disabledGui->delta.controlOnlyPackages.count(instance)&&disabledGui->delta.targets.empty(),
+         "default Lua retirement removed native controls or retained scripted UI");
+ auto gui=D::BuildInstalledGeneration({},0,{},true);const auto& declared=gui->packages->front().customGui;
  Require(gui->delta.controlOnlyPackages.count(instance)&&gui->delta.targets.empty()&&
          declared.error.empty()&&declared.script=="ui/panel.lua"&&declared.key.vk==VK_F8&&!declared.enabled,
          "author GUI declaration changed native targets or was lost during installed catalog load");
- D::PublishInstalledGeneration(ui);write(source+"[ActionBad]\ncode=$missing=1\n");
- auto invalid=D::BuildInstalledGeneration();Require(invalid->authors.size()==1&&!invalid->packages->front().loadError.empty()&&invalid->packages->front().program->ui.count("UIMode")&&invalid->delta.removedPackages.empty()&&invalid->delta.controlOnlyPackages.count(instance)&&D::InstalledGenerationFilesUnchanged(*invalid),"invalid edit deleted Mod, lost previous program, or violated precommit file guard");
+ D::PublishInstalledGeneration(ui);write(source+"[RuleBad]\non=parameter.changed($missing)\ndo=call ActionToggle\n");
+ auto invalid=D::BuildInstalledGeneration();Require(invalid->authors.size()==1&&invalid->packages->front().loadError.find("[RuleBad] line ")!=std::string::npos&&invalid->packages->front().program->ui.count("UIMode")&&invalid->delta.removedPackages.empty()&&invalid->delta.controlOnlyPackages.count(instance)&&D::InstalledGenerationFilesUnchanged(*invalid),"invalid Rule edit deleted Mod, lost previous program/diagnostic, or violated precommit file guard");
  D::PublishInstalledGeneration(invalid);write(source);
  auto repaired=D::BuildInstalledGeneration();Require(repaired->packages->front().loadError.empty()&&repaired->packages->front().program->ui.empty(),"repaired INI retained old program/error");
  D::PublishInstalledGeneration(repaired);std::filesystem::remove(root/"mod.ini");auto removed=D::BuildInstalledGeneration();Require(removed->delta.removedPackages.count(instance)&&removed->packages->empty(),"actual Mod removal retained invalid-edit fallback");
  std::cout<<"PASS installed INI controls: nested discovery, shared parser, UI-only delta, invalid edit retains last-good program, repaired edit and actual removal\n";
 }
-void LuaLogicGenerationRegression(){
+void IniRenderGenerationRegression(){
  namespace D=DemandLoadingProbe;
- const auto example=std::filesystem::absolute("examples/EFF-Functions");
- const auto fixture=std::filesystem::absolute("bin")/("eff-lua-catalog-"+std::to_string(GetCurrentProcessId()));
- Require(std::filesystem::create_directory(fixture),"Lua generation fixture exists");
+ const auto fixture=std::filesystem::absolute("bin")/("eff-ini-render-"+std::to_string(GetCurrentProcessId()));
+ Require(std::filesystem::create_directory(fixture),"INI render fixture exists");
  struct Restore {
   std::filesystem::path game,fixture;
   std::shared_ptr<const D::InstalledGeneration> generation;
   ~Restore(){gameDirectory=game;std::atomic_store(&D::installedGeneration,generation);
    std::error_code error;std::filesystem::remove_all(fixture,error);}
  } restore{gameDirectory,fixture,D::CurrentInstalledGeneration()};
- gameDirectory=fixture;const auto mods=fixture/"plugin/mods";
- std::filesystem::create_directories(mods);
+ gameDirectory=fixture;
+ const auto root=fixture/"plugin/mods/EFF-Functions";
+ std::filesystem::create_directories(root);
+ const auto bytes=EiemDirectory::Read("examples/EFF-Functions/mod.ini");
+ const std::string source(bytes.begin(),bytes.end());
+ const auto write=[&](const std::string& text) {
+   std::ofstream out(root/"mod.ini",std::ios::binary|std::ios::trunc);
+   out<<text;
+   Require(bool(out),"write INI render fixture");
+ };
+ write(source);
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>{});
- D::PublishInstalledGeneration(D::BuildInstalledGeneration());
- const auto root=mods/"EFF-Functions";
- std::filesystem::copy(example,root,std::filesystem::copy_options::recursive);
  auto added=D::BuildInstalledGeneration();
- Require(added->packages->empty()&&added->standalone->size()==1&&added->targets.empty(),"logic Mod entered model replacement graph");
+ Require(added->packages->empty()&&added->standalone->size()==1&&added->targets.empty(),"functional Mod entered model replacement graph");
  const auto& owner=added->standalone->front();
  const auto instance=owner.id;
- Require(DeclaredId(owner)=="EFF_Functions"&&owner.functional&&owner.luaScripts.size()==2&&
-         owner.luaScripts[0].global&&owner.luaScripts[0].source&&owner.luaScripts[1].environment&&
-         owner.luaScripts[1].source&&owner.defaults.at("$weather_override")==0&&
-         added->delta.addedPackages.count(instance),"example lost a Lua declaration, script or parameter");
- EiemLuaLogic::Script script;
- Require(script.Load(*owner.luaScripts[0].source,owner.luaScripts[0].path)&&script.Observes(),"dissolve Lua callback failed to load");
- EiemLuaLogic::Script weather;
- Require(weather.Load(*owner.luaScripts[1].source,owner.luaScripts[1].path)&&weather.SetsEnvironment(),
-         "weather Lua callback failed to load");
- auto values=owner.defaults;
- const EiemLuaLogic::Playback playback;
- const EiemLuaLogic::ListShortcuts shortcuts=[]()->const std::vector<EiemLuaLogic::Shortcut>&{
-  static const std::vector<EiemLuaLogic::Shortcut> empty;
-  return empty;
- };
- const auto evaluate=[&](){return weather.Run({values,owner.defaults,playback,shortcuts,nullptr,nullptr,true},{});};
- auto native=evaluate();
- Require(native&&native->environment.Empty(),"disabled character effects still returned a render override");
- Require(owner.program&&owner.program->ui.count("UIWeatherOverride")&&
-         owner.program->ui.at("UISnowIntensity").enabled&&
-         !owner.program->ui.at("UISnowIntensity").enabled->Evaluate(values),
-         "snow slider was editable while character surface override was off");
- values.at("$weather_override")=1;
- values.at("$snow")=1;
- values.at("$snow_intensity")=.25;
- values.at("$wetness_intensity")=0;
- auto forced=evaluate();
- Require(forced&&forced->environment.snow==.25f&&forced->environment.wetness==0.f,
-         "character surface controls did not submit both selected channel values");
- values.at("$wetness")=0;
- forced=evaluate();
- Require(forced&&forced->environment.snow==.25f&&!forced->environment.wetness&&
-         owner.program->ui.at("UISnowIntensity").enabled->Evaluate(values)&&
-         !owner.program->ui.at("UIWetnessIntensity").enabled->Evaluate(values),"individual effect toggles did not release channels and gate sliders");
+ Require(DeclaredId(owner)=="EFF_Functions"&&owner.functional&&owner.program&&
+         owner.program->dissolves.size()==1&&owner.program->surfaces.size()==2&&
+         owner.program->ui.count("UIWeatherOverride")&&added->delta.addedPackages.count(instance)&&
+         added->snapshot.at(instance).files.size()==1,"native functional Mod lost rules, UI or INI-only identity");
+ auto controls=RuntimeControls::PrepareInstalled(added->packages,added->standalone,EiemGlobalConfig{});
+ Require(controls.renderRules.keyboardDissolves&&controls.renderRules.keyboardDissolves->size()==4&&
+         !controls.renderRules.uiDissolves&&controls.renderRules.surfaces.size()==2&&
+         controls.customGuiEnabled.empty(),"native render rules were not prepared before publication");
  D::PublishInstalledGeneration(added);
- {std::ofstream out(root/"weather.lua",std::ios::binary|std::ios::trunc);out<<"return {on_environment=function() end}\n";}
- Require(!D::InstalledGenerationFilesUnchanged(*added),"publishing changed script would accept a stale snapshot");
+ auto changed=source;changed.replace(changed.find("seconds=0.78"),12,"seconds=0.90");
+ write(changed);
+ Require(!D::InstalledGenerationFilesUnchanged(*added),"edited rules passed the old F10 snapshot guard");
  auto edited=D::BuildInstalledGeneration();
  Require(edited->delta.controlOnlyPackages.count(instance)&&edited->delta.targets.empty()&&
-         *edited->standalone->front().luaScripts[1].source!=*owner.luaScripts[1].source&&
-         *edited->standalone->front().luaScripts[0].source==*owner.luaScripts[0].source&&D::InstalledGenerationFilesUnchanged(*edited),
-         "Lua-only edit ignored or rebuilt native targets");
+         edited->standalone->front().program->dissolves.front().profiles.front()->seconds==.90f,
+         "dissolve edit was ignored or requested a model rebuild");
  D::PublishInstalledGeneration(edited);
- std::filesystem::remove(root/"dissolve.lua");
- auto missing=D::BuildInstalledGeneration();
- Require(missing->delta.controlOnlyPackages.count(instance)&&!missing->standalone->front().luaScripts[0].source&&
-         !missing->standalone->front().luaScripts[0].error.empty()&&missing->standalone->front().luaScripts[1].source,
-         "missing script retained stale logic or removed its sibling");
- D::PublishInstalledGeneration(missing);
+ write(changed+"\n[LuaScriptOld]\npath=old.lua\n");
+ auto invalid=D::BuildInstalledGeneration({},0,{},true);
+ Require(invalid->standalone->size()==1&&
+         invalid->standalone->front().loadError.find("replaced by INI")!=std::string::npos&&
+         invalid->standalone->front().program==edited->standalone->front().program,
+         "retired Lua logic was accepted or a rejected edit lost the previous INI rules");
+ D::PublishInstalledGeneration(invalid);
  std::filesystem::remove(root/"mod.ini");
  auto removed=D::BuildInstalledGeneration();
- Require(removed->delta.removedPackages.count(instance)&&removed->standalone->empty(),"removed Lua Mod remained installed");
- std::cout<<"PASS real logic Mod discovery, Format 3 control-only script edits, missing script and removal\n";
+ Require(removed->delta.removedPackages.count(instance)&&removed->standalone->empty(),"removed functional Mod remained installed");
+ std::cout<<"PASS native functional Mod discovery, control-only F10, legacy logic rejection and removal\n";
 }
 void CharacterAppearanceRegression(){
  namespace D=DemandLoadingProbe;namespace G=DemandGenerationReload;namespace C=EiemCharacterMods;
@@ -3116,7 +3101,7 @@ void GlobalMaterialCloneRegression(){
  using namespace FullResourceReload;
  Reset();
  RuntimeShapes::enabled=true;
- RuntimeControls::environmentScripts={{0,0}};
+ RuntimeControls::renderRules.surfaces.push_back({});
  const std::string character="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0040_sweetpie_postmodel.prefab";
  const std::string scenery="assets/beyond/dynamicassets/gameplay/prefabs/scene/fixture.prefab";
  const auto resourceRevision=ownerRevision;
@@ -3150,7 +3135,7 @@ void GlobalMaterialCloneRegression(){
  fixtureProxyHash=0x4A12;
  ProxyPreload(instance,false,nullptr);
  Require(liveMaterialClones.empty(),"unselected scene prefab was tracked");
- EiemLuaLogic::MaterialOverride rule;
+ EiemControlRenderRules::MaterialOverride rule;
  rule.path=scenery;
  RuntimeControls::materialOverrides={rule};
  api.cloneDone=(void*)31;api.cloneResults=(void*)182;scheduleDone[cloneOperation]=false;
@@ -3165,7 +3150,7 @@ void GlobalMaterialCloneRegression(){
  Require(cloneResultReads==1&&pendingMaterialClones.empty()&&liveMaterialClones.at(restoredRoot).path==scenery&&
          liveControlledClones.empty()&&RuntimeShapes::bound.empty()&&ownerRevision==resourceRevision&&
          !leaseRequests&&!sceneQueries,"path-selected scene target bypassed native ownership or touched the resource selection");
- RuntimeControls::materialOverrides.clear();RuntimeControls::environmentScripts.clear();
+ RuntimeControls::materialOverrides.clear();RuntimeControls::renderRules.surfaces.clear();
  RuntimeShapes::enabled=false;
  Reset();
  std::cout<<"PASS global material ownership: original characters before enable, exact scene path, async completion and native release\n";
@@ -5313,7 +5298,7 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--unloaded-prefab-proxy"){PrefabProxyAlreadyUnloadedRegression();std::cout<<"PASS historical unloaded prefab proxy retirement preserves the active-holder barrier\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--retained-world-owner"){PrefabProxyRetainedWorldOwnerRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--installed-controls"){StandaloneControlPublicationRegression();return 0;}
-  if(argc==2&&std::string(argv[1])=="--lua-generation"){LuaLogicGenerationRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--ini-render-generation"){IniRenderGenerationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--toggle-mods"){ToggleModsRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--character-appearance"){CharacterAppearanceRegression();return 0;}
   if(argc==3&&std::string(argv[1])=="--installed-character-appearance"){InstalledCharacterAppearanceRegression(argv[2]);return 0;}
@@ -5329,6 +5314,7 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--generation-root-lifetime"){PreparedGenerationRootLifetimeRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--retarget-native-routes"){NativeSourceRouteIsolationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--retired-generation-index"){RetiredGenerationRouteIndexRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--dead-proxy-observations"){DeadProxyObservationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--deferred-shared-retirement"){DeferredSharedRetirementRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--removed-dependency-mesh"){Entry::logFile=stdout;RemovedDependencyMeshGenerationRegression();RemovedDependencyMeshGenerationRegression(true);RemovedDependencyMeshGenerationRegression(true,true);RemovedDependencyMeshGenerationRegression(true,false,false,true);Entry::logFile=nullptr;return 0;}
   if(argc==3&&std::string(argv[1])=="--effect-shared-inputs"){RealEffectSharedInputRegression(std::filesystem::u8path(argv[2]));return 0;}
@@ -5360,6 +5346,7 @@ int main(int argc,char** argv){
   check("prepared generation Prefab lifetime",PreparedGenerationRootLifetimeRegression);
   check("native source routes cannot bypass the generation graph",NativeSourceRouteIsolationRegression);
   check("retired generation reclaims native and VFS routes",RetiredGenerationRouteIndexRegression);
+  check("collected native proxy observations are removed",DeadProxyObservationRegression);
   check("queued shared retirement progresses without another request",DeferredSharedRetirementRegression);
   check("removed dependency-only Mesh restores native resources",[]{RemovedDependencyMeshGenerationRegression();RemovedDependencyMeshGenerationRegression(true);RemovedDependencyMeshGenerationRegression(true,true);RemovedDependencyMeshGenerationRegression(true,false,true);});
   check("story PFB late Mesh dependency discovery",[]{RemovedDependencyMeshGenerationRegression(true,false,false,true);});
@@ -5401,6 +5388,65 @@ int main(int argc,char** argv){
     RuntimeShapes::bound.clear();RuntimeShapes::specs=std::move(specs);RuntimeShapes::variables=std::move(variables);RuntimeShapes::originalEnabledSetter=setter;staticRenderers=false;Reset();
   });
   check("UI model completion visibility",UIControlCompletionRegression);
+  check("reused Renderer restores native visibility across Mesh ownership changes",[]{
+    Reset();RuntimeShapes::enabled=true;
+    auto setter=RuntimeShapes::originalEnabledSetter;
+    auto getter=RuntimeShapes::originalEnabledGetter;
+    auto name=RuntimeShapes::api.name;
+    auto mainThread=RuntimeShapes::visibilityThread.exchange(GetCurrentThreadId());
+    RuntimeShapes::api.name=(void*)4;
+    RuntimeShapes::api.getEnabled=(void*)110;
+    RuntimeShapes::originalEnabledGetter=[](void*){return staticEnabled!=0;};
+    RuntimeShapes::originalEnabledSetter=[](void* renderer,bool value){
+      Require(renderer==oldRenderer,"restoring visibility touched a different Renderer");
+      staticEnabled=value;
+    };
+    auto method=il2cpp_runtime_invoke;
+    static bool oldMeshReleased=false;
+    il2cpp_runtime_invoke=[](void* fn,void* self,void** args,void** error)->void*{
+      if(fn==(void*)4&&self==newMesh){*error=nullptr;return StringValue("VanillaMesh");}
+      if(fn==(void*)2&&args[0]==oldMesh&&oldMeshReleased){*error=nullptr;return &no;}
+      return Invoke(fn,self,args,error);
+    };
+    auto& spec=RuntimeShapes::specs.at("marker");
+    spec.package="Reusable";
+    RuntimeShapes::variables[spec.package]={};
+    spec.visible=EiemExpression::Make();
+    enum class Handoff { Frame, Registration, ReleasedMesh, RetiredRenderer };
+    enum class NativeDisable { Never, BeforeSwap, AfterSwap };
+    for(auto handoff:{Handoff::Frame,Handoff::Registration,Handoff::ReleasedMesh,Handoff::RetiredRenderer})
+    for(auto nativeDisable:{NativeDisable::Never,NativeDisable::BeforeSwap,NativeDisable::AfterSwap}){
+      identitySameMesh=false;oldMeshReleased=false;staticEnabled=1;
+      RuntimeShapes::RegisterRenderer(oldRenderer,oldMesh);
+      Require(!staticEnabled,"old author part was not hidden");
+      if(nativeDisable==NativeDisable::BeforeSwap)RuntimeShapes::SetEnabled(oldRenderer,false);
+      if(handoff==Handoff::RetiredRenderer){
+        RuntimeShapes::RetireRenderer(oldRenderer);
+        Require(!staticEnabled,"retirement changed an authored Mesh the game still owned");
+      }
+      identitySameMesh=true;
+      oldMeshReleased=handoff==Handoff::ReleasedMesh;
+      Require(RuntimeShapes::GetEnabled(oldRenderer)==(nativeDisable!=NativeDisable::BeforeSwap),
+              "the game read author visibility while the reused Renderer switched Meshes");
+      if(nativeDisable==NativeDisable::AfterSwap)RuntimeShapes::SetEnabled(oldRenderer,false);
+      if(handoff==Handoff::Registration||handoff==Handoff::RetiredRenderer)
+        RuntimeShapes::RegisterRenderer(oldRenderer,newMesh);
+      else RuntimeShapes::ApplyOutputs(2);
+      Require(bool(staticEnabled)==(nativeDisable==NativeDisable::Never)&&!RuntimeShapes::bound.count(oldRenderer)&&
+              !RuntimeShapes::retiredNativeIntents.count(oldRenderer),
+              "a reused native Renderer retained the previous author's visibility");
+    }
+    oldMeshReleased=false;
+    il2cpp_runtime_invoke=method;
+    RuntimeShapes::api.name=name;
+    RuntimeShapes::originalEnabledSetter=setter;
+    RuntimeShapes::originalEnabledGetter=getter;
+    RuntimeShapes::visibilityThread=mainThread;
+    RuntimeShapes::enabled=false;
+    RuntimeShapes::variables.erase("Reusable");
+    Reset();
+    std::cout<<"PASS reused Renderer restores the game's enabled state when a Mod relinquishes its Mesh\n";
+  });
   check("UI delayed completion keeps displayed model",UIDelayedCompletionRegression);
   check("UI asynchronous proxy retains candidate route",UILateProxyRoutingRegression);
   check("UI wait retains newly cached prefab aliases",UIWaitCachedAliasRegression);

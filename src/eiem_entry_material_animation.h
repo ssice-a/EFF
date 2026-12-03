@@ -38,7 +38,7 @@ struct Dissolve {
   float position=0;
   Components direction{};
  };
- std::shared_ptr<const EiemLuaLogic::Dissolve> profile;
+ std::shared_ptr<const EiemControlRenderRules::Dissolve> profile;
  Ref keyword,texture;
  int progress=0,mask=0;
  std::vector<std::pair<int,float>> floats;
@@ -66,7 +66,6 @@ struct Bound {
 };
 std::map<void*,Bound> bound;bool enabled=false;uint64_t revision=0;
 std::set<void*> dissolving;
-size_t transientMaterials=0;
 void CancelDissolve(void* renderer) noexcept;
 struct DissolveTextureLease {FullResourceReload::Lease lease;uint64_t revision;ULONGLONG lastUsed;};
 std::map<std::string,DissolveTextureLease> dissolveTextures;
@@ -373,7 +372,6 @@ void Forget(void* renderer){
   return;
  }
  Retire(it->second);
- if(it->second.transient)--transientMaterials;
  bound.erase(it);hasBindings.store(!bound.empty(),std::memory_order_relaxed);
 }
 ReleaseScope::ReleaseScope(){++releaseDepth;}
@@ -385,6 +383,7 @@ ReleaseScope::~ReleaseScope(){
 void Suspend(void* renderer){
  auto b=Find(renderer);
  if(!b)return;
+ if(b->transient){Forget(renderer);return;}
  dissolving.erase(renderer);b->dissolve.reset();
  b->suspended=true;
  try{Stop(*b);}catch(const std::exception& e){Failed(*b,"suspend",e);}
@@ -428,10 +427,16 @@ void Register(void* renderer,void* mesh,const RuntimeControls::Spec& spec) try {
   }
  }
  auto graph=RuntimeControls::controlGraph;if(!graph)return;const Package* owner=nullptr;for(const auto& p:*graph)if(p.id==spec.package)owner=&p;if(!owner)return;
- std::map<std::string,Property> properties;for(const auto& row:owner->materialTracks)if(row.second.material==spec.material){const auto& t=row.second;auto& property=properties[t.property];Require(property.kind.empty()||property.kind==t.kind,"material animated property type differs");property.kind=t.kind;property.name=t.property;Require(property.channels.emplace(t.component,row.first).second,"material animated component duplicate");}
+ std::map<std::string,Property> properties;for(const auto& [variable,track]:owner->materialTracks){
+  if(track.material!=spec.material||(!track.part.empty()&&track.part!=spec.part))continue;
+  auto& property=properties[track.property];
+  Require(property.kind.empty()||property.kind==track.kind,"material animated property type differs");
+  property.kind=track.kind;property.name=track.property;
+  Require(property.channels.emplace(track.component,variable).second,"material animated component duplicate");
+ }
  if(prior!=bound.end()){
   auto& b=prior->second;
-  if(b.transient&&!properties.empty()){b.transient=false;--transientMaterials;}
+  if(!properties.empty())b.transient=false;
   Define(b,*owner,Describe(b.sourceMaterial.Get(),std::move(properties),spec.part));return;
  }
  if(properties.empty())return;performance.hit=true;
@@ -485,14 +490,20 @@ void UpdateDissolveTextures(){
   if(lease.handle.Get()&&!lease.done){
    auto self=R::Self(lease.handle,R::api.handleClass);
    lease.done=Scalar<unsigned char>(R::api.done,self)!=0;
-   if(lease.done&&!stale&&!Scalar<unsigned char>(R::api.error,self)){
-    R::SourceReadScope scope;lease.source=Ref::Make(Call(R::api.get,self),false);
+   if(lease.done&&!stale)try{
+    if(!Scalar<unsigned char>(R::api.error,self)){
+     R::SourceReadScope scope;lease.source=Ref::Make(Call(R::api.get,self),false);
+    }
+   }catch(const std::exception& error){
+    Log("[LUA-DISSOLVE-GAP] path=%s mask=%s",it->first.c_str(),error.what());
    }
    if(lease.done)
     Log("[LUA-DISSOLVE-TEXTURE] path=%s ready=%d stale=%d",it->first.c_str(),int(bool(lease.source.Get())),int(stale));
   }
-  if((stale||now-it->second.lastUsed>30000)&&lease.done){
-   R::Dispose(lease);it=dissolveTextures.erase(it);
+  if(lease.done&&(stale||!lease.source.Get()||now-it->second.lastUsed>30000)){
+   auto retired=dissolveTextures.extract(it++);
+   try{R::Dispose(retired.mapped().lease);}
+   catch(const std::exception& error){Log("[LUA-DISSOLVE-GAP] path=%s retireMask=%s",retired.key().c_str(),error.what());}
   }else ++it;
  }
 }
@@ -507,7 +518,11 @@ void WriteDissolve(Bound& b,void* current){
 void CancelDissolve(void* renderer) noexcept {
  if(!dissolving.erase(renderer))return;
  auto it=bound.find(renderer);if(it==bound.end())return;
- auto& b=it->second;b.dissolve.reset();
+ auto& b=it->second;
+ // A dissolve-only binding owns no authored tracks. Restore the native slot
+ // and retire the copy as soon as the transition stops.
+ if(b.transient){Forget(renderer);return;}
+ b.dissolve.reset();
  if(b.renderer.Get()!=renderer){Forget(renderer);return;}
  try{
   if(!RuntimeShapes::Alive(renderer))return;
@@ -535,7 +550,7 @@ void RetireDissolve(void* renderer) noexcept {
  CancelDissolve(renderer);
 }
 bool TryDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,float initial,bool target,
-                 const std::shared_ptr<const EiemLuaLogic::Dissolve>& profile,
+                 const std::shared_ptr<const EiemControlRenderRules::Dissolve>& profile,
                  const Ref& source,const Ref& shader,Ref current) {
  auto prior=bound.find(renderer);
  if(initial==float(target)){CancelDissolve(renderer);return true;}
@@ -587,12 +602,10 @@ bool TryDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,flo
      (prior==bound.end()?current.Get()!=source.Get():!IsBaseSlot(prior->second,current.Get())))return false;
  }
  if(prior==bound.end()){
-  if(transientMaterials>=128)return false;
   Bound b;b.renderer=Ref::Make(renderer,true);b.mesh=Ref::Make(mesh,false);
   b.baseline=Block();b.work=Block();b.sourceMaterial=source;
   b.package=spec.package;b.marker=spec.marker;b.material=spec.material;b.definitionRevision=RuntimeControls::revision;
   b.transient=true;prior=bound.emplace(renderer,std::move(b)).first;
-  ++transientMaterials;
   unityThread.store(GetCurrentThreadId(),std::memory_order_relaxed);hasBindings.store(true,std::memory_order_relaxed);
  }
  auto& b=prior->second;
@@ -606,13 +619,23 @@ bool TryDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,flo
  }
  return true;
 }
+bool CanRenderDissolve(void* renderer){
+ const auto& shapes=RuntimeShapes::api;
+ if(shapes.forceRenderingOff&&Scalar<unsigned char>(shapes.forceRenderingOff,renderer))return false;
+ if(!shapes.rendererGameObject||!shapes.activeInHierarchy)return true;
+ // An incoming part may have Renderer.enabled=false due to its author state.
+ // Only native hierarchy and force-off state can rule it out here.
+ auto object=Call(shapes.rendererGameObject,renderer);
+ return object&&Scalar<unsigned char>(shapes.activeInHierarchy,object)!=0;
+}
 void BeginDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,bool previous,bool target) try {
  if(!enabled||!api.keywordOn||!api.keywordOff||!api.keywordEnabled||!api.keywordIndex||!api.keywordCount||
     !FullResourceReload::api.shader||!api.shadowMode||
     !originalSetMaterial||!originalSetMaterialArray)return;
  const auto entry=RuntimeControls::partTransitions.find({spec.package,spec.part});
  if(entry!=RuntimeControls::partTransitions.end()&&entry->second.visible==target&&!entry->second.profiles->empty()&&
-    (dissolving.size()<64||dissolving.count(renderer))&&Scalar<int>(api.shadowMode,renderer)!=3){
+    (dissolving.size()<64||dissolving.count(renderer))&&CanRenderDissolve(renderer)&&
+    RuntimeShapes::ModelRendered(renderer)&&Scalar<int>(api.shadowMode,renderer)!=3){
   auto prior=bound.find(renderer);
   const float initial=prior!=bound.end()&&prior->second.dissolve&&
       prior->second.dissolve->revision==RuntimeControls::revision?prior->second.dissolve->amount:float(previous);
@@ -779,7 +802,8 @@ void Install(void** assemblies,size_t count){try{
  if(nativeSet)Entry::InstallAddress(nativeSet,"Renderer.SetMaterial",(void*)SetMaterial,(void**)&originalSetMaterial);
  if(nativeArray)Entry::InstallAddress(nativeArray,"Renderer.SetMaterialArray",(void*)SetMaterialArray,(void**)&originalSetMaterialArray);
  Log("[MATERIAL-ANIMATION-READY] rendererSlotOwnership=1 gameBlockPreserved=1 slotAssignments=%d arrayAssignments=%d workerUnityCalls=0",int(originalSetMaterial!=nullptr),int(originalSetMaterialArray!=nullptr));
- Log("[LUA-DISSOLVE-READY] keywordValidation=%d directionalCutoff=%d",
-     int(api.keywordIndex&&api.keywordCount),int(api.rendererBounds&&api.materialVector&&api.setVector));
+ Log("[LUA-DISSOLVE-READY] keywordValidation=%d directionalCutoff=%d modelVisibility=%d",
+     int(api.keywordIndex&&api.keywordCount),int(api.rendererBounds&&api.materialVector&&api.setVector),
+     int(RuntimeShapes::api.rendererVisible||RuntimeShapes::api.rendererVisibleIcall));
  }catch(const std::exception& e){enabled=false;Log("[MATERIAL-ANIMATION-GAP] install=%s existingModStartupPreserved=1",e.what());}}
 }

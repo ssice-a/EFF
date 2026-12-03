@@ -89,9 +89,14 @@ int main() {
             "legacy effects_reload setting changed or invalidated the unified F10 binding");
     Require(!defaultConfig.detailedDiagnostics&&!legacyConfig.detailedDiagnostics,
             "detailed native diagnostics enabled without an explicit opt-in");
+    std::istringstream compatibilityText("[Compatibility]\nlegacy_lua_panels=true\n");
+    EiemGlobalConfig compatibilityConfig;
+    Require(!defaultConfig.legacyLuaPanels&&!legacyConfig.legacyLuaPanels&&
+            EiemParseGlobalConfig(compatibilityText,&compatibilityConfig,configError)&&compatibilityConfig.legacyLuaPanels,
+            "Lua panel compatibility ran by default or could not be explicitly enabled");
     std::ifstream distributionText("config/eff.ini");EiemGlobalConfig distributionConfig;
     Require(distributionText&&EiemParseGlobalConfig(distributionText,&distributionConfig,configError)&&
-            !distributionConfig.detailedDiagnostics&&distributionConfig.reload.vk==defaultConfig.reload.vk&&
+            !distributionConfig.detailedDiagnostics&&!distributionConfig.legacyLuaPanels&&distributionConfig.reload.vk==defaultConfig.reload.vk&&
             distributionConfig.gui.vk==defaultConfig.gui.vk&&distributionConfig.disableCameraFade==defaultConfig.disableCameraFade&&
             defaultConfig.toggleMods.vk==VK_F11&&distributionConfig.toggleMods==defaultConfig.toggleMods&&
             distributionConfig.modTextureMaxSize==0&&defaultConfig.modTextureMaxSize==0,

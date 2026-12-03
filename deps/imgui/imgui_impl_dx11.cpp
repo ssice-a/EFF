@@ -85,7 +85,6 @@ struct ImGui_ImplDX11_Data
 {
     ID3D11Device*               pd3dDevice;
     ID3D11DeviceContext*        pd3dDeviceContext;
-    IDXGIFactory*               pFactory;
     ID3D11Buffer*               pVB;
     ID3D11Buffer*               pIB;
     ID3D11VertexShader*         pVertexShader;
@@ -644,21 +643,9 @@ bool    ImGui_ImplDX11_Init(ID3D11Device* device, ID3D11DeviceContext* device_co
     platform_io.DrawCallback_SetSamplerLinear = ImGui_ImplDX11_DrawCallback_SetSamplerLinear;
     platform_io.DrawCallback_SetSamplerNearest = ImGui_ImplDX11_DrawCallback_SetSamplerNearest;
 
-    // Get factory from device
-    IDXGIDevice* pDXGIDevice = nullptr;
-    IDXGIAdapter* pDXGIAdapter = nullptr;
-    IDXGIFactory* pFactory = nullptr;
-
-    // Device/context are the renderer's actual requirements. Factory lookup is
-    // optional (the single-window renderer never uses it to create swap chains).
-    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&pDXGIDevice))))
-        if (SUCCEEDED(pDXGIDevice->GetParent(IID_PPV_ARGS(&pDXGIAdapter))))
-            pDXGIAdapter->GetParent(IID_PPV_ARGS(&pFactory));
-    if (pDXGIDevice) pDXGIDevice->Release();
-    if (pDXGIAdapter) pDXGIAdapter->Release();
+    // EFF passes an offscreen device and paints the window through GDI.
     bd->pd3dDevice = device;
     bd->pd3dDeviceContext = device_context;
-    bd->pFactory = pFactory;
     bd->pd3dDevice->AddRef();
     bd->pd3dDeviceContext->AddRef();
 
@@ -673,7 +660,6 @@ void ImGui_ImplDX11_Shutdown()
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
 
     ImGui_ImplDX11_InvalidateDeviceObjects();
-    if (bd->pFactory)             { bd->pFactory->Release(); }
     if (bd->pd3dDevice)           { bd->pd3dDevice->Release(); }
     if (bd->pd3dDeviceContext)    { bd->pd3dDeviceContext->Release(); }
 

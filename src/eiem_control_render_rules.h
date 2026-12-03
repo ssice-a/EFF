@@ -1,0 +1,165 @@
+#pragma once
+#include "eiem_expression.h"
+#include "eiem_file_io.h"
+#include <array>
+#include <cfloat>
+#include <map>
+#include <optional>
+#include <set>
+
+namespace EiemControlRenderRules {
+struct Dissolve {
+  struct Cutoff {
+    std::string position, direction;
+    std::array<float,3> axis{};
+    float padding=0;
+    bool reverse=false;
+    bool worldSpace=false;
+  };
+  float seconds=.25f, visible=0, hidden=1;
+  std::string shader, keyword, progress, mask, texture;
+  std::map<std::string,float> floats;
+  std::map<std::string,std::array<float,4>> colors;
+  std::optional<Cutoff> cutoff;
+  float Value(float visibility)const {return float(double(hidden)+(double(visible)-hidden)*visibility);}
+};
+using DissolveProfiles=std::vector<std::shared_ptr<const Dissolve>>;
+struct DissolveRule {
+  DissolveProfiles profiles;
+  int priority=0;
+  bool keyboardOnly=true;
+  std::string id;
+};
+struct MaterialOverride {
+  enum Kind { Float, Color, Vector };
+  std::string shader,mesh,path,property;
+  Kind kind=Float;
+  std::array<float,4> values{};
+};
+struct CharacterSurface {
+  enum Channel { Wetness, Snow } channel=Wetness;
+  std::shared_ptr<EiemExpression> enabled,value;
+  int priority=0;
+  std::string id;
+};
+struct SurfaceValues {
+  std::optional<float> wetness,snow;
+};
+inline bool IsSection(const std::string& id) {
+  return id.rfind("Dissolve",0)==0||id.rfind("CharacterSurface",0)==0;
+}
+inline bool IsRuleSection(const std::string& id) {
+  return id.rfind("Rule",0)==0||id.rfind("Transition",0)==0||id.rfind("ClothProfile",0)==0;
+}
+inline int Priority(const std::string& input) {
+  double number=0;
+  if(!EiemNumber(input,&number)||number!=std::trunc(number)||number < -1000||number > 1000)
+    throw std::runtime_error("priority requires an integer from -1000 to 1000");
+  return int(number);
+}
+inline std::vector<std::string> List(const std::string& text) {
+  std::vector<std::string> items;
+  size_t start=0;
+  do {
+    const auto end=text.find(',',start);
+    auto item=text.substr(start,end==text.npos?end:end-start);
+    const auto first=item.find_first_not_of(" \t");
+    if(first==item.npos)throw std::runtime_error("empty list element");
+    items.push_back(item.substr(first,item.find_last_not_of(" \t")-first+1));
+    if(end==text.npos)break;
+    start=end+1;
+  }while(true);
+  return items;
+}
+inline float Float(const std::string& text) {
+  double result=0;
+  if(!EiemNumber(text,&result)||std::abs(result)>FLT_MAX)throw std::runtime_error("expected finite Shader float");
+  return float(result);
+}
+template<size_t Size> std::array<float,Size> Vector(const std::string& text) {
+  const auto values=List(text);
+  if(values.size()!=Size)throw std::runtime_error("incorrect vector component count");
+  std::array<float,Size> result{};
+  for(size_t i=0;i<Size;++i)result[i]=Float(values[i]);
+  return result;
+}
+inline DissolveRule ReadDissolve(const std::map<std::string,std::string>& fields) {
+  const auto get=[&](const char* key,const char* fallback) {
+    const auto found=fields.find(key);
+    return found==fields.end()?std::string(fallback):found->second;
+  };
+  const auto check=[](bool ok,const char* message) {
+    if(!ok)throw std::runtime_error(message);
+  };
+  const auto flag=[&](const std::string& text) {
+    check(text=="true"||text=="false"||text=="0"||text=="1","expected true or false");
+    return text=="true"||text=="1";
+  };
+  const auto symbol=[&](std::string name) {
+    check(!name.empty()&&name.size()<=256&&name.find_first_not_of(
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")==name.npos,"invalid Shader symbol");
+    return name;
+  };
+  DissolveRule rule;
+  rule.priority=Priority(get("priority","0"));
+  const auto trigger=get("trigger","keyboard");
+  check(trigger=="keyboard"||trigger=="shortcut","dissolve trigger must be keyboard or shortcut");
+  rule.keyboardOnly=trigger=="keyboard";
+  Dissolve profile;
+  profile.seconds=Float(fields.at("seconds"));
+  check(profile.seconds>=.05f&&profile.seconds<=2.f,"dissolve seconds must be 0.05 to 2");
+  profile.keyword=symbol(fields.at("keyword"));
+  profile.progress=symbol(fields.at("progress"));
+  profile.visible=Float(get("visible","0"));
+  profile.hidden=Float(get("hidden","1"));
+  profile.mask=get("mask","");
+  profile.texture=get("texture","");
+  check(profile.texture.empty()||(profile.texture.size()<=512&&EiemRelativeFilePath(profile.texture)&&
+    profile.texture.rfind("assets/",0)==0&&!profile.mask.empty()),"dissolve texture requires a logical assets/ path and mask");
+  std::set<std::string> properties{profile.progress};
+  const auto property=[&](const std::string& name){
+    auto value=symbol(name);
+    check(properties.insert(value).second,"duplicate dissolve property");
+    return value;
+  };
+  if(!profile.mask.empty())property(profile.mask);
+  if(fields.count("cutoff.position")||fields.count("cutoff.direction")||fields.count("cutoff.axis")||
+     fields.count("cutoff.space")||fields.count("cutoff.padding")||fields.count("cutoff.reverse")){
+    auto& cutoff=profile.cutoff.emplace();
+    cutoff.position=property(fields.at("cutoff.position"));
+    cutoff.direction=property(fields.at("cutoff.direction"));
+    cutoff.axis=Vector<3>(fields.at("cutoff.axis"));
+    double squared=0;
+    for(const auto component:cutoff.axis)squared+=double(component)*component;
+    check(squared>0,"cutoff axis must be nonzero");
+    const auto length=std::sqrt(squared);
+    for(auto& component:cutoff.axis)component=float(component/length);
+    const auto space=get("cutoff.space","local");
+    check(space=="world"||space=="local","cutoff space must be local or world");
+    cutoff.worldSpace=space=="world";
+    cutoff.padding=Float(get("cutoff.padding","0"));
+    check(cutoff.padding>=0&&cutoff.padding<=1,"cutoff padding must be 0 to 1");
+    cutoff.reverse=flag(get("cutoff.reverse","false"));
+  }
+  check(profile.cutoff||profile.visible!=profile.hidden,"dissolve endpoints must differ without a cutoff");
+  const std::set<std::string> keys{"enabled","priority","trigger","shaders","seconds","keyword","progress","visible","hidden",
+    "mask","texture","cutoff.position","cutoff.direction","cutoff.axis","cutoff.space","cutoff.padding","cutoff.reverse"};
+  for(const auto& [key,value]:fields){
+    if(key.rfind("float.",0)==0)
+      profile.floats.emplace(property(key.substr(6)),Float(value));
+    else if(key.rfind("color.",0)==0)
+      profile.colors.emplace(property(key.substr(6)),Vector<4>(value));
+    else if(!keys.count(key))throw std::runtime_error("unknown dissolve field: "+key);
+  }
+  check(profile.floats.size()<=16&&profile.colors.size()<=4,"too many dissolve Shader properties");
+  std::set<std::string> shaders;
+  const bool enabled=flag(get("enabled","true"));
+  for(const auto& shader:List(fields.at("shaders"))){
+    check(shader.size()<=256&&shaders.size()<16&&shaders.insert(shader).second,"invalid or duplicate dissolve Shader");
+    if(!enabled)continue;
+    profile.shader=shader;
+    rule.profiles.push_back(std::make_shared<const Dissolve>(profile));
+  }
+  return rule;
+}
+} // namespace EiemControlRenderRules

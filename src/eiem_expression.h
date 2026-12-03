@@ -16,6 +16,7 @@ struct EiemExpression {
             Greater, GreaterEqual, And, Or, Add, Subtract, Multiply, Divide, Modulo } op = Number;
   double number = 0;
   std::string variable;
+  size_t variableSlot = size_t(-1);
   std::shared_ptr<EiemExpression> left, right;
 
   // Last-reference releases drain an intrusive queue. Long expressions never
@@ -53,12 +54,14 @@ struct EiemExpression {
     }
     return true;
   }
-  double Evaluate(const EiemVariables &variables) const {
+  template<class Read> double EvaluateWith(const Read& read) const {
+    if (op == Number) return number;
+    if (op == Variable) return read(*this);
     struct Frame {const EiemExpression* node;unsigned phase=0;double lhs=0;};
     thread_local std::vector<Frame> stack;stack.clear();stack.push_back({this});double value=0;
     while(!stack.empty()) {
       auto& frame=stack.back();auto node=frame.node;
-      if(node->op==Number||node->op==Variable){value=node->op==Number?node->number:variables.at(node->variable);stack.pop_back();continue;}
+      if(node->op==Number||node->op==Variable){value=node->op==Number?node->number:read(*node);stack.pop_back();continue;}
       if(frame.phase==0){frame.phase=1;stack.push_back({node->left.get()});continue;}
       if(frame.phase==1){
         if(node->op==Not||node->op==Negative){value=node->op==Not?double(!value):-value;stack.pop_back();continue;}
@@ -79,6 +82,12 @@ struct EiemExpression {
       }if(!std::isfinite(value))throw std::runtime_error("expression result is nonfinite");stack.pop_back();
     }
     return value;
+  }
+  double Evaluate(const EiemVariables& variables) const {
+    return EvaluateWith([&](const EiemExpression& node){return variables.at(node.variable);});
+  }
+  double EvaluateSlots(const std::vector<double>& values) const {
+    return EvaluateWith([&](const EiemExpression& node){return values[node.variableSlot];});
   }
 };
 

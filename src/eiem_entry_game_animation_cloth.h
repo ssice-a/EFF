@@ -190,6 +190,7 @@ struct Input {
 
 struct Projection {
   std::vector<Input> inputs;
+  std::map<void*,EiemAuthorBoneAnimation::TransformSample> outputs;
   std::vector<std::pair<Ref,Weights>> weights;
   void* array=nullptr;
   bool reading=false;
@@ -207,16 +208,17 @@ struct ProjectedTransforms {
   size_t applied=0;
 
   template<class ReadPose>
-  void Apply(const std::vector<Input>& inputs,const ReadPose& readPose) {
+  void Apply(const Projection& active,bool writing,const ReadPose& readPose) {
+    const auto& inputs=active.inputs;
     restore.reserve(inputs.size());
     for(const auto& input:inputs){
       auto transform=input.transform.Get();
       Require(RuntimeShapes::Alive(transform),"display cloth Transform retired");
       const auto current=readPose(transform);
-      if(current==input.pose)continue;
+      if(current==input.pose&&(!writing||!active.outputs.count(transform)))continue;
       restore.push_back({input.transform,current});
       ++applied;
-      RuntimeBones::Write(transform,input.pose);
+      if(current!=input.pose)RuntimeBones::Write(transform,input.pose);
     }
   }
 
@@ -237,13 +239,13 @@ void Complete(JobHandle& handle) {
 }
 
 template<class Schedule>
-bool ScheduleWithPose(Projection& active,JobHandle* dependency,JobHandle& result,const Schedule& schedule) {
+bool ScheduleWithPose(Projection& active,JobHandle* dependency,JobHandle& result,bool writing,const Schedule& schedule) {
   // Before applying any Transform changes, finish a job that may still read
   // from the same TransformAccessArray. Complete this job before restoring
   // the pose, so the native worker can never observe a half-restored rig.
   Complete(*dependency);
   ProjectedTransforms temporary;
-  try {temporary.Apply(active.inputs,ReadNativePose);}
+  try {temporary.Apply(active,writing,ReadNativePose);}
   catch(const std::exception& error){
     static unsigned reports=0;
     if(reports<4){++reports;Log("[GAME-ANIMATION-CLOTH-GAP] project display pose=%s",error.what());}
@@ -251,6 +253,9 @@ bool ScheduleWithPose(Projection& active,JobHandle* dependency,JobHandle& result
   }
   schedule();
   Complete(result);
+  if(writing)for(auto& [transform,pose]:active.outputs)try {
+    if(RuntimeShapes::Alive(transform))pose=ReadNativePose(transform);
+  }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] read solved pose=%s",error.what());}
   return true;
 }
 
@@ -267,7 +272,7 @@ JobHandle ReadTransform(void* manager,JobHandle dependency,void* method) {
 void ScheduleRead(void* params,void* array,int batch,JobHandle* result) {
   auto schedule=[&]{originalScheduleRead(params,array,batch,result);};
   if(projection&&projection->reading&&array&&
-     ScheduleWithPose(*projection,static_cast<JobHandle*>(params),*result,schedule)){
+     ScheduleWithPose(*projection,static_cast<JobHandle*>(params),*result,false,schedule)){
     projection->array=array;
     return;
   }
@@ -281,7 +286,7 @@ void ScheduleWrite(void* params,void* array,JobHandle* result) {
   // rotation/position. Let Unity convert those against the displayed parent.
   if(projection&&array&&projection->array==array&&!projection->reading){
     projection->array=nullptr;
-    if(ScheduleWithPose(*projection,static_cast<JobHandle*>(params),*result,schedule)){
+    if(ScheduleWithPose(*projection,static_cast<JobHandle*>(params),*result,true,schedule)){
       projection->wrote=true;
       return;
     }

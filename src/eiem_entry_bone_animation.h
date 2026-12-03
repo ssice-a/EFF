@@ -259,7 +259,8 @@ void Register(void* renderer,const RuntimeControls::Spec& spec) {
       RuntimeGameBones::Forget(renderer);
       Log("[GAME-ANIMATION-BIND-GAP] package=%s part=%s reason=%s",spec.package.c_str(),spec.part.c_str(),error.what());
     }
-    if(skeleton&&(!paths->empty()||!skeleton->retargets.empty()))BindPalette(renderer,spec,*skeleton,palette,*paths);
+    if(skeleton&&(!paths->empty()||!skeleton->retargets.empty()))
+      BindPalette(renderer,spec,*skeleton,palette,*paths);
   }catch(const std::exception& error){
     Forget(renderer);
     Log("[BONE-ANIMATION-BIND-GAP] package=%s part=%s reason=%s",spec.package.c_str(),spec.part.c_str(),error.what());

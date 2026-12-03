@@ -14,6 +14,7 @@ struct EiemGlobalConfig {
   bool disableCameraFade = true;
   bool detailedDiagnostics = false;
   unsigned modTextureMaxSize = 0;
+  bool legacyLuaPanels = false;
 };
 
 static constexpr const char *kEiemGlobalConfigPath = "plugin\\eff.ini";
@@ -29,6 +30,9 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "disable_camera_fade=true\n"
     "; Mod DDS longest side. 0 keeps full resolution. Uses existing mip levels.\n"
     "mod_texture_max_size=0\n"
+    "\n[Compatibility]\n"
+    "; Enable scripted author panels from older Mods.\n"
+    "legacy_lua_panels=false\n"
     "\n[Diagnostics]\n"
     "; Enable extra loading and particle traces for a targeted reproduction.\n"
     "; Startup, reload, resource failures and panel diagnostics are always recorded.\n"
@@ -54,6 +58,7 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     if (line.front() == '[' && line.back() == ']') {
       if (!_stricmp(line.c_str(), "[Hotkeys]")) section = "hotkeys";
       else if (!_stricmp(line.c_str(), "[Graphics]")) section = "graphics";
+      else if (!_stricmp(line.c_str(), "[Compatibility]")) section = "compatibility";
       else if (!_stricmp(line.c_str(), "[Diagnostics]")) section = "diagnostics";
       else return fail("Unknown section: " + line);
       if (!sections.insert(section).second) return fail("Duplicate section: " + line);
@@ -65,6 +70,13 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     EiemKeyTrim(key); EiemKeyTrim(value);
     std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     if (!seen.insert(section + "." + key).second) return fail("Duplicate key: " + key);
+    if (section == "compatibility") {
+      if (key != "legacy_lua_panels") return fail("Unknown setting: " + key);
+      if (!_stricmp(value.c_str(), "true")) next.legacyLuaPanels = true;
+      else if (!_stricmp(value.c_str(), "false")) next.legacyLuaPanels = false;
+      else return fail("legacy_lua_panels expects true or false");
+      continue;
+    }
     if (section == "diagnostics") {
       if (key != "detailed") return fail("Unknown setting: " + key);
       if (!_stricmp(value.c_str(), "true")) next.detailedDiagnostics = true;

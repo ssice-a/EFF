@@ -19,7 +19,7 @@ inline bool SamePhysicsTemplateSchema(const EiemPhysicsInput::Template& a,
 
 inline bool SamePhysicsTopology(const EiemPhysicsInput::Document& a,
                                 const EiemPhysicsInput::Document& b) {
- if(a.id!=b.id||a.nodes.size()!=b.nodes.size()||a.templates.size()!=b.templates.size()||
+ if(a.id!=b.id||a.animationSkeleton!=b.animationSkeleton||a.nodes.size()!=b.nodes.size()||a.templates.size()!=b.templates.size()||
     a.colliders.size()!=b.colliders.size()||a.groups.size()!=b.groups.size())return false;
  for(const auto& row:a.nodes){
   auto found=b.nodes.find(row.first);if(found==b.nodes.end())return false;const auto& x=row.second;const auto& y=found->second;

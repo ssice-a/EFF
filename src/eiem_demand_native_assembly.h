@@ -22,6 +22,7 @@ inline std::vector<EiemPhysicsInput::Document> ComposePhysicsDocuments(
     }
     if(document.groups.empty())continue;
     const auto prefix=EiemComposedPackage::Prefix(mod);document.id=prefix+document.id;
+    if(!document.animationSkeleton.empty())document.animationSkeleton=prefix+document.animationSkeleton;
     std::map<std::string,std::string> colliderIds,templateIds;
     std::map<std::string,EiemPhysicsInput::Template> templates;
     for(auto& row:document.templates){auto name=prefix+row.first;templateIds.emplace(row.first,name);row.second.cab=name;templates.emplace(name,std::move(row.second));}
@@ -72,7 +73,6 @@ struct Author {
       for(const auto& target:rule.targets)Require(package.targetIndex.emplace(target.second,rule.id).second,"native target belongs to multiple rules");}
     EiemAuthorControlMetadata::Apply(directory.runtime,package);catalog->BindEffects(package);
     package.customGui=catalog->CustomGui();
-    package.luaScripts=catalog->LuaScripts();
     package.functional=catalog->Functional();
     catalogInstances[catalog->Root()]=package.id;
   }
