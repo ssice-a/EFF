@@ -332,7 +332,7 @@ inline void AddRule(Program& p,const std::string& id,const RuleFields& fields,
                     const std::map<std::string,ClothProfileInputs>& clothProfiles,
                     EiemVariables& defaults,const EiemVariables& declared,const std::set<std::string>& clips){
   for(const auto& field:fields)
-    Check(field.first=="scope"||field.first=="on"||field.first=="when"||
+    Check(field.first=="scope"||field.first=="on"||field.first=="when"||field.first=="enabled"||
           field.first=="target"||field.first=="do"||field.first=="priority"||field.first=="match",
           "unknown Rule field: "+field.first);
   const auto scope=Field(fields,"scope","mod"),on=Field(fields,"on"),target=Field(fields,"target");
@@ -343,6 +343,8 @@ inline void AddRule(Program& p,const std::string& id,const RuleFields& fields,
   Check(scope=="mod"||scope=="global","Rule scope must be mod or global");
   const bool globalBones=scope=="global"&&target=="game.character.bones";
   Check(!fields.count("match")||globalBones,"match requires target=game.character.bones and scope=global");
+  Check(!fields.count("enabled")||(scope=="global"&&on=="part.visibility.changed"),
+        "enabled requires a global visibility transition Rule");
   if(scope=="global"){
     auto mod=index.find("Mod");
     Check(mod!=index.end()&&Field(*mod->second,"type")=="logic","global Rules require a Mod with type=logic");
@@ -386,6 +388,7 @@ inline void AddRule(Program& p,const std::string& id,const RuleFields& fields,
       Check(p.dissolves.size()<16,"too many dissolve rules");
       auto rule=EiemControlRenderRules::ReadDissolve(profile);
       rule.id=id;
+      if(fields.count("enabled"))rule.enabled=Expression(fields.at("enabled"),defaults,id);
       p.dissolves.push_back(std::move(rule));
       return;
     }

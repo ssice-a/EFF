@@ -26,6 +26,7 @@ struct Dissolve {
 using DissolveProfiles=std::vector<std::shared_ptr<const Dissolve>>;
 struct DissolveRule {
   DissolveProfiles profiles;
+  std::shared_ptr<EiemExpression> enabled;
   int priority=0;
   bool keyboardOnly=true;
   std::string id;

@@ -46,7 +46,7 @@ struct Dissolve {
  std::optional<Cutoff> cutoff;
  float amount=0;
  bool target=false;
- uint64_t revision=0;
+ uint64_t revision=0,rulesRevision=0;
  double maskWait=0;
  bool WaitingForMask() const {return !profile->texture.empty()&&!texture.Get();}
 };
@@ -573,6 +573,7 @@ bool TryDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,flo
  if(!progress)return false;
  Dissolve d;d.profile=profile;d.keyword=std::move(keyword);d.progress=*progress;d.amount=initial;d.target=target;
  d.revision=RuntimeControls::revision;
+ d.rulesRevision=RuntimeControls::dissolveRulesRevision;
  if(!profile->mask.empty()){
   auto mask=property(profile->mask);if(!mask)return false;
   d.mask=*mask;
@@ -646,8 +647,9 @@ void BeginDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,b
     const auto shader=Ref::Make(Call(FullResourceReload::api.shader,source.Get()),false);
     if(RuntimeShapes::Alive(shader.Get())){
      const auto name=String(Call(RuntimeShapes::api.name,shader.Get()));
-     for(const auto& profile:*entry->second.profiles)
-      if(profile->shader==name&&TryDissolve(renderer,mesh,spec,initial,target,profile,source,shader,current))return;
+      for(const auto& profile:*entry->second.profiles)
+       if(profile->shader==name&&RuntimeControls::DissolveProfileActive(profile)&&
+          TryDissolve(renderer,mesh,spec,initial,target,profile,source,shader,current))return;
     }
    }
   }
@@ -657,7 +659,9 @@ void BeginDissolve(void* renderer,void* mesh,const RuntimeControls::Spec& spec,b
  CancelDissolve(renderer);Log("[LUA-DISSOLVE-GAP] start=%s",error.what());
 }
 void DissolveFrame(double elapsed){
+ RuntimeControls::RefreshDissolveRules();
  const auto generation=RuntimeControls::revision;
+ const auto rulesRevision=RuntimeControls::dissolveRulesRevision;
  if(!dissolveTextures.empty())try{UpdateDissolveTextures();}
  catch(const std::exception& error){Log("[LUA-DISSOLVE-GAP] texture=%s",error.what());}
  for(auto it=dissolving.begin();it!=dissolving.end();){
@@ -671,9 +675,11 @@ void DissolveFrame(double elapsed){
   try{
    if(!RuntimeShapes::Alive(renderer)||b.renderer.Get()!=renderer){CancelDissolve(renderer);continue;}
    if(!RuntimeControls::panel.modsHidden&&state.nativeEnabled&&b.dissolve&&b.dissolve->revision==generation&&
+      (b.dissolve->rulesRevision==rulesRevision||RuntimeControls::DissolveProfileActive(b.dissolve->profile))&&
       state.authorVisible==b.dissolve->target&&
       RuntimeShapes::SourceMesh(renderer)==b.mesh.Get()){
     auto& d=*b.dissolve;
+    d.rulesRevision=rulesRevision;
     const auto current=Call(api.sharedMaterial,renderer);
     if(IsBaseSlot(b,current)){
      if(d.WaitingForMask()){

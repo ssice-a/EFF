@@ -59,6 +59,10 @@ struct SurfaceRoute {
   const Package* owner;
   const EiemControlRenderRules::CharacterSurface* rule;
 };
+struct DissolveRoute {
+  const Package* owner;
+  const EiemControlRenderRules::DissolveRule* rule;
+};
 struct ClothRoute {
   const Package* owner;
   const EiemControlProgram::GlobalCloth* rule;
@@ -69,9 +73,13 @@ uint64_t globalClothRevision=0;
 struct RenderRules {
   std::vector<SurfaceRoute> surfaces;
   std::set<std::string> surfaceOwners;
+  std::vector<DissolveRoute> dissolves;
+  std::set<std::string> conditionalDissolveOwners;
   std::shared_ptr<const DissolveProfiles> keyboardDissolves,uiDissolves;
 };
 RenderRules renderRules;
+bool dissolveRulesDirty=true;
+uint64_t dissolveRulesRevision=0;
 std::atomic<uint32_t> characterSurface{0};
 bool surfaceDirty=true;
 std::vector<EiemControlRenderRules::MaterialOverride> materialOverrides;
@@ -171,7 +179,6 @@ void PreparePanel(State& state) {
   state.renderRules={};
   state.globalCloths.clear();
   state.globalClothOwners.clear();
-  std::vector<const EiemControlRenderRules::DissolveRule*> dissolves;
   state.continuousChannels.clear();
   state.stateRevisions.clear();state.effectiveRevisions.clear();state.owners.clear();
   for(size_t i=0;i<state.graph->size();++i){const auto& p=state.graph->at(i);if(!p.shapeAnimations.empty())state.animationPackages.push_back(i);
@@ -180,7 +187,10 @@ void PreparePanel(State& state) {
         state.renderRules.surfaces.push_back({&p,&rule});
         state.renderRules.surfaceOwners.insert(p.id);
       }
-      for(const auto& rule:p.program->dissolves)dissolves.push_back(&rule);
+      for(const auto& rule:p.program->dissolves){
+        state.renderRules.dissolves.push_back({&p,&rule});
+        if(rule.enabled)state.renderRules.conditionalDissolveOwners.insert(p.id);
+      }
       for(const auto& rule:p.program->globalCloths)state.globalCloths.push_back({&p,&rule});
       if(!p.program->globalCloths.empty())state.globalClothOwners.insert(p.id);
     }
@@ -199,17 +209,8 @@ void PreparePanel(State& state) {
     [](const auto& a,const auto& b){return a.rule->priority>b.rule->priority;});
   std::stable_sort(state.globalCloths.begin(),state.globalCloths.end(),
     [](const auto& a,const auto& b){return a.rule->priority>b.rule->priority;});
-  std::stable_sort(dissolves.begin(),dissolves.end(),
-    [](const auto* a,const auto* b){return a->priority>b->priority;});
-  DissolveProfiles keyboardDissolves,uiDissolves;
-  for(const auto* rule:dissolves){
-    keyboardDissolves.insert(keyboardDissolves.end(),rule->profiles.begin(),rule->profiles.end());
-    if(!rule->keyboardOnly)uiDissolves.insert(uiDissolves.end(),rule->profiles.begin(),rule->profiles.end());
-  }
-  if(!keyboardDissolves.empty())
-    state.renderRules.keyboardDissolves=std::make_shared<const DissolveProfiles>(std::move(keyboardDissolves));
-  if(!uiDissolves.empty())
-    state.renderRules.uiDissolves=std::make_shared<const DissolveProfiles>(std::move(uiDissolves));
+  std::stable_sort(state.renderRules.dissolves.begin(),state.renderRules.dissolves.end(),
+    [](const auto& a,const auto& b){return a.rule->priority>b.rule->priority;});
   const auto& groups=*state.panelSnapshot->characters;
   state.character.clear();
   if(groups.count(selectedCharacter)&&controlGraph&&!controlGraph->empty())state.character=selectedCharacter;
@@ -328,6 +329,7 @@ void Swap(State& state) noexcept {
   globalClothOwners.swap(state.globalClothOwners);
   characterSurface=0;
   surfaceDirty=true;
+  dissolveRulesDirty=true;
   partTransitions.clear();
   materialTweens.clear();materialOverrides.clear();++materialOverrideRevision;
   continuousChannels.swap(state.continuousChannels);
@@ -400,6 +402,7 @@ void Changed(const std::string& package){
   ++valueRevision;
   if(globalClothOwners.count(package))++globalClothRevision;
   if(!surfaceDirty&&renderRules.surfaceOwners.count(package))surfaceDirty=true;
+  if(!dissolveRulesDirty&&renderRules.conditionalDissolveOwners.count(package))dissolveRulesDirty=true;
 }
 using PlaybackCommand=std::pair<EiemControlProgram::Instruction::Op,std::string>;
 using ParameterEvents=std::vector<const EiemControlProgram::ParameterEvent*>;
@@ -610,9 +613,41 @@ void RefreshCharacterSurface(){
   }
   characterSurface.store(EnvironmentBits(result),std::memory_order_relaxed);
 }
+void RefreshDissolveRules(){
+  if(!dissolveRulesDirty)return;
+  DissolveProfiles keyboard,ui;
+  for(const auto& [owner,rule]:renderRules.dissolves){
+    if(rule->enabled)try{
+      if(!rule->enabled->Evaluate(EffectiveValues(owner->id)))continue;
+    }catch(const std::exception& error){
+      Log("[CONTROL-DISSOLVE-GAP] mod=%s rule=%s reason=%s",owner->id.c_str(),rule->id.c_str(),error.what());
+      continue;
+    }
+    keyboard.insert(keyboard.end(),rule->profiles.begin(),rule->profiles.end());
+    if(!rule->keyboardOnly)ui.insert(ui.end(),rule->profiles.begin(),rule->profiles.end());
+  }
+  const auto snapshot=[](const std::shared_ptr<const DissolveProfiles>& current,DissolveProfiles profiles)
+      ->std::shared_ptr<const DissolveProfiles>{
+    if(current&&*current==profiles)return current;
+    if(profiles.empty())return {};
+    return std::make_shared<const DissolveProfiles>(std::move(profiles));
+  };
+  auto nextKeyboard=snapshot(renderRules.keyboardDissolves,std::move(keyboard));
+  auto nextUi=snapshot(renderRules.uiDissolves,std::move(ui));
+  if(nextKeyboard!=renderRules.keyboardDissolves)++dissolveRulesRevision;
+  renderRules.keyboardDissolves=std::move(nextKeyboard);
+  renderRules.uiDissolves=std::move(nextUi);
+  dissolveRulesDirty=false;
+}
+bool DissolveProfileActive(const std::shared_ptr<const EiemControlRenderRules::Dissolve>& profile){
+  const auto& profiles=renderRules.keyboardDissolves;
+  return profiles&&std::find(profiles->begin(),profiles->end(),profile)!=profiles->end();
+}
 template<class Submit> bool SwitchShortcut(const Package& package,const std::string& input,bool keyboard,Submit submit){
-  const auto& profiles=keyboard?renderRules.keyboardDissolves:renderRules.uiDissolves;
-  if(!profiles||package.parts.empty()||panel.modsHidden)return submit();
+  if(package.parts.empty()||panel.modsHidden)return submit();
+  RefreshDissolveRules();
+  const auto profiles=keyboard?renderRules.keyboardDissolves:renderRules.uiDissolves;
+  if(!profiles)return submit();
   const auto before=EffectiveValues(package.id);
   const auto previousRevision=stateRevisions.at(package.id);
   bool publish=submit();

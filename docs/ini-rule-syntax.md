@@ -57,6 +57,7 @@ do=target.visible = $style == 2
 scope=global
 on=part.visibility.changed
 target=event.part.material_slots
+enabled=$dissolve_enabled
 when=
     event.source == "keyboard" && (
         target.shader == "HGRP/CharacterNPR" ||
@@ -65,6 +66,14 @@ when=
         target.shader == "HGRP/CharacterNPR_Hair"
     )
 do=transition TransitionOutfit
+
+[ParameterDissolveEnabled]
+variable=$dissolve_enabled
+type=bool
+default=true
+persist=true
+public=true
+label=换装消融
 
 [TransitionOutfit]
 seconds=0.88
@@ -88,6 +97,8 @@ sweep.padding=0.05
 ```
 
 这条事件在 EFF 接受快捷键造成的显隐变更后、应用到 Renderer 前发出。上例限定物理键。省略键盘条件时也接受 Ins 中的快捷键按钮。显示在过渡开头提交，隐藏等过渡结束提交。Shader 不支持这些字段或资源无法准备时，按原换装逻辑提交显隐。快速反按从当前进度转向。`game:` 引用由游戏资源加载器按逻辑路径准备。修改 `seconds` 可调整时间，修改 `color._DissolveEmissiveColor` 和 `float._DissolveEmissiveEdge` 可调整边缘。改完按 F10 生效。
+
+全局换装消融规则可以用 `enabled` 表达式控制启停，省略时规则默认启用。在 Ins 关闭示例中的「换装消融」会立即结束该规则正在播放的过渡并应用目标显隐，换装快捷键继续可用。「角色雨雪材质」和「附加物理」各有独立开关。 [EFF-Functions 示例](../examples/EFF-Functions/mod.ini)
 
 ## 角色材质湿润与积雪
 

@@ -724,7 +724,23 @@ do=
   Require(characterSurface==0,"F11 left the surface override enabled");
   panel.modsHidden=false;RefreshCharacterSurface();
   Require(characterSurface==EnvironmentBits({{},.5f}),"F11 restore lost the surface override");
-  Install({model});RefreshCharacterSurface();
+  RefreshDissolveRules();
+  const auto originalProfile=renderRules.keyboardDissolves->front();
+  Queue(Action::Value,functions.id,"$dissolve_enabled",0);Frame();RefreshDissolveRules();RefreshCharacterSurface();
+  Require(!DissolveProfileActive(originalProfile)&&!renderRules.keyboardDissolves&&
+          characterSurface==EnvironmentBits({{},.5f})&&
+          functions.program->globalCloths.front().enabled->Evaluate(EffectiveValues(functions.id)),
+          "turning off dissolve affected another feature or left its transition active");
+  Install({model,functions},true);
+  Require(EffectiveValues(functions.id).at("$dissolve_enabled")==0,"F10 restored the default dissolve switch");
+  physical=VK_NUMPAD1;panel.open=false;Frame(true,0);
+  Require(partTransitions.empty()&&variables.at(model.id).at("$switch")==1,
+          "turning off dissolve suppressed the ordinary outfit shortcut");
+  physical=0;panel.open=true;Queue(Action::Value,functions.id,"$dissolve_enabled",1);Frame(true,0);
+  physical=VK_NUMPAD1;panel.open=false;Frame(true,0);
+  Require(variables.at(model.id).at("$switch")==2&&!partTransitions.at({model.id,"PartOutfit"}).visible,
+          "reenabling dissolve did not restore the outfit transition");
+  Install({model});RefreshCharacterSurface();RefreshDissolveRules();
   Require(characterSurface==0&&!renderRules.keyboardDissolves,"removed INI rules retained shader outputs");
   panel.open=false;
   std::cout<<"PASS INI rules: legacy key and Ins events, bounded cascades, animation action, F10 migration, directional dissolve, surface channels and F11\n";

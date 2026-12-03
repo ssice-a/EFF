@@ -120,6 +120,22 @@ do=target.color._BaseColor.a = 0.5
  const auto global=Build(exampleText,globalValues);
  Require(global->globalCloths.size()==1&&global->dissolves.size()==1&&global->surfaces.size()==2,
          "combined Mod must compile chest cloth with the material rules");
+ const auto& dissolve=global->dissolves.front();
+ const auto& dissolveParameter=global->parameters.at("$dissolve_enabled");
+ Require(dissolve.enabled&&dissolve.enabled->Evaluate(globalValues)==1&&
+         dissolveParameter.persistent&&dissolveParameter.type==P::Type::Boolean&&
+         global->children.at("UIEffectToggles")==std::vector<std::string>{
+           "UIDissolveEnabled","UIWeatherOverride","UIMotionEnabled"},
+         "combined Mod must expose independent, persistent feature switches");
+ auto invalidDissolve=exampleText;
+ const std::string dissolveCondition="enabled=$dissolve_enabled";
+ invalidDissolve.replace(invalidDissolve.find(dissolveCondition),dissolveCondition.size(),"enabled=$missing");
+ Reject(invalidDissolve);
+ auto previousDissolve=exampleText;
+ previousDissolve.replace(previousDissolve.find(dissolveCondition),dissolveCondition.size(),"");
+ EiemVariables previousDissolveValues;
+ Require(!Build(previousDissolve,previousDissolveValues)->dissolves.front().enabled,
+         "a transition with no enable condition must stay unconditional");
  const auto& route=global->globalCloths.front();
  Require(route.id=="RuleSecondaryPhysics"&&route.paths.size()==12&&
          std::count(route.paths.begin(),route.paths.end(),"**/Bip001_Spine2/xiong_L_0_skin_jnt")==1,

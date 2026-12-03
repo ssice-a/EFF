@@ -1,6 +1,7 @@
 # EFF v2.0.24
 
 - Compiles Mod logic from INI rules for outfit switches, directional dissolve, character wetness and snow, and native secondary physics. To use existing Lua author windows, set `legacy_lua_panels=true` under `[Compatibility]` in `plugin/eff.ini`. Those windows can still read Mod parameters and invoke INI actions. Convert Lua gameplay logic using the [INI rules guide](https://github.com/ssice-a/EFF/blob/v2.0.24/docs/ini-rule-syntax.md).
+- Adds independent switches for outfit dissolve, rain and snow materials, and secondary physics under **Ins → Global Rules → Author panels**. The switches take effect immediately and retain their state across F10 and restarts. Outfit shortcuts still work with dissolve turned off. Install or update the [EFF-Functions `mod.ini`](https://raw.githubusercontent.com/ssice-a/EFF/v2.0.24/examples/EFF-Functions/mod.ini) at `plugin/mods/EFF-Functions/mod.ini` to use these controls.
 - Keeps outfit shortcuts scoped to Mods with a visible instance while instances of the same Mod share the selected state. Reused Renderers recover their native visibility when the previous Mod hid them.
 - Preserves native animation twist when the game's cloth solver writes to an EFF-created single-segment chain in character previews. Preview physics settings are validated when the Mod loads or reloads.
 - Finds actors embedded in cutscene prefabs through the game's Timeline animation bindings. Global secondary physics uses each bound actor's own skinned bones and releases chains when the actor leaves the Timeline.

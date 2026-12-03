@@ -157,7 +157,7 @@ value=$alpha
             state = author_format3.read_controls_ini(root, ini, native_library=LIBRARY)
         self.assertEqual(state['defaults']['$alpha'], 1.5)
         self.assertEqual(state['material_tracks']['$binding_BindingAlpha'],
-                         dict(material='MaterialExample', property='_BaseColor', kind='COLOR', component=3))
+                         dict(material='MaterialExample', property='_BaseColor', kind='COLOR', component=3, part=''))
         with self.assertRaisesRegex(ValueError, 'invalid material component'):
             control_program.describe(source.replace('channel=a', 'channel=w'))
 
