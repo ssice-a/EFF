@@ -6,7 +6,7 @@
 - Improves authored animation handoff for faces, native idle props and effects, and bone-chain physics. NPC and cutscene movement, dialogue, and progression remain under game control.
 - Keeps native bone-chain physics available. Experimental per-vertex MeshCloth export and runtime assembly are paused. Older experimental MeshCloth groups are skipped when the Mod loads.
 
-**Mod authors** should update EFF Blender and the shared native tools, then re-export their Mods from their existing `.blend` projects to pick up the latest resource export and loading improvements. Blender defaults to `script_version=1`, which requires **EFF v2.0.25 or newer**. For packages intended for older DLLs, select **Legacy compatibility** and use shortcut names supported by the target DLL.
+**Mod authors** should update EFF Blender and the shared native tools, then re-export their Mods from their existing `.blend` projects to pick up the latest resource export and loading improvements. All Blender exports use `script_version=1`, which requires **EFF v2.0.25 or newer**.
 
 # EFF v2.0.24
 
