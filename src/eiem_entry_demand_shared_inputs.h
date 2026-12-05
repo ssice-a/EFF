@@ -904,8 +904,7 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
     if(!pinned&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
       auto verdict=CachedCandidate(state,hash);
       if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target||!state->unresolved.empty()||!state->unresolvedRestorations.empty()){
-        auto prototype=StartupDependencies::NewListForManifest(manifest);
-        PrepareDependencyGroup(state,hash,prototype.Get());
+        PrepareDependencyGroup(state,hash,nullptr);
       }
     }
   }catch(const std::exception& e){auto sequence=++sharedProxyObservations;if(sequence<=32)
@@ -1286,6 +1285,7 @@ void Tree(void* self,void* pack,void* main,int32_t group,int32_t depth,bool asyn
   originalTree(self,pack,main,group,depth,asynchronous,priority,info);
   retains.Publish();
   if(shared&&ordinal<=128)Log("[DEMAND-SHARED-TREE-END] key=%016llX name=%s async=%d",key,input.name.c_str(),int(asynchronous));}
+#include "eiem_entry_demand_prefab_cache.h"
 void* AssetTree(void* self,void* asset,int32_t group,bool asynchronous,int32_t priority,void* info){SharedRequestScope scope(EiemDemandDependencyScope::Boundary::AssetTree);
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandAssetTree);
   auto request=DemandLoadingProbe::PrefabAssetRequest(self,asset);
@@ -1293,8 +1293,7 @@ void* AssetTree(void* self,void* asset,int32_t group,bool asynchronous,int32_t p
   if(sharedInputsEnabled&&request.token){
     try{auto manifest=Call(StartupDependencies::api.managerManifest,self);auto state=Current(manifest);
       Require(state&&state->serial==request.scope,"Prefab request generation changed during preparation");
-      auto prototype=StartupDependencies::NewListForManifest(manifest);
-      if(PrepareDependencyGroup(state,request.bundle,prototype.Get())){
+      if(PrepareDependencyGroup(state,request.bundle,nullptr)){
         uint64_t alias=0;auto prepared=ExistingShared(manifest);
         Require(prepared&&PublishedRootAlias(*prepared,request.bundle,alias),"matched Prefab has no generation proxy alias before native cache lookup");
         Log("[DEMAND-PREFAB-GENERATION-READY] scope=%llu source=%016llX alias=%016llX beforeAssetTree=1",
@@ -1567,7 +1566,7 @@ struct DependencyGroup {
     static const std::vector<uint64_t> empty;
     if(!key||!StartupDependencies::originalDirect)return empty;
     auto found=directNative.find(key);if(found!=directNative.end())return found->second;
-    auto list=StartupDependencies::NewList(prototype);
+    auto list=prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest->object.Get());
     if(!StartupDependencies::originalDirect(manifest->object.Get(),key,list.Get(),StartupDependencies::api.directInfo))return empty;
     return directNative.emplace(key,StartupDependencies::ReadList(list.Get())).first->second;
   }
@@ -2655,5 +2654,6 @@ void InstallSharedInputs(void** assemblies,size_t count){
   hook(vfs,"GetFileInfo",{"System.String",infoTypeName.c_str()},"System.Boolean",false,(void*)SharedVfsGetFileInfo,(void**)&originalSharedVfsQuery);
   hook(proxy,"_LoadAssetBundle",{"System.String"},"UnityEngine.AssetBundle",true,(void*)SharedLoad,(void**)&originalSharedLoad);
   hook(proxy,"_LoadAssetBundleAsync",{"System.String"},"UnityEngine.AssetBundleCreateRequest",true,(void*)SharedLoadAsync,(void**)&originalSharedLoadAsync);
+  InstallPrefabCache(assemblies,count);
   sharedInputsEnabled=true;Log("[DEMAND-SHARED-READY] gameDependencyQueue=1 gameProxyLifecycle=1 vfsNativeLoadRouting=1 vfsFileInfoAlias=1 asyncRequestPreserved=1 temporaryTreeProxyKeyRoute=1 operationBundleKeyAlias=1 proxyHashRestored=1 wholeGameScan=0 proxyLoadStateProbe=1 requestScope=load-tree");
 }

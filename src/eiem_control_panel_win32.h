@@ -104,7 +104,7 @@ class Window {
       if(strncmp(line,"Tab=",4)==0){
         const std::string tab=line+4;
         if(tab=="appearance"||tab=="animation"||tab=="keys"||tab=="parameters"||tab=="author"){
-          panel.selectedTab=tab;panel.restoreTab=true;
+          panel.selectedTab=tab=="author"?"parameters":tab;panel.restoreTab=true;
         }
       }
       if(strcmp(line,"Settings=1")==0)panel.showSettings=true;
@@ -424,30 +424,29 @@ class Window {
     else Parameter(p,program.parameters.at(u.variable),u.type,u.label);
     ImGui::EndDisabled();ImGui::PopID();return true;
   }
-  void Program(const EiemDirectory::Package& p,bool layout,bool actions){
+  void ProgramParameters(const EiemDirectory::Package& p){
     auto error=view->errors.find(p.id);if(error!=view->errors.end())ImGui::TextWrapped("%s",error->second.c_str());
     try{const auto& program=*p.program;
-      if(layout){auto root=program.children.find("");if(root!=program.children.end())for(const auto& id:root->second)ProgramNode(p,id);return;}
-      if(!actions)for(const auto& row:program.parameters){const auto& parameter=row.second;
-        if(hiddenShapes->count(row.first)||!parameter.exposed||
-            (!program.ui.empty()&&(parameter.uiType.empty()||program.placedParameters.count(row.first))))continue;
+      auto root=program.children.find("");
+      if(root!=program.children.end())for(const auto& id:root->second)ProgramNode(p,id);
+      for(const auto& row:program.parameters){const auto& parameter=row.second;
+        if(hiddenShapes->count(row.first)||!parameter.exposed||program.placedParameters.count(row.first))continue;
         ImGui::PushID(row.first.c_str());Parameter(p,parameter,parameter.uiType,parameter.label);ImGui::PopID();}
-      if(actions&&program.ui.empty())for(const auto& row:program.actions)if(row.second.exposed){
-        ImGui::PushID(row.first.c_str());
-        if(ImGui::Button(row.second.label.c_str()))Send(Action::InvokeAction,p.id,row.first);
-        Item(Action::InvokeAction,p.id,row.first);ImGui::PopID();
-      }
     }catch(const std::exception& e){ImGui::TextWrapped(Localized(u8"UI 表达式错误: %s","UI expression error: %s"),e.what());}
   }
   void CustomSettings(const EiemDirectory::Package& p) {
+    const bool expanded=ImGui::CollapsingHeader(Localized(u8"作者窗口###author-window","Author window###author-window"));
+    Item(Action::BrowseCharacter,p.id,"author-window");
+    if(!expanded)return;
     bool enabled=view->customGuiEnabled.at(p.id);
-    ImGui::PushID(p.id.c_str());
-    if(ImGui::Checkbox(Localized(u8"允许作者面板","Allow author panel"),&enabled))Send(Action::GuiEnabled,p.id,{},enabled?1:0);
+    if(ImGui::Checkbox(Localized(u8"允许作者窗口","Allow author window"),&enabled))Send(Action::GuiEnabled,p.id,{},enabled?1:0);
+    Item(Action::GuiEnabled,p.id);
     ImGui::SameLine();
     bool opened=store.GuiSession(p.id)!=0;
     ImGui::BeginDisabled(!enabled||!p.customGui.error.empty()||!p.loadError.empty());
-    if(ImGui::Button(opened?Localized(u8"关闭作者面板","Close author panel"):Localized(u8"打开作者面板","Open author panel"))&&
+    if(ImGui::Button(opened?Localized(u8"关闭作者窗口","Close author window"):Localized(u8"打开作者窗口","Open author window"))&&
        !store.ToggleGui(*view,p.id))customErrors[p.id].clear();
+    Item(Action::BrowseCharacter,p.id,"toggle-author-window");
     ImGui::EndDisabled();
     if(p.customGui.key.vk)ImGui::TextDisabled("%s",EiemFormatKeyChord(p.customGui.key).c_str());
     if(!p.customGui.error.empty())ImGui::TextWrapped("%s",p.customGui.error.c_str());
@@ -457,7 +456,6 @@ class Window {
       ImGui::TextWrapped("%s",QueueFullMessage());
     if(!p.program)if(auto failure=view->errors.find(p.id);failure!=view->errors.end())
       ImGui::TextWrapped("%s",failure->second.c_str());
-    ImGui::PopID();
   }
   void DrawCustom(const std::map<std::string,uint64_t>& open) {
     if(!view||!view->graph||open.empty())return;
@@ -491,11 +489,22 @@ class Window {
       Item(Action::Keyboard,p.id);
     }
     if(p.program){
+      if(auto error=view->errors.find(p.id);error!=view->errors.end())ImGui::TextWrapped("%s",error->second.c_str());
+      auto button=[&](const std::string& id,const std::string& label){
+        ImGui::PushID(id.c_str());
+        if(ImGui::Button(label.c_str()))Send(Action::InvokeAction,p.id,id);
+        Item(Action::InvokeAction,p.id,id);
+        ImGui::PopID();
+      };
+      std::set<std::string> offered;
       for(const auto& event:p.program->events){
         const auto& action=p.program->actions.at(event.action);
-        ImGui::TextWrapped("[%s] %s",EiemFormatKeyChord(event.key).c_str(),action.label.c_str());
+        const auto label="["+EiemFormatKeyChord(event.key)+"] "+action.label;
+        if(action.exposed&&event.trigger!="hold"&&offered.insert(event.action).second)button(event.action,label);
+        else ImGui::TextWrapped("%s",label.c_str());
       }
-      Program(p,false,true);
+      if(p.program->ui.empty())for(const auto& [id,action]:p.program->actions)
+        if(action.exposed&&!offered.count(id))button(id,action.label);
     }
     for(const auto& [id,clip]:p.shapeAnimations)
       if(clip.key.vk)ImGui::TextWrapped("[%s] %s",EiemFormatKeyChord(clip.key).c_str(),clip.label.c_str());
@@ -512,7 +521,8 @@ class Window {
       }
   }
   void Parameters(const EiemDirectory::Package& p) {
-    if(p.program)Program(p,false,false);
+    if(!p.customGui.script.empty())CustomSettings(p);
+    if(p.program)ProgramParameters(p);
       for(const auto& row:p.controls){
         if(p.program&&p.program->parameters.count(row.first))continue;
         if(p.materialTracks.count(row.first)||hiddenShapes->count(row.first)||EffectToggle(p,row.first))continue;
@@ -706,15 +716,12 @@ class Window {
         }
         if(!any)ImGui::TextDisabled("%s",Localized(u8"这个角色没有此类控件","No controls in this category for this character"));
       };
-      const auto hasPanel=[](const auto& p){return !p.customGui.script.empty()||(p.program&&!p.program->ui.empty());};
-      const auto hasParameters=[](const auto& p){return !p.controls.empty()||(p.program&&
-        std::any_of(p.program->parameters.begin(),p.program->parameters.end(),[&](const auto& row){
-          return row.second.exposed&&(p.program->ui.empty()||
-            (!row.second.uiType.empty()&&!p.program->placedParameters.count(row.first)));
-        }));};
-      const bool hasAuthorPanel=std::any_of(group.members.begin(),group.members.end(),[&](const auto& member){return hasPanel(view->graph->at(member.package));});
+      const auto hasParameters=[](const auto& p){
+        return !p.customGui.script.empty()||!p.controls.empty()||(p.program&&
+          (!p.program->ui.empty()||std::any_of(p.program->parameters.begin(),p.program->parameters.end(),
+             [](const auto& row){return row.second.exposed;})));
+      };
       const bool applyRestoredTab=restoreTab&&!restoreCharacter;
-      if(applyRestoredTab&&selectedTab=="author"&&!hasAuthorPanel){selectedTab="appearance";saveLayoutAt=GetTickCount64()+500;}
       if(ImGui::BeginTabBar("##character-tabs")){
         auto tab=[&](const char* label,const char* id,auto draw){
           const auto title=std::string(label)+"###"+id;
@@ -728,7 +735,7 @@ class Window {
         };
         tab(Localized(u8"外观","Appearance"),"appearance",[&]{Appearance(group);});
         tab(Localized(u8"动画","Animations"),"animation",[&]{drawMembers([](const auto& p){return !p.shapeAnimations.empty();},[&](const auto& p){Animations(p);});});
-        tab(Localized(u8"按键","Shortcuts"),"keys",[&]{
+        tab(Localized(u8"按键切换","Shortcuts"),"keys",[&]{
           ImGui::TextDisabled("%s",Localized(u8"Ins 打开时暂停 Mod 切换键。","Mod shortcuts are paused while the Ins panel is open."));
           drawMembers([](const auto& p){return HasKeys(p)||(p.program&&p.program->ui.empty()&&std::any_of(p.program->actions.begin(),
             p.program->actions.end(),[](const auto& action){return action.second.exposed;}));},[&](const auto& p){Keys(p,nextHold);});
@@ -760,11 +767,6 @@ class Window {
           }
           drawMembers([&](const auto& p){return &p==current;},[&](const auto& p){Parameters(p);});
         });
-        if(hasAuthorPanel)
-          tab(Localized(u8"作者面板","Author panels"),"author",[&]{drawMembers(hasPanel,[&](const auto& p){
-            if(!p.customGui.script.empty())CustomSettings(p);
-            if(p.program&&!p.program->ui.empty())Program(p,true,false);
-          });});
         ImGui::EndTabBar();
         if(applyRestoredTab)restoreTab=false;
       }
@@ -803,6 +805,9 @@ public:
   HWND Handle()const{return hwnd;}
 #ifdef EIEM_PANEL_TEST
   ID3D11Device* TestDevice()const{return device.Get();}
+  bool TestHasItem(Action action,const std::string& package,const std::string& name={})const{
+    return testItems.count({action,package,name})!=0;
+  }
   RECT TestRect(Action action,const std::string& package,const std::string& name={})const{
     auto item=testItems.find({action,package,name});
     if(item==testItems.end())throw std::runtime_error("panel fixture widget missing action="+std::to_string(int(action))+" package="+package+" name="+name);

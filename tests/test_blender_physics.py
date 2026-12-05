@@ -22,10 +22,19 @@ class BlenderPhysicsTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn("EFF_PHYSICS_AUTHORING_OK",result.stdout)
             exe = compile_reader(folder)
-            for file in folder.glob("*.physics"):
+            expected_counts = {
+                "chain.physics": "2 1",
+                "local-armature.physics": "1 0",
+                "open-surface.physics": "1 0",
+                "renamed.physics": "2 1",
+                "roundtrip.physics": "2 1",
+            }
+            self.assertEqual({file.name for file in folder.glob("*.physics")}, set(expected_counts))
+            for name, counts in expected_counts.items():
+                file = folder / name
                 run = subprocess.run([str(exe),str(file),"ok","any-v4-count"],capture_output=True,text=True)
                 self.assertEqual(run.returncode,0,run.stdout+run.stderr)
-                self.assertEqual(run.stdout.strip(), "2 1")
+                self.assertEqual(run.stdout.strip(), counts, name)
 
 
 if __name__ == "__main__": unittest.main()

@@ -123,6 +123,7 @@ try {
         '--add-data', "$effectDocument;tools/Blender",
         '--add-data', "$sharedResources;tools/Blender",
         '--add-data', "$textureCompression;tools/Blender",
+        '--add-data', 'tools/nativepack/input_keys.def;tools/nativepack',
         '--collect-all', 'PIL', '--hidden-import', 'eiem_native_export',
         '--hidden-import', 'eiem_effect_document',
         '--hidden-import', 'eiem_texture_compression', '--hidden-import', 'eiem_shared_resources',

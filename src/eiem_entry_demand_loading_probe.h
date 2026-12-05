@@ -610,8 +610,7 @@ Q::Record PrefabAssetRequest(void* manager,void* asset) noexcept {
     }
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(verdict!=Q::Candidate::Target&&verdict!=Q::Candidate::Yes&&(!state->unresolved.empty()||!state->unresolvedRestorations.empty())){
-      auto list=StartupDependencies::NewListForManifest(manifest);
-      if(PrepareDependencyGroup(state,bundle,list.Get())){verdict=Q::Candidate::Yes;CacheCandidate(state,bundle,verdict);}
+      if(PrepareDependencyGroup(state,bundle,nullptr)){verdict=Q::Candidate::Yes;CacheCandidate(state,bundle,verdict);}
     }
 #endif
     auto routeOrdinal=++prefabCandidateObservations;

@@ -1,3 +1,13 @@
+# EFF v2.0.25
+
+- Adds INI script v1 with conditional actions and parameter-change events. One shortcut can switch a mesh or material, play an animation, or toggle a mounted effect. Blender's switch groups export to the same INI syntax. [INI script guide](https://github.com/ssice-a/EFF/blob/v2.0.25/docs/ini-script-language.md)
+- Extends Mod shortcuts to mouse buttons and wheels, standard gamepads, and controllers exposed by Windows GameInput. Standard gamepads can fall back to XInput. GameInput is required for wheel shortcuts, generic controller controls, and separate main and numpad Enter bindings.
+- Improves F10 when the game retains an old Prefab in the world or on a character page. Reduces dependency-list work on unrelated resource requests while retaining logical Mesh discovery for story prefabs.
+- Improves authored animation handoff for faces, native idle props and effects, and bone-chain physics. NPC and cutscene movement, dialogue, and progression remain under game control.
+- Keeps native bone-chain physics available. Experimental per-vertex MeshCloth export and runtime assembly are paused. Older experimental MeshCloth groups are skipped when the Mod loads.
+
+**Mod authors** should update EFF Blender and the shared native tools, then re-export their Mods from their existing `.blend` projects to pick up the latest resource export and loading improvements. Blender defaults to `script_version=1`, which requires **EFF v2.0.25 or newer**. For packages intended for older DLLs, select **Legacy compatibility** and use shortcut names supported by the target DLL.
+
 # EFF v2.0.24
 
 - Compiles Mod logic from INI rules for outfit switches, directional dissolve, character wetness and snow, and native secondary physics. To use existing Lua author windows, set `legacy_lua_panels=true` under `[Compatibility]` in `plugin/eff.ini`. Those windows can still read Mod parameters and invoke INI actions. Convert Lua gameplay logic using the [INI rules guide](https://github.com/ssice-a/EFF/blob/v2.0.24/docs/ini-rule-syntax.md).

@@ -547,7 +547,7 @@ public:
     std::string result="EFF_RESOURCE_DECLARATIONS/1\n";
     for(const auto& section:manifest_.sections){const auto& id=section.id;
       if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
-      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||EiemCustomGui::Declaration::Field(field.first)))continue;
+      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||EiemCustomGui::Declaration::Field(field.first)))continue;
         if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")||Begins(field.first,"source_shape.")))continue;
         result+=field.first+"="+field.second+"\n";}
     }
@@ -685,12 +685,15 @@ public:
         "native/editable Physics resource declaration differs from mod.ini");
       auto found=physics_.find(entry.id);if(found==physics_.end()){
         auto bytes=std::make_shared<Bytes>(entry.bytes);file->ReadAt(layout.payloadOffset,bytes->data(),bytes->size());file->VerifyStable();auto hash=Sha(bytes->data(),bytes->size());Require(Hex(hash.data(),hash.size())==entry.hash,"native Physics content checksum differs");
-        auto asset=std::make_shared<Physics>();asset->document=EiemPhysicsInput::DecodePayload(bytes,entry.file,declaration.skeleton);
-        std::set<Identity> actual;for(const auto& group:asset->document.groups)actual.insert(group.targets.begin(),group.targets.end());
+        // The experimental envelope still describes all original targets,
+        // including groups that are skipped by the runtime.
+        std::set<Identity> actual;
+        auto asset=std::make_shared<Physics>();asset->document=EiemPhysicsInput::DecodePayload(bytes,entry.file,declaration.skeleton,&actual);
+        for(const auto& group:asset->document.groups)actual.insert(group.targets.begin(),group.targets.end());
         Require(actual.size()==entry.targets.size()&&std::equal(actual.begin(),actual.end(),entry.targets.begin(),[](const auto& a,const auto& b){return !(a<b)&&!(b<a);}),"native Physics target declaration differs");
         RebindPhysics(asset->document,actual,declaration,manifest_.targets);
         found=physics_.emplace(entry.id,std::move(asset)).first;
-      }result.push_back(found->second);
+      }if(!found->second->document.groups.empty())result.push_back(found->second);
     }return result;
   }
   size_t OpenPhysics(){std::lock_guard<std::mutex> lock(mutex_);return physics_.size();}

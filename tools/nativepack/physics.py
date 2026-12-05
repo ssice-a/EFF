@@ -11,6 +11,7 @@ from .type_tree import Value, encode, from_data, require
 
 KIND = 5
 STRUCTURE = 'EFF_NEW_BONE_CLOTH/path+trs+mesh-consumers+native-templates/le64'
+MESH_STRUCTURE = 'EFF_CLOTH/path+trs+mesh-parts+selection+native-templates/le64'
 
 
 class Writer:
@@ -45,7 +46,8 @@ class Reader:
 def read_resource_layout(data):
     """Read stable target/topology metadata from a previously exported resource."""
     reader = Reader(data)
-    require(reader.text() == STRUCTURE, 'unsupported Physics resource structure')
+    structure = reader.text()
+    require(structure in (STRUCTURE, MESH_STRUCTURE), 'unsupported Physics resource structure')
     resource_id = reader.text()
     require(bool(resource_id), 'empty Physics resource identity')
     skeleton = []
@@ -76,6 +78,14 @@ def read_resource_layout(data):
             require(role in (0, 1), 'invalid Physics group node')
             nodes.append((path, bool(role)))
         colliders = [reader.text() for _ in range(reader.count())]
+        if structure == MESH_STRUCTURE:
+            parts = reader.count()
+            for _ in range(parts):
+                part, vertices = reader.text(), reader.count()
+                require(part and vertices, 'invalid experimental Physics vertex extent')
+                reader.take(vertices * 32)
+            if parts:
+                continue
         require(group_id and targets and group_id not in groups and
                 len(targets) == len(set(targets)) and len(nodes) == len(set(nodes)) and
                 len(colliders) == len(set(colliders)) and set(colliders) <= collider_ids,
@@ -151,9 +161,11 @@ def cloth_template(tree, group):
         curve = tree
         for key in path: curve = curve[key]
         curve.array_node().data = curve.items()[:count]
+    # Legacy author files do not declare topology. Start from Line, then
+    # apply the author's connection mode along with the other parameters.
+    tree['serializeData'].set('connectionMode', 0)
     for edit in group['nativeParameters']: parameter(tree, edit)
-    tree['serializeData']['clothType'].data = 1
-    tree['serializeData']['connectionMode'].data = 0
+    tree['serializeData'].set('clothType', 1)
     tree.set('m_Enabled', 1)
     tree.set('m_Name', group['name'])
     return tree

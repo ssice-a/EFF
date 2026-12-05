@@ -141,7 +141,7 @@ value=$enabled
 | `min` / `max` | 硬范围；动作、UI 与状态恢复都必须满足 |
 | `ui.min` / `ui.max` | 滑块软范围；必须在硬范围之内 |
 | `ui.type` | `slider` 或 `number`。公开参数未被布局中的输入控件引用时，也会按此形式显示在面板 |
-| `public` | 是否允许面板编辑；默认 false |
+| `public` | 是否公开给 Ins 的参数控件；默认 false。派生参数始终只读 |
 | `persist` | 是否跨进程保存；默认 false，兼容已有 Constants 持久化声明 |
 | `reload` | `preserve`（默认）保留兼容的运行值；`reset` 在 F10 后恢复作者默认 |
 | `value` | 只读派生表达式；不能被动作、滑块或动画直接写入，也不能持久化 |
@@ -208,7 +208,9 @@ code=
 
 ## 声明式 UI
 
-没有 `[UI…]` 时，Ins 在「参数」和「按键」页列出当前角色各 Mod 的公开参数和动作，并兼容旧控件。有 UI 声明时，「作者面板」保留作者布局及条件。未被该布局引用、且声明了 `ui.type` 的公开参数仍可在「参数」页调整。
+在 Ins 的「参数」页选中 Mod，即可查看 `[UI…]` 定义的布局，以及未摆入布局的公开参数。作者摆入布局的参数只在指定位置显示，继续遵循布局的显隐和启用条件。其余公开参数根据 `ui.type` 或参数类型生成控件，并兼容旧控件。内部变量可以用 `public=false` 留给动作和规则使用，是否保存由 `persist` 单独决定。
+
+「按键切换」页显示 Mod 的快捷键。绑定按下或松开事件的公开动作可直接点击执行，调用的动作和 `[UI…]` 中对应按钮一致。兼容模式下提供独立 Lua 窗口的 Mod，可在该 Mod 的「参数」页展开「作者窗口」来授权并打开。
 
 支持 `group`（折叠组）、`row`（等宽列）、`tabs/tab`、`slider`、`number`、`checkbox`、`button`、`text`。使用 `parent` 组织层级，`order` 指定同级整数顺序，同序按节 ID 排列；`visible` 和 `enabled` 可以写表达式。slider/number/checkbox 引用公开参数，checkbox 要求 bool，button 引用公开动作。text 可显示变量的生效值。
 

@@ -62,6 +62,7 @@ for marker in (
     b"[ENTRY-COUNTERS]", b"[CAPTURE-ELIGIBILITY]", b"[RELOAD-LOAD-SUBMITTED]",
     b"resource-input-diagnostics", b"snapshot-ranges.tsv", b"[ADAPT-PROBE-", b"[CATALOG-SURVEY-", b"[MESH-TARGET-", b"[MESH-NATIVE-",
     b"[NATIVE-ANIMATION-PROBE]",
+    b"[MESH-CLOTH-", b"[CLOTH-COLOR-ROUTE]", b"UploadMeshData",
     b"[MOD-ANIMATION-PROBE]",
     b"[GAME-ANIMATION-ORDER-PROBE]",
     b"[PHYSICS-WEIGHT-PROBE-",

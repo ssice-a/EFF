@@ -9,6 +9,7 @@
 namespace EiemPhysicsInput {
 using namespace EiemNativeInput;
 constexpr const char* structure="EFF_NEW_BONE_CLOTH/path+trs+mesh-consumers+native-templates/le64";
+constexpr const char* experimentalStructure="EFF_CLOTH/path+trs+mesh-parts+selection+native-templates/le64";
 struct Reader {
  const Bytes& b;size_t p,end;
  explicit Reader(const Bytes& bytes):Reader(bytes,0,bytes.size()){}
@@ -33,10 +34,12 @@ struct SkeletonUse {
 };
 using SkeletonUses=std::map<int64_t,std::vector<SkeletonUse>>;
 inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& source,const std::string& resourceName,
-    const std::string& animationSkeleton={}){
+    const std::string& animationSkeleton={},std::set<Identity>* skippedTargets=nullptr){
  Document d;
  d.animationSkeleton=animationSkeleton;
- Require(r.S()==structure,"new Physics input structure differs");d.id=r.S();Require(!d.id.empty(),"Physics identity absent");
+ const auto tag=r.S();
+ const bool experimental=tag==experimentalStructure;
+ Require(tag==structure||experimental,"new Physics input structure differs");d.id=r.S();Require(!d.id.empty(),"Physics identity absent");
  auto n=r.Count();for(size_t i=0;i<n;++i){Node v;v.path=r.S();v.parent=r.S();v.source=r.B();v.hasParent=r.B();for(auto& x:v.position)x=r.D();for(auto& x:v.rotation)x=r.D();for(auto& x:v.scale)x=r.D();Require(d.nodes.emplace(v.path,v).second,"duplicate Physics bone path");}
  for(const auto& node:d.nodes){const auto& v=node.second;Require(!v.hasParent||d.nodes.count(v.parent),"Physics bone parent absent");}
  n=r.Count();for(size_t i=0;i<n;++i){Template v;v.cab=r.S();auto blobOffset=AddSize(r.p,8);v.bytes=r.Blob();v.layout=ParseSerialized(v.bytes);if(!resourceName.empty())v.origins=EiemAuthorBytes::MakeRange(resourceName,source,blobOffset,v.bytes.size());auto cab=v.cab;Require(d.templates.emplace(cab,std::move(v)).second,"duplicate Physics template CAB");}
@@ -44,6 +47,20 @@ inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& sour
  n=r.Count();for(size_t i=0;i<n;++i){Group g;g.id=r.S();g.name=r.S();g.cab=r.S();g.object=int64_t(r.N());auto count=r.Count();for(size_t j=0;j<count;++j){auto path=r.S(),asset=r.S();Require(g.targets.insert({path,asset}).second,"duplicate Physics Mesh target");}
   count=r.Count();for(size_t j=0;j<count;++j){auto path=r.S();auto move=r.B();Require(d.nodes.count(path),"Physics group bone absent");g.nodes.emplace_back(path,move);}
   count=r.Count();for(size_t j=0;j<count;++j){auto id=r.S();Require(d.colliders.count(id),"Physics collider binding absent");g.colliders.push_back(id);}
+  if(experimental){
+   const auto parts=r.Count();
+   for(size_t j=0;j<parts;++j){
+    const auto part=r.S();const auto vertices=r.Count();
+    constexpr size_t vertexBytes=4*sizeof(uint64_t);
+    Require(!part.empty()&&vertices&&vertices<=(r.end-r.p)/vertexBytes,"invalid experimental Physics vertex extent");
+    r.p+=vertices*vertexBytes;
+   }
+   // Existing experiment exports can also contain supported BoneCloth groups.
+   if(parts){
+    if(skippedTargets)skippedTargets->insert(g.targets.begin(),g.targets.end());
+    continue;
+   }
+  }
   Require(!g.targets.empty()&&g.nodes.size()>1&&d.templates.count(g.cab)&&d.templates.at(g.cab).layout.objects.count(g.object),"incomplete new Physics group");d.groups.push_back(std::move(g));
  }
  Require(r.p==r.end,"Physics input trailing bytes");
@@ -55,9 +72,9 @@ inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& sour
  return d;
 }
 inline Document DecodePayload(std::shared_ptr<const Bytes> source,const std::string& resourceName={},
-    const std::string& animationSkeleton={}){
+    const std::string& animationSkeleton={},std::set<Identity>* skippedTargets=nullptr){
  Require(bool(source),"Physics input payload is absent");
- return DecodeDocument(Reader(*source),source,resourceName,animationSkeleton);
+ return DecodeDocument(Reader(*source),source,resourceName,animationSkeleton,skippedTargets);
 }
 inline Document DecodePayload(const Bytes& bytes,const std::string& resourceName={}){
  return DecodePayload(std::make_shared<const Bytes>(bytes),resourceName);

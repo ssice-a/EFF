@@ -75,7 +75,7 @@ struct Shortcut {
   EiemKeyChord chord{};
   bool held=false, initialized=false;
   bool Press(EiemKeyChord next,bool physical,bool focused) noexcept {
-    bool edge=initialized && next==chord && physical && !held && focused;
+    bool edge=initialized && next==chord && physical && EiemInputCode::Press(next.vk,held) && focused;
     chord=next;held=physical;initialized=true;return edge;
   }
 };
@@ -192,7 +192,7 @@ public:
         entries.push_back({p.id,p.customGui.key,sample(p.customGui.key)});
     }
     for(auto& item:entries){
-      bool down=sample(item.key),pressed=down&&!item.held;item.held=down;
+      bool down=sample(item.key),pressed=down&&EiemInputCode::Press(item.key.vk,item.held);item.held=down;
       auto enabled=view->keySwitchEnabled.find(item.id);
       if(pressed&&focused&&!(item.key==ins)&&!(item.key==reload)&&!(item.key==toggle)&&
          enabled!=view->keySwitchEnabled.end()&&enabled->second)store.ToggleGui(*view,item.id);

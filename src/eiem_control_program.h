@@ -21,7 +21,16 @@ inline void Check(bool ok,const char* error){if(!ok)throw std::runtime_error(err
 inline std::string Trim(std::string s){auto a=s.find_first_not_of(" \t\r\n");return a==s.npos?std::string{}:s.substr(a,s.find_last_not_of(" \t\r\n")-a+1);}
 inline bool Starts(const std::string& s,const char* prefix){return s.rfind(prefix,0)==0;}
 inline std::set<std::string> Dependencies(const Expr& e){std::set<std::string> result;std::vector<const EiemExpression*> todo;if(e)todo.push_back(e.get());while(!todo.empty()){auto n=todo.back();todo.pop_back();if(n->op==EiemExpression::Variable)result.insert(n->variable);if(n->left)todo.push_back(n->left.get());if(n->right)todo.push_back(n->right.get());}return result;}
-inline Expr Expression(const std::string& text,const EiemVariables& declared,const std::string& where){std::string error;auto e=EiemExpressionParser(text,error).Parse();Check(e&&e->Validate(declared,error),where+": "+error);return e;}
+inline Expr Expression(const std::string& text,const EiemVariables& declared,const std::string& where){std::string error;auto e=EiemExpressionParser(text,error,declared.count("event.new")!=0).Parse();Check(e&&e->Validate(declared,error),where+": "+error);return e;}
+inline constexpr unsigned ScriptVersion=1;
+template<class Settings> unsigned ReadScriptVersion(const Settings& mod){
+  const auto field=mod.find("script_version");
+  if(field==mod.end())return 0;
+  Check(field->second==std::to_string(ScriptVersion),"[Mod] unsupported script_version: "+field->second);
+  const auto controls=mod.find("controls");
+  Check(controls!=mod.end()&&controls->second=="ini","[Mod] script_version requires controls=ini");
+  return ScriptVersion;
+}
 enum class Type { Float, Integer, Boolean };
 struct Parameter {
   std::string id,variable,label,description,group,uiType;
@@ -116,9 +125,10 @@ struct Executable {
   std::vector<std::string> clips;
   std::vector<std::vector<Step>> actions;
   std::vector<size_t> derived;
-  size_t duration=0;
+  size_t duration=0, eventOld=0, eventNew=0;
 };
 struct Program {
+  unsigned scriptVersion=0;
   std::map<std::string,Parameter> parameters;
   std::map<std::string,Action> actions;
   std::vector<Event> events;
@@ -147,6 +157,7 @@ inline bool Boolean(const std::string& s){Check(s=="1"||s=="0"||s=="true"||s=="f
 inline double Number(const std::string& s){double n=0;Check(EiemNumber(s,&n),"expected finite number: "+s);return n;}
 template<class Section>std::shared_ptr<Program> Declare(const std::vector<Section>& sections,EiemVariables& defaults,std::set<std::string>& persistent){
   auto p=std::make_shared<Program>();
+  for(const auto& section:sections)if(section.id=="Mod")p->scriptVersion=ReadScriptVersion(section.values);
   for(const auto& section:sections)if(Starts(section.id,"Parameter")){
     try{const auto& v=section.values;Parameter d;d.id=section.id;d.variable=v.at("variable");Check(EiemVariableName(d.variable)&&d.variable!="$dt","invalid parameter variable");
       auto get=[&](const char* k,const std::string& fallback){auto f=v.find(k);return f==v.end()?fallback:f->second;};
@@ -179,6 +190,7 @@ inline void PrepareExecutable(Program& p,const EiemVariables& defaults,const std
   std::map<std::string,size_t> slots;
   for(const auto& row:defaults)slots.emplace(row.first,0);
   slots.emplace("$dt",0);
+  if(p.scriptVersion){slots.emplace("event.old",0);slots.emplace("event.new",0);}
   for(auto& [name,index]:slots){
     index=executable.slots.size();
     auto parameter=p.parameters.find(name);
@@ -187,6 +199,7 @@ inline void PrepareExecutable(Program& p,const EiemVariables& defaults,const std
     executable.slots.push_back(std::move(slot));
   }
   executable.duration=slots.at("$dt");
+  if(p.scriptVersion){executable.eventOld=slots.at("event.old");executable.eventNew=slots.at("event.new");}
   const auto indexExpression=[&](const Expr& expression){
     if(!expression)return;
     std::vector<EiemExpression*> pending{expression.get()};
@@ -219,17 +232,36 @@ inline void PrepareExecutable(Program& p,const EiemVariables& defaults,const std
     }
   }
 }
-inline Action ReadAction(Action a,const std::string& source,const EiemVariables& declared,const std::set<std::string>& clips){
+inline Action ReadAction(Action a,const std::string& source,const EiemVariables& declared,const std::set<std::string>& clips,unsigned scriptVersion=0){
       std::istringstream input(source);std::string line;size_t lineNumber=0;
-      struct Branch{size_t condition;size_t otherwise=SIZE_MAX;};std::vector<Branch> branches;
+      struct Branch{size_t condition;std::vector<size_t> exits;bool hasElse=false;};std::vector<Branch> branches;
       while(std::getline(input,line)){++lineNumber;line=Trim(line);if(line.empty()||line[0]=='#'||line[0]==';')continue;Instruction n;n.where="["+a.id+"] code line "+std::to_string(lineNumber);
         if(Starts(line,"if ")){n.op=Instruction::If;n.expression=Expression(Trim(line.substr(3)),declared,n.where);branches.push_back({a.code.size()});}
-        else if(line=="else"){Check(!branches.empty()&&branches.back().otherwise==SIZE_MAX,n.where+": unexpected else");n.op=Instruction::Jump;auto& b=branches.back();b.otherwise=a.code.size();a.code[b.condition].jump=a.code.size()+1;}
-        else if(line=="endif"){Check(!branches.empty(),n.where+": unexpected endif");auto b=branches.back();branches.pop_back();a.code[b.otherwise==SIZE_MAX?b.condition:b.otherwise].jump=a.code.size();continue;}
+        else if(line=="else"||(scriptVersion&&Starts(line,"elseif "))){
+          Check(!branches.empty()&&!branches.back().hasElse,n.where+": unexpected branch");
+          auto& branch=branches.back();
+          a.code[branch.condition].jump=a.code.size()+1;
+          branch.exits.push_back(a.code.size());
+          n.op=Instruction::Jump;
+          if(line=="else")branch.hasElse=true;
+          else{
+            a.code.push_back(n);
+            branch.condition=a.code.size();
+            n.op=Instruction::If;
+            n.expression=Expression(Trim(line.substr(7)),declared,n.where);
+          }
+        }
+        else if(line=="endif"){
+          Check(!branches.empty(),n.where+": unexpected endif");
+          const auto& branch=branches.back();
+          if(!branch.hasElse)a.code[branch.condition].jump=a.code.size();
+          for(auto exit:branch.exits)a.code[exit].jump=a.code.size();
+          branches.pop_back();continue;
+        }
         else if(Starts(line,"call ")||Starts(line,"play ")||Starts(line,"pause ")||Starts(line,"stop ")){auto at=line.find(' ');auto op=line.substr(0,at);n.target=Trim(line.substr(at+1));n.op=op=="call"?Instruction::Call:op=="play"?Instruction::Play:op=="pause"?Instruction::Pause:Instruction::Stop;if(n.op!=Instruction::Call)Check(clips.count(n.target),n.where+": animation absent: "+n.target);}
-        else{auto at=line.find('=');Check(at!=line.npos,n.where+": expected assignment or command");n.target=Trim(line.substr(0,at));Check(declared.count(n.target)&&n.target!="$dt",n.where+": undeclared assignment: "+n.target);n.expression=Expression(Trim(line.substr(at+1)),declared,n.where);}
+        else{auto at=line.find('=');Check(at!=line.npos,n.where+": expected assignment or command");n.target=Trim(line.substr(0,at));Check(EiemVariableName(n.target)&&declared.count(n.target)&&n.target!="$dt",n.where+": undeclared assignment: "+n.target);n.expression=Expression(Trim(line.substr(at+1)),declared,n.where);}
         a.code.push_back(std::move(n));
-      }Check(branches.empty(),a.id+": missing endif");Check(!a.code.empty(),a.id+": empty action");return a;
+      }if(!branches.empty())Check(false,a.code[branches.back().condition].where+": missing endif");Check(!a.code.empty(),a.id+": empty action");return a;
 }
 inline void AddBinding(Program& p,Binding b,EiemVariables& defaults){
       const bool component=b.target=="material.color"||b.target=="material.vector";
@@ -408,21 +440,24 @@ inline void AddRule(Program& p,const std::string& id,const RuleFields& fields,
     auto at=on.find('(');
     Check(at!=on.npos&&on.back()==')',"event requires a key chord or variable in parentheses");
     auto event=on.substr(0,at),argument=Trim(on.substr(at+1,on.size()-at-2));
+    auto actionVariables=declared;
     if(event=="parameter.changed"){
       Check(EiemVariableName(argument)&&declared.count(argument)&&argument!="$dt","parameter.changed requires a declared variable");
       const bool keyboard=KeyboardCondition(condition);
       p.parameterEvents[argument].push_back({id,keyboard});
+      if(p.scriptVersion){actionVariables.emplace("event.old",0);actionVariables.emplace("event.new",0);}
     }else{
       Event key;key.id=id;key.action=id;
       Check(Starts(event,"key."),"unsupported Rule event: "+event);
       key.trigger=event.substr(4);
       Check(key.trigger=="press"||key.trigger=="release"||key.trigger=="hold","unsupported key event");
       Check(EiemParseKeyChord(argument,&key.key),"invalid event key");
+      Check(key.trigger=="press"||!EiemInputCode::Wheel(key.key.vk),"mouse wheel only supports press events");
       p.events.push_back(std::move(key));
     }
     std::replace(condition.begin(),condition.end(),'\n',' ');
     const auto code=condition.empty()?command:"if "+condition+"\n"+command+"\nendif";
-    p.actions.emplace(id,ReadAction({id,id},code,declared,clips));
+    p.actions.emplace(id,ReadAction({id,id},code,actionVariables,clips,p.scriptVersion));
     return;
   }
   const auto [field,value]=Assignment(command);
@@ -477,8 +512,8 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     const auto& v=section.values;auto get=[&](const char* k,const std::string& fallback=std::string{}){auto f=v.find(k);return f==v.end()?fallback:f->second;};
     if(Starts(section.id,"Parameter")){auto& d=p.parameters.at(v.at("variable"));if(v.count("value")){Check(!d.persistent,"computed parameter cannot be persisted");d.computed=Expression(v.at("value"),defaults,section.id);}}
     else if(Starts(section.id,"Action")){
-      p.actions.emplace(section.id,ReadAction({section.id,get("label",section.id),Boolean(get("public","false"))},v.at("code"),declared,clips));
-    }else if(Starts(section.id,"Event")){Event e;e.id=section.id;e.action=v.at("action");e.trigger=get("trigger","press");Check(e.trigger=="press"||e.trigger=="release"||e.trigger=="hold","invalid event trigger");Check(EiemParseKeyChord(v.at("key"),&e.key),"invalid event key");p.events.push_back(std::move(e));}
+      p.actions.emplace(section.id,ReadAction({section.id,get("label",section.id),Boolean(get("public","false"))},v.at("code"),declared,clips,p.scriptVersion));
+    }else if(Starts(section.id,"Event")){Event e;e.id=section.id;e.action=v.at("action");e.trigger=get("trigger","press");Check(e.trigger=="press"||e.trigger=="release"||e.trigger=="hold","invalid event trigger");Check(EiemParseKeyChord(v.at("key"),&e.key),"invalid event key");Check(e.trigger=="press"||!EiemInputCode::Wheel(e.key.vk),"mouse wheel only supports press events");p.events.push_back(std::move(e));}
     else if(Starts(section.id,"Binding")){Binding b;b.id=section.id;b.target=v.at("target");b.part=Starts(b.target,"material.")?std::string{}:get("part");b.material=get("material");b.property=get("property");b.channel=get("channel");b.source=v.at("value");
       AddBinding(p,std::move(b),defaults);
     }else if(Starts(section.id,"Rule")){
@@ -507,7 +542,7 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     if(Starts(section.id,"Parameter")||Starts(section.id,"Action")||Starts(section.id,"Event")||Starts(section.id,"Binding")||Starts(section.id,"UI")||EiemControlRenderRules::IsSection(section.id)||EiemControlRenderRules::IsRuleSection(section.id))p.rawSections[section.id]=section.source;
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
   PrepareDerived(p);
-  for(const auto& a:p.actions)for(const auto& n:a.second.code){if(n.op==Instruction::Call)Check(p.actions.count(n.target),n.where+": action absent: "+n.target);if(n.op==Instruction::Assign&&p.parameters.count(n.target))Check(!p.parameters.at(n.target).computed,n.where+": computed parameter is read only");}
+  for(const auto& a:p.actions)for(const auto& n:a.second.code){if(n.op==Instruction::Call)Check(Starts(n.target,"Action")&&p.actions.count(n.target),n.where+": action absent: "+n.target);if(n.op==Instruction::Assign&&p.parameters.count(n.target))Check(!p.parameters.at(n.target).computed,n.where+": computed parameter is read only");}
   // Validate call and UI-parent graphs before any execution or drawing.
   auto acyclic=[](const std::map<std::string,std::vector<std::string>>& edges){std::map<std::string,size_t> degree;for(const auto& row:edges){degree.emplace(row.first,0);for(const auto& to:row.second)++degree[to];}std::vector<std::string> ready;for(const auto& row:degree)if(!row.second)ready.push_back(row.first);for(size_t i=0;i<ready.size();++i){auto f=edges.find(ready[i]);if(f!=edges.end())for(const auto& to:f->second)if(--degree[to]==0)ready.push_back(to);}return ready.size()==degree.size();};
   std::map<std::string,std::vector<std::string>> calls;for(const auto& a:p.actions){calls[a.first];for(const auto& n:a.second.code)if(n.op==Instruction::Call)calls[a.first].push_back(n.target);}Check(acyclic(calls),"action call cycle");
@@ -540,18 +575,24 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
   PrepareExecutable(p,defaults,clips);
 }
 struct Result {EiemVariables updates;std::vector<std::pair<Instruction::Op,std::string>> commands;};
-inline Result Execute(const Program& p,const std::string& action,const EiemVariables& base,double elapsed,const EiemVariables* effective=nullptr){
+struct ParameterChange {double oldValue,newValue;};
+inline Result Execute(const Program& p,const std::string& action,const EiemVariables& base,double elapsed,
+                      const EiemVariables* effective=nullptr,const ParameterChange* change=nullptr){
   Check(std::isfinite(elapsed)&&elapsed>=0,"invalid event duration");
   Result out;
   const auto& executable=p.executable;
   const auto& input=effective?*effective:base;
   std::vector<double> values(executable.slots.size());
   for(size_t i=0;i<values.size();++i)
-    if(i!=executable.duration){
+    if(i!=executable.duration&&(!p.scriptVersion||(i!=executable.eventOld&&i!=executable.eventNew))){
       const auto& slot=executable.slots[i];
       if(!slot.parameter||!slot.parameter->computed)values[i]=input.at(slot.name);
     }
   values.at(executable.duration)=elapsed;
+  if(p.scriptVersion&&change){
+    values[executable.eventOld]=change->oldValue;
+    values[executable.eventNew]=change->newValue;
+  }
   const auto evaluateDerived=[&]{
     for(auto index:executable.derived){
       const auto& parameter=*executable.slots[index].parameter;

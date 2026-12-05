@@ -221,7 +221,7 @@ TransformSample ComposeFaceBone(const FaceOffset& base,const FaceOffset& offset)
 }
 
 struct DirectFaceApi {
-  void *basePose=nullptr,*mappingBones=nullptr,*boneId=nullptr,*boneHash=nullptr,*boneIndex=nullptr,*transforms=nullptr;
+  void *basePose=nullptr,*boneNames=nullptr,*mappingBones=nullptr,*boneId=nullptr,*boneHash=nullptr,*boneIndex=nullptr,*transforms=nullptr;
   void *position=nullptr,*rotation=nullptr,*scale=nullptr,*complete=nullptr;
   std::array<void*,3> offsetFields{};
 } directFaceApi;
@@ -241,6 +241,7 @@ void BindDirectFace(void** assemblies,size_t count,void* core) {
     using FullResourceReload::Field;
     DirectFaceApi next;
     next.basePose=Field(avatar,"basePoseConfig",boneArray);
+    next.boneNames=Field(avatar,"allBoneNames","System.String[]");
     next.mappingBones=Field(mapping,"bones",boneArray);
     next.boneId=Field(bone,"boneID","System.Int32");
     next.boneHash=Field(bone,"boneNameHash","System.Int32");
@@ -291,16 +292,22 @@ struct DirectFacePose {
     return {p[0],p[1],p[2],r[0],r[1],r[2],r[3],s[0],s[1],s[2]};
   }
 
-  void Build(void* core,void* avatar,const Clip& clip,const std::vector<const Clip::FaceTrack*>& selected,
-             const std::set<void*>& authoredBones,const std::function<void*(void*)>& targetFor={}) {
-    if(!directFaceApi.complete)return;
-    Call(directFaceApi.complete,core);
+  void BindBones(void* avatar,const Clip& clip,const std::vector<const Clip::FaceTrack*>& selected,
+                 const std::function<void*(int,size_t)>& resolve,bool display,bool holdNeutral) {
     const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,api.controlNames));
     const auto mappings=FullResourceReload::ReferenceArray(ReadReference(avatar,api.mappings),names.size());
-    const auto transforms=FullResourceReload::ReferenceArray(ReadReference(core,directFaceApi.transforms));
     const auto neutral=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.basePose));
-    std::map<int,void*> bases;
-    for(auto row:neutral)if(row)bases.emplace(Integer(row,directFaceApi.boneId),row);
+    std::map<int,size_t> bases;
+    for(size_t i=0;i<neutral.size();++i)if(neutral[i])bases.emplace(Integer(neutral[i],directFaceApi.boneId),i);
+    const auto bindBone=[&](int id,size_t slot)->Bone*{
+      auto found=bones.find(id);
+      if(found!=bones.end())return &found->second;
+      auto transform=resolve(id,slot);
+      if(!RuntimeShapes::Alive(transform))return nullptr;
+      return &bones.emplace(id,Bone{Ref::Make(transform,true),Offset(neutral[slot]),{},
+                                    display?std::nullopt:std::optional{Current(transform)}, {}}).first->second;
+    };
+    if(holdNeutral)for(const auto& [id,base]:bases)if(id>=0)bindBone(id,base);
     std::map<std::string,void*> controls;
     for(size_t i=0;i<names.size();++i)if(names[i]&&mappings[i])controls.emplace(String(names[i]),mappings[i]);
     for(auto track:selected){
@@ -314,33 +321,37 @@ struct DirectFacePose {
         if(!row)continue;
         auto id=Integer(row,directFaceApi.boneId);
         auto base=bases.find(id);
-        if(id<0||base==bases.end()||Integer(base->second,directFaceApi.boneHash)!=Integer(row,directFaceApi.boneHash))continue;
+        if(id<0||base==bases.end()||Integer(neutral[base->second],directFaceApi.boneHash)!=Integer(row,directFaceApi.boneHash))continue;
         const auto offset=Offset(row);
         // Game mouth poses can use a distant translation to hide helper bones.
         // Match upstream's geometric range check when directly moving the rig.
         if(std::any_of(offset.position.begin(),offset.position.end(),[](float value){return std::abs(value)>1.f;})||
            (offset.position==FaceVector{}&&offset.rotation==FaceVector{}&&offset.scale==FaceVector{}))continue;
-        auto target=bones.find(id);
-        if(target==bones.end()){
-          void* args[]={&id};
-          auto slot=Scalar<int>(directFaceApi.boneIndex,core,args);
-          if(slot<0||size_t(slot)>=transforms.size()||!RuntimeShapes::Alive(transforms[slot]))continue;
-          auto transform=transforms[slot];
-          if(authoredBones.count(transform))continue;
-          if(targetFor)transform=targetFor(transform);
-          if(!RuntimeShapes::Alive(transform))continue;
-          target=bones.emplace(id,Bone{Ref::Make(transform,true),Offset(base->second),{},Current(transform),{}}).first;
-        }
-        target->second.offsets.emplace_back(channel,offset);
+        if(auto target=bindBone(id,base->second))target->offsets.emplace_back(channel,offset);
       }
     }
     weights.resize(tracks.size());
     if(!bones.empty())RuntimeBones::BindMethods();
+  }
+
+  void Build(void* core,void* avatar,const Clip& clip,const std::vector<const Clip::FaceTrack*>& selected,
+             const std::set<void*>& authoredBones,const std::function<void*(void*)>& targetFor={},
+             bool holdNeutral=false) {
+    if(!directFaceApi.complete)return;
+    Call(directFaceApi.complete,core);
+    const auto transforms=FullResourceReload::ReferenceArray(ReadReference(core,directFaceApi.transforms));
+    BindBones(avatar,clip,selected,[&](int id,size_t){
+      void* args[]={&id};
+      const auto slot=Scalar<int>(directFaceApi.boneIndex,core,args);
+      auto transform=slot<0||size_t(slot)>=transforms.size()?nullptr:transforms[slot];
+      if(!RuntimeShapes::Alive(transform)||authoredBones.count(transform))return static_cast<void*>(nullptr);
+      return targetFor?targetFor(transform):transform;
+    },bool(targetFor),holdNeutral);
     Log("[GAME-FACE-BONES] core=%p clip=%s controls=%zu bones=%zu",core,clip.id.c_str(),tracks.size(),bones.size());
   }
 
   void Apply(void* core,const Clip& clip,const EiemAnimationSamples::Data* data,double phase,
-             bool display=false,double next=0,double blend=0) {
+             bool display=false,double next=0,double blend=0,bool stableDisplayBase=false) {
     if(bones.empty())return;
     // Native jobs also own these transforms. Join them before writing our pose.
     if(!display)Call(directFaceApi.complete,core);
@@ -351,6 +362,7 @@ struct DirectFacePose {
       weights[i]=float(std::clamp(weight,0.0,1.0));
     }
     for(auto& [id,bone]:bones){
+      if(stableDisplayBase&&bone.offsets.empty()&&bone.applied)continue;
       auto transform=bone.transform.Get();
       if(!RuntimeShapes::Alive(transform))continue;
       FaceOffset blended;
@@ -366,7 +378,9 @@ struct DirectFacePose {
   }
 
   void Restore(void* core) noexcept {
-    if(!bones.empty()&&RuntimeShapes::Alive(core))try {Call(directFaceApi.complete,core);}
+    if(!bones.empty()&&core)try {
+      if(Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
+    }
     catch(const std::exception& error){
       Log("[GAME-FACE-GAP] complete direct pose=%s",error.what());
       *this={};

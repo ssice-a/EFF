@@ -116,6 +116,7 @@ class EiemExpressionParser {
   struct Operator {const char* text;int precedence;EiemExpression::Op op;bool unary=false;};
   const std::string &text_;size_t pos_=0;std::string &error_;
   std::vector<Node> values_;std::vector<Operator> operators_;
+  bool eventValues_=false;
   void Space(){while(pos_<text_.size()&&std::isspace((unsigned char)text_[pos_]))++pos_;}
   Node Fail(){error_="Invalid expression at column "+std::to_string(pos_+1);return nullptr;}
   bool Reduce(){
@@ -127,6 +128,14 @@ class EiemExpressionParser {
   }
   Node Operand(){
     auto node=EiemExpression::Make();char c=text_[pos_];
+    if(eventValues_)for(const char* field:{"event.old","event.new"}){
+      const auto length=std::char_traits<char>::length(field);
+      const auto end=pos_+length;
+      if(text_.compare(pos_,length,field)==0&&
+         (end==text_.size()||(!std::isalnum((unsigned char)text_[end])&&text_[end]!='_'&&text_[end]!='.'))){
+        pos_=end;node->op=EiemExpression::Variable;node->variable=field;return node;
+      }
+    }
     if(c=='$'||std::isalpha((unsigned char)c)){
       auto start=pos_++;while(pos_<text_.size()&&(std::isalnum((unsigned char)text_[pos_])||text_[pos_]=='_'))++pos_;
       auto token=text_.substr(start,pos_-start);
@@ -138,7 +147,8 @@ class EiemExpressionParser {
     }return node;
   }
  public:
-  EiemExpressionParser(const std::string& text,std::string& error):text_(text),error_(error){}
+  EiemExpressionParser(const std::string& text,std::string& error,bool eventValues=false)
+    :text_(text),error_(error),eventValues_(eventValues){}
   Node Parse(){
     static const Operator binary[]={{"||",1,EiemExpression::Or},{"&&",2,EiemExpression::And},
       {"==",3,EiemExpression::Equal},{"!=",3,EiemExpression::NotEqual},{"<=",4,EiemExpression::LessEqual},

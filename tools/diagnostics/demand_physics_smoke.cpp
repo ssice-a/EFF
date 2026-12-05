@@ -29,7 +29,15 @@ int wmain(int argc,wchar_t** argv){std::string phase="declarations";try{
    EiemDemandAuthorResources::Catalog catalog{std::filesystem::path(argv[2])};Require(!catalog.OpenMeshes()&&!catalog.OpenTextures()&&!catalog.OpenPhysics(),"catalog eagerly opened resources");
    Require(catalog.GetPhysics({}).empty()&&!catalog.OpenPhysics(),"unrelated request loaded Physics");size_t textureMetadata=0,maxMetadata=0;
    std::map<std::string,std::shared_ptr<const EiemDemandAuthorResources::Texture>> textures;
-   for(const auto& entry:catalog.Directory().textures){auto texture=catalog.GetTexture(entry.id);Require(texture->metadataReadBytes<64*1024,"Texture opening read pixel payload");auto inserted=textures.emplace(entry.file,texture);Require(inserted.second||inserted.first->second==texture,"shared Texture file opened more than once");if(inserted.second)textureMetadata+=texture->metadataReadBytes;maxMetadata=std::max(maxMetadata,texture->metadataReadBytes);}
+   for(const auto& entry:catalog.Directory().textures){
+     auto texture=catalog.GetTexture(entry.id);Require(texture->metadataReadBytes<64*1024,"Texture opening read pixel payload");
+     // DDS-only declarations have no .effres file and are cached by resource ID.
+     const auto& key=entry.file.empty()?entry.id:entry.file;
+     auto [cached,inserted]=textures.emplace(key,texture);
+     Require(inserted||cached->second==texture,"shared Texture cache entry was opened more than once");
+     if(inserted)textureMetadata+=texture->metadataReadBytes;
+     maxMetadata=std::max(maxMetadata,texture->metadataReadBytes);
+   }
    if(!catalog.Directory().textures.empty()){auto id=catalog.Directory().textures.front().id;auto first=catalog.GetTexture(id);std::atomic<bool> same{true};std::vector<std::thread> threads;for(size_t i=0;i<8;++i)threads.emplace_back([&]{if(catalog.GetTexture(id)!=first)same=false;});for(auto& thread:threads)thread.join();Require(same,"concurrent Texture requests duplicated resource");}
    std::set<Identity> targets;for(const auto& entry:catalog.Directory().auxiliary)targets.insert(entry.targets.begin(),entry.targets.end());auto physics=catalog.GetPhysics(targets);auto again=catalog.GetPhysics(targets);Require(physics==again&&catalog.OpenTextures()==textures.size(),"lazy resource cache identity changed");
    Require(!catalog.OpenMeshes(),"Texture/Physics declarations loaded unrelated Meshes");std::cout<<"PASS lazy catalog textures="<<textures.size()<<" textureMetadataBytes="<<textureMetadata<<" maxTextureMetadataBytes="<<maxMetadata<<" physics="<<physics.size()<<" meshPayloadsOpened=0 concurrentTextureRequests=8 pixelPayloadDecoded=0\n";return 0;

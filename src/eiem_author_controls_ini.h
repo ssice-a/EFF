@@ -107,7 +107,8 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
     if(Begins(section.id,"Control")||Begins(section.id,"ShapeControl")){Keys(section,{"variable","label","min","max"});
       Require(state.controls.emplace(v.at("variable"),Control{v.at("label"),Number(v.at("min")),Number(v.at("max"))}).second,"duplicate INI control");
     }else if(Begins(section.id,"Key")){Keys(section,{"key","type"});Binding b;b.id=section.id;b.type=v.at("type");
-      Require(EiemParseKeyChord(v.at("key"),&b.key),"unknown INI key chord");b.label=optional(v,"label");if(v.count("speed"))b.speed=Number(v.at("speed"));
+      Require(EiemParseKeyChord(v.at("key"),&b.key),"unknown INI key chord");
+      Require(b.type!="hold"||!EiemInputCode::Wheel(b.key.vk),"mouse wheel only supports press or cycle");b.label=optional(v,"label");if(v.count("speed"))b.speed=Number(v.at("speed"));
       size_t assignments=0;for(const auto& row:v)if(Begins(row.first,"$")){++assignments;b.variable=row.first;for(const auto& value:Split(row.second))b.values.push_back(Number(value));}
       Require(assignments==1,"INI key requires one state assignment");
       if(b.type=="cycle"){std::set<double> values(b.values.begin(),b.values.end());Require(values.size()>=2&&values.size()==b.values.size()&&state.defaults.count(b.variable)&&values.count(state.defaults.at(b.variable)),"INI cycle values/default differ");}

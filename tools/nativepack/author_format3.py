@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 
+from .input_keys import chord_text as _chord_text, key_chord as _key_chord
 from .type_tree import require
 
 HEADER = struct.Struct("<16sIIQQ32s")
@@ -226,34 +227,6 @@ def _part_visibility(part):
     return expression or authored
 
 
-def _key_chord(value):
-    names = {"INSERT": 0x2D, "DELETE": 0x2E, "HOME": 0x24, "END": 0x23,
-             "PAGEUP": 0x21, "PAGEDOWN": 0x22, "LEFT": 0x25, "RIGHT": 0x27,
-             "UP": 0x26, "DOWN": 0x28, "SPACE": 0x20, "ENTER": 0x0D,
-             "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "CAPSLOCK": 0x14,
-             "TILDE": 0xC0, "/": 0xBF, "SLASH": 0xBF, "NUMPADPLUS": 0x6B, "NUMPADMINUS": 0x6D,
-             "NUMPADMULTIPLY": 0x6A, "NUMPADDIVIDE": 0x6F, "NUMPADDECIMAL": 0x6E}
-    vk = modifiers = 0
-    for token in value.split("+"):
-        name = token.strip().upper()
-        modifier = {"CTRL": 2, "SHIFT": 4, "ALT": 1}.get(name)
-        if modifier is not None:
-            require(not modifiers & modifier, "duplicate key modifier")
-            modifiers |= modifier
-        else:
-            require(vk == 0, "key chord has multiple keys")
-            if len(name) == 1 and name.isalnum():
-                vk = ord(name)
-            elif name.startswith("F") and name[1:].isdigit() and 1 <= int(name[1:]) <= 24:
-                vk = 0x70 + int(name[1:]) - 1
-            elif name.startswith("NUMPAD") and name[6:].isdigit() and int(name[6:]) <= 9:
-                vk = 0x60 + int(name[6:])
-            else:
-                vk = names.get(name, 0)
-    require(vk != 0, "invalid runtime key chord: " + value)
-    return vk, modifiers
-
-
 def _effect_runtime_part(effect, parts):
     source_part = effect.get("part", "")
     if not source_part:
@@ -326,6 +299,7 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
     runtime_parts, animations, material_ids, material_tracks = {}, {}, set(), {}
     authored_defaults = set()
     authored_controls = set()
+    switch_values = {}
 
     animation_groups = {}
     def merge_animation(identity, label, key, duration, speed, loop, autoplay,
@@ -382,6 +356,9 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             variable = switch["variable"]
             default(variable, switch["default"])
             values = switch.get("stateValues", list(range(switch["stateCount"])))
+            switch_values[variable] = list(map(float, values))
+            if not switch["key"]:
+                continue
             bindings.append(("KeySwitch" + str(index), variable, "cycle",
                              *_key_chord(switch["key"]), 1.0, switch.get("label", ""),
                              list(map(float, values)) or [0.0, 1.0]))
@@ -664,6 +641,7 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
     if return_state:
         return dict(defaults=defaults, persistent=persistent, controls=controls,
                     bindings=bindings, parts=runtime_parts, animations=animations,
+                    animation_groups=animation_groups, switch_values=switch_values,
                     material_ids=material_ids, material_tracks=material_tracks,
                     effects=effect_state, authored_defaults=authored_defaults,
                     authored_controls=authored_controls)
@@ -812,13 +790,15 @@ def named_resource_ids(rows, prefix):
     return result
 
 
-def _readable_public_ini(root, ini):
+def _readable_public_ini(root, ini, stable_variables=()):
     """Hide generated identity suffixes without changing logical game paths."""
     aliases, occupied = {}, set(ini.sections())
     for section in ini.sections():
         # Skeleton IDs are also stored in the resource envelope and referenced
         # without the section prefix by Mesh and BoneTrack.
         if section.startswith('Skeleton'):
+            continue
+        if section.startswith('Parameter_') and ini[section].get('variable') in stable_variables:
             continue
         if not re.search(r'[0-9a-fA-F]{12,}', section):
             continue
@@ -831,6 +811,7 @@ def _readable_public_ini(root, ini):
                  for token in re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', key + ' ' + value)}
     used = set(variables)
     for variable in sorted(variables):
+        if variable in stable_variables:continue
         if not re.search(r'[0-9a-fA-F]{12,}', variable):continue
         base = re.sub(r'(?:_?[0-9a-fA-F]{12,})+', '', variable).rstrip('_')
         if base in ('', '$'):base = '$value'
@@ -865,7 +846,8 @@ def _readable_public_ini(root, ini):
                 return aliases.get(name, name) + separator
             return aliases.get(token[0], token[0])
 
-        rewritten = re.sub(r'\$?[A-Za-z0-9_.-]+', rewrite, text)
+        rewritten = re.sub(r'(?m)^[ \t]*[;#][^\n]*|"(?:\\.|[^"\\])*"|\$?[A-Za-z0-9_.-]+',
+                           lambda token: token[0] if token[0].lstrip().startswith(('#', ';', '"')) else rewrite(token), text)
         return re.sub(r'(?m)^([ \t]*(?:do[ \t]*=[ \t]*)?(?:play|pause|stop)[ \t]+)([A-Za-z0-9_.-]+)(?=[ \t\r]*$)',
                       rewrite_clip, rewritten)
     return text_references, aliases
@@ -1059,6 +1041,7 @@ def read_controls_ini(root, ini, native_library=None):
     animations, material_tracks, effects, parts = {}, {}, {}, {}
     skeleton_paths = {}
     hierarchies=read_hierarchies(ini)
+    script_version = ini.get('Mod', 'script_version', fallback='')
     program = None
     for name, value in ini['Constants'].items() if 'Constants' in ini else ():
         persist = name.startswith('persist ')
@@ -1068,7 +1051,7 @@ def read_controls_ini(root, ini, native_library=None):
         defaults[variable] = number(value)
         if persist:
             persistent.add(variable)
-    if any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
+    if script_version or any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
                          'Dissolve', 'CharacterSurface', 'Rule', 'Transition')) for s in ini.sections()):
         from .control_program import describe
         source = (root / 'mod.ini').read_text(encoding='utf-8-sig')
@@ -1366,29 +1349,10 @@ def read_controls_ini(root, ini, native_library=None):
     return dict(defaults=defaults, persistent=persistent, controls=controls, bindings=bindings,
                 parts=parts, animations=animations, material_tracks=material_tracks, effects=effects,hierarchies=hierarchies,
                 program_source=program['source'] if program else {},
+                script_version=int(script_version or '0'),
                 program_parameters=[p['variable'] for p in program['parameters']] if program else [],
                 program_bindings=[b['variable'] for b in program['bindings']] if program else [],
                 program_rule_bindings=[b for b in program['bindings'] if b['id'].startswith('Rule')] if program else [])
-
-
-def _chord_text(vk, modifiers):
-    names = {8: 'BACKSPACE', 9: 'TAB', 13: 'ENTER', 16: 'SHIFT', 17: 'CTRL',
-             18: 'ALT', 27: 'ESC', 32: 'SPACE', 33: 'PAGEUP', 34: 'PAGEDOWN',
-             35: 'END', 36: 'HOME', 37: 'LEFT', 38: 'UP', 39: 'RIGHT',
-             40: 'DOWN', 45: 'INSERT', 46: 'DELETE', 20: 'CAPSLOCK', 192: 'TILDE', 191: '/',
-             107: 'NUMPADPLUS', 109: 'NUMPADMINUS', 106: 'NUMPADMULTIPLY',
-             111: 'NUMPADDIVIDE', 110: 'NUMPADDECIMAL'}
-    if 48 <= vk <= 57 or 65 <= vk <= 90:
-        key = chr(vk)
-    elif 112 <= vk <= 135:
-        key = 'F' + str(vk - 111)
-    elif 96 <= vk <= 105:
-        key = 'NUMPAD' + str(vk - 96)
-    else:
-        key = names.get(vk, '')
-    require(key, 'INI key chord cannot represent virtual key: ' + str(vk))
-    return '+'.join([name for bit, name in ((2, 'CTRL'), (1, 'ALT'), (4, 'SHIFT'))
-                     if modifiers & bit] + [key])
 
 
 def validate_author_hierarchy(graph):
@@ -1618,6 +1582,71 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
                 ini[resource_id]['dependencies'] = dependencies
 
 
+def _shortcut_program_source(actions, state, effect_ids, occupied, script_version=0):
+    clips = {group: _identifier(clip) for clip, group in state['animation_groups'].items()}
+    effects = {identity: '$fx_' + effect_ids[identity]
+               for identity, row in state['effects'].items() if row['targetPath']}
+    events = {}
+    for key, trigger, verb, target, scope, *owner in actions:
+        variable = owner[0] if owner else ''
+        state_value = owner[1] if len(owner) > 1 else None
+        label = owner[2] if len(owner) > 2 else ''
+        require(trigger in ('press', 'release'), 'Invalid shortcut trigger: ' + trigger)
+        if verb in ('play', 'pause', 'stop'):
+            command = verb + ' ' + clips[target] if target in clips else None
+        elif verb == 'cycle':
+            material = '$material_' + target
+            values = state['switch_values'].get(material)
+            require(not values or values == list(range(len(values))),
+                    'Material variants must be ordered from zero: ' + material)
+            command = f'{material} = ({material} + 1) % {len(values)}' if values else None
+        else:
+            require(verb in ('show', 'hide'), 'Invalid shortcut operation: ' + verb)
+            command = effects[target] + (' = 1' if verb == 'show' else ' = 0') if target in effects else None
+        if command is not None and state_value is not None:
+            require(state_value in state['switch_values'].get(variable, ()),
+                    'Shortcut operation refers to an undeclared switch state: ' + variable)
+            guard = 'event.new' if script_version and trigger == 'press' else variable
+            command = f'if {guard} == {state_value}\n        {command}\n    endif'
+        events.setdefault((_chord_text(*_key_chord(key)), trigger, variable, bool(owner), label), []).append((scope, command))
+
+    sections = []
+    index = 1
+    for (key, trigger, variable, owned, label), rows in events.items():
+        included = {scope for scope, command in rows if command is not None}
+        if not included and not owned:
+            continue
+        require(not any((owned or scope in included) and command is None for scope, command in rows),
+                f'按键 {key}（{trigger}）的操作目标未全部导出，请一并选择对应资源')
+        while ('ActionShortcut' + str(index) in occupied or
+               'EventShortcut' + str(index) in occupied or
+               'RuleShortcut' + str(index) in occupied or
+               'EventSwitch' + str(index) in occupied):
+            index += 1
+        action = 'ActionShortcut' + str(index)
+        if variable and trigger == 'press':
+            require(variable in state['defaults'], 'Switch operation requires its exported state: ' + variable)
+            if script_version:
+                rule = 'RuleShortcut_' + variable[1:]
+                require(rule not in occupied, 'Shortcut Rule ID collides: ' + rule)
+                occupied.add(rule)
+                sections.append(f'[{rule}]\non=parameter.changed({variable})\ndo=\n' +
+                                ''.join('    ' + command + '\n' for _, command in rows if command is not None))
+                continue
+            binding = f'[RuleShortcut{index}]\non=parameter.changed({variable})\ndo=call {action}'
+        else:
+            event = ('EventSwitch' if variable else 'EventShortcut') + str(index)
+            binding = f'[{event}]\nkey={key}\ntrigger={trigger}\naction={action}'
+        public = 'public=true\n' if owned and not variable and trigger == 'press' else ''
+        require('\n' not in label and '\r' not in label, 'Invalid shortcut group label')
+        label_line = f'label={label}\n' if label else ''
+        sections.append(f'[{action}]\n{label_line}{public}code=\n' +
+                        ''.join('    ' + command + '\n' for _, command in rows if command is not None) +
+                        '\n' + binding + '\n')
+        index += 1
+    return '\n'.join(sections)
+
+
 def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                             switches, material_clips, effects, physics=(),
                             author_files=None, state_defaults=None,
@@ -1625,7 +1654,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                             key_switch_enabled=True, target_bundles=None,
                             preserved_controls=None, preserved_bindings=None,
                             skeletons=(), bone_animations=(), mod_type="", texture_template=None,
-                            control_program_source=None, extra_resources=None, animation_library=None):
+                            control_program_source=None, extra_resources=None, animation_library=None,
+                            shortcut_actions=(), script_version=0):
     """Write one final Format 3 author directory from typed Blender records."""
     import hashlib
     import os
@@ -1648,6 +1678,11 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     ini.optionxform = str
     ini["Mod"] = {"format": "3", "id": mod_id, "controls": "ini",
                    "key_switch_enabled": "1" if key_switch_enabled else "0"}
+    if script_version:
+        from .control_program import script_version as supported_script_version
+        require(script_version == 1 and supported_script_version(animation_library) >= script_version,
+                'INI v1 requires the current EFF shared author tools')
+        ini['Mod']['script_version'] = str(script_version)
     require(mod_type in ("", "effect"), "Format 3 Mod type is invalid")
     if mod_type:
         ini["Mod"]["type"] = mod_type
@@ -1964,8 +1999,12 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         [(key + "_" + str(index), sorted(labels, key=str.casefold)[0] + "_" + str(index))
          for (key, index), labels in effect_bundle_labels.items()], "effects", ".effres")
     effect_resources, effect_authors, effect_rules = {}, {}, {}
-    effect_ids = named_resource_ids([(e['id'], e['id'] if not re.fullmatch(r'[0-9a-fA-F]{12,}', e['id'])
-                                     else e.get('label') or 'Effect') for e in effects], '')
+    # The public attachment ID also forms an INI variable name.
+    effect_ids = named_resource_ids([
+        (effect['id'], re.sub(r'[^A-Za-z0-9_]+', '_',
+            (effect.get('label') or 'Effect') if re.fullmatch(r'[0-9a-fA-F]{12,}', effect['id'])
+            else effect['id']))
+        for effect in effects], '')
     bundle_ids = named_resource_ids([(relative, Path(relative).stem)
         for relative in effect_bundle_paths.values()], 'ResourceEffect')
     for effect in effects:
@@ -1993,11 +2032,21 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         author_name = _identifier(effect["id"]) + ".effeffect"
         require(author_name in author_files, "Format 3 Effect author snapshot is absent: " + author_name)
 
+    owned_effects = {row[3] for row in shortcut_actions
+                     if len(row) >= 6 and row[2] in ('show', 'hide')}
+    control_effects = [dict(effect, keys=[], key='') if effect['id'] in owned_effects else effect
+                       for effect in effects]
     state = _controls_resource(
-        mod_id, parts, switches, material_clips, effects,
+        mod_id, parts, switches, material_clips, control_effects,
         state_defaults=state_defaults, persistent_states=persistent_states,
         key_bindings=key_bindings, bone_animations=bone_animations, return_state=True,
         preserved_controls=preserved_controls, preserved_bindings=preserved_bindings)
+    if shortcut_actions:
+        owned_animations = {row[3] for row in shortcut_actions
+                            if len(row) >= 6 and row[2] in ('play', 'pause', 'stop')}
+        for clip_id, identity in state['animation_groups'].items():
+            if identity in owned_animations:
+                state['animations'][clip_id]['key'] = ''
     _validate_retarget_animation_ownership(retargets_by_skeleton, state["animations"])
     for relative, identity in effect_resources.items():
         values = {"type": "effect", "path": relative}
@@ -2024,6 +2073,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         prefix = 'ReplaceEffect' if effect.get('mode') == 'replace_game_prefab' else 'AttachEffect'
         ini[prefix + effect_ids[effect['id']]] = {}
     text = ''
+    owned = set()
+    occupied = set(ini.sections())
     if control_program_source:
         text = ''.join(v if v.endswith('\n') else v + '\n' for v in control_program_source.values()) if isinstance(control_program_source, dict) else str(control_program_source)
         extra = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
@@ -2033,6 +2084,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                     for s in extra.sections()),
                 'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile sections')
         require(not set(extra.sections()) & set(ini.sections()), 'Control program section ID collision')
+        occupied.update(extra.sections())
         text = _widget_control_program_source(text, extra, state)
         owned = {extra[s]['variable'] for s in extra.sections() if s.startswith('Parameter')}
         generated = {'$binding_' + s for s in extra.sections() if s.startswith('Binding') or
@@ -2043,7 +2095,25 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             state['persistent'].discard(variable)
         # These channels are recreated by the shared compiler, never serialized
         # as a second source of author declarations.
+    if shortcut_actions:
+        shortcut_text = _shortcut_program_source(shortcut_actions, state, effect_ids, occupied, script_version)
+        if shortcut_text:
+            text = (text.rstrip() + '\n\n' if text else '') + shortcut_text
     _write_controls_ini(root, ini, state, effect_resources, effect_ids, animation_library)
+    stable_variables = set()
+    if script_version:
+        for variable, values in state['switch_values'].items():
+            if not variable.startswith('$switch'):
+                continue
+            stable_variables.add(variable)
+            if variable in owned or not values or any(not value.is_integer() for value in values):
+                continue
+            name = 'Parameter_' + variable[1:]
+            require(name not in occupied and name not in ini, 'Switch Parameter ID collides: ' + name)
+            saved = variable in state['persistent']
+            ini[name] = dict(variable=variable, type='int', default=_number(state['defaults'][variable]),
+                             min=_number(min(values)), max=_number(max(values)), persist=str(saved).lower())
+            ini['Constants'].pop(('persist ' if saved else '') + variable, None)
     if text:
         for key in list(ini['Constants']):
             if (key[8:] if key.startswith('persist ') else key) in owned:
@@ -2054,7 +2124,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     resource_locations = {s: {'id': s, 'path': v.get('dds') or v.get('path', '')}
                           for s, v in ini.items() if s.startswith(('Mesh', 'Material', 'Texture'))
                           and not s.startswith(('MaterialTrack', 'MaterialAnimation'))}
-    translate, aliases = _readable_public_ini(root, ini)
+    translate, aliases = _readable_public_ini(root, ini, stable_variables)
     for old, row in resource_locations.items():row['id'] = aliases.get(old, old)
     # The Physics envelope must use the final INI section ID.
     for identity, relative, resource in physics_files:

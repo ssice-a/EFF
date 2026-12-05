@@ -12,7 +12,7 @@ gui_key=F8
 gui_enabled=1
 ```
 
-把脚本和图片放在 Mod 目录内。路径以 `mod.ini` 所在目录为起点。`gui_key` 可省略，也可写 `Ctrl+F8` 等组合键。组合键会精确匹配修饰键，例如 `Ctrl+Insert` 不会触发普通 `Insert`。打开 Ins，在「手动调整」中选择 Mod，即可打开面板或更改「允许作者面板」。该开关即时生效并写入 `gui_enabled`。Ins 的 Mod 按键开关也控制 `gui_key`，仍可用 Ins 手动打开已允许的面板。修改脚本、图片或 INI 后按 F10。对同一 Mod 输出目录重新导出时，Blender 会保留这三个字段和作者的 GUI 文件。
+把脚本和图片放在 Mod 目录内。路径以 `mod.ini` 所在目录为起点。`gui_key` 可省略，也可写 `Ctrl+F8` 等组合键。组合键会精确匹配修饰键，例如 `Ctrl+Insert` 不会触发普通 `Insert`。打开 Ins，在「参数」页选中 Mod，然后展开「作者窗口」。这里可以更改「允许作者窗口」并打开已允许的窗口。该开关即时生效并写入 `gui_enabled`。Ins 的 Mod 按键开关也控制 `gui_key`。修改脚本、图片或 INI 后按 F10。对同一 Mod 输出目录重新导出时，Blender 会保留这三个字段和作者的 GUI 文件。
 
 ## 让快捷键和 Lua 按钮共用一个动作
 

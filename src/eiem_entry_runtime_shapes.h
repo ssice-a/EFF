@@ -1037,7 +1037,7 @@ void Update() {
   EiemLoadPerformance::Frame(elapsed);
   auto window = GetForegroundWindow(); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
   bool focused = active.load() && pid == GetCurrentProcessId();
-  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();PanelCommands(focused);PollControls(focused,elapsed);}
+  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();EiemShortcutInput::wheelFrame.Capture(focused);PanelCommands(focused);PollControls(focused,elapsed);}
   RuntimeAnimations::Frame(elapsed,frame);
   RuntimeControls::RefreshCharacterSurface();
   RuntimeCharacterSurface::Frame();

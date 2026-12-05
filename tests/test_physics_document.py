@@ -56,7 +56,26 @@ int main(int argc,char **argv) {
   bool expected=std::string(argv[2])=="ok";
   if(ok!=expected || (!ok && (d.id!="unchanged" || error.empty()))) {puts(error.c_str());return 1;}
   if(ok) {
+    if(argc==4 && std::string(argv[3])=="shared-mesh-part") {
+      if(d.version!=6 || d.groups.size()!=2) return 1;
+      const auto &first=d.groups[0].meshParts.at("cloth-part");
+      const auto &second=d.groups[1].meshParts.at("cloth-part");
+      return first.size()==4 && second.size()==4 && first[1].role==2 && second[2].role==2 ? 0 : 1;
+    }
     if(d.version>=3 && (d.groups[0].radius.keys.size()<2 || d.groups[0].radius.value<=0)) return 1;
+    if(argc==4 && std::string(argv[3])=="mesh-transition") {
+      if(d.version!=6 || !d.groups[0].nodes.empty() || d.groups[0].meshParts.size()!=1) return 1;
+      const auto &vertices=d.groups[0].meshParts.at("cloth-part");
+      if(vertices.size()!=4 || vertices[0].role!=1 || vertices[1].role!=1 ||
+         vertices[2].role!=2 || vertices[3].role!=2) return 1;
+      bool transition=false;
+      for(const auto &p:d.groups[0].nativeParameters)
+        if(p.path=="serializeData.motionConstraint.useMaxDistance" && !p.floating && p.integerValue==1)
+          transition=true;
+      if(!transition) return 1;
+      printf("%zu %zu\n",d.groups.size(),d.colliders.size());
+      return 0;
+    }
     bool anyV4Count=argc==4 && std::string(argv[3])=="any-v4-count";
     if(d.version>=4 && anyV4Count && d.groups[0].nativeParameters.empty()) return 1;
     if(d.version>=4 && !anyV4Count && (d.groups[0].nativeParameters.size()!=5 ||
@@ -81,7 +100,31 @@ def compile_reader(folder):
     return exe
 
 
+def shared_mesh_fixture():
+    doc = fixture()
+    doc["version"] = codec.MESH_VERSION
+    first = doc["groups"][0]
+    second = copy.deepcopy(first)
+    second.update(id="3"*32, name="衣袋")
+    for group, roles in ((first, (1, 2, 0, 0)), (second, (1, 0, 2, 0))):
+        group.update(nodes=[], meshParts={"cloth-part": [(i, 0, 0, role) for i, role in enumerate(roles)]})
+    doc["groups"].append(second)
+    return doc
+
+
 class PhysicsDocumentTests(unittest.TestCase):
+    def test_shared_mesh_part_disjoint_motion_and_shared_anchor(self):
+        data = codec.encode(shared_mesh_fixture())
+        self.assertEqual(codec.encode(codec.decode(data)), data)
+
+    def test_shared_mesh_part_rejects_moving_overlap_including_fixed_anchors(self):
+        for conflicting_role in (1, 2):
+            with self.subTest(role=conflicting_role):
+                doc = shared_mesh_fixture()
+                doc["groups"][1]["meshParts"]["cloth-part"][1] = (1 + 1e-9, 0, 0, conflicting_role)
+                with self.assertRaisesRegex(ValueError, "MeshCloth vertex overlap"):
+                    codec.encode(doc)
+
     def test_roundtrip_shared_collider_and_float32_canonical_bytes(self):
         doc = fixture()
         second = copy.deepcopy(doc["groups"][0]); second["id"] = "3"*32
@@ -177,6 +220,19 @@ class NativePhysicsDocumentTests(unittest.TestCase):
                 path = folder / f"{i}.physics"; path.write_bytes(payload)
                 run = subprocess.run([str(exe), str(path), expected], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+            shared = codec.encode(shared_mesh_fixture())
+            path = folder / "shared.physics"
+            path.write_bytes(shared)
+            run = subprocess.run([str(exe), str(path), "ok", "shared-mesh-part"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            # Change the second group's ignored point to moving, bypassing Python validation.
+            point = struct.pack("<3fB", 1, 0, 0, 0)
+            marker = b"cloth-part" + struct.pack("<I3fB", 4, 0, 0, 0, 1) + point
+            self.assertEqual(shared.count(marker), 1)
+            path.write_bytes(shared.replace(marker, marker[:-1] + b"\x02"))
+            run = subprocess.run([str(exe), str(path), "bad"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
 if __name__ == "__main__": unittest.main()

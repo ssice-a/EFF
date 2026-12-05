@@ -1,9 +1,10 @@
 #pragma once
 #include <windows.h>
-#include <string>
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
+#include <charconv>
+#include <string>
+#include <string_view>
 
 struct EiemKeyChord {
   UINT vk = 0;
@@ -13,106 +14,139 @@ struct EiemKeyChord {
   }
 };
 
-static bool EiemKeyChordMatches(EiemKeyChord chord, UINT modifiers) {
+inline constexpr UINT EiemKeyModifiers = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_WIN;
+namespace EiemInputCode {
+inline constexpr UINT WheelFirst=0x100, WheelEnd=0x104, NumpadEnter=0x104, MainEnter=0x105;
+inline constexpr UINT PadFirst=0x110, PadGuide=0x128, PadShare=0x129, PadEnd=0x12a;
+inline constexpr UINT ButtonFirst=0x200, ButtonCount=256, AxisFirst=0x300, AxisCount=32;
+inline constexpr UINT HatFirst=0x340, HatCount=16;
+inline bool Wheel(UINT code) { return code>=WheelFirst && code<WheelEnd; }
+inline bool Press(UINT code,bool held) { return !held || Wheel(code); }
+inline bool Pad(UINT code) { return code>=PadFirst && code<PadEnd; }
+inline bool RawController(UINT code) { return code>=ButtonFirst && code<HatFirst+4*HatCount; }
+}
+inline bool EiemKeyChordMatches(EiemKeyChord chord, UINT modifiers) {
   return chord.vk && chord.modifiers == modifiers;
 }
-
-static void EiemKeyTrim(std::string &s) {
+inline bool EiemValidKeyChord(EiemKeyChord key) {
+  using namespace EiemInputCode;
+  const auto code=key.vk;
+  return !(key.modifiers & ~EiemKeyModifiers) &&
+    ((code>=1 && code<=0xfe) || Wheel(code) || code==NumpadEnter || code==MainEnter ||
+     Pad(code) || RawController(code));
+}
+inline void EiemKeyTrim(std::string &s) {
   auto nonspace = [](unsigned char c) { return !std::isspace(c); };
   s.erase(s.begin(), std::find_if(s.begin(), s.end(), nonspace));
   s.erase(std::find_if(s.rbegin(), s.rend(), nonspace).base(), s.end());
 }
-
-static UINT EiemKeyCode(std::string name) {
-  EiemKeyTrim(name);
-  std::transform(name.begin(), name.end(), name.begin(),
-                 [](unsigned char c) { return (char)std::toupper(c); });
-  if (name.size() == 1 && std::isalnum((unsigned char)name[0])) return name[0];
-  if (name.size() > 1 && name[0] == 'F') {
-    char *end = nullptr;
-    long n = std::strtol(name.c_str() + 1, &end, 10);
-    if (!*end && n >= 1 && n <= 24) return VK_F1 + (UINT)n - 1;
+namespace EiemKeyNames {
+struct NamedCode { const char* name; UINT code; };
+inline constexpr NamedCode names[] = {
+#define EFF_KEY(name, code) {name, code},
+#define EFF_KEY_ALIAS(alias, name)
+#include "../tools/nativepack/input_keys.def"
+#undef EFF_KEY_ALIAS
+#undef EFF_KEY
+};
+struct Alias { const char* alias; const char* name; };
+inline constexpr Alias aliases[] = {
+#define EFF_KEY(name, code)
+#define EFF_KEY_ALIAS(alias, name) {alias, name},
+#include "../tools/nativepack/input_keys.def"
+#undef EFF_KEY_ALIAS
+#undef EFF_KEY
+};
+inline constexpr NamedCode modifiers[] = {
+  {"CTRL",MOD_CONTROL},{"SHIFT",MOD_SHIFT},{"ALT",MOD_ALT},{"WIN",MOD_WIN}
+};
+inline constexpr const char* directions[] = {"UP","RIGHT","DOWN","LEFT"};
+inline UINT Number(std::string_view value, UINT min, UINT max, int radix=10) {
+  if(value.empty()) return 0;
+  UINT number=0;
+  const auto result=std::from_chars(value.data(),value.data()+value.size(),number,radix);
+  return result.ec==std::errc{} && result.ptr==value.data()+value.size() &&
+         number>=min && number<=max ? number : 0;
+}
+inline UINT Code(std::string_view name) {
+  using namespace EiemInputCode;
+  if(name.size()==1 && ((name[0]>='A'&&name[0]<='Z')||(name[0]>='0'&&name[0]<='9')))
+    return name[0];
+  for(const auto& entry:names) if(name==entry.name) return entry.code;
+  if(name.substr(0,1)=="F") {
+    if(UINT n=Number(name.substr(1),1,24)) return VK_F1+n-1;
+  } else if(name.substr(0,6)=="NUMPAD" && name.size()==7 && name[6]>='0' && name[6]<='9') {
+    return VK_NUMPAD0+name[6]-'0';
+  } else if(name.substr(0,2)=="VK") {
+    auto value=name.substr(2);
+    if(value.substr(0,2)=="0X") return Number(value.substr(2),1,0xfe,16);
+    return Number(value,1,0xfe);
+  } else if(name.substr(0,10)=="JOY_BUTTON") {
+    if(UINT n=Number(name.substr(10),1,ButtonCount)) return ButtonFirst+n-1;
+  } else if(name.substr(0,8)=="JOY_AXIS" || name.substr(0,7)=="JOY_HAT") {
+    const bool axis=name[4]=='A';
+    auto argument=name.substr(axis?8:7);
+    auto separator=argument.find('_');
+    if(separator==argument.npos) return 0;
+    const auto direction=argument.substr(separator+1);
+    if(UINT n=Number(argument.substr(0,separator),1,axis?AxisCount:HatCount)) {
+      if(axis) {
+        if(direction=="NEG" || direction=="POS") return AxisFirst+2*(n-1)+(direction=="POS");
+      } else {
+        for(UINT i=0;i<4;++i) if(direction==directions[i]) return HatFirst+4*(n-1)+i;
+      }
+    }
   }
-  struct Entry { const char *name; UINT vk; };
-  static const Entry entries[] = {
-    {"INSERT", VK_INSERT}, {"DELETE", VK_DELETE}, {"HOME", VK_HOME},
-    {"END", VK_END}, {"PAGEUP", VK_PRIOR}, {"PAGEDOWN", VK_NEXT},
-    {"LEFT", VK_LEFT}, {"RIGHT", VK_RIGHT}, {"UP", VK_UP}, {"DOWN", VK_DOWN},
-    {"SPACE", VK_SPACE}, {"ENTER", VK_RETURN}, {"ESC", VK_ESCAPE},
-    {"TAB", VK_TAB}, {"BACKSPACE", VK_BACK}, {"CAPSLOCK", VK_CAPITAL},
-    {"TILDE", VK_OEM_3},
-    {"/", VK_OEM_2}, {"SLASH", VK_OEM_2},
-    {"NUMPAD0", VK_NUMPAD0}, {"NUMPAD1", VK_NUMPAD1},
-    {"NUMPAD2", VK_NUMPAD2}, {"NUMPAD3", VK_NUMPAD3},
-    {"NUMPAD4", VK_NUMPAD4}, {"NUMPAD5", VK_NUMPAD5},
-    {"NUMPAD6", VK_NUMPAD6}, {"NUMPAD7", VK_NUMPAD7},
-    {"NUMPAD8", VK_NUMPAD8}, {"NUMPAD9", VK_NUMPAD9},
-    {"NUMPADPLUS", VK_ADD}, {"NUMPADMINUS", VK_SUBTRACT},
-    {"NUMPADMULTIPLY", VK_MULTIPLY}, {"NUMPADDIVIDE", VK_DIVIDE},
-    {"NUMPADDECIMAL", VK_DECIMAL}
-  };
-  for (const auto &entry : entries) if (name == entry.name) return entry.vk;
   return 0;
 }
+}
 
-// One spelling for chords: Ctrl+Shift+F6. No OS-wide registration happens here.
-static bool EiemParseKeyChord(const std::string &text, EiemKeyChord *out) {
+// Chords take keyboard modifiers and one primary input from any device.
+inline bool EiemParseKeyChord(const std::string &text, EiemKeyChord *out) {
   EiemKeyChord chord;
-  size_t start = 0;
-  while (start <= text.size()) {
-    const size_t end = text.find('+', start);
-    std::string part = text.substr(start, end == std::string::npos ? end : end - start);
+  size_t start=0;
+  while(start<=text.size()) {
+    const auto end=text.find('+',start);
+    auto part=text.substr(start,end==text.npos?end:end-start);
     EiemKeyTrim(part);
-    std::transform(part.begin(), part.end(), part.begin(),
-                   [](unsigned char c) { return (char)std::toupper(c); });
-    UINT modifier = part == "CTRL" ? MOD_CONTROL : part == "SHIFT" ? MOD_SHIFT :
-                    part == "ALT" ? MOD_ALT : 0;
-    if (modifier) {
-      if (chord.modifiers & modifier) return false;
-      chord.modifiers |= modifier;
-    } else {
-      UINT vk = EiemKeyCode(part);
-      if (!vk || chord.vk) return false;
-      chord.vk = vk;
+    std::transform(part.begin(),part.end(),part.begin(),[](unsigned char c){return char(std::toupper(c));});
+    std::string_view name=part;
+    for(const auto& alias:EiemKeyNames::aliases) if(name==alias.alias){name=alias.name;break;}
+    UINT modifier=0;
+    for(const auto& entry:EiemKeyNames::modifiers) if(name==entry.name){modifier=entry.code;break;}
+    if(modifier){
+      if(chord.modifiers & modifier) return false;
+      chord.modifiers|=modifier;
+    }else{
+      if(chord.vk) return false;
+      chord.vk=EiemKeyNames::Code(name);
+      if(!chord.vk) return false;
     }
-    if (end == std::string::npos) break;
-    start = end + 1;
+    if(end==text.npos) break;
+    start=end+1;
   }
-  if (!chord.vk) return false;
-  *out = chord;
+  if(!EiemValidKeyChord(chord)) return false;
+  *out=chord;
   return true;
 }
 
-static std::string EiemFormatKeyChord(EiemKeyChord chord) {
+inline std::string EiemFormatKeyChord(EiemKeyChord chord) {
+  using namespace EiemInputCode;
+  if(!EiemValidKeyChord(chord)) return {};
   std::string result;
-  if (chord.modifiers & MOD_CONTROL) result += "Ctrl+";
-  if (chord.modifiers & MOD_SHIFT) result += "Shift+";
-  if (chord.modifiers & MOD_ALT) result += "Alt+";
-  if (chord.vk >= '0' && chord.vk <= '9')
-    result.push_back((char)chord.vk);
-  else if (chord.vk >= 'A' && chord.vk <= 'Z')
-    result.push_back((char)chord.vk);
-  else if (chord.vk >= VK_F1 && chord.vk <= VK_F24)
-    result += "F" + std::to_string(chord.vk - VK_F1 + 1);
-  else if (chord.vk >= VK_NUMPAD0 && chord.vk <= VK_NUMPAD9)
-    result += "Numpad" + std::to_string(chord.vk - VK_NUMPAD0);
-  else {
-    struct Entry { UINT vk; const char *name; };
-    static const Entry entries[] = {
-      {VK_INSERT,"Insert"},{VK_DELETE,"Delete"},{VK_HOME,"Home"},
-      {VK_END,"End"},{VK_PRIOR,"PageUp"},{VK_NEXT,"PageDown"},
-      {VK_LEFT,"Left"},{VK_RIGHT,"Right"},{VK_UP,"Up"},{VK_DOWN,"Down"},
-      {VK_SPACE,"Space"},{VK_RETURN,"Enter"},{VK_ESCAPE,"Esc"},
-      {VK_TAB,"Tab"},{VK_BACK,"Backspace"},{VK_CAPITAL,"CapsLock"},
-      {VK_OEM_2,"/"},
-      {VK_ADD,"Numpad+"},{VK_SUBTRACT,"Numpad-"},
-      {VK_MULTIPLY,"Numpad*"},{VK_DIVIDE,"Numpad/"},
-      {VK_DECIMAL,"Numpad."}
-    };
-    for (const auto &entry : entries)
-      if (entry.vk == chord.vk) { result += entry.name; break; }
-    if (result.empty() || result.back() == '+')
-      result += "VK" + std::to_string(chord.vk);
-  }
-  return result;
+  if(chord.modifiers & MOD_CONTROL) result+="Ctrl+";
+  if(chord.modifiers & MOD_SHIFT) result+="Shift+";
+  if(chord.modifiers & MOD_ALT) result+="Alt+";
+  if(chord.modifiers & MOD_WIN) result+="Win+";
+  const UINT code=chord.vk;
+  if((code>='0'&&code<='9')||(code>='A'&&code<='Z')) return result+char(code);
+  if(code>=VK_F1&&code<=VK_F24) return result+"F"+std::to_string(code-VK_F1+1);
+  if(code>=VK_NUMPAD0&&code<=VK_NUMPAD9) return result+"NUMPAD"+std::to_string(code-VK_NUMPAD0);
+  for(const auto& entry:EiemKeyNames::names) if(code==entry.code) return result+entry.name;
+  if(code>=ButtonFirst&&code<AxisFirst) return result+"JOY_BUTTON"+std::to_string(code-ButtonFirst+1);
+  if(code>=AxisFirst&&code<HatFirst)
+    return result+"JOY_AXIS"+std::to_string((code-AxisFirst)/2+1)+((code-AxisFirst)%2?"_POS":"_NEG");
+  if(code>=HatFirst)
+    return result+"JOY_HAT"+std::to_string((code-HatFirst)/4+1)+"_"+EiemKeyNames::directions[(code-HatFirst)%4];
+  return result+"VK"+std::to_string(code);
 }

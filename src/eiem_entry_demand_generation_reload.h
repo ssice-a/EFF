@@ -564,10 +564,13 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   const auto appearance=std::make_shared<const EiemCharacterMods::Choices>(resources->appearance);
   const auto selectionBegin=std::chrono::steady_clock::now();
   AddAffectedOwners(*candidate->generation);
+  std::vector<uint64_t> prefabPaths;
+  if(candidate->generation->delta.changed)for(const auto& batch:reloads)prefabPaths.push_back(batch.hash);
   const auto selectionEnd=std::chrono::steady_clock::now();
   auto graph=candidate->generation->packages;RuntimeControls::Swap(controls);
   std::atomic_store(&published,graph);settings.PublishPrepared(preparedSettings);
   RuntimeAttachments::CommitResourceGeneration(resources);
+  DemandLoadingProbe::RefreshPrefabCachePaths(resources->serial,prefabPaths);
   settlingAppearance=candidate->saveAppearance;
   RuntimeControls::panel.PublishAppearance(appearance);
   RuntimeBones::RefreshControls(candidate->generation->delta.controlOnlyPackages);

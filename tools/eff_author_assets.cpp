@@ -154,6 +154,7 @@ inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl EFF_AuthorAssetsAbi(){return 3;}
+extern "C" __declspec(dllexport) unsigned __cdecl EFF_ControlProgram_ScriptVersion(){return EiemControlProgram::ScriptVersion;}
 #ifdef EIEM_ANIMATION_ACL
 extern "C" __declspec(dllexport) int __cdecl EFF_AnimationAcl_Convert(
  const unsigned char* input,size_t size,float rate,unsigned char** output,size_t* extent,

@@ -695,6 +695,71 @@ void VersionedGenerationRouteRegression(){
  Require(roots.count(sourceBundle)&&roots.count(0x303),
          "a deleted target's old source Bundle was omitted from the generation that restores baseline bytes");
 }
+void RetainedPrefabCacheGenerationRegression(){
+ namespace D=DemandLoadingProbe;
+ struct NativeCache {
+   std::map<uint64_t,void*> cached;
+   size_t next=0;
+   std::array<uint64_t,4> proxyPaths{};
+ };
+ NativeCache game;
+ auto originalKey=D::originalPrefabKey;
+ auto originalLookup=D::originalPrefabLookup;
+ auto originalFree=D::originalPrefabFree;
+ auto originalInstanceKey=D::originalPrefabInstanceKey;
+ auto restore=[&](){
+   D::originalPrefabKey=originalKey;
+   D::originalPrefabLookup=originalLookup;
+   D::originalPrefabFree=originalFree;
+   D::originalPrefabInstanceKey=originalInstanceKey;
+   for(auto& proxy:game.proxyPaths)D::SetPrefabProxyKey(&proxy,{});
+ };
+ try{
+   D::originalPrefabKey=[](uint64_t path,void*,void*){return path+11;};
+   D::originalPrefabInstanceKey=[](void* proxy,void*){return *static_cast<uint64_t*>(proxy)+11;};
+   D::originalPrefabLookup=[](void* self,void* pack,void* type,void** out,void*){
+     auto& cache=*static_cast<NativeCache*>(self);
+     auto path=*static_cast<uint64_t*>(pack);
+     auto& proxy=cache.cached[D::PrefabCacheKey(path,type,nullptr)];
+     if(!proxy){
+       auto& identity=cache.proxyPaths.at(cache.next++);
+       identity=path;
+       proxy=&identity;
+     }
+     *out=proxy;
+   };
+   D::originalPrefabFree=[](void* self,void* proxy,void*){
+     auto& cache=*static_cast<NativeCache*>(self);
+     auto path=*static_cast<uint64_t*>(proxy);
+     cache.cached.erase(D::PrefabCacheKey(path,nullptr,nullptr));
+   };
+   uint64_t path=101;
+   const auto get=[&](uint64_t isolated){
+     void* proxy=nullptr;
+     D::GetPrefabCacheProxy(&game,&path,nullptr,&proxy,nullptr,{path+11,isolated,path});
+     Require(*static_cast<uint64_t*>(proxy)==path,"cache isolation rewrote the true Prefab path");
+     return proxy;
+   };
+   auto retained=get(0);
+   auto bodyOnly=get(201);
+   Require(bodyOnly!=retained&&get(201)==bodyOnly&&get(0)==retained,
+     "the original preload masked F10 or duplicate requests created multiple proxies");
+   auto restored=get(202);
+   Require(restored!=bodyOnly&&restored!=retained,
+     "successive F10s reused the previous Prefab");
+   game.cached.erase(D::PrefabCacheInstanceKey(bodyOnly,nullptr)); // native FreeByKey
+   D::FreePrefabCacheProxy(&game,bodyOnly,nullptr); // native pool return
+   Require(game.cached.size()==2&&get(202)==restored&&get(0)==retained,
+     "releasing an old generation evicted the original preload or the current generation");
+   D::FreePrefabCacheProxy(&game,retained,nullptr);
+   Require(game.cached.size()==1&&get(202)==restored,
+     "releasing the original preload evicted the current generation");
+   D::FreePrefabCacheProxy(&game,restored,nullptr);
+   Require(game.cached.empty()&&!D::KeyForPrefabProxy(restored).isolated,
+     "returning the current proxy to the native pool left a stale key");
+ }catch(...){restore();throw;}
+ restore();
+}
 void VersionedRootNativeDependenciesRegression(){
  namespace D=DemandLoadingProbe;namespace G=EiemDemandSharedGraph;
  auto manifest=std::make_shared<D::Manifest>();manifest->serial=7001;
@@ -1021,6 +1086,18 @@ void PrefabProxyLookupGenerationRegression(){
   D::sharedRequestDepth=0;
   Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&preparations==2&&lookups==4,
     "unresolved targets opened payloads outside a real load-tree request");
+  D::sharedRequestDepth=1;
+  shared->targetDiscoveryMisses.emplace(unrelated,std::set<D::NativeReference>{});
+  const auto cachedLists=dependencyLists.size();
+  const auto clock=NativeBundle::Clock();
+  for(unsigned i=0;i<1000;++i)
+    Require(D::SharedGetOrCreate(manager,unrelated,true,(void*)0x7900)==oldRoot&&fixtureProxyHash==unrelated,
+      "a cached discovery miss changed the original game lookup");
+  Require(preparations==2&&lookups==1004&&dependencyLists.size()==cachedLists,
+    "cached discovery misses still allocate lists or inspect native dependencies");
+  std::cout<<"PASS cached discovery misses keep 1000 native lookups without scratch-list allocation ms="
+           <<NativeBundle::Ms(clock)<<'\n';
+  shared->targetDiscoveryMisses.erase(unrelated);
   Require(shared->graph.Size()==2&&shared->preparedGroups.empty()&&D::sharedLoadSubmits==loads,
     "failed preparation submitted assets or published a partial dependency group");
   // Real crash-session sequence: unresolved native targets remain while the
@@ -4333,7 +4410,7 @@ void StartupDependencyHookRegression(bool profile=false){
  D::Clear(proxy,nullptr);D::snapshots.clear();D::snapshotKeys.clear();D::indexes.clear();D::enabled=false;D::api=oldApi;il2cpp_object_new=oldNew;std::atomic_store(&Entry::resourceRules,oldRules);dependencyLists.clear();Reset();
 }
 void ProfileLoadMisses(){
- using namespace Test;Setup();Reset();
+ using namespace Test;
  FullResourceReload::enabled=true;resourceSource=source;resourceLabel="assets/vanilla-unrelated.prefab";
  profiledInvokes=profiledFields=profiledBoxes=0;auto clock=NativeBundle::Clock();
  for(unsigned repeat=0;repeat<10000;++repeat)Require(FullResourceReload::ResourceGet(leaseHandle,nullptr)==source,"vanilla prefab did not pass through");
@@ -4516,6 +4593,7 @@ void GameRigDisplayPaletteRegression() {
   unsigned char dynamicBounds=0;
   float weight=20;
   float displayedX=0;
+  float displayedUnkeyedX=7;
  } fixture;
  fixture={};
  auto previousApi=Display::api;
@@ -4528,6 +4606,7 @@ void GameRigDisplayPaletteRegression() {
  auto previousThread=RuntimeShapes::visibilityThread.exchange(GetCurrentThreadId());
  auto previousDestroy=RuntimeAuthorTransforms::api.destroy;
  auto previousMethods=RuntimeBones::methods;
+ auto previousGameApi=RuntimeGameBones::api;
  Display::api.cloneArray=(void*)0x9290;
  Display::api.culling=(void*)0x9291;
  Display::api.setCulling=(void*)0x9292;
@@ -4535,16 +4614,26 @@ void GameRigDisplayPaletteRegression() {
  RuntimeBones::methods.position=(void*)0x9296;
  RuntimeBones::methods.rotation=(void*)0x9297;
  RuntimeBones::methods.scale=(void*)0x9297;
+ RuntimeGameBones::api.position=(void*)0x9299;
+ RuntimeGameBones::api.rotation=(void*)0x929a;
+ RuntimeGameBones::api.scale=(void*)0x929b;
  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
+  static float position[]={9,0,0},rotation[]={0,0,0,1},scale[]={1,1,1};
   switch(uintptr_t(method)){
    case 0x9290:return Test::Array(FullResourceReload::ReferenceArray(self));
    case 0x9291:return &fixture.culling;
    case 0x9292:fixture.culling=*static_cast<int*>(args[0]);return nullptr;
    case 0x9295:++fixture.destroyed;return nullptr;
    case 0x9296:
+    if(self==(void*)0x9298){
+     fixture.displayedUnkeyedX=*static_cast<float*>(args[0]);return nullptr;
+    }
     Require(self==Test::rightBone,"display pose wrote the native actor bone");
     fixture.displayedX=*static_cast<float*>(args[0]);return nullptr;
    case 0x9297:return nullptr;
+   case 0x9299:return position;
+   case 0x929a:return rotation;
+   case 0x929b:return scale;
    default:return Test::Invoke(method,self,args,error);
   }
  };
@@ -4590,11 +4679,17 @@ void GameRigDisplayPaletteRegression() {
   rig.faceSkeletons["Native"]=1;
   rig.displayKeyed.insert(Test::leftBone);
   binding.nodes.emplace(Test::leftBone,Display::Node{Ref::Make(Test::leftBone,true),Ref::Make(Test::rightBone,false)});
+  binding.nodes.emplace(Test::bip,Display::Node{Ref::Make(Test::bip,true),Ref::Make((void*)0x9298,false)});
   ShapeAnimation clip;
   clip.faceTracks.resize(1);
-  RuntimeGameBones::ApplyDisplay(rig,clip,nullptr,{});
+  clip.clipClock=true;
+  RuntimeGameBones::ApplyDisplay(rig,clip,nullptr,{},0,{});
   Require(fixture.displayedX==2&&fixture.actual==visualPalette,
           "an NPC without a ready face component could not play its body pose");
+  Require(fixture.displayedUnkeyedX==7,"native graph pose leaked into an unkeyed Mod display bone");
+  clip.clipClock=false;
+  RuntimeGameBones::ApplyDisplay(rig,clip,nullptr,{},0,{});
+  Require(fixture.displayedUnkeyedX==9,"game-clock animation lost its native pose input");
   const auto gameRead=Display::GetNativeBones(renderer);
   Require(gameRead!=fixture.oldPalette&&FullResourceReload::ReferenceArray(gameRead).front()==Test::leftBone,
           "game received the display bones or could mutate the saved native palette");
@@ -4622,6 +4717,7 @@ void GameRigDisplayPaletteRegression() {
  RuntimeShapes::visibilityThread=previousThread;
  RuntimeAuthorTransforms::api.destroy=previousDestroy;
  RuntimeBones::methods=previousMethods;
+ RuntimeGameBones::api=previousGameApi;
  il2cpp_runtime_invoke=previousInvoke;
  std::cout<<"PASS display palette and morph ownership preserve native reads, live writes and retirement\n";
 }
@@ -4642,9 +4738,13 @@ void GameRigSkinBoundsRegression() {
   bool dialogSetup=false;
   float sourceShape=10,authorShape=0;
   std::array<float,3> physicsLocal{};
+  std::array<float,4> physicsRotation{0,0,0,1},displayedPhysicsRotation{0,0,0,1};
   float simulate=.25f,blend=.5f,clothInput=0,displayedPhysics=0,previousSolve=4.f;
+  float previewSpeed=1.25f;
   int clothCompletes=0;
+  int magicaCompletes=0;
   bool animatorBuffer=false,fallbackCloth=false,failProjectionWrite=false,writeFirst=false;
+  bool globalSegment=false;
   bool failPose=false;
   unsigned char animatorEnabled=1,keepAnimatorState=0,otherAnimatorEnabled=1,solverActive=0;
  };
@@ -4683,15 +4783,17 @@ void GameRigSkinBoundsRegression() {
     if(std::exchange(fixture.failPose,false))throw std::runtime_error("fixture pose read failure");
     if(self==Test::leftBone)return fixture.physicsLocal.data();
     return (self==companionBone?fixture.companionPosition:fixture.position).data();
-   case 0x9208:return fixture.rotation.data();
+   case 0x9208:return (self==Test::leftBone?fixture.physicsRotation:fixture.rotation).data();
    case 0x9209:return fixture.scale.data();
    case 0x920A:
     if(self==Test::rightBone)fixture.displayedPhysics=*static_cast<float*>(args[0]);
-    else std::copy_n(static_cast<float*>(args[0]),3,(self==companionBone?fixture.companionPosition:fixture.position).begin());
+    else std::copy_n(static_cast<float*>(args[0]),3,(self==Test::leftBone?fixture.physicsLocal:
+         self==companionBone?fixture.companionPosition:fixture.position).begin());
     return nullptr;
    case 0x920B:
     if(std::exchange(fixture.failProjectionWrite,false))throw std::runtime_error("fixture partial pose write failure");
-    std::copy_n(static_cast<float*>(args[0]),4,fixture.rotation.begin());return nullptr;
+    std::copy_n(static_cast<float*>(args[0]),4,(self==Test::leftBone?fixture.physicsRotation:
+        self==Test::rightBone?fixture.displayedPhysicsRotation:fixture.rotation).begin());return nullptr;
    case 0x920C:std::copy_n(static_cast<float*>(args[0]),3,fixture.scale.begin());return nullptr;
    case 0x920D:return &fixture.frame;
    case 0x920E:return self==Test::unrelatedRenderer?Test::foreignRoot:Test::skeletonRoot;
@@ -4714,6 +4816,15 @@ void GameRigSkinBoundsRegression() {
    case 0x9221:return self;
    case 0x9222:return &fixture.animatorEnabled;
    case 0x9223:return nullptr;
+   case 0x922A:
+    Require(self==(void*)0x9228,"Magica compute getter lost its manager instance");
+    return (void*)0x9229;
+   case 0x922B:
+    Require(self==(void*)0x9229,"Magica job completion lost its compute instance");
+    ++fixture.magicaCompletes;
+    return nullptr;
+   case 0x9226:return &fixture.previewSpeed;
+   case 0x9227:fixture.previewSpeed=*static_cast<float*>(args[0]);return nullptr;
    default:return Test::Invoke(method,self,args,error);
   }
  };
@@ -4935,6 +5046,7 @@ void GameRigSkinBoundsRegression() {
  };
  il2cpp_field_static_get_value=[](void*,void* out){*static_cast<unsigned char*>(out)=fixture.animatorBuffer;};
  const auto previousRead=Cloth::originalRead;
+ const auto previousBufferedWrite=Cloth::originalWriteBuffered;
  const auto previousReadSchedule=Cloth::originalScheduleRead;
  const auto previousWriteSchedule=Cloth::originalScheduleWrite;
  const auto previousComplete=Cloth::complete;
@@ -4947,10 +5059,18 @@ void GameRigSkinBoundsRegression() {
  Cloth::originalScheduleWrite=[](void*,void* array,Cloth::JobHandle* result){
   *result={array==(void*)0x9230?2ull:3ull,0};
  };
+ Cloth::originalWriteBuffered=[](void*,Cloth::JobHandle input,void*){
+  Cloth::JobHandle result{};
+  Cloth::ScheduleWrite(&input,(void*)0x9230,&result);
+  return result;
+ };
  Cloth::complete=[](Cloth::JobHandle* handle){
   ++fixture.clothCompletes;
   if(handle->group==1)fixture.clothInput=fixture.position[0];
-  if(handle->group==2)fixture.physicsLocal[0]=fixture.previousSolve-fixture.position[0];
+  if(handle->group==2){
+   fixture.physicsLocal[0]=fixture.previousSolve-fixture.position[0];
+   if(fixture.globalSegment){fixture.physicsLocal={0,.008f,0};fixture.physicsRotation={.7071068f,0,0,.7071068f};}
+  }
  };
  rig.clothBound=true;
  auto& chain=rig.cloth.emplace_back();
@@ -4961,15 +5081,21 @@ void GameRigSkinBoundsRegression() {
  originalCloth=[](void*,void*){
   Require(fixture.animatorEnabled&&fixture.position[0]==2,"cloth entry observed a modified story pose");
   fixture.failProjectionWrite=fixture.fallbackCloth;
+  if(fixture.writeFirst){
+   auto write=Cloth::WriteBufferedTransform(nullptr,{},nullptr);
+   Cloth::Complete(write);
+  }
   auto read=Cloth::ReadTransform(nullptr,{4,0},nullptr);
   Cloth::Complete(read);
   Require(fixture.position[0]==2,"cloth read leaked the displayed pose back to the game");
   Cloth::JobHandle dependency{},write{};
   Cloth::ScheduleWrite(&dependency,(void*)0x9231,&write);
   Require(write.group==3,"unrelated Transform job was completed by the display animation");
-  if(!fixture.writeFirst)fixture.previousSolve=fixture.clothInput+3.f;
-  Cloth::ScheduleWrite(&dependency,(void*)0x9230,&write);
-  Cloth::Complete(write);
+  if(!fixture.writeFirst){
+   fixture.previousSolve=fixture.clothInput+3.f;
+   Cloth::ScheduleWrite(&dependency,(void*)0x9230,&write);
+   Cloth::Complete(write);
+  }
   Require(fixture.position[0]==2,"cloth write leaked the displayed pose back to the game");
   if(fixture.writeFirst)fixture.previousSolve=fixture.clothInput+3.f;
  };
@@ -4982,11 +5108,162 @@ void GameRigSkinBoundsRegression() {
  ++fixture.frame;
  rig.display=std::make_unique<DisplayPose::Binding>();
  rig.display->nodes.emplace(Test::leftBone,DisplayPose::Node{Ref::Make(Test::leftBone,true),Ref::Make(Test::rightBone,false)});
- rig.displayClothBones.push_back(Test::leftBone);
+ rig.displayClothBones[Test::leftBone].push_back(0);
  rig.lastDisplayFrame=fixture.frame;
  UpdateCloth(nullptr,nullptr);
- Require(fixture.clothInput==1&&fixture.physicsLocal[0]==5&&fixture.displayedPhysics==5,
-         "previous-frame native cloth output did not reach the display bone after the render tail");
+ Require(fixture.clothInput==1&&fixture.physicsLocal[0]==3&&fixture.displayedPhysics==5,
+         "unkeyed native cloth output did not reach the display bone without leaking into the game pose");
+ auto& segment=RuntimeGlobalCloth::bindings[Test::leftBone];
+ segment.target.bone=Ref::Make(Test::leftBone,true);
+ segment.target.animator=group.animator;
+ segment.target.preview=true;
+ segment.component=chain.component;
+ segment.ready=true;
+ segment.blend=.5f;
+ chain.authored=true;
+ fixture.globalSegment=true;
+ fixture.physicsLocal={.008f,0,0};
+ fixture.physicsRotation={.5f,0,0,.8660254f};
+ ++fixture.frame;
+ rig.lastDisplayFrame=fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ Require(RuntimeBones::SameRotation(fixture.displayedPhysicsRotation,{.3535534f,.3535534f,.6123724f,.6123724f})&&
+         fixture.physicsLocal==std::array<float,3>{.008f,0,0}&&
+         RuntimeBones::SameRotation(fixture.physicsRotation,{.5f,0,0,.8660254f}),
+         "projected global cloth replaced the animation twist or leaked display output into the game's skeleton");
+ RuntimeGlobalCloth::bindings.erase(Test::leftBone);
+ fixture.globalSegment=false;
+ chain.authored=false;
+ {
+  const auto previousMagica=std::move(Cloth::magicaApi);
+  const auto previousMagicaReady=std::exchange(Cloth::magicaProjectionReady,true);
+  Cloth::magicaApi.teamActive=Cloth::api.running;
+  Cloth::magicaApi.apply=Cloth::api.apply;
+  Cloth::magicaApi.compute=(void*)0x922A;
+  Cloth::magicaApi.complete=(void*)0x922B;
+  Cloth::magicaApi.simulate=Cloth::api.simulate;
+  Cloth::magicaApi.blend=Cloth::api.blend;
+  const bool previousEligible=std::exchange(chain.eligible,true);
+  chain.backend=Cloth::Backend::Magica;
+  chain.moving.push_back(Ref::Make(Test::leftBone,true));
+  Cloth::originalMagicaRead=[](void*,void*){
+   Cloth::JobHandle dependency{},result{};
+   Cloth::ScheduleRead(&dependency,(void*)0x9230,8,&result);
+   Require(!result.group,"Magica job kept a dependency on a transient pose");
+  };
+  Cloth::originalMagicaWrite=[](void*,int buffer,void*){
+   Require(buffer==1,"Magica write lost the native buffer index");
+   Cloth::JobHandle dependency{},result{};
+   Cloth::ScheduleWrite(&dependency,(void*)0x9230,&result);
+   Require(!result.group,"Magica write was not collected");
+  };
+  originalMagicaCloth=[](void*,void*){
+   Require(!Cloth::projection&&fixture.simulate==1.f&&fixture.blend==1.f,
+           "Magica did not open an independent native weight scope");
+   Cloth::ReadMagicaTransform(nullptr,nullptr);
+   fixture.previousSolve=fixture.clothInput+3.f;
+   Cloth::WriteMagicaTransform(nullptr,1,nullptr);
+  };
+  fixture.physicsLocal={.5f,0,0};
+  ++fixture.frame;
+  rig.lastDisplayFrame=fixture.frame;
+  UpdateMagicaCloth((void*)0x9228,nullptr);
+  Require(fixture.clothInput==1&&fixture.displayedPhysics==3&&fixture.physicsLocal[0]==.5f&&
+          fixture.animatorEnabled&&fixture.position[0]==2&&fixture.simulate==.25f&&fixture.blend==.5f&&
+          fixture.magicaCompletes==2,
+          "Magica playback did not publish its solved pose or altered the native actor");
+  originalMagicaCloth=nullptr;
+  Cloth::originalMagicaRead=nullptr;
+  Cloth::originalMagicaWrite=nullptr;
+  Cloth::magicaProjectionReady=previousMagicaReady;
+  Cloth::magicaApi=previousMagica;
+  chain.eligible=previousEligible;
+  chain.backend=Cloth::Backend::Beyond;
+  chain.moving.clear();
+ }
+ {
+  namespace Effects=RuntimeGameBones::PreviewAnimationEffects;
+  namespace Idle=RuntimeGameBones::NativeSpecialIdle;
+  static int played=0;
+  static int eventPlayed=0;
+  static int idlePlayed=0;
+  played=0;
+  eventPlayed=0;
+  idlePlayed=0;
+  const auto previousEffect=Effects::originalEnter;
+  const auto previousEvent=Effects::originalEvent;
+  const auto previousIdle=Idle::originalPlay;
+  const auto previousGetSpeed=std::exchange(Effects::getSpeed,(void*)0x9226);
+  const auto previousSetSpeed=std::exchange(Effects::setSpeed,(void*)0x9227);
+  const auto previousAnimationAnimator=FullResourceReload::api.animationAnimator;
+  FullResourceReload::api.animationAnimator=api.parentComponent;
+  Idle::originalPlay=[](void*,void* id,void* info){
+   Require(id==(void*)0x9236&&info==(void*)0x9237,"native special idle lost its arguments");
+   ++idlePlayed;
+  };
+  const auto idle=[](void* component){Idle::Start(component,(void*)0x9236,(void*)0x9237);};
+  Effects::originalEnter=[](void* self,void*,void* state,int layer,void* info){
+   Require(self==(void*)0x9232&&state==(void*)0x9233&&layer==2&&info==(void*)0x9234,
+           "native effect callback lost its arguments");
+   ++played;
+  };
+  const auto enter=[](void* animator){Effects::Enter((void*)0x9232,animator,(void*)0x9233,2,(void*)0x9234);};
+  Effects::originalEvent=[](void* self,void* event,void*,void* object,void* info){
+   Require(self==(void*)0x9232&&event==(void*)0x9233&&object==(void*)0x9235&&info==(void*)0x9234,
+           "native effect event lost its arguments");
+   ++eventPlayed;
+  };
+  const auto event=[](void* animator){Effects::Event((void*)0x9232,(void*)0x9233,animator,(void*)0x9235,(void*)0x9234);};
+  const bool previousStory=std::exchange(RuntimeControls::storyOwnsAnimation,false);
+  const bool previousContract=std::exchange(RuntimeControls::storyAnimationContract,true);
+  FullResourceReload::liveUIModels[Test::oldRoot].root=rig.owner;
+  enter(Test::animator);
+  event(Test::animator);
+  idle(Test::animator);
+  Require(played==0&&eventPlayed==0&&idlePlayed==0,"native effect or idle started over a displayed Mod action");
+  rig.previewDecoAnimators.emplace(Test::rightBone,Ref::Make(Test::rightBone,true));
+  Effects::decoOwners.emplace(Test::rightBone,&rig);
+  enter(Test::rightBone);
+  event(Test::rightBone);
+  Require(played==0&&eventPlayed==0,"a native decoration Animator played an effect over the Mod action");
+  Effects::ForgetDeco(rig);
+  enter(Test::foreignRoot);
+  event(Test::foreignRoot);
+  idle(Test::foreignRoot);
+  rig.previewEffectsSuppressed=true;
+  Effects::PauseAnimator(rig,Test::animator);
+  Require(fixture.previewSpeed==0&&fixture.animatorEnabled,"preview source did not pause cleanly");
+  RuntimeStory::Enter();
+  Require(!rig.previewEffectsSuppressed&&fixture.previewSpeed==1.25f&&rig.display&&
+          storyPlayer.clips.at(clip.id).playing,"story entered with a paused preview or stopped the author's action");
+  enter(Test::animator);
+  event(Test::animator);
+  idle(Test::animator);
+  RuntimeControls::storyOwnsAnimation=false;
+  storyPlayer.Stop(clip);
+  enter(Test::animator);
+  event(Test::animator);
+  idle(Test::animator);
+  storyPlayer.Play(clip);
+  FullResourceReload::liveUIModels.erase(Test::oldRoot);
+  enter(Test::animator);
+  event(Test::animator);
+  idle(Test::animator);
+  Require(played==4&&eventPlayed==4,"preview effect filtering affected another Animator, story, stop, or the world");
+  Require(idlePlayed==3,"native special idle filtering affected another Animator, story, or stop");
+  ++RuntimeControls::revision;
+  idle(Test::animator);
+  --RuntimeControls::revision;
+  Require(idlePlayed==4,"native special idle filtering survived a retired control generation");
+  Idle::originalPlay=previousIdle;
+  FullResourceReload::api.animationAnimator=previousAnimationAnimator;
+  Effects::originalEnter=previousEffect;
+  Effects::originalEvent=previousEvent;
+  Effects::getSpeed=previousGetSpeed;
+  Effects::setSpeed=previousSetSpeed;
+  RuntimeControls::storyOwnsAnimation=previousStory;
+  RuntimeControls::storyAnimationContract=previousContract;
+ }
  fixture.animatorBuffer=true;
  ++fixture.frame;
  UpdateCloth(nullptr,nullptr);
@@ -5004,6 +5281,7 @@ void GameRigSkinBoundsRegression() {
  Require(fixture.clothInput==2&&fixture.position[0]==2,"stopping playback left the cloth projection active");
  originalCloth=previousCloth;
  Cloth::originalRead=previousRead;
+ Cloth::originalWriteBuffered=previousBufferedWrite;
  Cloth::originalScheduleRead=previousReadSchedule;
  Cloth::originalScheduleWrite=previousWriteSchedule;
  Cloth::complete=previousComplete;
@@ -5102,6 +5380,11 @@ void GameRigSkinBoundsRegression() {
  std::cout<<"PASS display cloth samples the animation and delivers synchronous and cross-frame output with scoped native pose restoration\n";
 }
 void GameRigAnimationRegression(){
+ Require(RuntimeGameBones::PreviewFace::CharacterName(
+     "Assets/Beyond/DynamicAssets/Gameplay/Prefabs/UIModels/chr_0040_sweetpie_uimodel.prefab")=="sweetpie"&&
+     RuntimeGameBones::PreviewFace::CharacterName(
+     "assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0040_sweetpie_postmodel.prefab").empty(),
+     "preview facial Avatar lookup did not use a known UI model path");
  using namespace RuntimeGameBones;
  PrimaryRendererPartRegression();GameRigDisplayPaletteRegression();
  GameRigSkinBoundsRegression();
@@ -5285,9 +5568,9 @@ int main(int argc,char** argv){
  using namespace Test;using namespace FullResourceReload;
  using FullResourceReload::Bundle;
  try{
-  if(argc==2&&std::string(argv[1])=="--profile-load-misses"){ProfileLoadMisses();return 0;}
   Setup();Reset();
   struct UIWeaponApiFixtureLifetime {~UIWeaponApiFixtureLifetime(){FullResourceReload::uiWeaponDependenciesApi={};}} uiWeaponApiLifetime;
+  if(argc==2&&std::string(argv[1])=="--profile-load-misses"){ProfileLoadMisses();return 0;}
   if(argc==2&&std::string(argv[1])=="--game-rig-animation"){GameRigAnimationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--story-controls"){
    StoryCloneControlRegression(true,true);StoryCloneControlRegression(true,true,false);
@@ -5339,6 +5622,7 @@ int main(int argc,char** argv){
   check("demand F10 keeps the world owner while a foreign prefab proxy is retained",PrefabProxyRetainedWorldOwnerRegression);
   check("raw asset startup binds addressless abstract interface",RawAssetApiBindingRegression);
   check("demand F10 routes retained Bundles by generation and restores deleted targets",VersionedGenerationRouteRegression);
+  check("demand F10 isolates native Prefab cache lookup and retirement from retained preloads",RetainedPrefabCacheGenerationRegression);
   check("demand F10 reuses cached source views across dependency groups",PreparedRootViewCacheRegression);
   check("failed target inspection does not stall repeated character/UI roots",FailedTargetInspectionRegression);
   check("cross-scene cached root retains authored dependencies",CrossGroupRootDeclarationRegression);

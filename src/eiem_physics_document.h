@@ -1,6 +1,8 @@
 #pragma once
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -13,6 +15,10 @@ struct EiemPhysicsNativeComponent;
 // Authoring interchange only. No native factory, selection index or Animator
 // buffer mapping is implied by a successfully decoded document.
 struct EiemPhysicsAuthorNode { std::string bone; uint8_t role = 0; };
+struct EiemPhysicsAuthorVertex {
+  std::array<float,3> position = {};
+  uint8_t role = 0; // Native flags: ignored 0, fixed 1, moving 2.
+};
 struct EiemPhysicsAuthorCurveKey {
   float time=0,value=1,inSlope=0,outSlope=0;
   uint32_t weightedMode=0;
@@ -42,6 +48,7 @@ struct EiemPhysicsAuthorCollider {
 struct EiemPhysicsAuthorGroup {
   std::string id, name;
   std::vector<EiemPhysicsAuthorNode> nodes;
+  std::map<std::string,std::vector<EiemPhysicsAuthorVertex>> meshParts;
   // gravity, stablizationTimeAfterReset, gravityFalloff, blendWeight, animationPoseRatio
   float parameters[5] = {};
   // Author format v5. Native source graph v2 is a separate resource kind.
@@ -105,7 +112,7 @@ static bool EiemPhysicsNativeParameterPath(const std::string &s) {
 }
 static bool EiemValidatePhysicsAuthor(const EiemPhysicsDocument &d, std::string &error) {
   auto fail=[&](const char *why) { error=why; return false; };
-  if (d.version!=5 || !EiemPhysicsAuthorId(d.id) || !EiemPhysicsAuthorPath(d.skeleton) ||
+  if ((d.version!=5 && d.version!=6) || !EiemPhysicsAuthorId(d.id) || !EiemPhysicsAuthorPath(d.skeleton) ||
       d.skeleton.size()<9 || d.skeleton.substr(d.skeleton.size()-9)!=".skeleton" ||
       d.groups.empty() || d.groups.size()>1024 || d.colliders.size()>4096)
     return fail("Invalid Physics authoring header/dependencies");
@@ -128,9 +135,37 @@ static bool EiemValidatePhysicsAuthor(const EiemPhysicsDocument &d, std::string 
     if (std::abs(norm-1)>0.001) return fail("Unnormalized Physics rotation");
     colliders.insert(c.id);
   }
+  std::map<std::string,std::map<std::array<float,3>,uint8_t>> meshClaims;
   for (const auto &g:d.groups) {
-    if (!unique(g.id,g.name) || g.nodes.size()<2 || g.nodes.size()>16384 || g.colliders.size()>4096)
+    const bool mesh=!g.meshParts.empty();
+    if (!unique(g.id,g.name) || g.colliders.size()>4096 ||
+        (mesh ? d.version!=6 || !g.nodes.empty() || g.meshParts.size()>4096
+              : g.nodes.size()<2 || g.nodes.size()>16384))
       return fail("Invalid Physics group");
+    if (mesh) {
+      bool fixed=false, moving=false;
+      for (const auto &[part,vertices]:g.meshParts) {
+        if (part.empty() || part.size()>4096 || part.find('\0')!=std::string::npos ||
+            vertices.empty())
+          return fail("Invalid MeshCloth part");
+        std::map<std::array<float,3>,uint8_t> positions;
+        for (const auto &vertex:vertices) {
+          for (float value:vertex.position) if (!std::isfinite(value)) return fail("Invalid MeshCloth vertex");
+          if (vertex.role>2) return fail("Invalid MeshCloth vertex role");
+          const auto [existing,inserted]=positions.emplace(vertex.position,vertex.role);
+          if (!inserted && existing->second!=vertex.role) return fail("Conflicting MeshCloth vertex roles");
+          fixed|=vertex.role==1; moving|=vertex.role==2;
+        }
+        auto &claims=meshClaims[part];
+        for (const auto &[position,role]:positions) {
+          if (!role) continue;
+          const auto [previous,inserted]=claims.emplace(position,role);
+          if (!inserted && (previous->second!=1 || role!=1))
+            return fail("Conflicting MeshCloth groups on the same part");
+        }
+      }
+      if (!fixed || !moving) return fail("MeshCloth needs fixed and moving vertices");
+    }
     std::set<std::string> nodes, refs;
     bool moving=false; size_t roots=0;
     for (const auto &n:g.nodes) {
@@ -146,7 +181,7 @@ static bool EiemValidatePhysicsAuthor(const EiemPhysicsDocument &d, std::string 
         if (n.role!=0) return fail("Physics root must be fixed");
       } else if (n.role==0) return fail("Only Physics roots can be fixed");
     }
-    if (!roots || !moving) return fail("Physics group needs fixed roots and moving nodes");
+    if (!mesh && (!roots || !moving)) return fail("Physics group needs fixed roots and moving nodes");
     for (size_t i=0;i<5;++i)
       if (!std::isfinite(g.parameters[i]) || g.parameters[i]<0 || (i>=2 && g.parameters[i]>1))
         return fail("Invalid Physics scalar");
@@ -175,6 +210,9 @@ static bool EiemValidatePhysicsAuthor(const EiemPhysicsDocument &d, std::string 
           (parameter.floating && !std::isfinite(parameter.floatingValue)) ||
           (!parameter.floating && (parameter.integerValue<INT32_MIN || parameter.integerValue>INT32_MAX)))
         return fail("Invalid native Physics parameter");
+      if (parameter.path=="serializeData.connectionMode" &&
+          (parameter.floating || parameter.integerValue<0 || parameter.integerValue>3))
+        return fail("Invalid BoneCloth connection mode");
     }
 
     for (const auto &ref:g.colliders) {
@@ -232,7 +270,7 @@ static bool EiemReadPhysicsAuthor(Reader &source,EiemPhysicsDocument &out,std::s
     if (!EiemValidatePhysicsNative(*tree,next.id,next.skeleton,next.nativeComponents,error)) return false;
     next.version=2; next.native=std::move(tree); out=std::move(next); error.clear(); return true;
   }
-  if (version!=5 || !r.String(purpose) || purpose!="authoring" || !r.String(coordinate) || coordinate!="unity-y-up-left-handed" ||
+  if ((version!=5 && version!=6) || !r.String(purpose) || purpose!="authoring" || !r.String(coordinate) || coordinate!="unity-y-up-left-handed" ||
       !r.String(backend) || backend!="BeyondDynamicBone" || !r.String(next.id) || !r.String(next.skeleton) ||
       !r.Count(count,4096)) return invalid();
   next.version=version; next.colliders.resize(count);
@@ -245,7 +283,22 @@ static bool EiemReadPhysicsAuthor(Reader &source,EiemPhysicsDocument &out,std::s
   if (!r.Count(count,1024)) return invalid();
   next.groups.resize(count);
   for (auto &g:next.groups) {
-    if (!r.String(g.id) || !r.String(g.name) || !r.Count(count,16384)) return invalid();
+    if (!r.String(g.id) || !r.String(g.name)) return invalid();
+    if (version==6) {
+      uint32_t parts=0;
+      if (!r.Count(parts,4096)) return invalid();
+      for (uint32_t index=0; index<parts; ++index) {
+        std::string part;
+        constexpr size_t vertexBytes=3*sizeof(float)+sizeof(uint8_t);
+        if (!r.String(part) || !r.Count(count,uint32_t(r.remaining/vertexBytes))) return invalid();
+        auto [entry,inserted]=g.meshParts.try_emplace(std::move(part));
+        if (!inserted || !count) return invalid();
+        entry->second.resize(count);
+        for (auto &vertex:entry->second)
+          if (!r.Bytes(vertex.position.data(),3*sizeof(float)) || !r.Value(vertex.role)) return invalid();
+      }
+    }
+    if (!r.Count(count,16384)) return invalid();
     g.nodes.resize(count);
     for (auto &n:g.nodes) if (!r.String(n.bone) || !r.Value(n.role)) return invalid();
     if (!r.Bytes(g.parameters,sizeof(g.parameters))) return invalid();

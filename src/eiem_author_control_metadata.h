@@ -61,8 +61,8 @@ inline void Validate(const State& s){
   for(const auto& row:s.controls){const auto& c=row.second;Require(s.defaults.count(row.first)&&std::isfinite(c.minimum)&&std::isfinite(c.maximum)&&c.minimum<=c.maximum&&s.defaults.at(row.first)>=c.minimum&&s.defaults.at(row.first)<=c.maximum,"author control domain differs");}
   std::set<std::string> keys;
   for(const auto& b:s.bindings){const bool unique=keys.insert(b.id).second;
-    const bool valid=!b.id.empty()&&unique&&s.defaults.count(b.variable)&&b.key.vk&&b.key.vk<=255&&
-      !(b.key.modifiers&~(MOD_SHIFT|MOD_ALT|MOD_CONTROL))&&std::isfinite(b.speed)&&b.speed>0&&
+    const bool valid=!b.id.empty()&&unique&&s.defaults.count(b.variable)&&EiemValidKeyChord(b.key)&&
+      (b.type!="hold"||!EiemInputCode::Wheel(b.key.vk))&&std::isfinite(b.speed)&&b.speed>0&&
       !b.values.empty()&&(b.type=="cycle"||b.type=="press"||b.type=="hold");
     if(!valid)throw std::runtime_error("author key binding differs: id="+b.id+" variable="+b.variable+
       " declared="+std::to_string(s.defaults.count(b.variable))+" unique="+std::to_string(unique)+
@@ -81,7 +81,7 @@ inline void Validate(const State& s){
       if(op==EiemExpression::Variable)Require(s.defaults.count(node->variable),"author visibility variable absent");pending.push_back({node,true});if(node->right)pending.push_back({node->right.get(),false});if(node->left)pending.push_back({node->left.get(),false});}
     for(const auto& shape:row.second.shapes)Require(!shape.first.empty()&&s.controls.count(shape.second),"author Part shape variable absent");}
   Package p;p.defaults=s.defaults;p.persistent=s.persistent;p.controls=s.controls;p.shapeAnimations=s.animations;
-  for(const auto& row:s.animations){const auto& a=row.second;Require(row.first==a.id&&!a.id.empty()&&std::isfinite(a.duration)&&a.duration>0&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty())&&a.key.vk<=255&&!(a.key.modifiers&~(MOD_SHIFT|MOD_ALT|MOD_CONTROL)),"author sampled animation differs");
+  for(const auto& row:s.animations){const auto& a=row.second;Require(row.first==a.id&&!a.id.empty()&&std::isfinite(a.duration)&&a.duration>0&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty())&&(EiemValidKeyChord(a.key)||(!a.key.vk&&!a.key.modifiers)),"author sampled animation differs");
     for(const auto& track:a.tracks){Require(a.sampleSource||track.second.size()>=2,"author sampled animation lacks samples");for(auto value:track.second)Require(std::isfinite(value),"author sampled animation value nonfinite");}}
   ValidateShapeAnimations(p);
   for(const auto& id:s.materialAnimations)Require(s.animations.count(id),"author material animation absent");

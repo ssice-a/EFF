@@ -757,6 +757,7 @@ inline Package LoadImpl(const std::filesystem::path& directory,const Package* ve
       if(switchSection&&v.count("label"))b.label=v.at("label");
       Require(EiemParseKeyChord(v.at("key"), &b.key), "unknown key chord");
       Require(b.type == "cycle" || b.type == "hold" || b.type == "press", "unsupported key type");
+      Require(b.type!="hold"||!EiemInputCode::Wheel(b.key.vk),"mouse wheel only supports press or cycle");
       size_t assignments = 0;
       for (const auto& row : v)
         if (Begins(row.first, "$")) {

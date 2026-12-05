@@ -61,6 +61,7 @@
 #include "eiem_load_performance.h"
 #include "eiem_capture_skin_palette.h"
 #include "eiem_entry_settings.h"
+#include "eiem_shortcut_input.h"
 #include "eiem_camera_fade_core.h"
 #include "eiem_package_protocol.h"
 #include "eiem_version.h"
@@ -1816,6 +1817,7 @@ DWORD StartImpl() {
 #endif
   EiemControlPanel::Shortcut reloadKey, guiKey, toggleModsKey;
   EiemControlPanel::GuiShortcuts customGuiKeys;
+  EiemShortcutInput::Sampler shortcutInput;
 #if defined(EIEM_DIAGNOSTICS)
   ULONGLONG report = GetTickCount64();
 #endif
@@ -1827,6 +1829,10 @@ DWORD StartImpl() {
     if(process==GetCurrentProcessId() && window!=RuntimeControls::panel.window.load() &&
        !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) RuntimeControls::panel.gameWindow=window;
     const auto config=settings.Get();
+    const auto inputFeatures=EiemShortcutInput::modFeatures.load(std::memory_order_relaxed)|
+      EiemShortcutInput::FeatureFor(config.gui.vk)|EiemShortcutInput::FeatureFor(config.reload.vk)|
+      EiemShortcutInput::FeatureFor(config.toggleMods.vk);
+    shortcutInput.Poll(active && process==GetCurrentProcessId(),inputFeatures);
     auto gui=config.gui;
     bool guiPhysical=RuntimeControls::ShortcutDown(gui);
     if(guiKey.Press(gui,guiPhysical,active && process==GetCurrentProcessId())) {
@@ -1974,9 +1980,11 @@ APPLEPIE_PLUGIN_EXPORT bool AP_ReloadConfig() {
 APPLEPIE_PLUGIN_EXPORT int AP_GetHotkeys(AP_HotkeyInfo *output, int maximum) {
   if(maximum<=0||!output)return 0;
   const auto config=Entry::settings.Get();
-  output[0]={"Reload Mod configuration","reload",int(config.reload.vk)};
-  if(maximum>1)output[1]={"Open Mod controls","gui",int(config.gui.vk)};
-  if(maximum>2)output[2]={"Toggle all Mods","toggle_mods",int(config.toggleMods.vk)};
+  // The host API exposes Win32 VKs only. Extended shortcuts are processed by EFF.
+  const auto hostKey=[](EiemKeyChord chord){return chord.vk<=0xfe?int(chord.vk):0;};
+  output[0]={"Reload Mod configuration","reload",hostKey(config.reload)};
+  if(maximum>1)output[1]={"Open Mod controls","gui",hostKey(config.gui)};
+  if(maximum>2)output[2]={"Toggle all Mods","toggle_mods",hostKey(config.toggleMods)};
   return std::min(maximum,3);
 }
 APPLEPIE_PLUGIN_EXPORT void AP_SetLanguage(const char *) {}

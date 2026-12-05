@@ -15,6 +15,7 @@
 - [特效冷导出与逻辑引用](effect-export-performance-20261115.md)：移除导出索引扫描，游戏资源及来源 Prefab 按逻辑路径声明，运行时绑定。
 - [武器粒子轴向、方框与 Mesh 自旋](sword-particle-axis-and-mesh-spin-20261114.md)：当前测试场景、粒子参数入口、全部 LOD 轴向与实际 Mod 往返验证。
 - [武器目标重定向](weapon-retargeting.md)、[全量与选中导出](blender-scoped-resource-export.md)。
+- [骨链物理制作](physics-authoring-v5.md)、[逐顶点网格布料实验记录（已暂停）](mesh-cloth-authoring.md)。
 
 ## 当前契约与架构
 
@@ -22,6 +23,7 @@
 - [ADR-0001](adr/0001-authoritative-mod-directory.md)：Mod 目录权威与按需资源。
 - [ADR-0002](adr/0002-runtime-resource-files.md)：Format 3 文件、DDS-only 与兼容读取。
 - [INI 装配](format3-ini-assembly.md)、[通用 INI 控制程序](ini-control-program.md)。
+- [INI 脚本语言 v1](ini-script-language.md)、[需求与架构草案](ini-scripting-design.md)，含 Blender 导出与往返约定。
 - [Lua 逻辑迁移](lua-mod-logic.md)、[可选旧版作者面板](custom-mod-gui.md)。
 - [实现状态与未验收边界](format3-transition-status.md)、[近期架构修复](architecture-repairs-20261112.md)。
 - [DLL / Blender 架构审查](architecture-audit-20261115.md)：F10 控制与动画、作者资源复制/往返、缓存权威和预览失效的当前问题及复现。

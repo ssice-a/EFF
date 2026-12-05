@@ -593,7 +593,7 @@ void Discover(Root& owner,const Ref& animator) {
   if(candidates.empty())return;
   // A chain can start running after the model-ready callback. Skip its
   // possible output bones even when the solver is currently idle.
-  const auto chains=GameAnimationCloth::Collect(root,transform,[](void*){return true;});
+  const auto chains=GameAnimationCloth::Collect(root,transform,[](void*){return true;},true);
   for(auto& target:candidates){
     if(target.profiles.empty())continue;
     const auto bone=target.bone.Get();
@@ -779,36 +779,22 @@ bool Update(Binding& binding,const Profile* profile) {
 }
 
 bool CorrectsPreviewRotation(const Binding& binding) {
-  return binding.target.preview&&!binding.target.companionSkins&&binding.ready&&
+  return binding.target.preview&&binding.ready&&
          !binding.destroying&&!binding.failed&&binding.blend>0.f;
 }
 
-EiemAuthorBoneAnimation::Rotation PreviewRotation(
-    const EiemAuthorBoneAnimation::TransformSample& animated,
-    const EiemAuthorBoneAnimation::TransformSample& solved) {
-  using namespace EiemAuthorBoneAnimation;
-  const Rotation animation{animated[3],animated[4],animated[5],animated[6]};
-  std::array<double,3> from{animated[0],animated[1],animated[2]};
-  std::array<double,3> to{solved[0],solved[1],solved[2]};
-  const auto fromLength=std::hypot(from[0],from[1],from[2]);
-  const auto toLength=std::hypot(to[0],to[1],to[2]);
-  if(!std::isfinite(fromLength)||!std::isfinite(toLength)||fromLength<1e-6||toLength<1e-6)
-    return animation;
-  for(auto& value:from)value/=fromLength;
-  for(auto& value:to)value/=toLength;
-  const auto dot=from[0]*to[0]+from[1]*to[1]+from[2]*to[2];
-  // A half turn does not have a unique swing axis for a single segment.
-  if(dot<-0.9999)return animation;
-  const auto swing=Normalize({float(from[1]*to[2]-from[2]*to[1]),
-                              float(from[2]*to[0]-from[0]*to[2]),
-                              float(from[0]*to[1]-from[1]*to[0]),float(1+dot)});
-  return Normalize(Multiply(swing,animation));
+bool PreservesProjectedTwist(void* bone,void* animator,void* component) {
+  auto it=bindings.find(bone);
+  if(it==bindings.end())return false;
+  const auto& binding=it->second;
+  return CorrectsPreviewRotation(binding)&&binding.target.bone.Get()==bone&&
+         binding.target.animator.Get()==animator&&binding.component.Get()==component;
 }
 
 void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
   static thread_local bool correcting=false;
   if(!RuntimeGameBones::OnMainThread()||previewRotationBones.empty()||
-     GameAnimationCloth::projection||correcting||!active.load(std::memory_order_relaxed)||
+     correcting||!active.load(std::memory_order_relaxed)||
      RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping){
     update(self,info);
     return;
@@ -827,12 +813,11 @@ void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
   try {
     poses.reserve(previewRotationBones.size());
     for(auto bone:previewRotationBones){
+      if(auto projection=GameAnimationCloth::projection;projection&&projection->segmentInputs.count(bone))continue;
       const auto it=bindings.find(bone);
       if(it==bindings.end()||!CorrectsPreviewRotation(it->second))continue;
       const auto& binding=it->second;
       const auto animator=binding.target.animator.Get();
-      const auto rig=RuntimeGameBones::rigs.find(animator);
-      if(rig!=RuntimeGameBones::rigs.end()&&rig->second.active)continue;
       const auto host=binding.host.Get();
       if(binding.target.bone.Get()!=bone||!Alive(bone)||!Alive(animator)||
          !Alive(binding.component.Get())||!Alive(host)||
@@ -850,14 +835,13 @@ void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
     if(it==bindings.end()||!CorrectsPreviewRotation(it->second)||
        it->second.target.bone.Get()!=pose.bone||it->second.component.Get()!=component||
        !Alive(component)||!Alive(pose.bone))continue;
-    const auto solved=RuntimeGameBones::ReadPose(pose.bone);
-    const EiemAuthorBoneAnimation::Rotation animation{pose.animated[3],pose.animated[4],pose.animated[5],pose.animated[6]};
+    auto solved=RuntimeGameBones::ReadPose(pose.bone);
     const EiemAuthorBoneAnimation::Rotation native{solved[3],solved[4],solved[5],solved[6]};
-    if(RuntimeBones::SameRotation(animation,native))continue;
-    // Keep the animated twist. The game still provides the solved position
-    // and the swing of the segment from its fixed parent.
+    GameAnimationCloth::PreserveSegmentTwist(pose.animated,solved);
+    const EiemAuthorBoneAnimation::Rotation corrected{solved[3],solved[4],solved[5],solved[6]};
+    if(RuntimeBones::SameRotation(native,corrected))continue;
     RuntimeBones::BindMethods();
-    RuntimeBones::WriteRotation(pose.bone,PreviewRotation(pose.animated,solved));
+    RuntimeBones::WriteRotation(pose.bone,corrected);
   }catch(const std::exception& error){
     static unsigned failures=0;
     if(failures++<3)Log("[GLOBAL-CLOTH-GAP] preview output=%s",error.what());

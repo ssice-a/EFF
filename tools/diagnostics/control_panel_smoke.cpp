@@ -38,6 +38,51 @@ void Queue(Action action,const std::string& mod,const std::string& name={},doubl
   Require(panel.Submit({view->revision,view->scope,action,mod,name,value}),"panel queue full");
 }
 void Frame(bool focus=true,double delta=.25) {PanelCommands(focus,Sample);PollControls(focus,delta,Sample);}
+void DeviceShortcutChecks(){
+  auto p=Make("DeviceInput");
+  const std::string ini=R"ini([RuleMouse]
+on=key.release(MOUSE4)
+do=$switch = 2
+[RuleWheel]
+on=key.press(WHEELUP)
+do=$switch = ($switch + 1) % 3
+[RuleAxis]
+on=key.hold(PAD_LT)
+do=$shape = $shape + $dt
+)ini";
+  auto sections=ParseIni(Bytes(ini.begin(),ini.end()));
+  auto program=EiemControlProgram::Declare(sections,p.defaults,p.persistent);
+  EiemControlProgram::Compile(*program,sections,p.defaults,{});
+  p.program=program;
+  Require(EiemParseKeyChord("PAD_LB",&p.bindings.front().key),"controller cycle syntax");
+  const auto code=[](const char* name){EiemKeyChord key;Require(EiemParseKeyChord(name,&key),"test key");return key.vk;};
+  physical=0;panel.open=false;Install({p},true);
+  const auto style=[&]{return variables.at(p.id).at("$switch");};
+  physical=code("PAD_LB");Frame();Frame();
+  Require(style()==1,"held controller button repeated a cycle");
+  physical=code("MOUSE4");Frame();Require(style()==1,"mouse release fired on press");
+  physical=0;Frame();Require(style()==2,"mouse release ignored");
+  physical=code("WHEELUP");Frame();Frame();
+  Require(style()==1,"consecutive wheel pulses were collapsed into a held key");
+  physical=code("PAD_LT");Frame(true,.25);Frame(true,.25);
+  Require(ShapeValue(p.id,"$shape")==.5,"held analog trigger did not use frame delta");
+  panel.open=true;Frame();Require(ShapeValue(p.id,"$shape")==.5,"controller bypassed panel input gating");
+  panel.open=false;physical=code("PAD_LB");Frame(false);Frame(true);
+  Require(style()==1,"returning to game with controller button held caused a new press");
+  Require(EiemShortcutInput::AxisDown(.6,false)&&!EiemShortcutInput::AxisDown(.5,false)&&
+          EiemShortcutInput::AxisDown(.5,true)&&!EiemShortcutInput::AxisDown(.44,true),
+          "analog direction hysteresis differs");
+  Require(EiemShortcutInput::HatDirections(GameInputSwitchUpLeft)==9,"hat diagonal lost a direction");
+  EiemShortcutInput::WheelFrame wheel;
+  wheel.Capture(false);
+  ++EiemShortcutInput::wheelSequence[0];++EiemShortcutInput::wheelSequence[2];
+  wheel.Capture(true);Require(wheel.directions==5,"wheel pulse direction was not published");
+  wheel.Capture(true);Require(wheel.directions==0,"wheel pulse replayed");
+  ++EiemShortcutInput::wheelSequence[1];wheel.Capture(false);wheel.Capture(true);
+  Require(wheel.directions==0,"inactive wheel pulse replayed on focus return");
+  Install({},true);physical=0;
+  std::cout<<"PASS device shortcuts: cycle, release, hold, wheel pulses, analog, focus and panel gates\n";
+}
 void AnimationChecks(){
  auto p=Make("Anim");ShapeAnimation clip;clip.id="wing";clip.label="wing";clip.key={VK_F6,0};clip.duration=1;clip.speedVariable="$speed";clip.tracks["$shape"]={0,.5f,1};p.shapeAnimations.emplace(clip.id,clip);p.defaults["$speed"]=1;
  {auto valid=p;valid.persistent.insert("$speed");ValidateShapeAnimations(valid);
@@ -464,6 +509,7 @@ void ParameterReloadIdentityChecks(){
  std::cout<<"PASS F10 parameter identity follows stable variable, type/range compatibility and explicit reset\n";
 }
 void Checks() {
+  DeviceShortcutChecks();
   AnimationChecks();
   ShapePanelVisibilityChecks();
   CompiledAnimationChecks();
@@ -658,10 +704,17 @@ void IniRenderRulesChecks(){
   auto model=Make("IniRenderTarget");
   std::string error;
   model.parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
-  const std::string source=R"ini([RuleObserveOutfit]
+  const std::string source=R"ini([Mod]
+controls=ini
+script_version=1
+[RuleObserveOutfit]
 on=parameter.changed($switch)
-when=event.source == "keyboard" && $switch == 1
+when=event.source == "keyboard" && event.old == 0 && event.new == 1
 do=$shape = 0.5
+[RulePanelOutfit]
+on=parameter.changed($switch)
+when=event.old == 1 && event.new == 2
+do=play Entry
 [RuleObserveShape]
 on=parameter.changed($shape)
 do=$shape = $shape + 0.125
@@ -704,6 +757,8 @@ do=
   physical=0;panel.open=true;Queue(Action::Invoke,model.id,model.bindings.front().id);Frame();
   Require(partTransitions.empty()&&variables.at(model.id).at("$switch")==2,
           "keyboard-only dissolve applied to a panel shortcut or suppressed the change");
+  Require(animations.at(model.id).clips.at("Entry").playing,
+          "Ins did not dispatch the same parameter event with its old/new values");
   Queue(Action::Value,model.id,"$shape",.125);Frame();
   Require(variables.at(model.id).at("$shape")==.25,"Ins input did not dispatch a parameter Rule");
   panel.open=false;physical=VK_F7;Frame(true,0);
@@ -1234,12 +1289,27 @@ variable=$actual
 value=$value * 2
 public=true
 max=2
+[ParameterAutomatic]
+variable=$automatic
+type=bool
+default=false
+public=true
+[ParameterInternal]
+variable=$internal
+default=0
+public=false
+persist=true
 [ActionToggle]
 public=true
 code=$mode = !$mode
 [ActionReset]
 public=true
-code=$value = 0
+code=
+    $value = 0
+    $internal = 1
+[EventToggle]
+key=F7
+action=ActionToggle
 [UIRoot]
 type=group
 expanded=true
@@ -1265,6 +1335,7 @@ order=2
 type=number
 parent=UITab
 variable=$actual
+visible=$mode
 order=3
 [UIInvalid]
 type=text
@@ -1287,14 +1358,21 @@ action=ActionReset
   auto declarations=EiemDirectory::ParseIni(Bytes(uiSource.begin(),uiSource.end()));
   auto programState=EiemAuthorControlsIni::Read(declarations,[](const auto&){return EiemAuthorControlsIni::Samples{};},[](const auto&){return EiemAuthorResourceMetadata::Effect{};});
   Package uiPackage;uiPackage.id="ProgramWindow";uiPackage.root=first.root.parent_path()/uiPackage.id;EiemAuthorControlMetadata::Apply(programState,uiPackage);Install({uiPackage});for(int i=0;i<3;++i)Pump();
-  Tab("author");
+  Tab("parameters");
+  Require(!window.TestHasItem(Action::BrowseCharacter,"tab","author"),"removed author tab is still visible");
+  Click(window.TestRect(Action::Value,uiPackage.id,"$actual"));Require(variables.at(uiPackage.id).at("$actual")==0,"computed field was writable");
   Click(window.TestRect(Action::Value,uiPackage.id,"$mode"));Require(variables.at(uiPackage.id).at("$mode")==0,"declarative checkbox did not edit variable");
   Click(window.TestRect(Action::Value,uiPackage.id,"$value"));Require(variables.at(uiPackage.id).at("$value")!=.2,"declarative slider did not edit variable");
-  Click(window.TestRect(Action::Value,uiPackage.id,"$actual"));Require(variables.at(uiPackage.id).at("$actual")==0,"computed field was writable");
+  Require(!window.TestHasItem(Action::Value,uiPackage.id,"$actual"),"conditionally hidden layout field also appeared in the automatic list");
+  Require(!window.TestHasItem(Action::Value,uiPackage.id,"$internal"),"persistent internal parameter appeared in the panel");
+  Click(window.TestRect(Action::Value,uiPackage.id,"$automatic"));Require(variables.at(uiPackage.id).at("$automatic")==1,"unplaced public parameter was not editable");
   Click(window.TestRect(Action::InvokeAction,uiPackage.id,"ActionToggle"));Require(variables.at(uiPackage.id).at("$mode")==1,"declarative button or UI expression recovery failed");
   auto toggle=window.TestRect(Action::InvokeAction,uiPackage.id,"ActionToggle"),reset=window.TestRect(Action::InvokeAction,uiPackage.id,"ActionReset");Require(toggle.right<reset.left&&toggle.top==reset.top&&reset.right<=client.right,"declarative row did not align controls within client");
-  Click(reset);Require(variables.at(uiPackage.id).at("$value")==0,"row action did not edit variable");
-  std::cout<<"PASS real declarative group/tabs, checkbox/slider, computed read-only field, action button and failing visible expression with balanced ImGui state\n";
+  Click(reset);Require(variables.at(uiPackage.id).at("$value")==0&&variables.at(uiPackage.id).at("$internal")==1,"row action did not edit its public and internal values");
+  Tab("keys");
+  Click(window.TestRect(Action::InvokeAction,uiPackage.id,"ActionToggle"));
+  Require(variables.at(uiPackage.id).at("$mode")==0,"shortcut button did not run the same action as the author layout");
+  std::cout<<"PASS declarative and automatic parameters share one page; hidden state and shortcut action verified\n";
   const std::string wideSource=R"ini([ParameterWide]
 variable=$wide
 default=0
@@ -1359,9 +1437,16 @@ ui.type=slider
       "end imgui.End() end";
   };
   writePanel("0.45");
-  Install({scripted,companion});panel.open=true;
+  Install({scripted,companion});panel.open=true;Pump();
+  Tab("parameters");
+  Click(window.TestRect(Action::BrowseCharacter,"parameter-mod"));
+  Click(window.TestRect(Action::BrowseCharacter,"parameter-mod",scripted.id));
+  Click(window.TestRect(Action::BrowseCharacter,scripted.id,"author-window"));
+  Require(window.TestHasItem(Action::GuiEnabled,scripted.id)&&!window.TestHasItem(Action::GuiEnabled,companion.id),
+          "author window settings are not scoped to the selected Mod");
+  Click(window.TestRect(Action::BrowseCharacter,scripted.id,"toggle-author-window"));
   Require(panel.ToggleGui(*panel.Read(),companion.id),"companion author window did not open");
-  Require(panel.ToggleGui(*panel.Read(),scripted.id),"native custom window did not open");
+  Require(panel.GuiSession(scripted.id),"selected Mod's author window did not open from Ins");
   Pump();Pump();
   Require(variables.at(scripted.id).at("$shape")==.45,"native PNG decode/upload or GUI command failed");
   EiemLuaUi labels(scripted.id);
@@ -1435,6 +1520,14 @@ ui.type=slider
   Require(savedSnapshot->character=="unrelated","persistence fixture selected the wrong character");
   panel.open=false;Pump();
   {
+    const auto bytes=EiemDirectory::Read(layoutPath);
+    std::string legacy(bytes.begin(),bytes.end());
+    const auto tab=legacy.find("Tab=parameters\n");
+    Require(tab!=std::string::npos,"parameter tab was not saved");
+    legacy.replace(tab,strlen("Tab=parameters"),"Tab=author");
+    std::ofstream(layoutPath,std::ios::binary|std::ios::trunc)<<legacy;
+  }
+  {
     EiemControlPanel::Store fresh;fresh.guiSettingsPath=layoutPath;fresh.gameWindow=owner;fresh.open=true;
     auto initial=std::make_shared<EiemControlPanel::Snapshot>(*savedSnapshot);initial->character="lizhiyan";
     fresh.Publish(initial);
@@ -1452,7 +1545,7 @@ ui.type=slider
     Require(restoredTabs&&std::any_of(restoredTabs->Tabs.begin(),restoredTabs->Tabs.end(),[&](auto& tab){
       return tab.ID==restoredTabs->SelectedTabId&&strcmp(ImGui::TabBarGetTabName(restoredTabs,&tab),"Parameters###parameters")==0;
     }),
-            "saved character tab was not restored after recreation");
+            "old author tab did not restore to Parameters for the saved character");
     fresh.open=false;restored.Tick(owner);
   }
   panel.open=true;Pump();

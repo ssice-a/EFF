@@ -172,7 +172,8 @@ inline Manifest Read(const std::filesystem::path& root,
 
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
-  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled"});
+  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version"});
+  EiemControlProgram::ReadScriptVersion(mod->second->values);
   for(const auto* legacy:{"lua_script","lua_enabled","lua_scope","lua_priority"})
     Require(!mod->second->values.count(legacy),"Lua logic has been replaced by INI controls: "+std::string(legacy));
   Require(mod->second->values.at("format") == "3", "runtime accepts format 3 Mods only");
@@ -347,6 +348,7 @@ inline Manifest Read(const std::filesystem::path& root,
     result.inlineControls=controlMode->second=="ini";
   }
   if(!result.inlineControls){
+    Require(!mod->second->values.count("script_version"),"[Mod] script_version requires inline controls");
     Require(!controlsPath.empty(), "format 3 controls=resource requires ResourceControls");
     for(const auto& section:sections)
       Require(!EiemControlRenderRules::IsRuleSection(section.id),"Rules require controls=ini: "+section.id);

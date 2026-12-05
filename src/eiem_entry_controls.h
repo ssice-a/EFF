@@ -235,18 +235,11 @@ void PublishPanel() {
   panel.Publish(std::move(view));
 }
 bool Down(const EiemKeyChord& key) {
-  return key.vk && (GetAsyncKeyState(key.vk)&0x8000) &&
-    (!(key.modifiers&MOD_SHIFT) || (GetAsyncKeyState(VK_SHIFT)&0x8000)) &&
-    (!(key.modifiers&MOD_CONTROL) || (GetAsyncKeyState(VK_CONTROL)&0x8000)) &&
-    (!(key.modifiers&MOD_ALT) || (GetAsyncKeyState(VK_MENU)&0x8000));
+  return EiemShortcutInput::Down(key.vk) &&
+    (!key.modifiers||(EiemShortcutInput::Modifiers(key)&key.modifiers)==key.modifiers);
 }
 bool ShortcutDown(const EiemKeyChord& key) {
-  if(!key.vk || !(GetAsyncKeyState(key.vk)&0x8000))return false;
-  UINT modifiers=0;
-  if(GetAsyncKeyState(VK_CONTROL)&0x8000)modifiers|=MOD_CONTROL;
-  if(GetAsyncKeyState(VK_SHIFT)&0x8000)modifiers|=MOD_SHIFT;
-  if(GetAsyncKeyState(VK_MENU)&0x8000)modifiers|=MOD_ALT;
-  return EiemKeyChordMatches(key,modifiers);
+  return EiemShortcutInput::Down(key.vk)&&EiemKeyChordMatches(key,EiemShortcutInput::Modifiers(key));
 }
 bool AnimationKeyDown(const EiemKeyChord& key,bool (*sample)(const EiemKeyChord&)){
   return sample==Down?ShortcutDown(key):sample(key);
@@ -324,6 +317,15 @@ void Swap(State& state) noexcept {
   primaryMeshNames.swap(state.primaryMeshNames);
   held.swap(state.held);controlGraph.swap(state.graph);
   animationKeys.swap(state.animationKeys);animationPackages.swap(state.animationPackages);
+  unsigned inputFeatures=0;
+  if(controlGraph)for(const auto& package:*controlGraph) {
+    inputFeatures|=EiemShortcutInput::FeatureFor(package.customGui.key.vk);
+    for(const auto& key:package.bindings) inputFeatures|=EiemShortcutInput::FeatureFor(key.key.vk);
+    for(const auto& clip:package.shapeAnimations) inputFeatures|=EiemShortcutInput::FeatureFor(clip.second.key.vk);
+    if(package.program)for(const auto& event:package.program->events)
+      inputFeatures|=EiemShortcutInput::FeatureFor(event.key.vk);
+  }
+  EiemShortcutInput::modFeatures.store(inputFeatures,std::memory_order_relaxed);
   std::swap(renderRules,state.renderRules);
   globalCloths.swap(state.globalCloths);
   globalClothOwners.swap(state.globalClothOwners);
@@ -405,7 +407,11 @@ void Changed(const std::string& package){
   if(!dissolveRulesDirty&&renderRules.conditionalDissolveOwners.count(package))dissolveRulesDirty=true;
 }
 using PlaybackCommand=std::pair<EiemControlProgram::Instruction::Op,std::string>;
-using ParameterEvents=std::vector<const EiemControlProgram::ParameterEvent*>;
+struct QueuedParameterEvent {
+  const EiemControlProgram::ParameterEvent* subscription;
+  EiemControlProgram::ParameterChange change;
+};
+using ParameterEvents=std::vector<QueuedParameterEvent>;
 // Every input submits a delta. Validate it before touching either base values
 // or animation ownership; only a fully prepared candidate can become live.
 bool CommitValues(const Package& p,const EiemVariables& updates,const std::vector<PlaybackCommand>& commands,
@@ -434,12 +440,12 @@ bool CommitValues(const Package& p,const EiemVariables& updates,const std::vecto
         auto subscribed=p.program->parameterEvents.find(name);
         if(subscribed==p.program->parameterEvents.end())continue;
         for(const auto& event:subscribed->second){
-          if((!event.keyboardOnly||keyboard)&&std::find(events->begin(),events->end(),&event)==events->end())
-            events->push_back(&event);
+          if((!event.keyboardOnly||keyboard)&&std::none_of(events->begin(),events->end(),[&](const auto& queued){return queued.subscription==&event;}))
+            events->push_back({&event,{live.at(name),value}});
         }
       }
-      std::sort(events->begin()+firstNew,events->end(),[](const auto* a,const auto* b){
-        return a->action<b->action;
+      std::sort(events->begin()+firstNew,events->end(),[](const auto& a,const auto& b){
+        return a.subscription->action<b.subscription->action;
       });
       changed.insert(p.id);
     }catch(...){events->resize(firstNew);throw;}
@@ -459,11 +465,11 @@ bool ControlError(const Package& p,const std::string& input,const std::exception
 bool DispatchParameterEvents(const Package& p,ParameterEvents& events,std::set<std::string>& changed,bool keyboard){
   bool publish=false;
   for(size_t index=0;index<events.size();++index){
-    const auto* event=events[index];
+    const auto [event,change]=events[index];
     try{
       const auto& base=variables.at(p.id);
       const auto& effective=EffectiveValues(p.id);
-      auto result=EiemControlProgram::Execute(*p.program,event->action,base,0,&effective);
+      auto result=EiemControlProgram::Execute(*p.program,event->action,base,0,&effective,&change);
       publish=CommitValues(p,result.updates,result.commands,changed,&events,keyboard)||publish;
     }catch(const std::exception& e){publish=ControlError(p,event->action,e)||publish;}
   }
@@ -811,7 +817,7 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     bool down=focused && keySwitchEnabled.at(package.first) && !panelVisible && physical;
     bool uiDown=focused && panel.open && package.first==uiHoldPackage && key.type=="hold" && key.id==uiHold;
     double before=variables.at(package.first).at(key.variable);
-    if (uiDown || (down && (key.type=="hold" || !previous) && rendered(*owner)))
+    if (uiDown || (down && (key.type=="hold" || EiemInputCode::Press(key.key.vk,previous)) && rendered(*owner)))
       publish=SwitchShortcut(*owner,key.id,!uiDown,[&]{
         return SubmitValues(*owner,{{key.variable,Advance(key,before,elapsed)}},{},changed,key.id,!uiDown);
       })||publish;
@@ -821,7 +827,7 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   }}
   if(controlGraph)for(auto& binding:animationKeys){
     const auto& p=controlGraph->at(binding.package);
-    const bool physical=!reserved(binding.chord)&&AnimationKeyDown(binding.chord,sample),pressed=physical&&!binding.held;
+    const bool physical=!reserved(binding.chord)&&AnimationKeyDown(binding.chord,sample),pressed=physical&&EiemInputCode::Press(binding.chord.vk,binding.held);
     binding.held=physical;
     if(!pressed)continue;
     const bool enabled=keySwitchEnabled.at(p.id);
@@ -844,8 +850,12 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
       publish=SwitchAnimationGroup(p,p.shapeAnimations.at(*next),changed)||publish;
     }
   }
-  if(controlGraph)for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events){auto& old=held[p.id+"/"+event.id];bool physical=!reserved(event.key)&&sample(event.key),before=old;old=physical;if(reserved(event.key))continue;
-    bool fire=event.trigger=="hold"?physical:event.trigger=="release"?before&&!physical:!before&&physical;
+  if(controlGraph)for(const auto& p:*controlGraph)if(p.program)for(const auto& event:p.program->events){
+    auto& old=held[p.id+"/"+event.id];
+    const bool physical=!reserved(event.key)&&sample(event.key),before=old;
+    old=physical;
+    const bool fire=event.trigger=="hold"?physical:event.trigger=="release"?before&&!physical:
+      physical&&EiemInputCode::Press(event.key.vk,before);
     if(focused&&!panelVisible&&keySwitchEnabled.at(p.id)&&fire&&rendered(p)){
       const double dt=event.trigger=="hold"?elapsed:0;
       publish=SwitchShortcut(p,event.id,true,[&]{return RunAction(p,event.action,dt,changed,true);})||publish;

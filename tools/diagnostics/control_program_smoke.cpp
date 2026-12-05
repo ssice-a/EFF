@@ -9,6 +9,49 @@ void RejectAuthor(const std::string& text){bool failed=false;try{
  EiemAuthorControlsIni::Read(Ini(text),[](const auto&){return EiemAuthorControlsIni::Samples{};},[](const auto&){return EiemAuthorResourceMetadata::Effect{};});
  }catch(const std::exception&){failed=true;}Require(failed,"invalid legacy key accepted by author entry");}
 int main(){try{
+ for(const auto* key:{"Q","F24","NUMPAD0","NUMPADENTER","MAINENTER","SEMICOLON","LEFTALT",
+                      "Win+VK0xE4","Ctrl+MOUSE4","WHEELLEFT","PAD_CROSS","PAD_GUIDE","PAD_RS_UP",
+                      "JOY_BUTTON256","JOY_AXIS32_NEG","JOY_HAT16_LEFT"}) {
+   EiemKeyChord input,roundTrip;
+   Require(EiemParseKeyChord(key,&input)&&EiemParseKeyChord(EiemFormatKeyChord(input),&roundTrip)&&
+           input==roundTrip,std::string("cannot round-trip keyboard/device shortcut: ")+key);
+ }
+ for(const auto* key:{"CTRL","MOUSE4+PAD_A","WHEELUP+","PAD_Z","JOY_BUTTON0","JOY_BUTTON257",
+                      "JOY_AXIS33_POS","JOY_HAT16_TOP","VK0","VK0x100","Ctrl+Control+A","A+ZZ"}) {
+   EiemKeyChord input;Require(!EiemParseKeyChord(key,&input),std::string("accepted invalid shortcut: ")+key);
+ }
+ const std::string deviceKeys=R"ini([Mod]
+format=3
+id=InputTest
+controls=ini
+script_version=1
+[ParameterStyle]
+variable=$style
+type=int
+default=0
+min=0
+max=1
+[KeyController]
+key=PAD_LB
+type=cycle
+$style=0,1
+[RuleWheel]
+on=key.press(Ctrl+WHEELUP)
+do=$style = 1
+[RuleMouse]
+on=key.release(MOUSE4)
+do=$style = 0
+[RuleAxis]
+on=key.hold(JOY_AXIS2_NEG)
+do=$style = 1
+)ini";
+ auto inputControls=EiemAuthorControlsIni::Read(Ini(deviceKeys),
+   [](const auto&){return EiemAuthorControlsIni::Samples{};},
+   [](const auto&){return EiemAuthorResourceMetadata::Effect{};});
+ Require(inputControls.bindings.size()==1&&inputControls.program->events.size()==3,
+         "input syntax differs across author entry points");
+ Reject(deviceKeys+"\n[RuleWheelHold]\non=key.hold(WHEELUP)\ndo=$style = 0\n");
+ Reject(deviceKeys+"\n[RuleWheelRelease]\non=key.release(WHEELUP)\ndo=$style = 0\n");
  const std::string source=R"ini([ParameterEnabled]
 variable=$enabled
 type=bool
@@ -86,6 +129,50 @@ action=ActionToggle
  Reject("[ActionBad]\ncode=if true\n    $missing = 1\n");
  Reject("[ParameterX]\nvariable=$x\nvalue=1\n[ActionBad]\ncode=$x=2\n");
  Reject("[UIX]\ntype=group\norder=0.5\n");
+ const std::string scriptHeader="[Mod]\nformat=3\nid=Script\ncontrols=ini\nscript_version=1\n";
+ const std::string script=scriptHeader+R"ini([ParameterStyle]
+variable=$style
+type=int
+default=0
+[ParameterGlow]
+variable=$glow
+type=bool
+default=false
+[RuleOnStyle]
+on=parameter.changed($style)
+when=event.old != event.new
+do=
+    if event.new == 2
+        if event.old == 0
+            play Spin
+        endif
+        $glow = true
+    elseif event.new == 1
+        pause Spin
+    else
+        stop Spin
+        $glow = false
+    endif
+)ini";
+ EiemVariables scriptValues;
+ auto v1=Build(script,scriptValues);
+ scriptValues["$style"]=1;
+ P::ParameterChange changed{0,2};
+ auto v1Result=P::Execute(*v1,"RuleOnStyle",scriptValues,0,nullptr,&changed);
+ Require(v1Result.updates.at("$glow")==1&&v1Result.commands==
+         std::vector<std::pair<P::Instruction::Op,std::string>>{{P::Instruction::Play,"Spin"}},
+         "parameter event did not preserve the submitted old/new values");
+ changed={2,1};
+ v1Result=P::Execute(*v1,"RuleOnStyle",scriptValues,0,nullptr,&changed);
+ Require(v1Result.updates.empty()&&v1Result.commands.front().first==P::Instruction::Pause,
+         "elseif ran another branch or missed its command");
+ changed={1,0};
+ v1Result=P::Execute(*v1,"RuleOnStyle",scriptValues,0,nullptr,&changed);
+ Require(v1Result.updates.at("$glow")==0&&v1Result.commands.front().first==P::Instruction::Stop,
+         "last else branch did not run");
+ Reject("[Mod]\ncontrols=ini\nscript_version=2\n");
+ Reject(scriptHeader+"[RuleBad]\non=key.press(F7)\nwhen=event.new == 2\ndo=play Spin\n");
+ Reject(scriptHeader+"[ActionBad]\ncode=if event.old == 1\n    play Spin\n    endif\n");
   RejectAuthor("[ParameterX]\nvariable=$x\nvalue=1\n[KeyLegacy]\nkey=F7\ntype=press\n$x=2\n");
   RejectAuthor("[ParameterX]\nvariable=$x\ntype=bool\n[KeyLegacy]\nkey=F7\ntype=press\n$x=2\n");
   RejectAuthor("[ParameterX]\nvariable=$x\ntype=int\n[KeyLegacy]\nkey=F7\ntype=hold\n$x=1\n");
