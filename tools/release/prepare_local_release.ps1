@@ -115,6 +115,7 @@ try {
     $effectDocument = Join-Path $blenderTools 'eiem_effect_document.py'
     $sharedResources = Join-Path $blenderTools 'eiem_shared_resources.py'
     $textureCompression = Join-Path $blenderTools 'eiem_texture_compression.py'
+    $inputKeys = Join-Path $repoRoot 'tools\nativepack\input_keys.def'
     $pyInstallerArgs = @(
         '-m', 'PyInstaller', '--clean', '--noconfirm', '--onefile', '--console', '--name', 'eff_migrate_mods',
         '--paths', '.', '--paths', $blenderTools,
@@ -123,7 +124,7 @@ try {
         '--add-data', "$effectDocument;tools/Blender",
         '--add-data', "$sharedResources;tools/Blender",
         '--add-data', "$textureCompression;tools/Blender",
-        '--add-data', 'tools/nativepack/input_keys.def;tools/nativepack',
+        '--add-data', "$inputKeys;tools/nativepack",
         '--collect-all', 'PIL', '--hidden-import', 'eiem_native_export',
         '--hidden-import', 'eiem_effect_document',
         '--hidden-import', 'eiem_texture_compression', '--hidden-import', 'eiem_shared_resources',
