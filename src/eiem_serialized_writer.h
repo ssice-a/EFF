@@ -223,18 +223,22 @@ inline Value ObjectValue(const Bytes& source, const SerializedLayout& layout, in
 // Read-only projection. Retained fields keep their original schema nodes;
 // omitted fields are still range/schema checked but never allocated. This
 // value must not be serialized as a replacement for the complete object.
+inline Value ProjectObjectFields(const Type& type,Reader& reader,const std::set<std::string>& wanted) {
+  const auto begin=reader.p;
+  Value value;value.node=0;std::set<std::string> names;
+  for(auto child:type.nodes.at(0).children){const auto& name=type.nodes.at(child).name;
+    Require(type.nodes.at(0).uniqueFields||names.insert(name).second,"duplicate projected object field");
+    if(wanted.count(name))value.children.push_back(ReadValue(type,child,reader,begin,1));
+    else SkipValue(type,child,reader,begin,1);
+  }
+  if(type.nodes.at(0).align)reader.Skip((size_t(0)-(reader.p-begin))&3);
+  Require(reader.p==reader.limit,"projected object extent differs");return value;
+}
 inline Value ObjectFields(const Bytes& source,const SerializedLayout& layout,int64_t id,
                           const std::set<std::string>& wanted) {
   const auto& object=layout.objects.at(id);const auto& type=layout.types.at(object.type);
   Reader reader(source,object.offset,false,AddSize(object.offset,object.size));
-  Value value;value.node=0;std::set<std::string> names;
-  for(auto child:type.nodes.at(0).children){const auto& name=type.nodes.at(child).name;
-    Require(type.nodes.at(0).uniqueFields||names.insert(name).second,"duplicate projected object field");
-    if(wanted.count(name))value.children.push_back(ReadValue(type,child,reader,object.offset,1));
-    else SkipValue(type,child,reader,object.offset,1);
-  }
-  if(type.nodes.at(0).align)reader.Skip((size_t(0)-(reader.p-object.offset))&3);
-  Require(reader.p==object.offset+object.size,"projected object extent differs");return value;
+  return ProjectObjectFields(type,reader,wanted);
 }
 struct AddedObject {
   int64_t id = 0;

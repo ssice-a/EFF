@@ -96,12 +96,10 @@ inline Bytes Read(const std::filesystem::path& p) {
   return b;
 }
 inline Digest Sha(const unsigned char* p, size_t n) {
-  BCRYPT_ALG_HANDLE alg = nullptr;
   BCRYPT_HASH_HANDLE hash = nullptr;
   Digest d{};
-  Require(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0,
-          "SHA256 provider failed");
-  NTSTATUS status = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+  // The shared Windows SHA-256 provider creates independent hash objects.
+  NTSTATUS status = BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0);
   if (status >= 0) {
     size_t i = 0;
     while (i < n && status >= 0) {
@@ -112,7 +110,6 @@ inline Digest Sha(const unsigned char* p, size_t n) {
   }
   if (status >= 0) status = BCryptFinishHash(hash, d.data(), (ULONG)d.size(), 0);
   if (hash) BCryptDestroyHash(hash);
-  BCryptCloseAlgorithmProvider(alg, 0);
   Require(status >= 0, "SHA256 calculation failed");
   return d;
 }
@@ -327,8 +324,10 @@ inline std::vector<Section> ParseIni(const Bytes& bytes) {
     if(!(line.size()>1&&line.front()=='['&&line.back()==']')&&
        !out.empty()&&!raw.empty()&&(raw[0]==' '||raw[0]=='\t')){
       auto& section=out.back();
-      if(Begins(section.id,"Action")&&section.values.count("code")){
-        section.values["code"]+=line+"\n";continue;
+      if(Begins(section.id,"Action")&&continuation=="code"&&section.values.count("code")){
+        auto& code=section.values.at("code");
+        if(!code.empty()&&code.back()!='\n')code+="\n";
+        code+=line+"\n";continue;
       }
       if(Begins(section.id,"Rule")&&!continuation.empty()){
         if(!line.empty()&&line.front()!=';'&&line.front()!='#')
@@ -350,9 +349,10 @@ inline std::vector<Section> ParseIni(const Bytes& bytes) {
             "expected key=value at line " + std::to_string(number));
     auto key = Trim(line.substr(0, equals)), value = Trim(line.substr(equals + 1));
     const bool ruleContinuation=Begins(out.back().id,"Rule")&&(key=="when"||key=="do"||key=="match");
-    Require(!key.empty() && (!value.empty()||ruleContinuation||(Begins(out.back().id,"Action")&&key=="code")) && out.back().values.emplace(key, value).second,
+    const bool actionContinuation=Begins(out.back().id,"Action")&&key=="code";
+    Require(!key.empty() && (!value.empty()||ruleContinuation||actionContinuation) && out.back().values.emplace(key, value).second,
             "empty/duplicate setting at line " + std::to_string(number));
-    continuation=ruleContinuation?key:std::string{};
+    continuation=(ruleContinuation||actionContinuation)?key:std::string{};
   }
   return out;
 }

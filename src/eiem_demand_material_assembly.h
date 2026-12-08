@@ -24,7 +24,7 @@ struct Use {
 };
 inline constexpr const char* scopedMaterialTag="EFFScopedMaterial";
 inline constexpr int32_t geometryLastQueue=2500;
-using MatchMaterial=std::function<bool(const NativeReference&,const std::set<Identity>&)>;
+using N::MatchMaterial;
 // Unity's opaque render-queue range ends at GeometryLast. Keep a native
 // opaque/cutout queue when available, or use AlphaTest for the shadow variant.
 inline std::optional<int32_t> LegacyShadowQueue(int32_t editedQueue,int32_t sourceQueue,int32_t slotQueue) {
@@ -34,42 +34,55 @@ inline std::optional<int32_t> LegacyShadowQueue(int32_t editedQueue,int32_t sour
   return slotQueue>=0&&slotQueue<=geometryLastQueue?slotQueue:alphaTest;
 }
 inline std::vector<Use> CollectUses(const N::Author& author,const RendererTargetMatches& matches,
-    EiemNativeEditTransaction::Member* transaction=nullptr,const MatchMaterial& matchMaterial={}) {
+    EiemNativeEditTransaction::Member* transaction=nullptr,const MatchMaterial& matchMaterial={},
+    const EiemMaterialSwitch::Consumers* switches=nullptr) {
   std::vector<Use> result;
-  for(const auto& consumer:matches.consumers){auto identity=matches.identities.find(CanonicalSerializedAssetReference(consumer.mesh));
+  for(const auto& consumer:matches.consumers){
+    const EiemMaterialSwitch::Assembly* switchGroup=nullptr;
+    if(switches)if(auto found=switches->find(consumer.renderer);found!=switches->end())
+      switchGroup=found->second.group;
+    auto identity=matches.identities.find(CanonicalSerializedAssetReference(consumer.mesh));
     Require(identity!=matches.identities.end(),"native Material consumer Mesh target identity absent: "+consumer.mesh.first+"/"+std::to_string(consumer.mesh.second));
     auto ruleId=author.package.targetIndex.find(identity->second);
     Require(ruleId!=author.package.targetIndex.end(),"native Material consumer target has no author rule: "+identity->second.path+" / "+identity->second.asset);
     auto rule=author.package.rules.find(ruleId->second);
     Require(rule!=author.package.rules.end(),"native Material consumer author rule is absent: "+ruleId->second);
-    std::optional<Value> renderer;
-    std::vector<NativeReference> slots;
-    bool shadowsOnly=false;
+    std::optional<bool> shadowsOnly;
+    std::optional<std::vector<NativeReference>> slots;
+    auto sourceSlot=[&](unsigned slot){
+      if(!slots){
+        const auto& layout=transaction->Layout();
+        const auto& type=layout.types.at(layout.objects.at(consumer.renderer).type);
+        auto renderer=transaction->Project(consumer.renderer,{"m_Materials"});
+        slots=RendererMaterialSlots(type,renderer,layout,transaction->Cab());
+      }
+      return SourceRendererMaterial(*slots,slot);
+    };
     for(const auto& part:rule->second.parts){auto partEntry=author.package.parts.find(part);
+      if(switchGroup&&switchGroup->parts.count(part))continue;
       Require(partEntry!=author.package.parts.end(),"native Material consumer part is absent: "+part);
       const auto& declaration=partEntry->second;
       if(declaration.material.empty())continue;
       const auto scope=declaration.materialScope;
-      if(transaction&&scope!=MaterialScope::All&&!renderer){
+      if(transaction&&scope!=MaterialScope::All&&!shadowsOnly.has_value()){
         const auto& layout=transaction->Layout();
         const auto& type=layout.types.at(layout.objects.at(consumer.renderer).type);
-        renderer=transaction->Project(consumer.renderer,{"m_CastShadows","m_Materials"});
-        const auto* mode=EiemAuthorMaterialEdits::Find(type,*renderer,"m_CastShadows");
+        const auto renderer=transaction->Project(consumer.renderer,{"m_CastShadows"});
+        const auto* mode=EiemAuthorMaterialEdits::Find(type,renderer,"m_CastShadows");
         constexpr unsigned unityShadowsOnly=3;
         shadowsOnly=mode&&Integer(*mode)==unityShadowsOnly;
-        slots=RendererMaterialSlots(type,*renderer,layout,transaction->Cab());
       }
-      auto slot=SourceRendererMaterial(slots,declaration.materialSlot);
       if(scope==MaterialScope::Visible||scope==MaterialScope::Shadows){
         Require(transaction,"scoped Material selection requires the current Renderer");
-        if(shadowsOnly!=(scope==MaterialScope::Shadows))continue;
-        if(!declaration.materialBindings.empty()){
-          const auto binding=declaration.materialBindings.find(identity->second);
-          if(binding!=declaration.materialBindings.end()&&(!slot.second||!matchMaterial||!matchMaterial(slot,binding->second)))continue;
+        if(*shadowsOnly!=(scope==MaterialScope::Shadows))continue;
+        const auto binding=declaration.materialBindings.find(identity->second);
+        if(binding!=declaration.materialBindings.end()){
+          const auto slot=sourceSlot(declaration.materialSlot);
+          if(!slot.second||!matchMaterial||!matchMaterial(slot,binding->second))continue;
         }
       }
       result.push_back({{consumer.renderer,part},declaration.material,
-                        shadowsOnly&&scope==MaterialScope::Legacy?std::move(slot):NativeReference{},
+                        shadowsOnly.value_or(false)&&scope==MaterialScope::Legacy?sourceSlot(declaration.materialSlot):NativeReference{},
                         scope==MaterialScope::Visible||scope==MaterialScope::Shadows});
     }
   }return result;
@@ -111,8 +124,12 @@ inline Shared PrepareShared(const N::Author& author,const std::vector<Use>& uses
     built.emplace(std::move(variant),input.asset);
     result.references.emplace(use.key,input.asset);
 
-    for(const auto& dependency:input.dependencies)if(auto texture=author.FindTexture(dependency)){
-      if(!texture->input)continue; // Logical game Texture stays owned by the game.
+    // Only this Material can introduce authored Texture dependencies. The
+    // native closure can also contain the donor Shader and game Textures.
+    for(const auto& row:material->textureAssets){
+      const auto& texture=row.second;
+      const NativeReference dependency{texture->cab,texture->id};
+      if(!texture->input||!input.dependencies.count(dependency))continue;
       auto inserted=result.textures.inputs.emplace(texture->cab,texture);
       Require(inserted.second||inserted.first->second==texture,"native author Texture CAB collision");
       result.textures.references.emplace(texture->cab+":"+std::to_string(texture->id),dependency);

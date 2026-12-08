@@ -93,6 +93,7 @@ thread_local uint64_t helperToken=0;
 namespace A=EiemDemandMeshPreparation;
 namespace N=EiemDemandNativeAssembly;
 namespace M=EiemDemandMaterialAssembly;
+bool CanSwitchMaterials();
 using MaterialPrepare=std::function<M::Shared(const N::Author&,const std::vector<M::Use>&)>;
 using PreparedPublisher=std::function<void(uint64_t,std::shared_ptr<const EiemInputSpanView::View>,bool)>;
 struct PreparedInput {bool ready=false,blocked=false;std::exception_ptr failure;std::shared_ptr<const EiemInputSpanView::View> view;
@@ -119,6 +120,7 @@ struct InstalledGeneration {
   std::set<std::string> deltaBundles;
   std::map<Identity,std::set<std::string>> deltaRoutes;
   std::set<Identity> observedMeshTargets;
+  std::set<std::string> dissolveShaders;
   // Logical identities only: a removed/retargeted Mesh still needs a fresh
   // baseline input when the game next requests it, including after later F10s.
   // No old author payload or native object is retained by this history.
@@ -166,7 +168,8 @@ struct PreparationComposition {
 void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const std::shared_ptr<R::File>& file,const std::shared_ptr<Manifest>& manifest,
     const MaterialPrepare* materialPrepare=nullptr,const PreparedPublisher* publisher=nullptr,std::unique_lock<std::mutex>* scopeTransaction=nullptr,const char** phaseOut=nullptr,
     void (*phaseObserver)(void*,const char*)=nullptr,void* phaseContext=nullptr,std::set<std::string>* usedMods=nullptr,
-    EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={},PreparationComposition* groupComposition=nullptr){
+    EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={},PreparationComposition* groupComposition=nullptr,
+    const N::MaterialSwitchNeedsOutgoing& materialSwitchNeedsOutgoing={}){
   auto phase=[&](const char* value){if(phaseOut)*phaseOut=value;if(phaseObserver)phaseObserver(phaseContext,value);};phase("initialize-rewrite");
   auto publish=[&](std::shared_ptr<const EiemInputSpanView::View> view){if(publisher)(*publisher)(token,std::move(view),false);else PublishPrepared(token,std::move(view));};
   phase("lock-mod-generation");
@@ -242,12 +245,21 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       if(record.candidate==Q::Candidate::Target){std::set<Identity> refreshed;
         for(const auto& target:combinedTargets)if(target.second.cab==member.name&&layout.objects.count(target.second.pathId))refreshed.insert(target.first);
         stagedParts.erase(std::remove_if(stagedParts.begin(),stagedParts.end(),[&](const auto& part){return refreshed.count(part.target)!=0;}),stagedParts.end());
-        for(const auto& part:carrier.parts){auto duplicate=std::find_if(stagedParts.begin(),stagedParts.end(),[&](const auto& old){return !(old.target<part.target)&&!(part.target<old.target)&&old.part==part.part&&old.cab==part.cab&&old.id==part.id;});if(duplicate==stagedParts.end())stagedParts.push_back(part);}
+        // The target's old rows have been removed. Deduplicate the new rows
+        // in carrier order without searching every previous Part on each add.
+        std::set<std::tuple<const Identity&,const std::string&,const std::string&,int64_t>> seen;
+        for(const auto& part:carrier.parts)
+          if(seen.emplace(part.target,part.part,part.cab,part.id).second)stagedParts.push_back(part);
       }
       phase("collect-renderer-material-uses");RendererTargetMatches matches;
+      EiemMaterialSwitch::Consumers switches;
       auto uses=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterialUses);
-        matches=N::MatchConsumers(transaction,*combined,combinedTargets);return M::CollectUses(*combined,matches,&transaction,matchMaterial);}();
-      phase("restore-staged-mesh-metadata");N::EnsureStagedMeshMetadata(*combined,stagedParts,matches);
+        matches=N::MatchConsumers(transaction,*combined,combinedTargets);
+        N::EnsureStagedMeshMetadata(*combined,stagedParts,matches);
+        if(CanSwitchMaterials()&&materialSwitchNeedsOutgoing)
+          switches=N::MaterialSwitchConsumers(transaction,*combined,matches,manifest->catalog->observedMeshTargets,
+            materialSwitchNeedsOutgoing,matchMaterial);
+        return M::CollectUses(*combined,matches,&transaction,matchMaterial,&switches);}();
       M::Shared materials;
       if(!uses.empty()){
         phase("prepare-shared-materials");
@@ -256,7 +268,14 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
       phase("stage-renderer-consumer");
       auto consumer=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandConsumer);return N::StageConsumer(transaction,*combined,combinedTargets,stagedParts,
-        &materials.references,&materials.closures,&matches);}();
+        &materials.references,&materials.closures,&matches,&switches,scope);}();
+#ifdef EIEM_LOAD_PERF
+      if(consumer.result.matches)Log("[DEBUG-loadperf] prefabAssembly=1 token=%llu bundle=%s matchedSourceRenderers=%zu addedRenderers=%zu addedSkinnedRenderers=%zu mergedSourceRenderers=%zu outgoingRenderers=%zu authoredMaterialInputs=%zu authoredTextureInputs=%zu",
+        token,member.name.c_str(),consumer.result.matches,consumer.result.addedRenderers,consumer.result.addedSkinnedRenderers,
+        switches.size(),consumer.result.switchOutgoing.size(),materials.inputs.size(),materials.textures.inputs.size());
+#endif
+      if(!switches.empty())Log("[DEMAND-MATERIAL-SWITCH] bundle=%s merged=%zu outgoing=%zu otherMaterialUses=%zu",
+        member.name.c_str(),switches.size(),consumer.result.switchOutgoing.size(),uses.size());
       for(const auto& target:combinedTargets){auto selected=combined->package.targetIndex.find(target.first);
         if(selected==combined->package.targetIndex.end()||!combined->package.rules.at(selected->second).skip)continue;
         NativeReference mesh{target.second.cab,target.second.pathId};std::vector<int64_t> renderers;
@@ -338,6 +357,10 @@ void VerifyAsset(uint64_t token,void* object){
     Log("[DEMAND-NATIVE-READBACK] token=%llu bundle=%s logicalPath=%s logicalAsset=%s currentCab=%s currentPathId=%lld part=%s object=%p mesh=%p renderer=%p vertices=%d expectedVertices=%zu shapes=%d bindposes=%zu rendererBones=%zu expectedBones=%zu sharedAcrossBundles=%d distinctBundles=%zu",token,record.name.c_str(),source.path.c_str(),source.asset.c_str(),native->second.cab.c_str(),native->second.pathId,partId.c_str(),object,mesh,renderer,vertices,size_t(expected.vertices),shapes,bindCount,boneCount,expected.bones.size(),sharedAcrossBundles,distinctBundles);
     Require(vertices==int(expected.vertices)&&shapes==int(expected.shapes.size())&&bindCount==expected.bones.size()&&(!renderer||boneCount==expected.bones.size()),"demand native loaded geometry/bone coverage differs");
     if(renderer){
+      if(const auto* spec=RuntimeShapes::Match(renderer,mesh);spec&&spec->materialSwitch){
+        Log("[DEMAND-NATIVE-MATERIAL-READBACK] part=%s renderer=%p material=selected-at-runtime",spec->part.c_str(),renderer);
+        return;
+      }
       auto values=Ref::Make(Call(FullResourceReload::api.materials,renderer),false);auto materials=FullResourceReload::ReferenceArray(values.Get());
       if(materials.size()!=1){Log("[DEMAND-NATIVE-MATERIAL-GAP] reason=slot-count part=%s renderer=%p actualSlots=%zu expectedSlots=1",partId.c_str(),renderer,materials.size());
         throw std::runtime_error("demand native Renderer Material slot count differs");}
@@ -868,8 +891,22 @@ void Report(int frame) noexcept {
 }
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
 void RefreshGenerationDelta(InstalledGeneration& next,const InstalledGeneration* previous){
+  next.dissolveShaders.clear();
+  for(const auto& row:next.authors)EiemMaterialSwitch::CollectDissolveShaders(row.second->package,next.dissolveShaders);
   next.comparedWith=previous?previous->serial:0;
   next.delta=EiemDemandGenerationDiff::Compare(previous?previous->snapshot:EiemDemandGenerationDiff::Snapshot{},next.snapshot);
+  if(previous&&(previous->dissolveShaders!=next.dissolveShaders||
+                !EiemMaterialSwitch::SameTargets(previous->observedMeshTargets,next.observedMeshTargets))){
+    const auto update=[&](const auto& source){
+      for(const auto& [mod,author]:source.authors)for(const auto& [target,parts]:author->materialSwitches){
+        if(previous->dissolveShaders==next.dissolveShaders&&
+           previous->observedMeshTargets.count(target)==next.observedMeshTargets.count(target))continue;
+        next.delta.targets.emplace(target.path,target.asset);
+        next.delta.changed=true;
+      }
+    };
+    update(*previous);update(next);
+  }
   if(previous&&next.appearance!=previous->appearance){
     const auto changes=[&](const InstalledGeneration& source){
       for(const auto& target:source.targets){
@@ -921,6 +958,7 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       EiemDemandGenerationDiff::Mod fingerprint;fingerprint.root=author->catalog->Root().generic_u8string();
       fingerprint.files=author->catalog->FileFingerprints();
       fingerprint.resourceDeclarations=author->catalog->ResourceDeclarations();
+      fingerprint.resourceDeclarations+=EiemMaterialSwitch::Topology(author->package);
       auto modTargets=author->catalog->Targets();
       for(auto& target:modTargets)target.mod=mod;
       for(const auto& rule:author->package.rules)for(const auto& target:rule.second.targets){
@@ -995,11 +1033,6 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
   result->declaredTargets=std::move(result->targets);
   result->appearanceChoices=choices;
   ApplyAppearance(*result);
-  RefreshGenerationDelta(*result,previous.get());
-  Log("[DEMAND-AUTHOR-DECLARATIONS] generation=%llu mods=%zu targets=%zu ms=%.3f meshTextureEffectPayloadBytes=0 compiledInputsRead=0 consumerPfbEnumeration=0",
-    (unsigned long long)result->serial,graph->size(),result->targets.size(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
-  Log("[DEMAND-GENERATION-DIFF] generation=%llu changed=%d packages=%zu added=%zu removed=%zu modified=%zu affectedTargets=%zu resourcePayloadBytesRead=0",
-    (unsigned long long)result->serial,int(result->delta.changed),result->delta.packages.size(),result->delta.addedPackages.size(),result->delta.removedPackages.size(),result->delta.modifiedPackages.size(),result->delta.targets.size());
   // Attachments observe the game's existing Meshes. They are deliberately
   // separate from Replace targets: no author Mesh carrier or versioned native
   // input is created merely to prove an attachment's logical identity.
@@ -1008,6 +1041,11 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     if(!effect.targetPath.empty()&&!effect.targetAsset.empty())result->observedMeshTargets.insert({effect.targetPath,effect.targetAsset});
     for(const auto& lod:effect.lodTargets)result->observedMeshTargets.insert({lod.path,lod.asset});
   }
+  RefreshGenerationDelta(*result,previous.get());
+  Log("[DEMAND-AUTHOR-DECLARATIONS] generation=%llu mods=%zu targets=%zu ms=%.3f meshTextureEffectPayloadBytes=0 compiledInputsRead=0 consumerPfbEnumeration=0",
+    (unsigned long long)result->serial,graph->size(),result->targets.size(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
+  Log("[DEMAND-GENERATION-DIFF] generation=%llu changed=%d packages=%zu added=%zu removed=%zu modified=%zu affectedTargets=%zu resourcePayloadBytesRead=0",
+    (unsigned long long)result->serial,int(result->delta.changed),result->delta.packages.size(),result->delta.addedPackages.size(),result->delta.removedPackages.size(),result->delta.modifiedPackages.size(),result->delta.targets.size());
   return result;
 }
 bool InstalledGenerationFilesUnchanged(const InstalledGeneration& value){

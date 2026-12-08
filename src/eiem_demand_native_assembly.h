@@ -5,6 +5,7 @@
 #include "eiem_native_edit_transaction.h"
 #include "eiem_native_preload_closure.h"
 #include "eiem_author_controls_ini.h"
+#include "eiem_material_switch_plan.h"
 
 // Byte plans for one actual native input. Geometry stays in author file
 // ranges; only current metadata, preload tables and instance bindings change.
@@ -31,6 +32,11 @@ inline std::vector<EiemPhysicsInput::Document> ComposePhysicsDocuments(
     for(auto& row:document.colliders){auto name=prefix+row.first;colliderIds.emplace(row.first,name);row.second.id=name;row.second.cab=templateIds.at(row.second.cab);colliders.emplace(name,std::move(row.second));}
     document.colliders=std::move(colliders);
     for(auto& group:document.groups){group.id=prefix+group.id;group.cab=templateIds.at(group.cab);for(auto& collider:group.colliders)collider=colliderIds.at(collider);}
+    for(auto& group:document.groups){
+      decltype(group.meshParts) parts;
+      for(auto& [part,points]:group.meshParts)parts.emplace(prefix+part,std::move(points));
+      group.meshParts=std::move(parts);
+    }
     result.push_back(std::move(document));
   }
   return result;
@@ -44,6 +50,7 @@ struct Author {
   std::map<std::string,std::string> markers;
   std::map<std::string,std::pair<std::shared_ptr<A::Catalog>,std::string>> meshSources;
   std::map<std::string,std::pair<std::shared_ptr<A::Catalog>,std::string>> materialSources;
+  std::map<Identity,EiemMaterialSwitch::Assembly> materialSwitches;
   EiemCharacterMods::Choices appearance;
   explicit Author(std::shared_ptr<A::Catalog> input):catalog(std::move(input)) {
     catalogs.push_back(catalog);const auto& directory=catalog->Directory();package.id=directory.mod;package.root=catalog->Root();
@@ -72,6 +79,11 @@ struct Author {
     for(const auto& rule:directory.rules){package.rules[rule.id]={rule.parts,rule.targets,rule.skip};
       for(const auto& target:rule.targets)Require(package.targetIndex.emplace(target.second,rule.id).second,"native target belongs to multiple rules");}
     EiemAuthorControlMetadata::Apply(directory.runtime,package);catalog->BindEffects(package);
+    for(const auto& [target,id]:package.targetIndex){
+      const auto& rule=package.rules.at(id);
+      if(auto group=EiemMaterialSwitch::Plan(package,rule,target))
+        materialSwitches.emplace(target,EiemMaterialSwitch::AssemblyFor(*group));
+    }
     package.customGui=catalog->CustomGui();
     package.functional=catalog->Functional();
     catalogInstances[catalog->Root()]=package.id;
@@ -86,9 +98,25 @@ struct Author {
     result->package=EiemComposedPackage::Compose(packages,true,false,appearance);result->catalog=authors.front()->catalog;result->catalogs.clear();
     result->appearance=appearance;
     result->bindings.clear();result->markers.clear();result->meshSources.clear();result->materialSources.clear();result->catalogInstances.clear();
+    result->materialSwitches.clear();
     for(const auto& author:authors){const auto& mod=author->package.id;const auto prefix=EiemComposedPackage::Prefix(mod);
       result->catalogs.push_back(author->catalog);
       result->catalogInstances.insert(author->catalogInstances.begin(),author->catalogInstances.end());
+      for(const auto& [target,group]:author->materialSwitches){
+        auto rule=result->package.targetIndex.find(target);
+        if(rule==result->package.targetIndex.end())continue;
+        const auto& active=result->package.rules.at(rule->second);
+        if(active.skip)continue;
+        const auto primary=std::find_if(active.parts.begin(),active.parts.end(),[&](const auto& part){
+          return EiemMaterialSwitch::ReplacesSource(result->package.parts.at(part));
+        });
+        if(primary==active.parts.end()||*primary!=prefix+group.primary)continue;
+        EiemMaterialSwitch::Assembly composed{*primary,{}};
+        for(const auto& part:group.parts)composed.parts.insert(prefix+part);
+        if(size_t(std::count_if(active.parts.begin(),active.parts.end(),[&](const auto& part){
+          return composed.parts.count(part)!=0;
+        }))==composed.parts.size())result->materialSwitches.emplace(target,std::move(composed));
+      }
       for(const auto& source:author->materialSources)result->materialSources.emplace(prefix+source.first,source.second);
       for(const auto& source:author->meshSources){auto part=prefix+source.first;
         Require(result->package.meshes.count(part),"composed native Mesh part is absent");
@@ -105,9 +133,6 @@ struct Author {
   }
   std::shared_ptr<const A::Material> GetMaterial(const std::string& material,const A::TextureResolver& resolve={})const {
     const auto& source=materialSources.at(material);return source.first->GetMaterial(source.second,resolve);
-  }
-  std::shared_ptr<const A::Texture> FindTexture(const NativeReference& reference)const {
-    for(const auto& source:catalogs)if(auto texture=source->FindTexture(reference))return texture;return {};
   }
   std::vector<EiemPhysicsInput::Document> PhysicsDocuments(const std::set<Identity>& relevant)const {
     std::vector<std::pair<std::string,EiemPhysicsInput::Document>> loaded;
@@ -223,10 +248,53 @@ inline RendererTargetMatches MatchConsumers(EiemNativeEditTransaction::Member& t
   return MatchRendererTargets(transaction.Layout(),transaction.Cab(),author.package,targets,
     [&](int64_t id,const std::set<std::string>& fields){return transaction.Project(id,fields);});
 }
+using MaterialSwitchNeedsOutgoing=std::function<bool(const Author&,const EiemMaterialSwitch::Assembly&)>;
+using MatchMaterial=std::function<bool(const NativeReference&,const std::set<Identity>&)>;
+inline EiemMaterialSwitch::Consumers MaterialSwitchConsumers(EiemNativeEditTransaction::Member& transaction,
+    const Author& author,const RendererTargetMatches& matches,const std::set<Identity>& effectTargets={},
+    const MaterialSwitchNeedsOutgoing& needsOutgoing={},const MatchMaterial& matchMaterial={}) {
+  EiemMaterialSwitch::Consumers result;
+  std::set<Identity> relevant;
+  for(const auto& consumer:matches.consumers){
+    const auto& target=matches.identities.at(CanonicalSerializedAssetReference(consumer.mesh));
+    const auto plan=author.materialSwitches.find(target);
+    if(plan==author.materialSwitches.end()||effectTargets.count(target))continue;
+    const auto& layout=transaction.Layout();
+    const auto& type=layout.types.at(layout.objects.at(consumer.renderer).type);
+    const auto& part=author.package.parts.at(plan->second.primary);
+    if(!author.package.meshes.at(part.mesh).shapes.empty())continue;
+    const auto projected=transaction.Project(consumer.renderer,{"m_CastShadows","m_Materials"});
+    const auto* shadows=EiemAuthorMaterialEdits::Find(type,projected,"m_CastShadows");
+    constexpr unsigned shadowsOnly=3;
+    if(shadows&&Integer(*shadows)==shadowsOnly)continue;
+    const auto slots=RendererMaterialSlots(type,projected,layout,transaction.Cab());
+    const auto slot=SourceRendererMaterial(slots,part.materialSlot);
+    if(!slot.second)continue;
+    if(const auto* allowed=EiemMaterialSwitch::SourceMaterials(part,target);
+       allowed&&(!matchMaterial||!matchMaterial(slot,*allowed)))continue;
+    relevant.insert(target);
+    result.emplace(consumer.renderer,EiemMaterialSwitch::Consumer{&plan->second});
+  }
+  if(result.empty())return result;
+  std::set<Identity> clothTargets;
+  for(const auto& doc:author.PhysicsDocuments(relevant))
+    for(const auto& group:doc.groups)if(group.MeshCloth())
+      clothTargets.insert(group.targets.begin(),group.targets.end());
+  for(const auto& consumer:matches.consumers){
+    auto found=result.find(consumer.renderer);
+    if(found==result.end())continue;
+    const auto& target=matches.identities.at(CanonicalSerializedAssetReference(consumer.mesh));
+    if(clothTargets.count(target))result.erase(found);
+    else if(needsOutgoing)found->second.outgoing=needsOutgoing(author,*found->second.group);
+  }
+  return result;
+}
 inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     const Author& author,const AssetIndex& targets,const std::vector<BuiltMeshPart>& parts,
     const RendererMaterialReferences* materials=nullptr,const MaterialPreloadIndex* materialClosures=nullptr,
-    const RendererTargetMatches* matchedTargets=nullptr) {
+    const RendererTargetMatches* matchedTargets=nullptr,
+    const EiemMaterialSwitch::Consumers* switches=nullptr,uint64_t switchScope=0,
+    const std::function<void(const char*,double)>& cost={}) {
   const auto& cab=transaction.Cab();Consumer result;
   RendererTargetMatches local;
   if(!matchedTargets){local=MatchConsumers(transaction,author,targets);matchedTargets=&local;}
@@ -245,6 +313,8 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     const auto& rule=author.package.rules.at(author.package.targetIndex.at(target));
     if(consumer.filter)continue;
     for(const auto& part:rule.parts){
+      if(switches)if(const auto merged=switches->find(consumer.renderer);
+        merged!=switches->end()&&merged->second.Replaces(part))continue;
       const auto& declaration=author.package.parts.at(part);
       if(declaration.mesh.empty())continue;
       const auto& mesh=author.package.meshes.at(declaration.mesh);
@@ -258,7 +328,13 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
   }
   AuthorBoneSlots authorBoneSlots;
   AuthorRigRoots authorRigRoots;
-  if(!documents.empty()||!skeletons.empty()){
+  const auto hasCloth=[&](bool mesh){
+    return std::any_of(documents.begin(),documents.end(),[&](const auto& doc){
+      return std::any_of(doc.groups.begin(),doc.groups.end(),[&](const auto& group){return group.MeshCloth()==mesh;});
+    });
+  };
+  if(hasCloth(false)||!skeletons.empty()){
+    const auto start=std::chrono::steady_clock::now();
     EiemPhysicsInput::MemberBuilder builder(transaction.Layout(),cab,author.package,targets,documents,
       [&](int64_t id,const std::set<std::string>& fields){return transaction.Project(id,fields);},[&](int64_t id){return transaction.Object(id);},&relevant);
     builder.SetSkeletonUses(skeletons);
@@ -267,17 +343,27 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     authorBoneSlots=builder.TakeAuthorBoneSlots();
     authorRigRoots=builder.TakeAuthorRigRoots();
     transaction.Stage(builder.OutputLayout(),builder.TakeChanges(),builder.TakeAdded(),builder.AddedTypes(),builder.AddedScripts());
+    if(cost)cost("consumer-physics",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
   }
   RendererMemberBuilder builder(transaction.Layout(),cab,author.package,targets,parts,
     [&](int64_t id,const std::set<std::string>& fields){return transaction.Project(id,fields);},
     [&](int64_t id){return transaction.Object(id);});
+  builder.SetCost(cost);
   builder.SetAuthorMetadata(author.bindings);
   builder.SetAuthorBoneSlots(authorBoneSlots);
   builder.SetAuthorRigRoots(authorRigRoots);
   if(materials)builder.SetMaterialReferences(*materials);else builder.UseSourceMaterials();
   if(materialClosures)builder.SetMaterialClosures(*materialClosures);
+  if(switches)builder.SetMaterialSwitches(*switches,switchScope);
   // Physics adds auxiliary components and bones without changing consumer Mesh references.
   result.result=builder.Build(nullptr,nullptr,matchedTargets);transaction.Stage(builder.OutputLayout(),builder.TakeChanges(),builder.TakeAdded());
+  if(!result.result.parts.empty()&&hasCloth(true)){
+    EiemPhysicsInput::MemberBuilder cloth(transaction.Layout(),cab,author.package,targets,documents,
+      [&](int64_t id,const std::set<std::string>& fields){return transaction.Project(id,fields);},
+      [&](int64_t id){return transaction.Object(id);},&relevant);
+    Require(cloth.Build(nullptr,nullptr,nullptr,&result.result.parts).empty(),"native MeshCloth assembly returned a complete member");
+    transaction.Stage(cloth.OutputLayout(),cloth.TakeChanges(),cloth.TakeAdded(),cloth.AddedTypes(),cloth.AddedScripts());
+  }
   result.result.changedObjects=transaction.ChangedObjects();result.result.addedObjects=transaction.AddedObjects();return result;
 }
 inline Consumer PrepareConsumer(R::Reader& reader,size_t memberIndex,const SerializedLayout& layout,

@@ -253,10 +253,10 @@ void AnimationGroupSwitchChecks(){
  add(mod,"C",5,{VK_F6,MOD_SHIFT});
  add(other,"D",7,{VK_F7,0});
  physical=0;panel.open=false;Install({mod,other});
- auto check=[&](const char* group,double value){
+ auto check=[&](const char* group,double value,size_t active=1){
   const auto& player=animations.at(mod.id);
   Require(panel.Read()->animationSelection.at(mod.id)==group,"animation dropdown selection diverged");
-  Require(player.ActiveCount()==1&&player.boneOutput.size()==2,"animation groups overlapped or lost a rig");
+  Require(player.ActiveCount()==active&&player.boneOutput.size()==2,"concurrent animation count or rig output differs");
   for(const auto* rig:{"Lead","Partner"})
    Require(player.boneOutput.at({rig,"Root"})[0]==value,"group did not switch every rig");
  };
@@ -268,14 +268,97 @@ void AnimationGroupSwitchChecks(){
  AdvanceAnimations(.25);check("B",3.25);
  Install({mod,other},true);Frame(true,0);check("B",3.25);
  press(VK_F6);check("A",1);
- press(VK_F6,MOD_SHIFT);check("C",5);
- panel.open=true;Queue(Action::AnimationSelect,mod.id,"B");Frame(true,0);check("B",3);
+ press(VK_F6,MOD_SHIFT);check("C",5,2);
+ panel.open=true;Queue(Action::AnimationSelect,mod.id,"B");Frame(true,0);check("B",3,3);
  Queue(Action::AnimationStop,mod.id,"B");Frame(true,0);
- Require(animations.at(mod.id).boneOutput.empty()&&panel.Read()->animationSelection.at(mod.id)=="B",
-         "stopping a group lost its selection or left bone output");
+ check("B",5,2);
+ const auto activation=animations.at(mod.id).clips.at("A").activation;
+ Queue(Action::AnimationSelect,mod.id,"A");Frame(true,0);check("A",5,2);
+ Require(animations.at(mod.id).clips.at("A").activation==activation,
+         "selecting an already playing clip restarted it or changed priority");
+ Queue(Action::AnimationPause,mod.id,"A");Frame(true,0);check("A",5);
+ Queue(Action::AnimationSeek,mod.id,"A",.5);Frame(true,0);check("A",5);
+ Queue(Action::AnimationPlay,mod.id,"A");Frame(true,0);check("A",5,2);
+ Require(animations.at(mod.id).clips.at("A").activation==activation,
+         "panel resume took priority over a later-started clip");
+ Queue(Action::AnimationStop,mod.id,"C");Frame(true,0);check("A",1.5);
+ Queue(Action::AnimationPlay,mod.id,"C");Frame(true,0);check("C",5,2);
+ using Instruction=EiemControlProgram::Instruction;
+ std::set<std::string> changed;
+ SubmitValues(mod,{},{{Instruction::Stop,"C"},{Instruction::Play,"missing"}},changed,"rollback");
+ Require(programErrors.count(mod.id)&&!programErrors.at(mod.id).empty(),
+         "invalid multi-clip command did not report an error");
+ check("C",5,2);
+ Require(animations.at(mod.id).clips.at("C").playing,"failed command transaction stopped live overlay");
+ panel.open=false;press(VK_F6);check("B",3,2);
+ Require(animations.at(mod.id).clips.at("C").playing,"shared-key cycle stopped an independent clip");
+ press(VK_F6);check("A",1,2);
+ press(VK_F6);check("B",3,2);
+ Install({mod,other},true);Frame(true,0);check("B",3,2);
+ panel.open=true;Queue(Action::AnimationStop,mod.id,"B");Frame(true,0);check("B",5);
+ Queue(Action::AnimationStop,mod.id,"C");Frame(true,0);
+ Require(animations.at(mod.id).boneOutput.empty(),"stopping the final clip left stale bone output");
  Require(animations.at(other.id).clips.at("D").playing,"one Mod's group switch stopped another Mod");
  Install({});panel.open=false;physical=0;physicalModifiers=0;
- std::cout<<"PASS animation group switch: multi-rig output, shared and modified chords, dropdown, F10 and Mod isolation\n";
+ std::cout<<"PASS animation group switch: multi-rig concurrency, shared-key cycles, selection, pause/seek/fallback, rollback, F10 and Mod isolation\n";
+}
+void SharedTimelineChecks(){
+ auto mod=Make("SharedTimeline");
+ mod.bindings.clear();
+ auto add=[&](const std::string& id,const std::string& target,double duration,double speed,bool loop){
+  ShapeAnimation clip;
+  clip.id=clip.label=id;clip.duration=duration;clip.speedVariable="$speed_"+id;clip.loop=loop;
+  clip.tracks[target]={0,1};
+  mod.defaults[target]=0;mod.defaults[clip.speedVariable]=speed;
+  mod.shapeAnimations.emplace(id,std::move(clip));
+ };
+ add("Body","$body",4,2,true);
+ add("Prop","$prop",.5,.25,true);
+ add("Other","$independent",8,1,false);
+ auto program=std::make_shared<EiemControlProgram::Program>();
+ program->scriptVersion=2;
+ const std::string source=R"ini([TimelineEntry]
+clips=Body, Prop
+[ActionStart]
+code=play TimelineEntry
+)ini";
+ const auto ini=ParseIni(Bytes(source.begin(),source.end()));
+ EiemControlProgram::Compile(*program,ini,mod.defaults,{"Body","Prop","Other"});
+ mod.program=program;
+ panel.open=true;
+ Install({mod});
+ std::set<std::string> changed;
+ using Op=EiemControlProgram::Instruction;
+ SubmitValues(mod,{},{{Op::Play,"Other"}},changed,"independent");
+ Require(RunAction(mod,"ActionStart",0,changed),"Timeline script did not start");
+ AdvanceAnimations(.375);
+ const auto check=[&](double time,double propTime,bool paused){
+  const auto& player=animations.at(mod.id);
+  Require(player.clips.at("Body").time==time&&player.clips.at("Prop").time==propTime&&
+          player.clips.at("Body").paused==paused&&player.clips.at("Prop").paused==paused&&
+          player.TimelineOf("Body")&&*player.TimelineOf("Body")=="TimelineEntry"&&
+          player.clips.at("Other").playing,"shared Timeline lost members or used independent playheads");
+ };
+ check(.75,.25,false);
+ Queue(Action::AnimationSeek,mod.id,"Body",4);Frame(true,0);
+ check(4,0,true);
+ Require(ShapeValue(mod.id,"$body")==1,"the Timeline end must preview the longest clip's final frame");
+ Queue(Action::AnimationSelect,mod.id,"Prop");Frame(true,0);
+ Queue(Action::AnimationSeek,mod.id,"Prop",1.75);Frame(true,0);
+ check(1.75,.25,true);
+ AdvanceAnimations(.5);check(1.75,.25,true);
+ Install({mod},true);check(1.75,.25,true);
+ Queue(Action::AnimationPlay,mod.id,"Prop");Frame(true,0);
+ AdvanceAnimations(.125);check(2,0,false);
+ SubmitValues(mod,{},{{Op::Stop,"Prop"}},changed,"stop member");
+ AdvanceAnimations(.125);
+ Require(animations.at(mod.id).clips.at("Body").time==2.25&&
+         !animations.at(mod.id).clips.at("Prop").playing,"stopping one Timeline member stopped the rest");
+ AdvanceAnimations(1);
+ Require(!animations.at(mod.id).clips.at("Body").playing&&
+         animations.at(mod.id).clips.at("Other").playing,"Timeline did not finish independently");
+ Install({},true);panel.open=false;
+ std::cout<<"PASS shared Timeline: script playback, mixed durations/speeds, Ins seek/resume, F10 and independent stop\n";
 }
 void ProgramChecks(){
  const std::string source=R"ini([Constants]
@@ -516,6 +599,7 @@ void Checks() {
   AnimationDefaultReloadChecks();
   AnimationGroupReloadChecks();
   AnimationGroupSwitchChecks();
+  SharedTimelineChecks();
   SharedChannelAnimationChecks();
   AnimationSchedulingChecks();
   ProgramChecks();
@@ -706,7 +790,7 @@ void IniRenderRulesChecks(){
   model.parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
   const std::string source=R"ini([Mod]
 controls=ini
-script_version=1
+script_version=2
 [RuleObserveOutfit]
 on=parameter.changed($switch)
 when=event.source == "keyboard" && event.old == 0 && event.new == 1
@@ -780,9 +864,9 @@ do=
   panel.modsHidden=false;RefreshCharacterSurface();
   Require(characterSurface==EnvironmentBits({{},.5f}),"F11 restore lost the surface override");
   RefreshDissolveRules();
-  const auto originalProfile=renderRules.keyboardDissolves->front();
+  const auto originalProfile=DissolvesFor(EventSource::Keyboard)->front();
   Queue(Action::Value,functions.id,"$dissolve_enabled",0);Frame();RefreshDissolveRules();RefreshCharacterSurface();
-  Require(!DissolveProfileActive(originalProfile)&&!renderRules.keyboardDissolves&&
+  Require(!DissolveProfileActive(originalProfile)&&!DissolvesFor(EventSource::Keyboard)&&
           characterSurface==EnvironmentBits({{},.5f})&&
           functions.program->globalCloths.front().enabled->Evaluate(EffectiveValues(functions.id)),
           "turning off dissolve affected another feature or left its transition active");
@@ -796,9 +880,73 @@ do=
   Require(variables.at(model.id).at("$switch")==2&&!partTransitions.at({model.id,"PartOutfit"}).visible,
           "reenabling dissolve did not restore the outfit transition");
   Install({model});RefreshCharacterSurface();RefreshDissolveRules();
-  Require(characterSurface==0&&!renderRules.keyboardDissolves,"removed INI rules retained shader outputs");
+  Require(characterSurface==0&&!DissolvesFor(EventSource::Keyboard),"removed INI rules retained shader outputs");
   panel.open=false;
   std::cout<<"PASS INI rules: legacy key and Ins events, bounded cascades, animation action, F10 migration, directional dissolve, surface channels and F11\n";
+}
+void VisibilityEventSources(){
+  auto model=Make("VisibilitySources");
+  model.controls["$switch"]={"Style",0,2};
+  std::string error;
+  model.parts["PartOutfit"].visible=EiemExpressionParser("$shape >= 0.5",error).Parse();
+  ShapeAnimation clip;clip.id="Outfit";clip.duration=1;clip.speedVariable="$speed";clip.tracks["$shape"]={0,1};
+  model.defaults["$speed"]=1;
+  model.shapeAnimations.emplace(clip.id,clip);
+  const std::string modelIni=R"ini([Mod]
+controls=ini
+script_version=2
+[RulePanel]
+on=parameter.changed($shape)
+when=event.source == "panel"
+do=$switch = 1
+)ini";
+  auto sections=ParseIni(Bytes(modelIni.begin(),modelIni.end()));
+  auto program=EiemControlProgram::Declare(sections,model.defaults,model.persistent);
+  EiemControlProgram::Compile(*program,sections,model.defaults,{clip.id});
+  model.program=std::move(program);
+  auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions");
+  auto functions=EiemDemandNativeAssembly::Author(std::move(catalog)).package;
+  const auto transition=functions.program->rawSections.at("TransitionOutfit");
+  const auto makeRules=[&](const std::string& source){
+    auto package=functions;
+    package.defaults.clear();package.persistent.clear();
+    const auto ini=std::string("[Mod]\ntype=logic\ncontrols=ini\nscript_version=2\n"
+       "[RuleOutfit]\nscope=global\non=part.visibility.changed\ntarget=event.part.material_slots\nwhen=")+
+       source+"target.shader == \"HGRP/CharacterNPR\"\ndo=transition TransitionOutfit\n"+transition;
+    auto rules=ParseIni(Bytes(ini.begin(),ini.end()));
+    auto compiled=EiemControlProgram::Declare(rules,package.defaults,package.persistent);
+    EiemControlProgram::Compile(*compiled,rules,package.defaults,{});
+    package.program=std::move(compiled);
+    return package;
+  };
+  physical=0;panel.modsHidden=false;panel.open=true;
+  const auto key=std::make_pair(model.id,std::string("PartOutfit"));
+  auto panels=makeRules("event.source == \"panel\" && ");
+  Install({model,panels});
+  Queue(Action::Value,model.id,"$shape",1);Frame();
+  Require(partTransitions.at(key).visible&&ShapeValue(model.id,"$switch")==1,
+          "direct Ins change missed the visibility or parameter event");
+  Queue(Action::ExternalValue,model.id,"$shape",0);Frame();
+  Require(partTransitions.count(key)==0,"same-frame external reversal retained the panel transition");
+  Queue(Action::ExternalValue,model.id,"$switch",0);Frame();
+  Queue(Action::ExternalValue,model.id,"$shape",1);Frame();
+  Require(partTransitions.empty()&&ShapeValue(model.id,"$switch")==0,
+          "external write matched event.source panel");
+  auto animation=makeRules("event.source == \"animation\" && ");
+  Install({model,animation});
+  Queue(Action::AnimationPlay,model.id,clip.id);Frame();
+  AdvanceAnimations(.25);
+  Require(partTransitions.empty(),"visibility event fired before crossing the condition");
+  AdvanceAnimations(.5);
+  Require(partTransitions.at(key).visible&&ShapeValue(model.id,"$switch")==0,
+          "sampled visibility change was lost or generated a parameter change");
+  auto any=makeRules("");
+  Install({model,any},true);
+  Require(partTransitions.empty(),"F10 emitted a visibility event during migration");
+  Queue(Action::ExternalValue,model.id,"$shape",0);Frame();
+  Require(!partTransitions.at(key).visible,"unfiltered v1 visibility rule missed the external write");
+  panel.open=false;
+  std::cout<<"PASS visibility events from direct Ins writes, animation and external controls, with source filtering and silent F10\n";
 }
 void WeatherRenderingChecks(){
   using namespace RuntimeCharacterSurface;
@@ -1581,6 +1729,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");EiemOfflinePackage::Writer writer;EiemOfflinePackage::WriteAuthor(writer,p);EiemOfflinePackage::Reader reader{writer.b};auto roundtrip=EiemOfflinePackage::ReadAuthor(reader,p.root.parent_path());Require(reader.p==writer.b.size()&&roundtrip.shapeAnimations.size()==1&&roundtrip.shapeAnimations.begin()->second.tracks==clip.tracks,"compiled author animation roundtrip");std::cout<<"PASS Python/C++ animation package and offline author roundtrip\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

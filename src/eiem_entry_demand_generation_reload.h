@@ -167,7 +167,7 @@ bool Affected(void* root,SelectionContext& selection,const std::string& path={},
   if(!RuntimeShapes::Alive(root))return true;
   for(const auto& renderer:FullResourceReload::Components(root)) {
     auto mesh=RuntimeShapes::SourceMesh(renderer.Get());
-    auto spec=RuntimeShapes::Match(renderer.Get(),mesh);
+    auto spec=RuntimeShapes::Match(renderer.Get(),RuntimeShapes::BindingMesh(renderer.Get(),mesh));
     if(spec){
       if(selection.delta.packages.count(spec->package)&&!selection.delta.controlOnlyPackages.count(spec->package))return true;
       auto targets=selection.targetsByMesh.find(spec->target.asset);
@@ -237,6 +237,17 @@ std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> ExcludeMods(
   auto standalone=std::make_shared<std::vector<Package>>();
   for(const auto& package:*source->standalone)if(!excluded.count(package.id))standalone->push_back(package);
   next->standalone=standalone;
+  next->observedMeshTargets.clear();
+  next->dissolveShaders.clear();
+  for(const auto& author:next->authors){
+    EiemMaterialSwitch::CollectDissolveShaders(author.second->package,next->dissolveShaders);
+    for(const auto& row:author.second->package.effects){
+      const auto& effect=row.second;
+      if(IsGamePrefabReplacement(effect))continue;
+      if(!effect.targetPath.empty()&&!effect.targetAsset.empty())next->observedMeshTargets.insert({effect.targetPath,effect.targetAsset});
+      for(const auto& lod:effect.lodTargets)next->observedMeshTargets.insert({lod.path,lod.asset});
+    }
+  }
   auto previous=DemandLoadingProbe::CurrentInstalledGeneration();
   if(!next->appearanceChoices.empty())DemandLoadingProbe::ApplyAppearance(*next);
   DemandLoadingProbe::RefreshGenerationDelta(*next,previous.get());

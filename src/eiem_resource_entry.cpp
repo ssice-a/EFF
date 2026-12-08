@@ -1366,6 +1366,19 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
 #include "../tools/diagnostics/game_animation_order_probe.h"
 #endif
+#if defined(EIEM_MESH_CLOTH_DRAW_PROBE)
+#include "../tools/diagnostics/mesh_cloth_draw_probe.h"
+#endif
+#if defined(EIEM_SHAPE_DRAW_PROBE)
+#include "../tools/diagnostics/shape_draw_probe.h"
+#endif
+#if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
+#include "eiem_entry_mesh_cloth_writeback.h"
+#if defined(EIEM_MESH_CLOTH_RUNTIME_PROBE)
+#include "../tools/diagnostics/mesh_cloth_runtime_probe.h"
+#endif
+#include "eiem_entry_mesh_cloth_selection.h"
+#endif
 #include "eiem_entry_reload.h"
 
 void ProcessReloadRequests() {
@@ -1562,6 +1575,10 @@ void InstallHooks(void **assemblies, size_t count) {
   LoadingObservation::InstallOptional(assemblies,count);
 #endif
   FullResourceReload::Install(assemblies,count);
+#if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
+  MeshClothWriteback::Install(assemblies,count);
+  MeshClothSelection::Install(assemblies,count);
+#endif
   RuntimeStory::Install(assemblies,count);
   RuntimeCharacterSurface::Install(assemblies,count);
   RuntimeGameBones::Install(assemblies,count);
@@ -1580,6 +1597,9 @@ void InstallHooks(void **assemblies, size_t count) {
 #endif
   EffectDebug::Install(assemblies,count);
   RuntimeMaterials::Install(assemblies,count);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  DemandLoadingProbe::BindMaterialSwitch(RuntimeMaterials::enabled&&RuntimeMaterials::originalSetMaterial);
+#endif
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::InstallOptional(assemblies,count);
 #endif
@@ -1615,6 +1635,9 @@ DWORD WINAPI ProcessJobs(void *) {
   for (;;) {
     WaitForSingleObject(queueEvent, 1000);
     ProcessReloadRequests();
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    DemandLoadingProbe::ProcessMaterialSwitchJobs();
+#endif
 #if defined(EIEM_DIAGNOSTICS)
     for (;;) {
       Job job;

@@ -66,17 +66,24 @@ inline std::vector<Target> Read(const std::filesystem::path& root,
     const auto basePath=target.source.path,baseBundle=target.bundle;
     result.push_back(target);
     std::map<unsigned, Settings> lods;
+    if (s.values.count("lod.path")) LogicalResourcePath(s.values.at("lod.path"));
     for (const auto& row : s.values) if (Begins(row.first, "lod.")) {
+      if(row.first=="lod.path")continue;
       auto end = row.first.find('.', 4);
-      Require(end != std::string::npos, "invalid Mesh target LOD declaration");
-      auto lod = Integer(row.first.substr(4, end - 4));
+      Require(end != std::string::npos && end > 4, "invalid Mesh target LOD declaration");
+      const auto lodToken = row.first.substr(4, end - 4);
+      Require(lodToken[0] != '0', "Mesh target additional LOD cannot have leading zeros");
+      auto lod = Integer(lodToken);
       Require(lod > 0, "Mesh target additional LOD must be positive");
       lods[lod][row.first.substr(end + 1)] = row.second;
     }
-    for (const auto& lod : lods) {
-      Require((lod.second.size()==2||(lod.second.size()==3&&lod.second.count("bundle")))&&lod.second.count("path")&&lod.second.count("asset"), "incomplete Mesh target LOD");
-      target.lod = lod.first; target.source = Source(lod.second, "");
-      target.bundle=lod.second.count("bundle")?BundleName(lod.second.at("bundle")):
+    Require(!s.values.count("lod.path")||!lods.empty(),"shared Mesh LOD path has no targets");
+    for (auto& lod : lods) {
+      auto& fields=lod.second;
+      if(!fields.count("path")&&s.values.count("lod.path"))fields.emplace("path",s.values.at("lod.path"));
+      Require((fields.size()==2||(fields.size()==3&&fields.count("bundle")))&&fields.count("path")&&fields.count("asset"), "incomplete Mesh target LOD");
+      target.lod = lod.first; target.source = Source(fields, "");
+      target.bundle=fields.count("bundle")?BundleName(fields.at("bundle")):
         target.source.path==basePath?baseBundle:std::string{};
       result.push_back(target);
     }

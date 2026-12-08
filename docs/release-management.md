@@ -68,14 +68,14 @@ git tag -a vX.Y.Z -m "EFF vX.Y.Z"
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools/release/prepare_local_release.ps1 -Tag vX.Y.Z
 ```
 
-`-SkipDeployment` 仅为受控打包场景保留；按本机发布要求，常规发布禁止使用它。EFF Release 准备必须部署 DLL 与协议到上表的游戏插件目录。若游戏仍在运行，先正常退出后再准备 Release。
+`-SkipDeployment` 仅为受控打包场景保留，输出到 `bin/local-package-checks/`，不占用正式发布目录；上传脚本也会拒绝跳过部署的回执。EFF Release 准备必须部署 DLL 与协议到上表的游戏插件目录。若游戏仍在运行，先正常退出后再准备 Release。
 
-准备脚本按固定顺序构建生产 DLL、迁移工具、来源导出器、Format 3 作者工具和双 Python ABI Pillow；运行 Release 回归一次；生成全新的三文件 assets 目录；验证 ZIP 成员、协议、版本、工具清单、SHA256 和源码排除规则。全部通过后，DLL 与协议声明会部署到游戏插件目录。
+准备脚本按固定顺序构建生产 DLL、迁移工具、来源导出器、Format 3 作者工具和双 Python ABI Pillow；运行 Release 回归一次；生成全新的三文件 assets 目录；验证 ZIP 成员、协议、版本、工具清单、SHA256 和源码排除规则。部署后，脚本会把已安装的 `eff.dll` 和 `package-protocol.json` 与 ZIP 成员逐一核对。部署或核对失败时不生成正式准备目录；用户的 `eff.ini` 不参与部署校验。
 
 产物和证据保存在：
 
 - `bin/local-releases/vX.Y.Z/assets/`：只有 `EFF_vX.Y.Z_dll.zip`、`EFF_Shared_Native_Tools_vX.Y.Z.zip`、`eff-native-tools.json`
-- `bin/local-releases/vX.Y.Z/preparation.json`：源码/子模块提交、产物大小和 SHA256
+- `bin/local-releases/vX.Y.Z/preparation.json`：源码/子模块提交、产物大小和 SHA256、安装目标及已核验文件的大小和 SHA256
 - `bin/local-release-receipts/`：完整本机构建与回归日志
 
 先检查这些本地产物和回执，再运行上传：
@@ -84,7 +84,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tools/release/prepare_local_releas
 pwsh -NoProfile -ExecutionPolicy Bypass -File tools/release/publish_local_release.ps1 -Tag vX.Y.Z
 ```
 
-上传脚本再次核对 tag、提交、子模块 gitlink 和资产；要求本地提交能快进到远端 `main`。它把本地 `HEAD` 推到 `main`，推送本地标签，将三个本地产物上传为 Draft，再下载回本机核对资产清单、内容和 SHA256，最后才公开 Release。已有的公开标签或 Release 不会被移动或覆盖；失败时保留 Draft 以便检查和重试。此阶段不编译、不运行回归。
+上传脚本再次核对 tag、提交、子模块 gitlink 和资产；要求本地提交能快进到远端 `main`。推送和公开前都要确认本机安装仍与新版回执和 ZIP 一致，旧回执不能用于发布。之后把本地 `HEAD` 推到 `main`，推送本地标签，将三个本地产物上传为 Draft，再下载回本机核对资产清单、内容和 SHA256，最后才公开 Release。已有的公开标签或 Release 不会被移动或覆盖；失败时保留 Draft 以便检查和重试。此阶段不编译、不运行回归。
 
 ## 远端行为
 

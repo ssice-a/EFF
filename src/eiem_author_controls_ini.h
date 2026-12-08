@@ -113,8 +113,8 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       Require(assignments==1,"INI key requires one state assignment");
       if(b.type=="cycle"){std::set<double> values(b.values.begin(),b.values.end());Require(values.size()>=2&&values.size()==b.values.size()&&state.defaults.count(b.variable)&&values.count(state.defaults.at(b.variable)),"INI cycle values/default differ");}
       else Require(b.values.size()==1,"INI press/hold requires one target");state.bindings.push_back(std::move(b));
-    }else if(Begins(section.id,"Part")){Keys(section,{"visible"});C::PartState part;std::string error;
-      part.visible=EiemExpressionParser(v.at("visible"),error).Parse();Require(part.visible&&part.visible->Validate(state.defaults,error),"invalid INI visibility: "+section.id+": "+error);
+    }else if(Begins(section.id,"Part")){C::PartState part;std::string error;
+      part.visible=EiemExpressionParser(optional(v,"visible","1"),error,&state.defaults,program->scriptVersion>=2).Parse();Require(part.visible&&part.visible->Validate(state.defaults,error),"invalid INI visibility: "+section.id+": "+error);
       for(const auto& row:v)if(Begins(row.first,"shape.")){Require(row.first.size()>6,"empty shape binding");part.shapes.emplace(row.first.substr(6),row.second);}state.parts.emplace(section.id,std::move(part));
     }else if(Begins(section.id,"MaterialTrack")){Keys(section,{"variable","material","property","kind","component"});
       Require(state.materialTracks.emplace(v.at("variable"),MaterialTrack{v.at("material"),v.at("property"),v.at("kind"),Integer(v.at("component"))}).second,"duplicate INI material track");
@@ -157,7 +157,6 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
         for(const auto& field:v){
           if(Begins(field.first,"track.")){auto channel=Integer(field.first.substr(6));
             Require(clip.scalarChannels.emplace(field.second,channel).second&&clip.tracks.emplace(field.second,std::vector<float>{}).second,"animation scalar binding duplicated");
-            if(state.materialTracks.count(field.second))state.materialAnimations.insert(clip.id);
           }else if(Begins(field.first,"bone.")){auto end=field.first.find('.',5);Require(end!=field.first.npos,"animation Bone binding field differs");
             auto name=field.first.substr(end+1);Require(name=="skeleton"||name=="path","animation Bone binding property differs");
             bone[Integer(field.first.substr(5,end-5))].emplace(name,field.second);
@@ -178,7 +177,7 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       for(const auto& binding:samples.bindings)Require(resourceBones.emplace(binding.channel,binding).second,"duplicate animation bone binding");
       for(auto& face:clip.faceTracks){Require(face.channel<samples.scalar.size()&&!v.count("track."+std::to_string(face.channel)),"facial sample index differs");face.samples=std::move(samples.scalar[face.channel]);}
       for(size_t i=0;i<samples.scalar.size();++i){if(faces.count(i))continue;auto key="track."+std::to_string(i);Require(v.count(key),"animation scalar binding absent: "+key);
-        Require(clip.tracks.emplace(v.at(key),std::move(samples.scalar[i])).second,"animation scalar binding duplicated");if(state.materialTracks.count(v.at(key)))state.materialAnimations.insert(clip.id);}
+        Require(clip.tracks.emplace(v.at(key),std::move(samples.scalar[i])).second,"animation scalar binding duplicated");}
       for(size_t i=0;i<samples.bone.size();++i){auto prefix="bone."+std::to_string(i)+".";
         auto transformPrefix="transform."+std::to_string(i)+".";
         if(resourceBones.count(i)){
@@ -203,19 +202,6 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       if(clip.DrivesGameRig()){
         Require((!clip.boneTracks.empty()||!clip.faceTracks.empty()||!clip.tracks.empty())&&(!clip.gameClock||(clip.nativeOutputs.empty()&&clip.transformTracks.empty())),
                 "game rig Animation requires sampled bone, facial, or shape tracks");
-        for(const auto& track:clip.tracks){
-          const auto bound=std::any_of(state.parts.begin(),state.parts.end(),[&](const auto& part){
-            if(std::any_of(part.second.shapes.begin(),part.second.shapes.end(),[&](const auto& shape){
-              return shape.second==track.first;
-            }))return true;
-            const auto& fields=index.at(part.first)->values;
-            return std::any_of(fields.begin(),fields.end(),[&](const auto& field){
-              return Begins(field.first,"source_shape.")&&field.second==track.first;
-            });
-          });
-          Require(bound||(clip.clipClock&&state.materialTracks.count(track.first)),
-                  "game rig Animation scalar must bind to a Part shape: "+track.first);
-        }
       }
       Require(state.animations.emplace(clip.id,std::move(clip)).second,"duplicate INI animation");
   }
@@ -312,7 +298,8 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       if(d!=program->parameters.end())Require(!d->second.computed&&d->second.type==EiemControlProgram::Type::Float,"animation track requires a writable float parameter");}
   }
   for(const auto& binding:program->bindings){
-    state.controls.emplace(binding.variable,Control{binding.id,-DBL_MAX,DBL_MAX});
+    if(binding.sampled)Require(state.controls.count(binding.variable),binding.id+": sampled channel requires a control range");
+    else state.controls.emplace(binding.variable,Control{binding.id,-DBL_MAX,DBL_MAX});
     if(Begins(binding.target,"material.")){
       Require(index.count(binding.material)&&Begins(binding.material,"Material")&&!Begins(binding.material,"MaterialTrack")&&!Begins(binding.material,"MaterialAnimation")&&!binding.property.empty(),binding.id+": material/property absent");
       const std::string kind=binding.target=="material.float"?"FLOAT":binding.target=="material.color"?"COLOR":"VECTOR";
@@ -322,13 +309,69 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
            (track.part.empty()||binding.part.empty()||track.part==binding.part))
           Require(track.kind==kind&&track.component!=binding.component,binding.id+": material channel already has a driver or uses a different type");
       }
-      state.materialTracks.emplace(binding.variable,MaterialTrack{binding.material,binding.property,kind,binding.component,binding.part});
+      const auto driver=binding.sampled?"$binding_"+binding.id:binding.variable;
+      Require(!binding.sampled||!state.defaults.count(driver),binding.id+": generated binding variable collision");
+      const auto input=binding.sampled?binding.variable:std::string{};
+      std::set<std::string> dependencies;
+      if(binding.sampled){
+        dependencies.insert(binding.variable);
+      }else{
+        std::vector<std::string> pending;
+        auto push=[&](const std::string& name){if(dependencies.insert(name).second)pending.push_back(name);};
+        for(const auto& name:binding.value.inputs)push(name);
+        if(binding.value.expression)for(const auto& name:EiemControlProgram::Dependencies(binding.value.expression))push(name);
+        if(binding.value.block)for(const auto& step:binding.value.block->code)
+          for(const auto& name:EiemControlProgram::Dependencies(step.expression))push(name);
+        while(!pending.empty()){
+          auto current=std::move(pending.back());pending.pop_back();
+          auto param=program->parameters.find(current);
+          if(param==program->parameters.end()||!param->second.computed)continue;
+          const auto& formula=param->second.computed;
+          for(const auto& name:formula.inputs)push(name);
+          if(formula.expression)for(const auto& name:EiemControlProgram::Dependencies(formula.expression))push(name);
+          if(formula.block)for(const auto& step:formula.block->code)
+            for(const auto& name:EiemControlProgram::Dependencies(step.expression))push(name);
+        }
+      }
+      Require(state.materialTracks.emplace(driver,MaterialTrack{binding.material,binding.property,kind,binding.component,binding.part,input,std::move(dependencies)}).second,
+              binding.id+": material driver already declared: "+driver);
     }else{
       Require(state.parts.count(binding.part),binding.id+": Part absent");auto& part=state.parts.at(binding.part);
-      if(binding.target=="part.visible"){auto gate=EiemExpression::Make();gate->op=EiemExpression::And;gate->left=part.visible;gate->right=binding.value;part.visible=gate;}
+      if(binding.target=="part.visible"){
+        auto test=binding.value.expression;
+        bool usesFunctions=false;
+        if(test)test->VisitNodes([&](const EiemExpression& node){
+          usesFunctions|=node.op>EiemExpression::Modulo;
+        });
+        if(!test||usesFunctions){
+          test=EiemExpression::Make();
+          test->op=EiemExpression::Variable;
+          test->variable=binding.variable;
+        }
+        auto gate=EiemExpression::Make();
+        gate->op=EiemExpression::And;gate->left=part.visible;gate->right=std::move(test);part.visible=gate;
+      }
       else{Require(!binding.channel.empty()&&!part.shapes.count(binding.channel),binding.id+": duplicate/empty shape channel");part.shapes.emplace(binding.channel,binding.variable);}
     }
   }
+  std::set<std::string> shapeChannels,sampledChannels;
+  std::set<std::string> materialInputs;
+  for(const auto& [driver,track]:state.materialTracks){
+    materialInputs.insert(track.Input(driver));
+    materialInputs.insert(track.dependencies.begin(),track.dependencies.end());
+  }
+  for(const auto& [id,part]:state.parts){
+    for(const auto& shape:part.shapes)shapeChannels.insert(shape.second);
+    for(const auto& field:index.at(id)->values)if(Begins(field.first,"source_shape."))shapeChannels.insert(field.second);
+  }
+  for(const auto& [id,clip]:state.animations)for(const auto& [variable,samples]:clip.tracks){
+    const bool material=materialInputs.count(variable)!=0;
+    if(material){state.materialAnimations.insert(id);sampledChannels.insert(variable);}
+    if(clip.DrivesGameRig())Require(shapeChannels.count(variable)||(clip.clipClock&&material),
+      "game rig Animation scalar must bind to a Part shape or a clip-clock material: "+variable);
+  }
+  for(const auto& binding:program->bindings)if(binding.sampled)
+    Require(sampledChannels.count(binding.variable),binding.id+": no Animation samples "+binding.variable);
   if(!program->rawSections.empty())state.program=std::move(program);
   C::Validate(state);return state;
 }

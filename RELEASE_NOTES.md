@@ -1,3 +1,14 @@
+# EFF v2.0.26
+
+- Adds INI script v2 (`script_version=2`) and compact Format 3 assembly (`assembly_version=1`), including `[SourceSlots…]`, shared `lod.path`, material rules (`target=Material…` and `when=animation.sampled($channel)`), local `let` variables, `min`/`max`/`clamp`/`lerp`, expanded `event.source` filters, bone pose rules (`[Bone…]` and `do=track plane`), native facial expression rules (`target=game.character.face`, `target.face.<ctrl>`, `do=expression`), and shared animation timelines (`[Timeline…]`, including body + facial clip pairing). [INI script guide](https://github.com/ssice-a/EFF/blob/v2.0.26/docs/ini-script-language.md)
+- Adds per-bone layered playback for authored bone animations with last-started ownership and automatic fallback when a covering clip stops or ends, retaining playback order across F10.
+- Adds visual-only facial expression overrides for open-world characters, UI previews, and cutscenes/story actors (`mode=override|replace|additive`, `priority`, and `match=` character filtering), keeping native game facial logic and cutscene progression untouched without falling back to native cutscene facial poses.
+- Shares the native Renderer for mutually exclusive same-mesh outfit color/material switches, loading selected materials and textures on demand and supporting dual-draw dissolve transitions.
+- Falls back to the declared game texture when `mod_texture_max_size` cannot be met by an existing DDS mip level (`[MOD-DDS-SOURCE-FALLBACK]`), decouples external `.resS` pixel storage from mip-streaming residency, shares identical DDS Texture2D declarations within a Mod, and strengthens live-edit fingerprints and snapshot byte verification.
+- Keeps native bone-chain physics available while experimental per-vertex MeshCloth remains paused in production builds.
+
+**Mod authors** should update EFF Blender (v0.50.43), AnimeStudio (v1.9.10), EFF Mod Manager (v0.2.9), and the shared native tools. Blender exports now use `script_version=2` and `assembly_version=1`, which require **EFF v2.0.26 or newer**.
+
 # EFF v2.0.25
 
 - Adds INI script v1 with conditional actions and parameter-change events. One shortcut can switch a mesh or material, play an animation, or toggle a mounted effect. Blender's switch groups export to the same INI syntax. [INI script guide](https://github.com/ssice-a/EFF/blob/v2.0.25/docs/ini-script-language.md)

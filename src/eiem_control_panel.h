@@ -25,7 +25,7 @@ inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){
   }
   if(p.program)for(const auto& binding:p.program->bindings)if(binding.target=="shape.weight"){
     shapes.insert(binding.variable);
-    shapes.merge(EiemControlProgram::Dependencies(binding.value));
+    shapes.merge(binding.value.Dependencies());
   }
   if(shapes.empty())return shapes;
   for(const auto& binding:p.bindings)if(binding.key.vk)shapes.erase(binding.variable);
@@ -49,6 +49,7 @@ inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){
   return shapes;
 }
 struct Snapshot {
+  struct Timeline {std::string id;double seconds,duration;};
   uint64_t revision=0, scope=0;
   std::string character;
   std::map<std::string,bool> keySwitchEnabled;
@@ -61,6 +62,8 @@ struct Snapshot {
   std::map<std::string,std::string> errors;
   std::map<std::string,std::map<std::string,EiemShapeAnimation::Playback>> animations;
   std::map<std::string,std::string> animationSelection;
+  std::map<std::string,Timeline> animationTimelines;
+  std::map<std::string,std::set<std::string>> activeTimelines;
 };
 enum class Action { BrowseCharacter, Appearance, Keyboard, Invoke, Hold, Value, AnimationSelect, AnimationPlay, AnimationPause, AnimationStop, AnimationSpeed, AnimationReset, AnimationSeek, InvokeAction, GuiEnabled, GuiRequests, ExternalInvoke, ExternalValue };
 enum class AppearanceStatus { Ready, Pending, Failed };

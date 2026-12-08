@@ -188,6 +188,15 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
   const auto ddsLayout=EiemDdsTexture::LimitSize(original,maxSize);
   const bool capped=ddsLayout.offset!=original.offset;
   const bool aboveLimit=maxSize&&std::max(ddsLayout.width,ddsLayout.height)>maxSize;
+  if(aboveLimit&&!result->source.path.empty()){
+    // A single-mip DDS cannot be downsized without decoding its pixels.
+    // Honor the player's cap through the existing game Texture binding.
+    if(log)log("[MOD-DDS-SOURCE-FALLBACK] root=%s file=%s size=%ux%u format=%u mips=%u encodedBytes=%zu cap=%u source=%s reason=no-usable-capped-mip action=reexport-with-mips",
+      root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,
+      original.format,original.mips,original.bytes,maxSize,result->source.path.c_str());
+    result->declaration.file.clear();result->declaration.ddsFile.clear();
+    return result;
+  }
   if(log&&(capped||aboveLimit||std::max(original.width,original.height)>=8192))
     log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u capUnmet=%d",
       root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,ddsLayout.width,ddsLayout.height,
@@ -286,8 +295,10 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
   auto file=std::make_shared<R::File>(AssetPath(root,declaration.file),0);auto envelope=AuthorLayout(file,2);
   auto metadata=EiemAuthorResourceFile::ReadMetadata(envelope,[file](size_t at,unsigned char* out,size_t n){file->ReadAt(at,out,n);});
   auto described=EiemAuthorResourceMetadata::DecodeMaterial(metadata);
-  Require(described.id==declaration.id&&described.source.path==declaration.source.path&&
-    described.source.asset==declaration.source.asset&&envelope.payloadBytes==described.authorBytes&&
+  Require(described.id==declaration.id&&!described.source.asset.empty()&&
+    !described.source.path.empty()&&(declaration.source.path.empty()||
+    (described.source.path==declaration.source.path&&described.source.asset==declaration.source.asset))&&
+    envelope.payloadBytes==described.authorBytes&&
     described.authorBytes<=4*1024*1024,
     "author Material edit metadata differs from mod.ini");
   described.file=declaration.file;described.textures=declaration.textures;
@@ -295,7 +306,9 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
   Require(Hex(hash.data(),hash.size())==described.hash,"author Material edit checksum differs");
   auto result=std::make_shared<Material>();result->ownerRoot=root;result->declaration=std::move(described);
   result->authored=EiemAuthorMaterialEdits::Parse(bytes);
-  Require(result->authored.source==declaration.source.path,"author Material source path differs from mod.ini");
+  const auto& source=result->declaration.source;
+  LogicalResourcePath(source.path);
+  Require(result->authored.source==source.path,"author Material source path differs from resource metadata");
   if(allowIniTextureRebind)Require(result->authored.textures.empty(),
     "INI-owned Material texture bindings are duplicated in the author snapshot");
   else Require(result->authored.textures==declaration.textures,
@@ -330,6 +343,7 @@ class Catalog {
   std::map<std::string,std::shared_ptr<EiemAnimationSamples::Source>> animationSamples_;
   std::map<std::string,std::shared_ptr<const Mesh>> meshes_;
   std::map<std::string,std::shared_ptr<const Texture>> textures_;
+  std::map<std::string,std::string> textureAliases_;
   std::map<std::string,std::shared_ptr<const Material>> materials_;
   std::map<std::string,std::shared_ptr<const EiemAuthorBoneAnimation::Skeleton>> skeletons_;
   std::map<std::string,std::shared_ptr<const Physics>> physics_;
@@ -342,6 +356,7 @@ class Catalog {
   }
 public:
   const std::vector<EiemMeshTargetDirectory::Target>& Targets() const{return manifest_.targets;}
+  bool HasResource(const std::string& id) const{return manifest_.resources.count(id)!=0;}
   struct CacheCounts {size_t meshes=0,textures=0,materials=0,physics=0;};
   explicit Catalog(const std::filesystem::path& root,unsigned textureMaxSize=0,void (*textureLog)(const char*,...)=nullptr)
       :root_(std::filesystem::canonical(root)),manifest_(EiemRuntimeAuthorManifest::Read(root_)),
@@ -514,7 +529,19 @@ public:
       rule.parts=target.partIds;rule.skip=target.skip;}
     for(auto& row:rules)directory_.rules.push_back(std::move(row.second));
     for(size_t i=0;i<directory_.meshes.size();++i)parts_.emplace(directory_.meshes[i].part,i);
-    for(size_t i=0;i<directory_.textures.size();++i)textureIds_.emplace(directory_.textures[i].id,i);
+    // Preserve separate native Texture2Ds when the game template or sampler
+    // differs. INI aliases with identical inputs can share one lazy lease.
+    std::map<std::tuple<std::string,Identity,bool,bool,unsigned,unsigned,unsigned,double>,std::string> textureInputs;
+    for(size_t i=0;i<directory_.textures.size();++i){
+      const auto& entry=directory_.textures[i];
+      textureIds_.emplace(entry.id,i);
+      if(entry.ddsFile.empty()||!entry.file.empty())continue;
+      const auto& sampler=manifest_.resources.at(entry.id).textureSettings;
+      auto [canonical,inserted]=textureInputs.try_emplace(
+        std::make_tuple(entry.ddsFile,entry.source,sampler.hasLinear,sampler.linear,sampler.filter,
+          sampler.wrap,sampler.aniso,sampler.mipBias),entry.id);
+      if(!inserted)textureAliases_.emplace(entry.id,canonical->second);
+    }
     for(size_t i=0;i<directory_.materials.size();++i)materialIds_.emplace(directory_.materials[i].id,i);
     for(size_t i=0;i<directory_.skeletons.size();++i)skeletonIds_.emplace(directory_.skeletons[i].id,i);
   }
@@ -524,6 +551,20 @@ public:
   size_t OpenAnimationSamples()const{size_t count=0;for(const auto& row:animationSamples_)count+=row.second->Loaded();return count;}
   const D::Directory& Directory()const{return directory_;}
   const auto& Parts()const{return manifest_.parts;}
+  std::pair<Identity,std::string> MaterialSource(const std::string& id){
+    const auto& resource=manifest_.resources.at(id);
+    if(!resource.source.path.empty())return {resource.source,resource.sourcePrefab};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(auto found=materials_.find(id);found!=materials_.end())
+      return {found->second->declaration.source,resource.sourcePrefab};
+    CheckAssetFile(resource.path);
+    auto file=std::make_shared<R::File>(AssetPath(root_,resource.path),0);
+    auto layout=AuthorLayout(file,2);
+    auto metadata=EiemAuthorResourceMetadata::DecodeMaterial(AuthorMetadata(file,layout));
+    Require(metadata.id==id&&metadata.authorBytes==layout.payloadBytes,"native Material source metadata differs: "+id);
+    file->VerifyStable();
+    return {std::move(metadata.source),resource.sourcePrefab};
+  }
   const std::filesystem::path& Root()const{return root_;}
   const EiemCustomGui::Declaration& CustomGui()const{return manifest_.customGui;}
   bool Functional()const{return manifest_.functional;}
@@ -544,12 +585,76 @@ public:
     return result;
   }
   std::string ResourceDeclarations()const{
-    std::string result="EFF_RESOURCE_DECLARATIONS/1\n";
-    for(const auto& section:manifest_.sections){const auto& id=section.id;
+    std::string result="EFF_RESOURCE_DECLARATIONS/2\n";
+    D::Writer normalized;
+    normalized.N(manifest_.parts.size());
+    for(const auto& [id,part]:manifest_.parts){
+      normalized.S(id);normalized.S(part.mesh);normalized.S(part.material);normalized.N(part.materialSlot);
+      normalized.N(part.additive);normalized.S(part.gameSkeleton);normalized.N(unsigned(part.materialScope));
+      normalized.N(part.materialBindings.size());
+      for(const auto& [mesh,materials]:part.materialBindings){
+        normalized.S(mesh.path);normalized.S(mesh.asset);normalized.N(materials.size());
+        for(const auto& material:materials){normalized.S(material.path);normalized.S(material.asset);}
+      }
+      normalized.N(part.sourceShapes.size());
+      for(const auto& [channel,variable]:part.sourceShapes){normalized.S(channel);normalized.S(variable);}
+      const auto runtimePart=directory_.runtime.parts.find(id);
+      if(runtimePart!=directory_.runtime.parts.end()){
+        normalized.N(runtimePart->second.shapes.size());
+        for(const auto& [channel,variable]:runtimePart->second.shapes){normalized.S(channel);normalized.S(variable);}
+      }else normalized.N(0);
+    }
+    std::map<std::pair<std::string,unsigned>,const EiemMeshTargetDirectory::Target*> targets;
+    for(const auto& target:manifest_.targets)targets.emplace(std::make_pair(target.rule,target.lod),&target);
+    normalized.N(targets.size());
+    for(const auto& [key,target]:targets){
+      normalized.S(key.first);normalized.N(key.second);normalized.S(target->source.path);
+      normalized.S(target->source.asset);normalized.S(target->bundle);normalized.N(target->skip);
+      normalized.Strings(target->partIds);
+    }
+    normalized.N(manifest_.resources.size());
+    for(const auto& [id,resource]:manifest_.resources){
+      normalized.S(id);normalized.N(resource.kind);
+      if(resource.kind==3){
+        const auto& sampler=resource.textureSettings;
+        normalized.N(sampler.hasLinear);normalized.N(sampler.linear);normalized.N(sampler.filter);
+        normalized.N(sampler.wrap);normalized.N(sampler.aniso);normalized.D(sampler.mipBias==0?0:sampler.mipBias);
+      }
+      if(resource.type=="physics"){
+        const std::set<std::string> rules(resource.targetRules.begin(),resource.targetRules.end());
+        normalized.Strings(std::vector<std::string>(rules.begin(),rules.end()));
+        normalized.N(resource.targetBindings.size());
+        for(const auto& [source,route]:resource.targetBindings){
+          normalized.S(source.path);normalized.S(source.asset);normalized.S(route.first);normalized.N(route.second);
+        }
+      }
+    }
+    const auto digest=Sha(normalized.b.data(),normalized.b.size());
+    result+=Hex(digest.data(),digest.size())+"\n";
+    std::map<std::string,const Section*> sections;
+    for(const auto& section:manifest_.sections)sections.emplace(section.id,&section);
+    for(const auto& [id,section]:sections){
       if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
-      result+="["+id+"]\n";for(const auto& field:section.values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||EiemCustomGui::Declaration::Field(field.first)))continue;
-        if(Begins(id,"Part")&&(field.first=="visible"||field.first=="afterimage"||Begins(field.first,"shape.")||Begins(field.first,"source_shape.")))continue;
+      if(manifest_.parts.count(id)||Begins(id,"SourceSlots")||targets.count({id,0}))continue;
+      const auto resource=manifest_.resources.find(id);
+      result+="["+id+"]\n";for(const auto& field:section->values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||field.first=="assembly_version"||EiemCustomGui::Declaration::Field(field.first)))continue;
+        if(resource!=manifest_.resources.end()&&resource->second.kind==3&&
+            (field.first=="linear"||field.first=="filter"||field.first=="wrap"||field.first=="aniso"||field.first=="mip_bias"))continue;
+        // Material templates are owned by their stamped resource file. The
+        // optional legacy INI copy is checked when that file is first opened.
+        if(resource!=manifest_.resources.end()&&resource->second.kind==2&&
+            (field.first=="source.path"||field.first=="source.asset"))continue;
+        if(resource!=manifest_.resources.end()&&resource->second.type=="physics"&&
+            (field.first=="targets"||Begins(field.first,"bind.")))continue;
         result+=field.first+"="+field.second+"\n";}
+    }
+    // Source and target changes alter the prefab's serialized bone routes.
+    // Axes, conditions and limits can use the control-only refresh path.
+    if(auto program=directory_.runtime.program){
+      std::set<std::tuple<std::string,std::string,std::string>> routes;
+      for(const auto& rule:program->bonePoses)routes.emplace(rule.skeleton,rule.source,rule.target);
+      for(const auto& [skeleton,source,target]:routes)
+        result+="[BonePoseRoute]\nskeleton="+skeleton+"\nsource="+source+"\ntarget="+target+"\n";
     }
     if(textureMaxSize_&&std::any_of(manifest_.resources.begin(),manifest_.resources.end(),[](const auto& row){return !row.second.dds.empty();}))
       result+="DDS_MAX_SIZE="+std::to_string(textureMaxSize_)+"\n";
@@ -574,7 +679,7 @@ public:
         D::Writer identity;identity.S(manifest->key);identity.S(manifest->authorRoot);
         for(const auto& id:resources){const auto& declaration=manifest_.resources.at(id);identity.S(id);identity.N(declaration.kind);
           if(!declaration.dds.empty()&&textureMaxSize_)identity.N(textureMaxSize_);
-          identity.S(declaration.source.path);identity.S(declaration.source.asset);
+          if(declaration.kind!=2){identity.S(declaration.source.path);identity.S(declaration.source.asset);}
           for(const auto& path:{declaration.path,declaration.dds}){identity.S(path);if(!path.empty())identity.S(EiemDemandGenerationDiff::FileFingerprint(AssetPath(root_,path)));}
           identity.S(declaration.sourcePrefab);
           identity.N(declaration.textureSettings.hasLinear);identity.N(declaration.textureSettings.linear);identity.N(declaration.textureSettings.filter);
@@ -623,15 +728,23 @@ public:
     auto digest=Sha(payload.data(),payload.size());Require(Hex(digest.data(),digest.size())==metadata.hash,
       "author Skeleton payload checksum differs");
     auto skeleton=EiemAuthorBoneAnimation::DecodeSkeleton(payload.data(),payload.size());
-    const auto& retargets=manifest_.resources.at("Skeleton"+id).retargets;
+    auto retargets=manifest_.resources.at("Skeleton"+id).retargets;
+    std::set<std::string> posePaths;
+    if(auto program=directory_.runtime.program)for(const auto& rule:program->bonePoses)if(rule.skeleton==id){
+      Require(retargets.emplace(rule.target,rule.source).second,
+        rule.id+": pose and retarget both write bone: "+rule.target);
+      posePaths.insert(rule.target);
+    }
     EiemAuthorBoneAnimation::SetRetargets(skeleton,retargets);
+    for(const auto& [node,mapping]:skeleton.retargets)
+      if(posePaths.count(skeleton.nodes[node].path))skeleton.poseTargets.insert(node);
     for(const auto& animation:directory_.runtime.animations)for(const auto& track:animation.second.boneTracks)
       if(track.skeleton==id){
         Require(track.node==SIZE_MAX||(track.node<skeleton.nodes.size()&&skeleton.nodes[track.node].path==track.path),
           "author Animation Skeleton node identity differs: "+animation.first+"/"+track.path);
         Require(skeleton.paths.count(track.path),
           "author Animation bone path is absent from Skeleton: "+animation.first+"/"+track.path);
-        Require(!retargets.count(track.path),"author Animation and retarget both drive bone: "+track.path);
+        Require(!retargets.count(track.path),"author Animation and pose/retarget both drive bone: "+track.path);
       }
     auto value=std::make_shared<const EiemAuthorBoneAnimation::Skeleton>(std::move(skeleton));
     file->VerifyStable();skeletons_.emplace(id,value);return value;
@@ -639,12 +752,17 @@ public:
   size_t OpenSkeletons(){std::lock_guard<std::mutex> lock(mutex_);return skeletons_.size();}
 private:
   std::shared_ptr<const Texture> GetTextureLocked(const std::string& id,const TextureResolver& resolve={}) {
-    auto index=textureIds_.find(id);Require(index!=textureIds_.end(),"author Texture declaration is absent: "+id);
-    const auto& entry=directory_.textures.at(index->second);const auto key=entry.file.empty()?id:entry.file;
+    const auto alias=textureAliases_.find(id);
+    const auto& canonical=alias==textureAliases_.end()?id:alias->second;
+    auto index=textureIds_.find(canonical);Require(index!=textureIds_.end(),"author Texture declaration is absent: "+id);
+    const auto& entry=directory_.textures.at(index->second);const auto& key=entry.file.empty()?canonical:entry.file;
     auto found=textures_.find(key);std::shared_ptr<const Texture> asset;
     if(found!=textures_.end())asset=found->second;
-    else{CheckAssetFile(entry.file);CheckAssetFile(entry.ddsFile);auto opened=OpenTexture(root_,entry,manifest_.resources.at(id).textureSettings,textureMaxSize_,textureLog_);
-      auto described=std::make_shared<Texture>(*opened);described->source=manifest_.resources.at(id).source;asset=described;}
+    else{
+      CheckAssetFile(entry.file);
+      CheckAssetFile(entry.ddsFile);
+      asset=OpenTexture(root_,entry,manifest_.resources.at(canonical).textureSettings,textureMaxSize_,textureLog_);
+    }
     if(!asset->input&&!asset->id&&resolve)asset=resolve(*asset);
     textures_[key]=asset;return asset;
   }
@@ -666,11 +784,6 @@ public:
     materials_[id]=asset;return asset;
   }
   size_t OpenMaterials(){std::lock_guard<std::mutex> lock(mutex_);return materials_.size();}
-  std::shared_ptr<const Texture> FindTexture(const NativeReference& reference) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for(const auto& row:textures_)if(row.second->cab==reference.first&&row.second->id==reference.second)return row.second;
-    return {};
-  }
   std::vector<std::shared_ptr<const Physics>> GetPhysics(const std::set<Identity>& targets) {
     std::vector<std::shared_ptr<const Physics>> result;std::lock_guard<std::mutex> lock(mutex_);
     for(const auto& row:manifest_.resources){const auto& declaration=row.second;if(declaration.type!="physics")continue;

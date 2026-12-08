@@ -2,13 +2,13 @@
 setlocal
 pushd "%~dp0"
 rem The installed DLL accepts Format 3 author directories only.
-rem Usage: build.bat [capture|load-perf|effects-debug|animation-probe|mod-animation-probe|game-animation-order|script-binding-probe|prefab-route-probe].
+rem Usage: build.bat [mesh-cloth-preview|mesh-cloth-runtime-probe|capture|load-perf|effects-debug|animation-probe|mod-animation-probe|game-animation-order|script-binding-probe|prefab-route-probe|mesh-cloth-draw-probe|shape-draw-probe].
 set "entry_folder=bin\resource-directory-entry-format3"
 set "entry_capture="
 set "entry_effects="
 set "entry_option=%~1"
-if not "%entry_option%"=="" if /i not "%entry_option%"=="capture" if /i not "%entry_option%"=="load-perf" if /i not "%entry_option%"=="effects-debug" if /i not "%entry_option%"=="animation-probe" if /i not "%entry_option%"=="mod-animation-probe" if /i not "%entry_option%"=="game-animation-order" if /i not "%entry_option%"=="script-binding-probe" if /i not "%entry_option%"=="prefab-route-probe" (
- echo [ERROR] Expected capture, load-perf, effects-debug, animation-probe, mod-animation-probe, game-animation-order, script-binding-probe or prefab-route-probe.
+if not "%entry_option%"=="" if /i not "%entry_option%"=="mesh-cloth-preview" if /i not "%entry_option%"=="mesh-cloth-runtime-probe" if /i not "%entry_option%"=="capture" if /i not "%entry_option%"=="load-perf" if /i not "%entry_option%"=="effects-debug" if /i not "%entry_option%"=="animation-probe" if /i not "%entry_option%"=="mod-animation-probe" if /i not "%entry_option%"=="game-animation-order" if /i not "%entry_option%"=="script-binding-probe" if /i not "%entry_option%"=="prefab-route-probe" if /i not "%entry_option%"=="mesh-cloth-draw-probe" if /i not "%entry_option%"=="shape-draw-probe" (
+ echo [ERROR] Unsupported diagnostic build option. See usage at the top of build.bat.
  goto entry_failed
 )
 if /i "%entry_option%"=="capture" (
@@ -34,6 +34,18 @@ if /i "%entry_option%"=="capture" (
 ) else if /i "%entry_option%"=="prefab-route-probe" (
  set "entry_effects=/DEIEM_PREFAB_ROUTE_PROBE"
  set "entry_folder=%entry_folder%-prefab-route-probe"
+) else if /i "%entry_option%"=="mesh-cloth-preview" (
+ set "entry_effects=/DEIEM_EXPERIMENTAL_MESH_CLOTH"
+ set "entry_folder=%entry_folder%-mesh-cloth-preview"
+) else if /i "%entry_option%"=="mesh-cloth-runtime-probe" (
+ set "entry_effects=/DEIEM_EXPERIMENTAL_MESH_CLOTH /DEIEM_MESH_CLOTH_RUNTIME_PROBE"
+ set "entry_folder=%entry_folder%-mesh-cloth-runtime-probe"
+) else if /i "%entry_option%"=="mesh-cloth-draw-probe" (
+ set "entry_effects=/DEIEM_MESH_CLOTH_DRAW_PROBE"
+ set "entry_folder=%entry_folder%-mesh-cloth-draw-probe"
+) else if /i "%entry_option%"=="shape-draw-probe" (
+ set "entry_effects=/DEIEM_SHAPE_DRAW_PROBE"
+ set "entry_folder=%entry_folder%-shape-draw-probe"
 )
 where cl >nul 2>nul
 if errorlevel 1 (

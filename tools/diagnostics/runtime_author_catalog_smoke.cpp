@@ -225,8 +225,12 @@ static int SmokeRealMod(const std::filesystem::path& root){
       std::to_string(size_t(mismatch.first-expected.begin()))+" (expected="+
       std::to_string(*mismatch.first)+", actual="+std::to_string(*mismatch.second)+")");
   }catch(const std::exception& error){throw std::runtime_error("real Texture "+declaration.id+" ("+declaration.file+"): "+error.what());}}
-  for(const auto& declaration:directory.materials){try{auto material=catalog->GetMaterial(declaration.id);
-    Require(material->authored.source==declaration.source.path,"real sparse Material source identity differs");
+  for(const auto& declaration:directory.materials){try{
+    const auto source=catalog->MaterialSource(declaration.id).first;
+    auto material=catalog->GetMaterial(declaration.id);
+    Require(!source.path.empty()&&!source.asset.empty()&&material->authored.source==source.path&&
+      material->declaration.source.path==source.path&&material->declaration.source.asset==source.asset,
+      "real sparse Material source identity differs");
     std::map<std::string,std::string> bindings;for(const auto& row:material->authored.textures)bindings.emplace(row.first,row.second);
     Require(bindings==declaration.textures,"real sparse Material texture bindings differ");materialBytes+=material->metadataReadBytes;
     for(const auto& binding:declaration.textures)
@@ -390,11 +394,13 @@ int main(int argc,char** argv){
       "[KeyAnimationShared]\nkey=F6\ntype=press\n$anim_speed_shared=1\nlabel=Shared\n\n"
       "[MaterialTrack1]\nvariable=$mat\nmaterial=MaterialBody\nproperty=_Color\nkind=COLOR\ncomponent=3\n\n"
       "[Animationshared]\nlabel=Shared\nduration=1\nspeed_variable=$anim_speed_shared\nspeed=1\nloop=1\nautoplay=0\nkey=F6\ntrack.0=$mat\ntrack.1=$smile\nbone.0.skeleton=WeaponRig\nbone.0.path=FxAnchor\nsamples=ResourceSamples_shared\n\n"
-      "[PartBody]\nmesh=MeshBody\nmaterial=MaterialBody\nvisible=1\nshape.Smile=$smile\n\n"
+      "[PartBody]\nmesh=MeshBody\nmaterial=MaterialBody\nmaterial_scope=visible\nvisible=1\nshape.Smile=$smile\n\n"
       "[PartUnhit]\nmesh=MeshUnhit\nmaterial_slot=2\nvisible=1\nafterimage=false\n\n"
       "[ReplaceBody]\ntarget.path=assets/base/body.mesh\ntarget.asset=Body\nparts=PartBody\n\n"
-      "[ReplaceUnhit]\ntarget.path=assets/unhit/mesh.mesh\ntarget.asset=Unhit\nparts=PartUnhit\n\n"
-      "[ResourceUnhitPhysics]\ntype=physics\npath=missing/physics/unhit.author\ntargets=ReplaceUnhit\n");
+      "[ReplaceUnhit]\ntarget.path=assets/unhit/mesh.mesh\ntarget.asset=Unhit\nparts=PartUnhit\n"
+      "lod.1.path=assets/unhit/lods.fbx\nlod.1.asset=UnhitLod1\nlod.2.path=assets/unhit/lods.fbx\nlod.2.asset=UnhitLod2\n\n"
+      "[ResourceUnhitPhysics]\ntype=physics\npath=missing/physics/unhit.author\ntargets=ReplaceUnhit\n"
+      "bind.0.rule=ReplaceUnhit\nbind.0.lod=1\nbind.0.source.path=assets/unhit/lods.fbx\nbind.0.source.asset=UnhitLod1\n");
     SaveText(root/"assets.bin","must not be opened by format 3");
 
     std::filesystem::create_directories(root/"custom/geometry");
@@ -475,12 +481,30 @@ int main(int argc,char** argv){
       "native texture catalog did not select the retained mip range without changing the DDS");
     auto materialBefore=Read(root/material.file);auto iniBefore=Read(root/"mod.ini");
     std::string editedIni(iniBefore.begin(),iniBefore.end());
+    auto replace=[&](const std::string& old,const std::string& value){
+      const auto at=editedIni.find(old);Require(at!=editedIni.npos,"compact INI fixture field absent");
+      editedIni.replace(at,old.size(),value);
+    };
+    replace("source.path=assets/edited/body.mat\nsource.asset=EditedMaterial\n","");
+    replace("id=CatalogSmoke\n","id=CatalogSmoke\nassembly_version=1\n");
+    replace("material_scope=visible\nvisible=1\n","");
+    replace("lod.1.path=assets/unhit/lods.fbx\n","lod.path=assets/unhit/lods.fbx\n");
+    replace("lod.2.path=assets/unhit/lods.fbx\n","");
+    replace("targets=ReplaceUnhit\n","");
+    replace("bind.0.source.path=assets/unhit/lods.fbx\nbind.0.source.asset=UnhitLod1\n","");
+    replace("dds=artist/albedo-final.dds\n","dds=artist/albedo-final.dds\nfilter=1\n");
+    SaveText(root/"mod.ini",editedIni);
+    A::Catalog compact(root);
+    Require(compact.ResourceDeclarations()==catalog.ResourceDeclarations()&&compact.OpenMaterials()==0&&
+      compact.GetMaterial("MaterialBody")->declaration.source.asset=="EditedMaterial",
+      "equivalent compact declarations rebuilt resources or lost the lazy Material template");
     auto binding=editedIni.find("texture._BaseMap=TextureBody");Require(binding!=editedIni.npos,"smoke Material binding absent");
     editedIni.replace(binding,strlen("texture._BaseMap=TextureBody"),"texture._BaseMap=TextureAlt");
     SaveText(root/"mod.ini",editedIni);
     A::Catalog rebound(root);auto reboundMaterial=rebound.GetMaterial("MaterialBody");
-    Require(reboundMaterial->authored.textures==std::map<std::string,std::string>{{"_BaseMap","TextureAlt"}}&&
-      reboundMaterial->textureAssets.at("_BaseMap")->declaration.id=="TextureAlt"&&
+    Require(rebound.ResourceDeclarations()!=compact.ResourceDeclarations()&&
+      reboundMaterial->authored.textures==std::map<std::string,std::string>{{"_BaseMap","TextureAlt"}}&&
+      reboundMaterial->textureAssets.at("_BaseMap")==rebound.GetTexture("TextureAlt")&&
       Read(root/material.file)==materialBefore,
       "changing only the INI Material binding required rewriting its author resource");
     Native::Author nativeAuthor(std::make_shared<A::Catalog>(root));
@@ -549,9 +573,15 @@ int main(int argc,char** argv){
       auto textureLease=kept->textureAssets.at("_BaseMap");kept.reset();trimmed=cache.TrimUnusedAssetCaches();
       Require(trimmed.materials==1&&cache.OpenTextures()==1&&textureLease->dds,"active Texture lease was evicted");
       textureLease.reset();cache.TrimUnusedAssetCaches();Require(cache.OpenMaterials()==0&&cache.OpenTextures()==0,"unused Texture/DDS retained until entire Mod retirement");
-      auto changedDds=dds;changedDds.back()^=0x7f;Save(root/"artist/albedo-final.dds",changedDds);
+      const auto ddsFile=root/"artist/albedo-final.dds";const auto written=std::filesystem::last_write_time(ddsFile);
+      const auto changedByte=static_cast<unsigned char>(dds.back()^0x7f);
+      {std::fstream stream(ddsFile,std::ios::binary|std::ios::in|std::ios::out);stream.seekp(-1,std::ios::end);
+        stream.put(static_cast<char>(changedByte));stream.close();Require(bool(stream),"cannot overwrite DDS fixture");}
+      std::filesystem::last_write_time(ddsFile,written);
       Require(Fails([&]{cache.GetTexture("TextureAlt");}),"trimmed cache silently mixed changed DDS into the old generation");
-      A::Catalog next(root);Require(bool(next.GetTexture("TextureAlt")),"new generation did not accept changed DDS");}
+      A::Catalog next(root);auto replacement=next.GetTexture("TextureAlt");
+      unsigned char readBack=0;replacement->dds->ReadAt(replacement->dds->Size()-1,&readBack,1);
+      Require(readBack==changedByte,"new generation did not read the overwritten DDS bytes");}
     {A::Catalog cache(root);size_t preparations=0;
       auto resolve=[&](const A::Texture& texture){++preparations;
         auto native=std::make_shared<A::Texture>(texture);
@@ -562,6 +592,8 @@ int main(int argc,char** argv){
           [dds=texture.dds](size_t,size_t at,unsigned char* out,size_t n){dds->ReadAt(at,out,n);});
         return native;};
       auto firstTexture=cache.GetTexture("TextureAlt",resolve);
+      Require(cache.GetTexture("TextureBody",resolve)==firstTexture&&cache.OpenTextures()==1,
+        "two DDS declarations with the same source and sampler created separate native textures");
       std::weak_ptr<const A::Texture> published=firstTexture;
       auto view=firstTexture->input;
       EiemDemandSharedGraph::Graph graph;
@@ -571,14 +603,34 @@ int main(int argc,char** argv){
       firstTexture.reset();
       graph.RetireUnreachable({2});
       cache.TrimUnusedAssetCaches();
-      auto reopened=cache.GetTexture("TextureAlt",resolve);
+      auto reopened=cache.GetTexture("TextureBody",resolve);
       Require(preparations==1&&reopened==published.lock()&&reopened->input==view,
         "active Texture was copied and prepared again after one Prefab retired");
       reopened.reset();view.reset();
       graph.RetireUnreachable({});
       cache.TrimUnusedAssetCaches();
       Require(published.expired()&&cache.OpenTextures()==0,"last Prefab left the Texture cached");
-      std::cout<<"PASS live Texture input: one preparation across two Prefabs and release after the last owner\n";}
+      std::cout<<"PASS live Texture input: DDS aliases share one preparation across two Prefabs and release after the last owner\n";}
+    {
+      auto distinct=editedIni;
+      const std::string sameTexture="[TextureAlt]\ndds=artist/albedo-final.dds\n";
+      const auto position=distinct.find(sameTexture);
+      Require(position!=distinct.npos,"DDS alias fixture is absent");
+      distinct.insert(position+sameTexture.size(),"wrap=1\n");
+      distinct+="\n[TextureOtherSource]\ndds=artist/albedo-final.dds\n"
+        "source.path=assets/edited/other.tex\nsource.asset=OtherTexture\n";
+      SaveText(root/"mod.ini",distinct);
+      A::Catalog cache(root);
+      auto body=cache.GetTexture("TextureBody");
+      auto clamped=cache.GetTexture("TextureAlt");
+      auto another=cache.GetTexture("TextureOtherSource");
+      Require(body!=clamped&&body!=another&&clamped->settings.wrap==1&&
+        another->source.asset=="OtherTexture"&&cache.OpenTextures()==3,
+        "different DDS sampling or native templates shared one Texture");
+      Require(body->dds==clamped->dds&&body->dds==another->dds,
+        "DDS sampling variants copied the same immutable pixel source");
+      SaveText(root/"mod.ini",editedIni);
+    }
     {auto gameRoot=root/"game-reference";auto source=material;source.id="MaterialGame";source.file="materials/game.effmat";
       Save(gameRoot/source.file,F::Encode(2,M::EncodeMaterial(source),authorMaterial));
       SaveText(gameRoot/"mod.ini","[Mod]\nformat=3\nid=GameTexture\ncontrols=ini\n[MaterialGame]\npath=materials/game.effmat\nsource.path=assets/edited/body.mat\nsource.asset=EditedMaterial\ntexture._BaseMap=TextureGame\n[TextureGame]\nsource.path=assets/game/star.png\nsource.asset=Star\n");
@@ -588,8 +640,25 @@ int main(int argc,char** argv){
       auto result=MatAsm::PrepareShared(sourceAuthor,{{{1,"Part"},"MaterialGame"}},[&](const auto& material,const auto&){auto input=DummyMaterialInput(material);input.dependencies.insert(material.textures.at("_BaseMap"));return input;},resolver);
       Require(result.inputs.size()==1&&result.textures.inputs.empty()&&resolves==1,"logical game Texture was copied into an author carrier");
       auto resolved=sourceCatalog->GetTexture("TextureGame",resolver);Require(resolves==1&&resolved->id==7&&!resolved->input&&!resolved->dds,"logical game Texture reference was reloaded");
+      const auto originalIni=Read(gameRoot/"mod.ini");
+      const std::string gameIni(originalIni.begin(),originalIni.end());
+      const auto oversizedHeader=EiemDdsTexture::Header(128,128,1,25,false);
+      auto oversizedDds=oversizedHeader;
+      oversizedDds.resize(oversizedHeader.size()+EiemDdsTexture::MipBytes(128,128,1,25));
+      Save(gameRoot/"textures/oversized.dds",oversizedDds);
+      SaveText(gameRoot/"mod.ini",gameIni+"dds=textures/oversized.dds\n");
+      auto cappedCatalog=std::make_shared<A::Catalog>(gameRoot,64);
+      Native::Author cappedAuthor(cappedCatalog);
+      auto capped=MatAsm::PrepareShared(cappedAuthor,{{{1,"Part"},"MaterialGame"}},[&](const auto& material,const auto&){
+        auto input=DummyMaterialInput(material);
+        Require(material.textures.at("_BaseMap")==EiemNativeInput::NativeReference{resolved->cab,resolved->id},
+          "capped DDS lost the logical game Texture binding");
+        input.dependencies.insert(material.textures.at("_BaseMap"));return input;},resolver);
+      Require(capped.inputs.size()==1&&capped.textures.inputs.empty()&&resolves==2,
+        "capped DDS scheduled an author texture carrier instead of its game Texture");
+      SaveText(gameRoot/"mod.ini",gameIni);
       Require(Fails([&]{auto ini=Read(gameRoot/"mod.ini");std::string text(ini.begin(),ini.end());text+="filter=2\n";SaveText(gameRoot/"mod.ini",text);A::Catalog invalid(gameRoot);}),"game Texture declaration accepted author sampling edits without DDS");
-      std::cout<<"PASS independent Material game Texture binding: logical identity only, no DDS/scaffold/carrier, one current resolver and shared native reference\n";
+      std::cout<<"PASS independent Material game Texture binding: logical identity only, no DDS/scaffold/carrier, shared native reference and oversized single-mip fallback\n";
     }
     std::filesystem::remove_all(root);
     std::cout<<"PASS format 3 Catalog defers missing unhit Mesh/Material/Texture/Physics files and reads mod.ini without assets.bin\n";

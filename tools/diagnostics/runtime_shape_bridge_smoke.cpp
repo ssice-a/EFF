@@ -28,6 +28,7 @@ struct MeshFacts {int vertices=0,shapes=0;std::vector<unsigned char> name;std::v
 std::map<void*,MeshFacts> meshes;
 std::map<void*,void*> renderMeshes;
 std::map<void*,unsigned char> renderEnabled;
+std::map<void*,void*> renderMaterials;
 unsigned enabledWrites=0,meshReads=0,enabledReads=0,modelReads=0;
 unsigned char enabledReadResult=0;
 unsigned cachedAliveReads=0;
@@ -111,6 +112,7 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
   if (method==(void*)0x307) return &meshes.at(self).vertices;
   if (method==(void*)0x308) {++enabledReads;enabledReadResult=RuntimeShapes::originalEnabledGetter?RuntimeShapes::GetEnabled(self):renderEnabled.at(self);return &enabledReadResult;}
   if (method==(void*)0x309) return &meshes.at(self).shapes;
+  if (method==(void*)0x319) return renderMaterials.at(self);
   if (method==(void*)0x318) return meshes.at(self).channels.at(*(int*)args[0]).data();
   if(method==(void*)1&&args&&args[0]==clothFixture.host&&clothFixture.destroyed){
     static unsigned char dead=0;
@@ -268,6 +270,61 @@ uint32_t NewHandle(void* object,bool) {handles[++nextHandle]=object;return nextH
 void* HandleTarget(uint32_t handle) {Require(handles.count(handle)!=0,"fixture queried an expired managed handle");return handles.at(handle);}
 void FreeHandle(uint32_t handle) {handles.erase(handle);}
 void* Unbox(void* object) { return object; }
+void SharedBonePoseRegression() {
+  using namespace RuntimeBones;
+  using namespace EiemControlProgram;
+  il2cpp_gchandle_new=NewHandle;
+  Ref::weakHandle=NewHandle;
+  il2cpp_gchandle_get_target=HandleTarget;
+  il2cpp_gchandle_free=FreeHandle;
+  il2cpp_object_unbox=Unbox;
+  RuntimeShapes::api.alive=(void*)0x901;
+  methods.getRotation=(void*)0x902;
+  methods.rotation=(void*)0x903;
+  static unsigned reads=0,writes=0;
+  static Rotation sourceRotation=EiemAuthorBoneAnimation::ParentRotationOffset({0,0,0,1},{1,0,0},30);
+  il2cpp_runtime_invoke=[](void* method,void* self,void**,void** error)->void*{
+    *error=nullptr;
+    if(method==(void*)0x901)return &mainThread;
+    if(method==(void*)0x902){++reads;Require(self==(void*)0x910,"sample read a different instance");return &sourceRotation;}
+    Require(method==(void*)0x903&&(self==(void*)0x911||self==(void*)0x912),"unexpected pose write");
+    ++writes;
+    return nullptr;
+  };
+  BonePoseRule rule;
+  rule.condition=Expression("true",{},"shared pose fixture");
+  rule.condition->CompileSlots([](const EiemExpression&){return 0u;});
+  rule.reads=rule.writes=1;
+  rule.sourceAxis=rule.targetAxis={1,0,0};
+  rule.limits[0]={-90,90};
+  rule.block.code.push_back({Instruction::Assign,{}, {},Expression("source.angle",{{"source.angle",0}},"fixture")});
+  CompileBlock(rule.block,1,[](const std::string&){return 0u;});
+  auto sample=std::make_shared<PoseSample>();
+  for(auto target:{(void*)0x911,(void*)0x912}){
+    auto& bone=bones[target];
+    bone.transform=Ref::Make(target,false);
+    bone.rest={0,0,0,0,0,0,1,1,1,1};
+    bone.live.emplace();
+    auto& live=*bone.live;
+    live.source=Ref::Make((void*)0x910,false);
+    live.sourceRest={0,0,0,1};
+    live.pose=rule;
+    live.inputs.resize(1);
+    live.sample=sample;
+    poseBones.emplace(target,&bone);
+  }
+  ApplyBonePoses(10);
+  ApplyBonePoses(10);
+  Require(reads==1&&writes==2,"rules did not share their Transform sample in the same frame");
+  ApplyBonePoses(11);
+  Require(reads==2&&writes==2,"unchanged results made repeated Transform writes");
+  RuntimeControls::panel.modsHidden=true;
+  ApplyBonePoses(12);
+  Require(reads==2&&writes==4,"disabling the Mod did not restore both target bones");
+  poseBones.clear();
+  bones.clear();
+  Require(handles.empty(),"pose fixture left managed handles alive");
+}
 void* Capture(void* self,void* root,int mask,void* info) {
   ++captures;lastSelf=self;lastRoot=root;lastMask=mask;lastInfo=info;
   captureSelf=self;captureInfo=info;
@@ -287,6 +344,237 @@ void Tick(void* self,void* info) { ++ticks;lastSelf=self;lastInfo=info; }
 void FrameTick(void* self,void* info) { ++frameTicks;lastSelf=self;lastInfo=info; }
 UINT downKey=0,downModifiers=0;
 bool KeyDown(const EiemKeyChord& key) {return key.vk==downKey && (downModifiers&key.modifiers)==key.modifiers;}
+std::map<std::string,std::shared_ptr<RuntimeShapes::SwitchMaterial>> switchRequests;
+std::shared_ptr<RuntimeShapes::SwitchMaterial> RequestSwitch(const RuntimeShapes::MaterialSwitchOwner&,
+    const std::string&,const std::string& material,bool){
+  auto& request=switchRequests[material];
+  if(!request||request->status==RuntimeShapes::SwitchMaterial::Failed)request=std::make_shared<RuntimeShapes::SwitchMaterial>();
+  return request;
+}
+void SetSwitchMaterial(void* renderer,void* material){renderMaterials.at(renderer)=material;}
+enum SwitchApi : uintptr_t {
+  SwitchObject=0xB20,SwitchActive,SwitchSetActive,SwitchShader,SwitchName,SwitchKeyword,
+  SwitchIndex,SwitchKeywordCount,SwitchHas,SwitchProperty,SwitchEmpty,SwitchClone,SwitchAssign,
+  SwitchMaterials,SwitchDestroy,SwitchReadSlot,SwitchReadGlobal,SwitchNoop
+};
+std::map<void*,unsigned char> switchActive;
+std::map<void*,float> switchBlocks, switchGlobalBlocks;
+std::set<void*> switchCopies;
+unsigned switchObjects=0;
+void SwitchWrite(void* renderer,void* block,int){switchBlocks[renderer]=block?switchBlocks[block]:0.f;}
+void SwitchGlobal(void* renderer,void* block){switchGlobalBlocks[renderer]=block?switchBlocks[block]:0.f;}
+void SwitchRead(void* renderer,void* block,int){switchBlocks[block]=switchBlocks[renderer];}
+void* InvokeSwitch(void* method,void* self,void** args,void** exception){
+  *exception=nullptr;
+  static unsigned char yes=1,no=0,empty=0;
+  static unsigned int zero=0,one=1;
+  static int property=8;
+  static RendererArray materials;
+  switch(uintptr_t(method)){
+  case SwitchObject:return self;
+  case SwitchActive:return &switchActive.at(self);
+  case SwitchSetActive:switchActive.at(self)=*static_cast<unsigned char*>(args[0]);return nullptr;
+  case SwitchShader:return (void*)0xB80;
+  case SwitchName:return motionNames.at(self).data();
+  case SwitchKeyword:return &no;
+  case SwitchIndex:return &zero;
+  case SwitchKeywordCount:return &one;
+  case SwitchHas:return &yes;
+  case SwitchProperty:return &property;
+  case SwitchEmpty:empty=switchBlocks[self]==0;return &empty;
+  case SwitchClone:{
+    auto copy=reinterpret_cast<void*>(uintptr_t(0xC00)+ ++switchObjects);
+    switchCopies.insert(copy);return copy;
+  }
+  case SwitchAssign:SetSwitchMaterial(self,args[0]);return nullptr;
+  case SwitchMaterials:materials.header.count=1;materials.values[0]=renderMaterials.at(self);return &materials;
+  case SwitchDestroy:Require(switchCopies.erase(args[0])==1,"dissolve copy retired twice");return nullptr;
+  case SwitchReadSlot:SwitchRead(self,args[0],0);return nullptr;
+  case SwitchReadGlobal:switchBlocks[args[0]]=switchGlobalBlocks[self];return nullptr;
+  case SwitchNoop:return nullptr;
+  default:return Invoke(method,self,args,exception);
+  }
+}
+void MaterialSwitchRegression(){
+  il2cpp_runtime_invoke=InvokeSwitch;il2cpp_object_unbox=Unbox;il2cpp_gchandle_new=NewHandle;
+  il2cpp_gchandle_get_target=HandleTarget;il2cpp_gchandle_free=FreeHandle;RuntimeShapes::Ref::weakHandle=NewHandle;
+  RuntimeShapes::api.main=(void*)1;RuntimeShapes::api.alive=(void*)1;
+  RuntimeShapes::originalEnabledGetter=EnabledGetter;RuntimeShapes::originalEnabledSetter=Enabled;
+  RuntimeShapes::enabled=true;RuntimeShapes::Main();
+  RuntimeMaterials::enabled=true;RuntimeMaterials::api.sharedMaterial=(void*)0x319;
+  RuntimeMaterials::originalSetMaterial=SetSwitchMaterial;
+  RuntimeMaterials::originalSetMaterialArray=SetSwitchMaterial;
+  auto& m=RuntimeMaterials::api;
+  m.blockClass=(void*)0xB90;m.ctor=m.clear=m.copy=(void*)SwitchNoop;
+  m.getSlot=(void*)SwitchReadSlot;m.getGlobal=(void*)SwitchReadGlobal;
+  m.empty=(void*)SwitchEmpty;m.keywordOn=m.keywordOff=(void*)SwitchNoop;
+  m.keywordEnabled=(void*)SwitchKeyword;m.keywordIndex=(void*)SwitchIndex;m.keywordCount=(void*)SwitchKeywordCount;
+  m.shadowMode=(void*)SwitchIndex;m.has=(void*)SwitchHas;m.propertyId=(void*)SwitchProperty;
+  m.setFloat=m.materialFloat=m.copyMaterial=(void*)SwitchNoop;
+  m.clone=(void*)SwitchClone;m.setSharedMaterial=(void*)SwitchAssign;m.materials=(void*)SwitchMaterials;
+  m.setActive=(void*)SwitchSetActive;
+  RuntimeMaterials::originalSlot=SwitchWrite;RuntimeMaterials::originalGlobal=SwitchGlobal;
+  RuntimeMaterials::originalGetSlot=SwitchRead;
+  FullResourceReload::api.shader=(void*)SwitchShader;
+  RuntimeShapes::api.destroy=(void*)SwitchDestroy;
+  RuntimeShapes::api.name=(void*)SwitchName;
+  RuntimeShapes::api.rendererGameObject=(void*)SwitchObject;
+  RuntimeShapes::api.activeInHierarchy=(void*)SwitchActive;
+  RuntimeShapes::api.mesh=(void*)0x303;
+  il2cpp_object_new=[](void*)->void*{return reinterpret_cast<void*>(uintptr_t(0xD00)+ ++switchObjects);};
+  il2cpp_string_new=[](const char*)->void*{return (void*)0xB81;};
+  MotionNode((void*)0xB80,nullptr,L"outfit/test-shader");
+  RuntimeShapes::requestSwitchMaterial=RequestSwitch;
+  Package mod;mod.id="outfit";mod.keySwitchEnabled=true;mod.defaults={{"$outfit",0}};
+  const Identity target{"assets/test.mesh","Clothes"};
+  mod.meshes["MeshClothes"].resource="clothes.effres";
+  mod.resources["clothes.effres"]=std::make_shared<const Resource>();
+  mod.bindings.push_back({"cycle","$outfit","cycle",{VK_F7,0},{0,1,2,3,4},1});
+  mod.defaults["$fade"]=1;
+  auto program=std::make_shared<EiemControlProgram::Program>();
+  auto profile=std::make_shared<EiemControlRenderRules::Dissolve>();
+  profile->shader="outfit/test-shader";profile->keyword="FADE";profile->progress="_Progress";profile->seconds=.4f;
+  EiemControlRenderRules::DissolveRule fade;
+  std::string parseError;
+  fade.enabled=EiemExpressionParser("$fade",parseError).Parse();
+  fade.profiles={profile};
+  program->dissolves.push_back(fade);mod.program=program;
+  auto& rule=mod.rules["ReplaceClothes"];rule.targets[0]=target;mod.targetIndex[target]="ReplaceClothes";
+  for(int i:{0,1,2,4}){
+    const auto option=std::to_string(i);
+    const auto part="Part"+option;
+    std::string error;
+    auto visible=EiemExpressionParser("$outfit == "+option,error).Parse();
+    Require(bool(visible),error);
+    mod.parts[part]={"MeshClothes","Material"+std::to_string(i==4?0:i),std::move(visible)};
+    rule.parts.push_back(part);
+  }
+  mod.meshes["MeshTrim"].resource="trim.effres";
+  mod.resources["trim.effres"]=std::make_shared<const Resource>();
+  mod.parts["PartTrim"]={"MeshTrim","Trim",EiemExpressionParser("$outfit == 2",parseError).Parse()};
+  mod.parts.at("PartTrim").additive=true;
+  rule.parts.insert(rule.parts.begin(),"PartTrim");
+  RuntimeShapes::LoadControls(std::make_shared<const std::vector<Package>>(std::vector<Package>{mod}));
+  const auto marker=EiemMaterialSwitch::Marker(RuntimePartName(mod,"Part0",target));
+  const auto* spec=RuntimeControls::FindPartSpec(EiemMaterialSwitch::ScopedMarker(marker,42));
+  Require(spec&&spec->materialSwitch,"material switch fixture has no scoped binding");
+  void *world=(void*)0xB01,*preview=(void*)0xB02,*mesh=(void*)0xB03;
+  void *original=(void*)0xB04,*mat0=(void*)0xB05,*mat1=(void*)0xB06,*mat2=(void*)0xB07,*override=(void*)0xB08;
+  void* outgoing=(void*)0xB09;
+  switchActive[outgoing]=0;renderMaterials[outgoing]=original;renderEnabled[outgoing]=0;renderMeshes[outgoing]=mesh;
+  for(auto renderer:{world,preview}){
+    renderEnabled[renderer]=1;renderMaterials[renderer]=original;renderMeshes[renderer]=mesh;
+    switchActive[renderer]=1;
+    RuntimeShapes::Bind(renderer,mesh,*spec,0,renderer==world?outgoing:nullptr);
+    RuntimeShapes::ApplyVisibility(renderer,RuntimeShapes::bound.at(renderer),*spec);
+  }
+  void *trim=(void*)0xB0A,*trimMesh=(void*)0xB0B;
+  const auto* trimSpec=RuntimeControls::FindPartSpec(RuntimePartName(mod,"PartTrim",target));
+  Require(trimSpec&&!trimSpec->materialSwitch,"an independent Part entered the material switch");
+  renderEnabled[trim]=1;renderMeshes[trim]=trimMesh;switchActive[trim]=1;
+  RuntimeShapes::Bind(trim,trimMesh,*trimSpec);
+  RuntimeShapes::bound.at(trim).modelReady=true;
+  auto apply=[&]{
+    for(auto renderer:{world,preview})RuntimeShapes::ApplyVisibility(renderer,RuntimeShapes::bound.at(renderer),*spec,true);
+    RuntimeShapes::ApplyVisibility(trim,RuntimeShapes::bound.at(trim),*trimSpec,true);
+  };
+  auto ready=[&](const char* id,void* material){auto& request=*switchRequests.at(id);request.object=RuntimeShapes::Ref::Make(material,false);request.status=RuntimeShapes::SwitchMaterial::Ready;};
+  auto press=[&]{RuntimeControls::partTransitions.clear();downKey=0;RuntimeShapes::PollControls(true,.016,KeyDown);downKey=VK_F7;RuntimeShapes::PollControls(true,.016,KeyDown);apply();};
+  auto click=[&]{
+    using namespace RuntimeControls;
+    partTransitions.clear();panel.open=true;
+    Require(panel.Submit({revision,scopeRevision,EiemControlPanel::Action::Invoke,mod.id,"cycle",0}),"panel rejected the current shortcut");
+    PanelCommands(true,KeyDown);panel.open=false;apply();
+  };
+  Require(!renderEnabled.at(world)&&!renderEnabled.at(preview)&&switchRequests.size()==1&&
+    RuntimeShapes::bound.at(world).materialSwitch->requested==RuntimeShapes::bound.at(preview).materialSwitch->requested,
+    "cold model displayed a placeholder or requested hidden materials");
+  RuntimeShapes::SetEnabled(preview,false);
+  switchRequests.at("Material0")->status=RuntimeShapes::SwitchMaterial::Failed;
+  apply();
+  Require(renderEnabled.at(world)&&renderMaterials.at(world)==original&&!renderEnabled.at(preview),
+    "asynchronous initial failure lost the native material fallback or ignored native disable");
+  RuntimeShapes::SetEnabled(preview,true);
+  for(auto renderer:{world,preview}){
+    RuntimeShapes::RetireRenderer(renderer);
+    RuntimeShapes::Bind(renderer,mesh,*spec,0,renderer==world?outgoing:nullptr);
+  }
+  apply();
+  Require(!renderEnabled.at(world)&&!renderEnabled.at(preview),"new bindings did not retry the cold material");
+
+  void* failedRequest=(void*)0xB0C;
+  renderEnabled[failedRequest]=1;renderMaterials[failedRequest]=original;renderMeshes[failedRequest]=mesh;
+  switchActive[failedRequest]=1;
+  RuntimeShapes::requestSwitchMaterial=[](const RuntimeShapes::MaterialSwitchOwner&,
+      const std::string&,const std::string&,bool)->std::shared_ptr<RuntimeShapes::SwitchMaterial>{
+    throw std::runtime_error("test material request failure");
+  };
+  RuntimeShapes::Bind(failedRequest,mesh,*spec);
+  RuntimeShapes::ApplyVisibility(failedRequest,RuntimeShapes::bound.at(failedRequest),*spec,true);
+  Require(renderEnabled.at(failedRequest)&&renderMaterials.at(failedRequest)==original,
+    "synchronous initial failure lost the native material fallback");
+  RuntimeShapes::RetireRenderer(failedRequest);
+  RuntimeShapes::requestSwitchMaterial=RequestSwitch;
+
+  for(auto renderer:{world,preview})RuntimeShapes::bound.at(renderer).modelReady=true;
+  ready("Material0",mat0);apply();
+  Require(renderEnabled.at(world)&&renderEnabled.at(preview)&&renderMaterials.at(world)==mat0&&!renderEnabled.at(trim),
+    "initial option or independent Part visibility failed to apply");
+  press();click();ready("Material2",mat2);apply();ready("Material1",mat1);apply();
+  Require(renderMaterials.at(world)==mat2&&renderMaterials.at(preview)==mat2&&renderEnabled.at(trim),
+    "shortcut and panel diverged or late completion replaced the final selection");
+  press();Require(!renderEnabled.at(world)&&renderMaterials.at(world)==original,"unmatched choice did not clear the slot");
+  RuntimeMaterials::DissolveFrame(1);
+  press();RuntimeMaterials::DissolveFrame(1);
+  Require(renderMaterials.at(world)==mat0&&!renderEnabled.at(trim),"unhiding a material alias changed the independent Part");
+  press();RuntimeMaterials::DissolveFrame(1);
+  Require(renderEnabled.at(world)&&renderMaterials.at(world)==mat0,"shortcut did not cycle back from the unmatched option");
+  RuntimeMaterials::SetMaterial(world,override);
+  RuntimeShapes::SetEnabled(preview,false);
+  press();apply();
+  Require(renderMaterials.at(world)==override&&renderMaterials.at(preview)==mat1&&!renderEnabled.at(preview),"switch overwrote a native override or native disable");
+  RuntimeMaterials::SetMaterial(world,original);apply();
+  RuntimeMaterials::DissolveFrame(1);
+  Require(renderMaterials.at(world)==mat1,"restored native slot lost the queued switch");
+  switchRequests.erase("Material2");press();switchRequests.at("Material2")->status=RuntimeShapes::SwitchMaterial::Failed;apply();
+  Require(renderMaterials.at(world)==mat1&&renderEnabled.at(world),"failed switch did not retain the displayed material");
+  // Revisit a cold, keyboard-selected material after its event frame.
+  press();RuntimeMaterials::DissolveFrame(1);press();RuntimeMaterials::DissolveFrame(1);press();
+  RuntimeMaterials::DissolveFrame(1);
+  switchRequests.erase("Material1");
+  switchBlocks[world]=.3f;switchGlobalBlocks[world]=.7f;
+  press();
+  Require(renderMaterials.at(world)==mat0&&!renderEnabled.at(outgoing),"cold switch hid its last completed choice");
+  RuntimeControls::partTransitions.clear();ready("Material1",mat1);apply();
+  auto& state=*RuntimeShapes::bound.at(world).materialSwitch;
+  Require(RuntimeMaterials::dissolving.count(world)&&RuntimeMaterials::dissolving.count(outgoing)&&
+    renderEnabled.at(outgoing)&&switchActive.at(outgoing)&&state.outgoingMaterial==switchRequests.at("Material0"),
+    "the delayed switch did not start both dissolves and retain the outgoing lease");
+  Require(switchGlobalBlocks.at(outgoing)==.7f&&switchBlocks.at(outgoing)==.3f,
+    "outgoing draw lost the source renderer's property blocks");
+  RuntimeMaterials::DissolveFrame(.2);
+  Require(RuntimeMaterials::DissolveAmount(world).value_or(-1)>.49f&&
+    RuntimeMaterials::DissolveAmount(outgoing).value_or(-1)>.49f,"the two fades did not advance together");
+  press();ready("Material2",mat2);apply();
+  Require(state.displayed==switchRequests.at("Material2")&&state.outgoingMaterial==switchRequests.at("Material1"),
+    "rapid switch queued more than the latest outgoing and incoming choices");
+  RuntimeMaterials::DissolveFrame(1);
+  Require(!state.outgoingMaterial&&!renderEnabled.at(outgoing)&&!switchActive.at(outgoing)&&
+    renderMaterials.at(outgoing)==original&&renderMaterials.at(world)==mat2&&switchCopies.empty(),
+    "finishing a fade retained an outgoing draw, lease or runtime material");
+  press();Require(RuntimeMaterials::dissolving.count(outgoing),"hidden option did not fade the outgoing draw");
+  RuntimeShapes::SetEnabled(world,false);
+  Require(!state.outgoingMaterial&&!renderEnabled.at(outgoing)&&!switchActive.at(outgoing),
+    "native disable did not stop the outgoing draw");
+  RuntimeShapes::SetEnabled(world,true);
+  press();RuntimeMaterials::DissolveFrame(1);press();RuntimeMaterials::DissolveFrame(1);press();
+  Require(state.outgoingMaterial&&RuntimeMaterials::dissolving.count(world),"retirement fixture lacks an active fade");
+  RuntimeShapes::RetireRenderer(world);RuntimeShapes::RetireRenderer(preview);RuntimeShapes::RetireRenderer(trim);
+  Require(renderMaterials.at(world)==original&&renderMaterials.at(preview)==original&&
+    renderMaterials.at(outgoing)==original&&!switchActive.at(outgoing)&&switchCopies.empty()&&RuntimeMaterials::dissolving.empty(),
+    "retired renderer retained an authored material slot or transition");
+  switchRequests.clear();RuntimeShapes::retiredNativeIntents.clear();
+}
 void Init(void* self,void* roots,void*,void*,bool,void* info) { ++inits;lastSelf=self;lastRoot=roots;lastInfo=info; }
 void* Getter(void* self) { ++getters;lastSelf=self;return renderMeshes.count(self)?renderMeshes.at(self):controlledMesh?controlledMesh:(void*)0xCC00; }
 int ShapeCount(void* self) { ++shapeCounts;lastSelf=self;return shapeResult; }
@@ -462,6 +750,7 @@ void GlobalClothRegression() {
   il2cpp_runtime_invoke=Invoke;
   il2cpp_object_unbox=Unbox;
   il2cpp_gchandle_new=NewHandle;
+  Ref::weakHandle=NewHandle;
   il2cpp_gchandle_get_target=HandleTarget;
   il2cpp_gchandle_free=FreeHandle;
   il2cpp_object_new=[](void* klass)->void*{
@@ -820,15 +1109,338 @@ void GlobalClothRegression() {
   Require(clothFixture.destroys==5,"mismatched team did not retire its host");
   TimelineClothRegression(logical);
 }
+
+void FaceOverrideRegression() {
+  using RuntimeShapes::Ref;
+  using EiemAuthorBoneAnimation::TransformSample;
+  using namespace GameFaceAnimation;
+  struct FaceFixture {
+    enum Method {
+      Alive=0x7001, Frame, CompleteJob, BoneIndex, GetPos, GetRot, GetScale,
+      SetPos, SetRot, SetScale, IsReady, CompTransform, CompGo, ObjName,
+      TransformParent, GoTransform, ChildCount, GetChild, CurveEval
+    };
+    enum Field {
+      BaseAnimator=0x7101, FaceAnimator, Avatar, ControlNames, Mappings, MappingPart,
+      BasePose, BoneNames, MappingBones, BoneId, BoneHash, PosField, RotField, ScaleField,
+      CoreTransforms
+    };
+    struct BoneData {int id;int hash;FaceVector pos,rot,scale;};
+    struct MappingObj {uint32_t part;struct {ArrayHeader h;void* vals[4];} bones;};
+    struct ManagedStr {std::vector<unsigned char> buf;};
+    static ManagedStr MakeStr(const std::string& s) {
+      ManagedStr m;m.buf.resize(20+s.size()*2);int len=int(s.size());
+      std::memcpy(m.buf.data()+16,&len,4);
+      for(size_t i=0;i<s.size();++i){wchar_t c=static_cast<unsigned char>(s[i]);std::memcpy(m.buf.data()+20+i*2,&c,2);}
+      return m;
+    }
+    int curFrame=1;
+    unsigned nativeTicks=0,completeCalls=0;
+    unsigned char isReady=1,aliveVal=1;
+    void *core=(void*)0x7A00,*animator=(void*)0x7A01,*go=(void*)0x7A02,*goTransform=(void*)0x7A03,*avatar=(void*)0x7A04;
+    void *uiRoot=(void*)0x7A10,*uiRootTrans=(void*)0x7A11;
+    void *curveObj=(void*)0x7A20;
+    std::map<void*,TransformSample> poses;
+    std::map<void*,ManagedStr> objNames;
+    std::map<void*,std::vector<void*>> children;
+    ManagedStr ctrlStr[4]{MakeStr("eye_happy_m_L_ctrl"),MakeStr("eye_happy_m_R_ctrl"),
+                          MakeStr("mouth_happy_m_ctrl"),MakeStr("mouth_a_normal_ctrl")};
+    ManagedStr boneStr[3]{MakeStr("eye_L_jnt"),MakeStr("eye_R_jnt"),MakeStr("mouth_jnt")};
+    BoneData baseBones[3]{{0,101,{0,0,0},{0,0,0},{1,1,1}},
+                          {1,102,{0,0,0},{0,0,0},{1,1,1}},
+                          {2,103,{0,0,0},{0,0,0},{1,1,1}}};
+    BoneData deltas[4]{{0,101,{0.10f,0,0},{0,0,0},{0,0,0}},
+                       {1,102,{0.10f,0,0},{0,0,0},{0,0,0}},
+                       {2,103,{0,0.20f,0},{0,0,0},{0,0,0}},
+                       {2,103,{0,-0.30f,0},{0,0,0},{0,0,0}}};
+    MappingObj mappings[4];
+    struct {ArrayHeader h;void* vals[4];} ctrlNameArr,mappingArr;
+    struct {ArrayHeader h;void* vals[3];} basePoseArr,boneNameArr,coreTransArr;
+    float curveVal=0.5f;
+    FaceFixture() {
+      for(int i=0;i<3;++i){
+        void* ct=reinterpret_cast<void*>(uintptr_t(0x7B00+i));
+        void* ut=reinterpret_cast<void*>(uintptr_t(0x7C00+i));
+        poses[ct]={0,0,0, 0,0,0,1, 1,1,1};
+        poses[ut]={0,0,0, 0,0,0,1, 1,1,1};
+        coreTransArr.vals[i]=ct;
+        basePoseArr.vals[i]=&baseBones[i];
+        boneNameArr.vals[i]=boneStr[i].buf.data();
+        objNames[ut]=MakeStr(i==0?"eye_L_jnt":i==1?"eye_R_jnt":"mouth_jnt");
+        children[uiRootTrans].push_back(ut);
+      }
+      basePoseArr.h.count=3;boneNameArr.h.count=3;coreTransArr.h.count=3;
+      objNames[go]=MakeStr("chr_0003_endminf(Clone)");
+      objNames[uiRootTrans]=MakeStr("chr_0003_endminf_uimodel(Clone)");
+      const uint32_t parts[4]={4,8,16,16};
+      for(int i=0;i<4;++i){
+        mappings[i].part=parts[i];
+        mappings[i].bones.h.count=1;
+        mappings[i].bones.vals[0]=&deltas[i];
+        ctrlNameArr.vals[i]=ctrlStr[i].buf.data();
+        mappingArr.vals[i]=&mappings[i];
+      }
+      ctrlNameArr.h.count=4;mappingArr.h.count=4;
+    }
+  };
+  static FaceFixture* fx=nullptr;
+  FaceFixture fixture;
+  fx=&fixture;
+  struct Guard {
+    ~Guard(){
+      fx=nullptr;
+      RuntimeGameBones::coreFaceOverrides.clear();
+      RuntimeGameBones::previewFaceOverrides.clear();
+      RuntimeGameBones::PreviewFace::requests.clear();
+      RuntimeGameBones::PreviewFace::assetType={};
+      GameFaceAnimation::presets.requests.clear();
+      GameFaceAnimation::presets.curveEvaluate=nullptr;
+      FullResourceReload::liveUIModels.clear();
+      RuntimeControls::globalFaceRules.clear();
+      RuntimeControls::modFaceRules.clear();
+      RuntimeControls::hasFaceRules=false;
+      RuntimeControls::storyOwnsAnimation=false;
+      RuntimeControls::panel.modsHidden=false;
+      RuntimeControls::controlGraph.reset();
+    }
+  } guard;
+
+  il2cpp_gchandle_new=NewHandle;
+  Ref::weakHandle=NewHandle;
+  il2cpp_gchandle_get_target=HandleTarget;
+  il2cpp_gchandle_free=FreeHandle;
+  il2cpp_object_unbox=[](void* p){return p;};
+  il2cpp_field_get_value=[](void* self,void* field,void* out){
+    using F=FaceFixture::Field;
+    switch(uintptr_t(field)){
+      case F::BaseAnimator: *static_cast<void**>(out)=fx->animator;return;
+      case F::FaceAnimator: *static_cast<void**>(out)=fx->animator;return;
+      case F::Avatar: *static_cast<void**>(out)=fx->avatar;return;
+      case F::ControlNames: *static_cast<void**>(out)=&fx->ctrlNameArr;return;
+      case F::Mappings: *static_cast<void**>(out)=&fx->mappingArr;return;
+      case F::MappingPart: *static_cast<uint32_t*>(out)=static_cast<FaceFixture::MappingObj*>(self)->part;return;
+      case F::BasePose: *static_cast<void**>(out)=&fx->basePoseArr;return;
+      case F::BoneNames: *static_cast<void**>(out)=&fx->boneNameArr;return;
+      case F::MappingBones: *static_cast<void**>(out)=&static_cast<FaceFixture::MappingObj*>(self)->bones;return;
+      case F::BoneId: *static_cast<int*>(out)=static_cast<FaceFixture::BoneData*>(self)->id;return;
+      case F::BoneHash: *static_cast<int*>(out)=static_cast<FaceFixture::BoneData*>(self)->hash;return;
+      case F::PosField: *static_cast<FaceVector*>(out)=static_cast<FaceFixture::BoneData*>(self)->pos;return;
+      case F::RotField: *static_cast<FaceVector*>(out)=static_cast<FaceFixture::BoneData*>(self)->rot;return;
+      case F::ScaleField: *static_cast<FaceVector*>(out)=static_cast<FaceFixture::BoneData*>(self)->scale;return;
+      case F::CoreTransforms: *static_cast<void**>(out)=&fx->coreTransArr;return;
+    }
+    Require(false,"unexpected face fixture field read");
+  };
+  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exc)->void*{
+    *exc=nullptr;
+    using M=FaceFixture::Method;
+    static FaceVector vecOut;
+    static Rotation rotOut;
+    static int intOut;
+    static float floatOut;
+    switch(uintptr_t(method)){
+      case M::Alive: return &fx->aliveVal;
+      case M::Frame: return &fx->curFrame;
+      case M::CompleteJob: ++fx->completeCalls;return nullptr;
+      case M::BoneIndex: intOut=*static_cast<int*>(args[0]);return &intOut;
+      case M::GetPos: {const auto& p=fx->poses.at(self);vecOut={p[0],p[1],p[2]};return &vecOut;}
+      case M::GetRot: {const auto& p=fx->poses.at(self);rotOut={p[3],p[4],p[5],p[6]};return &rotOut;}
+      case M::GetScale: {const auto& p=fx->poses.at(self);vecOut={p[7],p[8],p[9]};return &vecOut;}
+      case M::SetPos: {auto& p=fx->poses.at(self);const auto v=*static_cast<FaceVector*>(args[0]);p[0]=v[0];p[1]=v[1];p[2]=v[2];return nullptr;}
+      case M::SetRot: {auto& p=fx->poses.at(self);const auto r=*static_cast<Rotation*>(args[0]);p[3]=r[0];p[4]=r[1];p[5]=r[2];p[6]=r[3];return nullptr;}
+      case M::SetScale: {auto& p=fx->poses.at(self);const auto v=*static_cast<FaceVector*>(args[0]);p[7]=v[0];p[8]=v[1];p[9]=v[2];return nullptr;}
+      case M::IsReady: return &fx->isReady;
+      case M::CompTransform: return fx->goTransform;
+      case M::CompGo: return fx->go;
+      case M::ObjName: return fx->objNames.at(self).buf.data();
+      case M::TransformParent: return nullptr;
+      case M::GoTransform: return fx->uiRootTrans;
+      case M::ChildCount: intOut=int(fx->children[self].size());return &intOut;
+      case M::GetChild: return fx->children.at(self).at(*static_cast<int*>(args[0]));
+      case M::CurveEval: floatOut=fx->curveVal;return &floatOut;
+    }
+    Require(false,"unexpected face fixture method call");
+    return nullptr;
+  };
+
+  using M=FaceFixture::Method;
+  using F=FaceFixture::Field;
+  RuntimeShapes::enabled=true;
+  RuntimeShapes::visibilityThread=GetCurrentThreadId();
+  RuntimeShapes::api.alive=(void*)M::Alive;
+  RuntimeShapes::api.frame=(void*)M::Frame;
+  RuntimeShapes::api.name=(void*)M::ObjName;
+  FullResourceReload::api.componentGo=(void*)M::CompGo;
+  FullResourceReload::api.parent=(void*)M::TransformParent;
+  FullResourceReload::api.goTransform=(void*)M::GoTransform;
+  FullResourceReload::api.childCount=(void*)M::ChildCount;
+  FullResourceReload::api.getChild=(void*)M::GetChild;
+  RuntimeGameBones::api.componentTransform=(void*)M::CompTransform;
+  RuntimeBones::methods.parent=(void*)M::TransformParent;
+  RuntimeBones::methods.position=(void*)M::SetPos;
+  RuntimeBones::methods.rotation=(void*)M::SetRot;
+  RuntimeBones::methods.scale=(void*)M::SetScale;
+  GameFaceAnimation::api.baseAnimator=(void*)F::BaseAnimator;
+  GameFaceAnimation::api.faceAnimator=(void*)F::FaceAnimator;
+  GameFaceAnimation::api.avatar=(void*)F::Avatar;
+  GameFaceAnimation::api.controlNames=(void*)F::ControlNames;
+  GameFaceAnimation::api.mappings=(void*)F::Mappings;
+  GameFaceAnimation::api.mappingPart=(void*)F::MappingPart;
+  GameFaceAnimation::api.ready=(void*)M::IsReady;
+  GameFaceAnimation::directFaceApi.basePose=(void*)F::BasePose;
+  GameFaceAnimation::directFaceApi.boneNames=(void*)F::BoneNames;
+  GameFaceAnimation::directFaceApi.mappingBones=(void*)F::MappingBones;
+  GameFaceAnimation::directFaceApi.boneId=(void*)F::BoneId;
+  GameFaceAnimation::directFaceApi.boneHash=(void*)F::BoneHash;
+  GameFaceAnimation::directFaceApi.transforms=(void*)F::CoreTransforms;
+  GameFaceAnimation::directFaceApi.boneIndex=(void*)M::BoneIndex;
+  GameFaceAnimation::directFaceApi.complete=(void*)M::CompleteJob;
+  GameFaceAnimation::directFaceApi.position=(void*)M::GetPos;
+  GameFaceAnimation::directFaceApi.rotation=(void*)M::GetRot;
+  GameFaceAnimation::directFaceApi.scale=(void*)M::GetScale;
+  GameFaceAnimation::directFaceApi.offsetFields={(void*)F::PosField,(void*)F::RotField,(void*)F::ScaleField};
+  GameFaceAnimation::presets.curveEvaluate=(void*)M::CurveEval;
+  RuntimeGameBones::PreviewFace::assetType=Ref::Make((void*)0x7A99,true);
+
+  const auto closeTo=[](float a,float b){return std::abs(a-b)<1e-4f;};
+  const std::string iniText=
+    "[Mod]\nformat=3\nid=FaceTestLogic\ntype=logic\ncontrols=ini\nscript_version=2\n\n"
+    "[ParameterSmile]\nvariable=$smile\ntype=float\ndefault=0.5\nmin=0\nmax=1\npublic=true\n\n"
+    "[ParameterPreset]\nvariable=$preset\ntype=bool\ndefault=false\npublic=true\n\n"
+    "[ParameterTalk]\nvariable=$talk\ntype=bool\ndefault=false\npublic=true\n\n"
+    "[ParameterAdd]\nvariable=$add\ntype=bool\ndefault=false\npublic=true\n\n"
+    "[RuleSmileEyes]\nscope=global\ntarget=game.character.face\nmatch=endminf\nmode=override\npriority=10\n"
+    "when=$smile > 0\ndo=target.face.eye_happy_m_ctrl = $smile\n\n"
+    "[RuleOtherChar]\nscope=global\ntarget=game.character.face\nmatch=chen\nmode=replace\npriority=50\n"
+    "do=target.face.eye_happy_m_L_ctrl = 1\n\n"
+    "[RulePresetHappy]\nscope=global\ntarget=game.character.face\nmatch=*\nmode=replace\npriority=20\n"
+    "when=$preset\ndo=expression emotion_happy_01 1\n\n"
+    "[RuleAnimTalk]\nscope=global\ntarget=game.character.face\nmatch=endminf\nmode=override\npriority=25\n"
+    "when=$talk\ndo=expression anim_mouth_talk 1\n\n"
+    "[RuleAddMouth]\nscope=global\ntarget=game.character.face\nmatch=endminf\nmode=additive\npriority=15\n"
+    "when=$add\ndo=target.face.mouth_happy_m_ctrl = 0.5\n";
+  auto pkg=std::make_shared<std::vector<EiemDirectory::Package>>();
+  EiemDirectory::Package p;
+  p.id="FaceTestLogic";
+  auto sections=EiemDirectory::ParseIni(EiemDirectory::Bytes(iniText.begin(),iniText.end()));
+  auto prog=EiemControlProgram::Declare(sections,p.defaults,p.persistent);
+  EiemControlProgram::Compile(*prog,sections,p.defaults,{});
+  p.program=prog;
+  pkg->push_back(std::move(p));
+  auto state=RuntimeControls::Prepare(pkg,{});
+  RuntimeControls::Swap(state);
+
+  // Pre-seed native presets (static emotion SO + animated curve SO)
+  {
+    auto& emo=GameFaceAnimation::presets.requests["emotion_happy_01"];
+    emo.ready=true;emo.used=fixture.curFrame;
+    emo.data.staticControls={{"eye_happy_m_L_ctrl",0.8f},{"eye_happy_m_R_ctrl",0.8f},{"mouth_happy_m_ctrl",1.0f}};
+    auto& anim=GameFaceAnimation::presets.requests["anim_mouth_talk"];
+    anim.ready=true;anim.used=fixture.curFrame;
+    anim.data.isAnim=true;anim.data.duration=1.0f;
+    anim.data.curves.emplace_back("mouth_a_normal_ctrl",Ref::Make(fixture.curveObj,true));
+  }
+
+  RuntimeGameBones::originalFace=[](void*,float,void*){
+    ++fx->nativeTicks;
+    // Simulate story cutscene writing its own native face expression every tick.
+    fx->poses[(void*)0x7B00]={0.02f,0,0, 0,0,0,1, 1,1,1};
+    fx->poses[(void*)0x7B01]={0.02f,0,0, 0,0,0,1, 1,1,1};
+    fx->poses[(void*)0x7B02]={0,0.09f,0, 0,0,0,1, 1,1,1};
+  };
+
+  // 1. Story cutscene active: originalFace MUST run, and our visual override MUST NOT fall back to story!
+  RuntimeControls::storyOwnsAnimation=true;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(fixture.nativeTicks==1,"story originalFace was skipped instead of letting story logic continue");
+  Require(closeTo(fixture.poses[(void*)0x7B00][0],0.05f)&&closeTo(fixture.poses[(void*)0x7B01][0],0.05f),
+          "symmetric eye override failed during story cutscene");
+  Require(closeTo(fixture.poses[(void*)0x7B02][1],0.09f),
+          "override mode disturbed untouched story lip-sync mouth part");
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7B00][0],0.05f)&&closeTo(fixture.poses[(void*)0x7B02][1],0.09f),
+          "Tail re-assertion drifted face bones");
+
+  // 2. Replace mode + static native preset (priority 20 > 10) + animated curve preset (priority 25)
+  auto& vars=RuntimeControls::variables.at("FaceTestLogic");
+  vars["$preset"]=1.0;
+  RuntimeControls::Changed("FaceTestLogic");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(fixture.nativeTicks==2&&closeTo(fixture.poses[(void*)0x7B00][0],0.08f)&&
+          closeTo(fixture.poses[(void*)0x7B01][0],0.08f)&&closeTo(fixture.poses[(void*)0x7B02][1],0.20f),
+          "static native emotion preset with mode=replace did not override story face");
+  vars["$talk"]=1.0;
+  RuntimeControls::Changed("FaceTestLogic");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(closeTo(fixture.poses[(void*)0x7B00][0],0.08f)&&closeTo(fixture.poses[(void*)0x7B02][1],0.05f),
+          "higher-priority animated curve preset did not blend over emotion preset");
+
+  // 3. Additive mode on top of story pose without double-adding in Tail()
+  vars["$smile"]=0.0;vars["$preset"]=0.0;vars["$talk"]=0.0;vars["$add"]=1.0;
+  RuntimeControls::Changed("FaceTestLogic");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(closeTo(fixture.poses[(void*)0x7B00][0],0.02f)&&closeTo(fixture.poses[(void*)0x7B02][1],0.19f),
+          "additive mode did not add cleanly onto story pose");
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7B02][1],0.19f),
+          "Tail() double-added additive facial offset");
+
+  // 4. UI Preview model (liveUIModels without SkeletalMorphCore) + clean restore on F11
+  vars["$add"]=0.0;vars["$smile"]=1.0;
+  RuntimeControls::Changed("FaceTestLogic");
+  auto& previewReq=RuntimeGameBones::PreviewFace::requests["endminf"];
+  previewReq.data=Ref::Make(fixture.avatar,true);
+  previewReq.lease.done=true;
+  previewReq.used=fixture.curFrame;
+  FullResourceReload::liveUIModels[fixture.uiRoot]=FullResourceReload::LiveUIModel{
+    Ref{},Ref::Make(fixture.uiRoot,true),Ref{},Ref{},
+    "assets/beyond/dynamicassets/gameplay/prefabs/uimodels/chr_0003_endminf_uimodel.prefab",{}
+  };
+  ++fixture.curFrame;
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7C00][0],0.10f)&&closeTo(fixture.poses[(void*)0x7C01][0],0.10f)&&
+          closeTo(fixture.poses[(void*)0x7C02][1],0.0f),
+          "UI preview model did not apply INI facial expression via PreviewFace");
+
+  // F11 hide mods restores both live core and UI preview model cleanly
+  RuntimeControls::panel.modsHidden=true;
+  ++fixture.curFrame;
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7C00][0],0.0f)&&closeTo(fixture.poses[(void*)0x7C01][0],0.0f),
+          "F11 did not restore UI preview facial bones to neutral");
+  Require(closeTo(fixture.poses[(void*)0x7B00][0],0.02f)&&closeTo(fixture.poses[(void*)0x7B01][0],0.02f),
+          "F11 did not restore core facial bones back to story pose");
+}
 }
 int main(int argc,char** argv) {
   using namespace Entry;
   const char* stage="capture callbacks";
   try {
+    if(argc==2&&std::string_view(argv[1])=="--material-switch"){
+      stage="merged material switch";
+      Test::MaterialSwitchRegression();
+      std::cout<<"PASS material switch: keyboard, Ins, cold dual dissolve, rapid input, native override/disable, shared selection and lease retirement\n";
+      return 0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--global-cloth"){
       stage="global cloth";
       Test::GlobalClothRegression();
       std::cout<<"PASS global cloth: native lifecycle, live tuning, F10/F11, embedded Timeline actor isolation, rebinding and retirement\n";
+      return 0;
+    }
+    if(argc==2&&std::string_view(argv[1])=="--bone-pose"){
+      stage="shared bone pose reads";
+      Test::SharedBonePoseRegression();
+      std::cout<<"PASS bone pose: shared Transform sampling and changed-only writes\n";
+      return 0;
+    }
+    if(argc==2&&std::string_view(argv[1])=="--face-override"){
+      stage="visual face override";
+      Test::FaceOverrideRegression();
+      std::cout<<"PASS face override: story visual-only override, symmetric shorthand, override/replace/additive modes, native presets, UI preview, F11 restore\n";
       return 0;
     }
     RuntimeShapes::originalCapture=Test::Capture;RuntimeShapes::originalRelease=Test::Release;
@@ -1044,6 +1656,12 @@ int main(int argc,char** argv) {
       Require(Test::weightWrites==1 && Test::weight==75,"same Unity frame updates controls twice");
       ++Test::frame;RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==2 && Test::weight==25,"next regular frame fails to update shape");
+      RuntimeShapes::variables["fixture"]["shape"]=1e37;
+      ++Test::frame;RuntimeShapes::FrameTick(self,info);
+      Require(Test::weightWrites==2 && Test::weight==25,"overflowing shape reached the native weight setter");
+      RuntimeShapes::variables["fixture"]["shape"]=-.25;
+      ++Test::frame;RuntimeShapes::FrameTick(self,info);
+      Require(Test::weightWrites==3 && Test::weight==-25,"valid negative weight did not recover after overflow");
       RuntimeShapes::bound=bound;RuntimeShapes::specs=specs;RuntimeShapes::api=api;
       RuntimeShapes::variables=variables;RuntimeShapes::keys=keys;RuntimeShapes::held=held;
       RuntimeControls::animations=animations;
@@ -1055,18 +1673,25 @@ int main(int argc,char** argv) {
     {
       const auto api=RuntimeShapes::api;const auto bound=RuntimeShapes::bound;const auto specs=RuntimeShapes::specs;
       const auto keys=RuntimeShapes::keys;const auto variables=RuntimeShapes::variables;const auto cached=RuntimeShapes::cached;auto lastFrame=RuntimeShapes::lastFrame;auto packageGeneration=RuntimeShapes::packageGeneration;
+      const auto revisions=RuntimeControls::stateRevisions;const auto version=RuntimeControls::valueRevision;
       RuntimeShapes::bound.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
-      RuntimeShapes::variables={{"fixture",{{"idle",1}}}};
+      RuntimeShapes::variables={{"fixture",{{"idle",1}}},{"other",{{"idle",1}}}};
+      RuntimeControls::stateRevisions={{"fixture",version},{"other",version}};
       RuntimeShapes::Spec spec;spec.marker="idle";spec.package="fixture";spec.visible=std::make_shared<EiemExpression>();spec.visible->op=EiemExpression::Number;spec.visible->number=1;RuntimeShapes::specs.emplace(spec.marker,spec);
+      spec.marker="other";spec.package="other";RuntimeShapes::specs.emplace(spec.marker,spec);
       RuntimeShapes::api.frame=(void*)0x301;RuntimeShapes::api.elapsed=(void*)0x302;RuntimeShapes::api.mesh=(void*)0x303;RuntimeShapes::api.getEnabled=(void*)0x308;RuntimeShapes::api.alive=(void*)1;
       RuntimeShapes::packageGeneration=generation.load();RuntimeShapes::lastFrame=-1;
       for(uintptr_t i=0;i<128;++i){auto renderer=(void*)(0x10000+i*16),mesh=(void*)(0x30000+i*16);Test::renderMeshes[renderer]=mesh;Test::renderEnabled[renderer]=1;
-        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker="idle";binding.modelReady=true;binding.nativeEnabled=true;binding.tracksNativeEnabled=true;binding.visibilityRevision=RuntimeControls::valueRevision;RuntimeShapes::bound.emplace(renderer,std::move(binding));}
+        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker=i<64?"idle":"other";binding.modelReady=true;binding.nativeEnabled=true;binding.tracksNativeEnabled=true;binding.visibilityRevision=version;binding.visibilityCheckedRevision=version;RuntimeShapes::bound.emplace(renderer,std::move(binding));}
       for(uintptr_t i=0;i<128;++i){auto mesh=(void*)(0x50000+i*16);RuntimeShapes::Cached value;value.mesh=RuntimeShapes::Ref::Make(mesh,true);RuntimeShapes::cached.emplace(mesh,std::move(value));}
       Test::cachedAliveReads=0;Test::getters=Test::enabledReads=0;for(int i=0;i<64;++i){++Test::frame;RuntimeShapes::Update();}
       Require(Test::cachedAliveReads==0,"idle frames inspect every captured source Mesh cache");
       Require(Test::getters==128&&Test::enabledReads==0,"idle visibility query budget differs: meshes="+std::to_string(Test::getters)+" enabled="+std::to_string(Test::enabledReads));
-      ++RuntimeControls::valueRevision;++Test::frame;RuntimeShapes::Update();Require(Test::enabledReads==128,"new author state did not reach every Renderer on the next frame");
+      RuntimeControls::Changed("fixture");++Test::frame;RuntimeShapes::Update();
+      Require(Test::enabledReads==64,"switch did not reach only the changed Mod's Renderers");
+      RuntimeControls::Changed("other");++Test::frame;RuntimeShapes::Update();
+      Require(Test::enabledReads==128,"switch did not reach the other Mod's Renderers");
+      RuntimeControls::stateRevisions=revisions;RuntimeControls::valueRevision=version;
       RuntimeShapes::bound=bound;RuntimeShapes::cached=cached;RuntimeShapes::specs=specs;RuntimeShapes::keys=keys;RuntimeShapes::variables=variables;RuntimeShapes::api=api;RuntimeShapes::lastFrame=lastFrame;RuntimeShapes::packageGeneration=packageGeneration;RuntimeShapes::boundCount=unsigned(bound.size());Test::renderMeshes.clear();Test::renderEnabled.clear();
       Require(Test::handles.empty(),"idle visibility test leaks managed handles");
     }

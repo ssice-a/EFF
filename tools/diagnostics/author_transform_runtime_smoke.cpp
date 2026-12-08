@@ -73,7 +73,7 @@ void CheckLiveRetarget(EiemAuthorBoneAnimation::Skeleton skeleton, RuntimeContro
  writeRoutes((void*)415,2);
  rotations[(void*)403]=rotations[(void*)413]={0,0,0,1};
  for(auto renderer:{(void*)501,(void*)502,(void*)503})
-   RuntimeBones::BindPalette(renderer,spec,skeleton,{"Pivot/Tip"},{});
+   RuntimeBones::BindPalette(renderer,spec,skeleton,{"Pivot/Tip"},{},nullptr);
  Require(RuntimeBones::bones.size()==2&&RuntimeBones::liveCount==2,"shared retarget bone bound twice");
  RuntimeShapes::enabled=true;
  ++frame;
@@ -139,7 +139,7 @@ void Run(){
  palettes[(void*)501].bone=(void*)402;palettes[(void*)502].bone=(void*)402;
  palettes[(void*)503].bone=(void*)412;
  for(auto renderer:{(void*)501,(void*)502,(void*)503})
-   RuntimeBones::BindPalette(renderer,boneSpec,skeleton,{"Pivot/Tip"},RuntimeControls::animations.at(p.id).bonePaths.at("Rig"));
+   RuntimeBones::BindPalette(renderer,boneSpec,skeleton,{"Pivot/Tip"},RuntimeControls::animations.at(p.id).bonePaths.at("Rig"),nullptr);
  Require(RuntimeBones::bones.size()==2,"unkeyed bones were registered by the animation adapter");
  RuntimeShapes::Update();
  Require(sampled==1&&time==.5f&&RuntimeControls::animations.at(p.id).clips.at(c.id).time==time,

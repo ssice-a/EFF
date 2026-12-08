@@ -1,4 +1,5 @@
 #include "../../src/eiem_demand_generation_diff.h"
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -15,8 +16,47 @@ Target TargetRow(const char* path, const char* asset) {
   target.parts.insert("body");
   return target;
 }
-int main() {
+USN FixtureUsn(const std::filesystem::path& file) {
+  HANDLE handle = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  Require(handle != INVALID_HANDLE_VALUE, "cannot open F10 file fixture");
+  const auto usn = ReadFileUsn(handle);
+  CloseHandle(handle);
+  return usn;
+}
+void SameSizeWriteWithPreservedTime(bool requireUsn) {
+  const auto folder=std::filesystem::temp_directory_path()/
+    ("eff-f10-fingerprint-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+  Require(std::filesystem::create_directory(folder),"cannot create F10 file fixture");
+  struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove_all(path,error);}} cleanup{folder};
+  const auto file=folder/"replacement.dds";
+  {std::ofstream output(file,std::ios::binary);output << 'A';}
+  const auto written=std::filesystem::last_write_time(file);
+  Snapshot old;
+  old["mod"].root=folder.u8string();
+  old["mod"].resourceDeclarations="Texture=replacement.dds";
+  old["mod"].files["replacement.dds"]=FileFingerprint(file);
+  const auto oldUsn = requireUsn ? FixtureUsn(file) : 0;
+  {std::fstream output(file,std::ios::binary|std::ios::in|std::ios::out);output.put('B');}
+  std::filesystem::last_write_time(file,written);
+  Require(std::filesystem::last_write_time(file)==written&&std::filesystem::file_size(file)==1,
+    "F10 overwrite fixture did not preserve size and last-write time");
+  Require(std::ifstream(file,std::ios::binary).get()=='B',"F10 overwrite fixture did not write new bytes");
+  if (requireUsn) {
+    const auto newUsn = FixtureUsn(file);
+    Require(oldUsn > 0 && newUsn > oldUsn, "file USN did not advance on the journal-enabled test volume");
+  }
+  auto next=old;
+  next["mod"].files["replacement.dds"]=FileFingerprint(file);
+  const auto delta=Compare(old,next);
+  Require(delta.changed&&delta.modifiedPackages.count("mod")&&delta.controlOnlyPackages.empty(),
+    "F10 missed an in-place resource write with the original size and last-write time");
+  Require(FileFingerprint(file)==next["mod"].files.at("replacement.dds"),"no-op fingerprint was not stable");
+}
+int main(int argc, char** argv) {
   try {
+    SameSizeWriteWithPreservedTime(argc == 2 && std::string(argv[1]) == "--require-usn");
     Snapshot old;
     old["chen"].root = "mods/chen";
     old["chen"].files["mod.ini"] = "1/10/a";
@@ -90,7 +130,7 @@ int main() {
                 payloadDelta.targets.empty(),
             "resource-only edit was treated as a target-graph change");
 
-    std::cout << "PASS Format 3 generation delta: no-op, INI DDS path edit, add, remove, replace\n";
+    std::cout << "PASS Format 3 generation delta: no-op, same-size timestamp-preserving write, INI DDS path edit, add, remove, replace\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

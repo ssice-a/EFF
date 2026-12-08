@@ -38,6 +38,7 @@ struct Skeleton {
   std::vector<Node> nodes;
   std::set<std::string> paths;
   std::map<size_t, RotationRetarget> retargets;
+  std::set<size_t> poseTargets;
 };
 
 using TransformSample = std::array<float, 10>;
@@ -152,6 +153,133 @@ inline Rotation Normalize(Rotation q) {
   for (auto& value : q) value = float(value * inverse);
   return q;
 }
+
+using Axis = std::array<float,3>;
+inline float Dot(const Axis& a,const Axis& b) {
+  return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+}
+inline Axis Cross(const Axis& a,const Axis& b) {
+  return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+}
+inline double SignedTwistDegrees(const Rotation& current,const Rotation& rest,const Axis& axis) {
+  constexpr double degrees=180.0/3.14159265358979323846;
+  const auto delta=Normalize(Multiply(current,Conjugate(rest)));
+  const double along=double(delta[0])*axis[0]+double(delta[1])*axis[1]+double(delta[2])*axis[2];
+  const double scalar=delta[3];
+  if(std::abs(along)+std::abs(scalar)<1e-8)return 0;
+  return std::remainder(2*std::atan2(along,scalar)*degrees,360.0);
+}
+
+inline Rotation ParentRotationOffset(const Rotation& rest,const Axis& axis,double angle) {
+  constexpr double halfRadians=3.14159265358979323846/360.0;
+  const auto sine=float(std::sin(angle*halfRadians));
+  return Normalize(Multiply({axis[0]*sine,axis[1]*sine,axis[2]*sine,float(std::cos(angle*halfRadians))},rest));
+}
+
+struct PlaneTrack {
+  Axis axis, direction, point;
+  float offset=0;
+  std::array<std::pair<double,double>,3> rotationLimits;
+
+  Rotation Hinge(const Rotation& rest,const Axis& normal,size_t index,double push) const {
+    constexpr double pi=3.14159265358979323846;
+    constexpr std::array<Axis,3> localAxes{{{1,0,0},{0,0,1},{0,-1,0}}};
+    const auto& hinge=localAxes[index];
+    auto radial=point;
+    const auto along=Dot(hinge,point);
+    for(size_t i=0;i<3;++i)radial[i]-=hinge[i]*along;
+    const double a=Dot(normal,radial),b=Dot(normal,Cross(hinge,radial));
+    const double radius=std::hypot(a,b);
+    if(radius<1e-8)return rest;
+
+    // The point travels on an arc. Its signed distance gain is
+    // a*(cos(angle)-1) + b*sin(angle). Solve on each allowed side of rest.
+    struct Candidate {double angle=0,gain=0;};
+    const auto solve=[&](double extent,double tangent) -> Candidate {
+      if(extent==0)return {};
+      const double phase=std::atan2(tangent,a);
+      const double peak=phase>=0?std::min(phase,extent):extent;
+      const double gain=a*(std::cos(peak)-1)+tangent*std::sin(peak);
+      if(gain<=0)return {};
+      if(gain<=push)return {peak,gain};
+      const double crossing=(phase>=0?phase:phase+2*pi)-std::acos(std::clamp((a+push)/radius,-1.,1.));
+      return {std::clamp(crossing,0.,peak),push};
+    };
+    const auto [low,high]=rotationLimits[index];
+    const auto forward=solve(high*pi/180,b),backward=solve(-low*pi/180,-b);
+    const bool useBack=backward.gain>forward.gain||
+      (backward.gain==forward.gain&&backward.angle<forward.angle);
+    const double angle=useBack?-backward.angle:forward.angle;
+    if(angle==0)return rest;
+    const auto sine=float(std::sin(angle*.5));
+    return Normalize(Multiply(rest,{hinge[0]*sine,hinge[1]*sine,hinge[2]*sine,float(std::cos(angle*.5))}));
+  }
+
+  // The limits are authored in Blender's local XYZ order. Rotations use the
+  // same reflected basis as the rest-pose transforms in the exported Skeleton.
+  Rotation Limit(const Rotation& q) const {
+    if(std::all_of(rotationLimits.begin(),rotationLimits.end(),[](const auto& row){
+      return row.first==-180&&row.second==180;
+    }))return q;
+    const auto [x,y,z,w]=std::array<double,4>{q[0],q[2],-q[1],q[3]};
+    constexpr double radians=3.14159265358979323846/180.0;
+    std::array<double,3> angles{
+      std::atan2(2*(w*x+y*z),1-2*(x*x+y*y)),
+      std::asin(std::clamp(2*(w*y-z*x),-1.0,1.0)),
+      std::atan2(2*(w*z+x*y),1-2*(y*y+z*z))};
+    const auto sum=[](const auto& a){return std::abs(a[0])+std::abs(a[1])+std::abs(a[2]);};
+    std::array<double,3> alternate{
+      std::remainder(angles[0]+180*radians,360*radians),
+      std::remainder(180*radians-angles[1],360*radians),
+      std::remainder(angles[2]+180*radians,360*radians)};
+    if(sum(alternate)<sum(angles)) angles=alternate;
+    const auto original=angles;
+    for(size_t i=0;i<3;++i){
+      const auto [low,high]=rotationLimits[i];
+      angles[i]=std::clamp(angles[i],low*radians,high*radians);
+    }
+    if(angles==original)return q;
+    const auto axisRotation=[](size_t i,double radians) {
+      Rotation result{0,0,0,float(std::cos(radians*.5))};
+      result[i]=float(std::sin(radians*.5));return result;
+    };
+    return Multiply(Multiply(axisRotation(1,-angles[2]),axisRotation(2,angles[1])),axisRotation(0,angles[0]));
+  }
+
+  Rotation Apply(const Rotation& source,const Axis& sourcePosition,const Rotation& rest,
+                 const Axis& pivot,double weight) const {
+    if(weight<=0)return rest;
+    const auto rotate=[](const Rotation& q,const Axis& v)->Axis {
+      const auto p=Multiply(Multiply(q,{v[0],v[1],v[2],0}),Conjugate(q));
+      return {p[0],p[1],p[2]};
+    };
+    // Locked track followed by a one-sided Floor projection in parent space.
+    auto normal=Cross(axis,rotate(source,direction));
+    const auto length=std::sqrt(Dot(normal,normal));
+    if(length<1e-5f)return rest;
+    for(auto& value:normal)value/=length;
+    const auto original=rotate(rest,point);
+    Axis relative;
+    for(size_t i=0;i<3;++i)relative[i]=pivot[i]+original[i]-sourcePosition[i];
+    const auto push=(offset-Dot(normal,relative))*float(std::min(1.0,weight));
+    if(push<=1e-6f)return rest;
+
+    const auto localNormal=rotate(Conjugate(rest),normal);
+    const auto locked=[&](size_t i){return rotationLimits[i].first==0&&rotationLimits[i].second==0;};
+    if(locked(1)&&locked(2))return Hinge(rest,localNormal,0,push);
+    if(locked(0)&&locked(2))return Hinge(rest,localNormal,1,push);
+    if(locked(0)&&locked(1))return Hinge(rest,localNormal,2,push);
+
+    // Damped Track: rotate the bind direction by its shortest arc to the new point.
+    Axis projected;
+    for(size_t i=0;i<3;++i)projected[i]=point[i]+localNormal[i]*push;
+    const double lengths=std::sqrt(double(Dot(point,point))*Dot(projected,projected));
+    const double scalar=lengths+Dot(point,projected);
+    if(!(scalar>1e-6*lengths))return rest;
+    const auto swing=Cross(point,projected);
+    return Normalize(Multiply(rest,Limit(Normalize({swing[0],swing[1],swing[2],float(scalar)}))));
+  }
+};
 
 inline void SetRetargets(Skeleton& skeleton, const RetargetPaths& paths) {
   if (paths.empty()) return;

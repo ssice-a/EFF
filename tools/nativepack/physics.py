@@ -137,8 +137,9 @@ def parameter(tree, edit):
     value.data = edit['value']; value.atom_bytes = None
 
 
-def cloth_template(tree, group):
-    tree = copy.deepcopy(tree)
+def cloth_template(tree, group, *, copy_tree=True):
+    if copy_tree:
+        tree = copy.deepcopy(tree)
     require(tree['serializeData']['clothType'].data == 1, 'Physics requires a native BoneCloth template')
     clear_references(tree, keep_script=True)
     # Donor prebuild topology belongs to the donor's bones. It is never copied
@@ -171,8 +172,10 @@ def cloth_template(tree, group):
     return tree
 
 
-def collider_template(tree, collider):
-    tree = copy.deepcopy(tree); clear_references(tree, keep_script=True)
+def collider_template(tree, collider, *, copy_tree=True):
+    if copy_tree:
+        tree = copy.deepcopy(tree)
+    clear_references(tree, keep_script=True)
     tree.set('m_Enabled', 1); tree.set('m_Name', collider['name'])
     tree.set('center', dict(x=0, y=0, z=0))
     a, b = collider['radius'], collider['endRadius']
@@ -196,17 +199,22 @@ def group_mesh_targets(group, mesh_bones, rules, object_parts):
     return sorted(result)
 
 
-def build_resource(source, evidence, document, skeleton, targets):
-    """Retain tiny native metadata, with no original Mesh or texture payloads."""
+def native_templates(evidence):
     templates = {}
     for component in evidence['components']:
         if component['type'] == 'BeyondBoneCloth' and component['fields']['serializeData']['clothType'] != 1: continue
-        templates.setdefault(component['type'], component)
+        templates.setdefault(component['type'], component['source'])
+    return templates
+
+
+def build_resource(source, evidence, document, skeleton, targets):
+    """Retain tiny native metadata, with no original Mesh or texture payloads."""
+    templates = native_templates(evidence)
     files, created = {}, {}
 
     def add(kind, identity, make):
         require(kind in templates, 'Source package lacks native Physics template: ' + kind)
-        cab, path_id = templates[kind]['source'].rsplit(':', 1)
+        cab, path_id = templates[kind].rsplit(':', 1)
         native = source.file({'native': {'cab': cab}})
         if cab not in files:
             files[cab] = copy.copy(native)
@@ -221,13 +229,14 @@ def build_resource(source, evidence, document, skeleton, targets):
     groups = []
     for group in document['groups']:
         require(group['id'] in targets and targets[group['id']], 'Physics lacks exact Mesh source targets')
-        cab, pid = add('BeyondBoneCloth', group['id'], lambda tree: cloth_template(tree, group))
+        cab, pid = add('BeyondBoneCloth', group['id'],
+                       lambda tree: cloth_template(tree, group, copy_tree=False))
         groups.append((group, cab, pid))
     colliders = []
     for collider in document['colliders']:
         require(collider['shape'] in ('SPHERE', 'CAPSULE'), 'Unsupported new collider shape')
         kind = 'BeyondBone' + ('Sphere' if collider['shape'] == 'SPHERE' else 'Capsule') + 'Collider'
-        cab, pid = add(kind, collider['id'], lambda tree: collider_template(tree, collider))
+        cab, pid = add(kind, collider['id'], lambda tree: collider_template(tree, collider, copy_tree=False))
         colliders.append((collider, cab, pid))
     w = Writer(); w.text(STRUCTURE); w.text(document['id'])
     w.n(len(skeleton))

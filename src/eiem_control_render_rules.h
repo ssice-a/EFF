@@ -8,6 +8,11 @@
 #include <set>
 
 namespace EiemControlRenderRules {
+enum class EventSource : unsigned { Keyboard, PanelShortcut, Panel, Animation, ExternalShortcut, External, Count };
+constexpr unsigned SourceBit(EventSource source){return 1u<<static_cast<unsigned>(source);}
+constexpr unsigned AllSources=SourceBit(EventSource::Count)-1;
+constexpr unsigned ShortcutSources=SourceBit(EventSource::Keyboard)|SourceBit(EventSource::PanelShortcut)|
+                                   SourceBit(EventSource::ExternalShortcut);
 struct Dissolve {
   struct Cutoff {
     std::string position, direction;
@@ -28,7 +33,7 @@ struct DissolveRule {
   DissolveProfiles profiles;
   std::shared_ptr<EiemExpression> enabled;
   int priority=0;
-  bool keyboardOnly=true;
+  unsigned sources=SourceBit(EventSource::Keyboard);
   std::string id;
 };
 struct MaterialOverride {
@@ -50,7 +55,8 @@ inline bool IsSection(const std::string& id) {
   return id.rfind("Dissolve",0)==0||id.rfind("CharacterSurface",0)==0;
 }
 inline bool IsRuleSection(const std::string& id) {
-  return id.rfind("Rule",0)==0||id.rfind("Transition",0)==0||id.rfind("ClothProfile",0)==0;
+  return id.rfind("Rule",0)==0||id.rfind("Transition",0)==0||id.rfind("ClothProfile",0)==0||
+         id.rfind("Bone",0)==0||id.rfind("Timeline",0)==0;
 }
 inline int Priority(const std::string& input) {
   double number=0;
@@ -105,7 +111,7 @@ inline DissolveRule ReadDissolve(const std::map<std::string,std::string>& fields
   rule.priority=Priority(get("priority","0"));
   const auto trigger=get("trigger","keyboard");
   check(trigger=="keyboard"||trigger=="shortcut","dissolve trigger must be keyboard or shortcut");
-  rule.keyboardOnly=trigger=="keyboard";
+  if(trigger=="shortcut")rule.sources=ShortcutSources;
   Dissolve profile;
   profile.seconds=Float(fields.at("seconds"));
   check(profile.seconds>=.05f&&profile.seconds<=2.f,"dissolve seconds must be 0.05 to 2");

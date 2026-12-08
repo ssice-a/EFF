@@ -10,8 +10,7 @@ constexpr const char* parts[]={"browCurveL","browCurveR","eyeCurveL","eyeCurveR"
 size_t Part(const std::string& control) {
   if(control.rfind("mouth_",0)==0)return 4;
   const auto suffix=std::string_view(control).substr(control.size()>7?control.size()-7:0);
-  const bool left=suffix=="_L_ctrl",right=suffix=="_R_ctrl";
-  Require(left||right,"facial control does not identify a side");
+  const bool right=suffix=="_R_ctrl";
   return (control.rfind("brow_",0)==0?0:2)+size_t(right);
 }
 
@@ -49,6 +48,7 @@ struct Api {
 } api;
 
 void BindDirectFace(void** assemblies,size_t count,void* core);
+void BindPresets(void** assemblies,size_t count);
 
 struct ReadbackApi {
   struct NativeArray {
@@ -186,6 +186,7 @@ bool Bind(void** assemblies,size_t count,void* core) {
             "native facial curve methods are unavailable");
     api=std::move(next);
     BindDirectFace(assemblies,count,core);
+    BindPresets(assemblies,count);
     BindReadback(assemblies,count,core);
     return true;
   } catch(const std::exception& error) {
@@ -206,18 +207,45 @@ using EiemAuthorBoneAnimation::TransformSample;
 
 struct FaceOffset {FaceVector position{},rotation{},scale{};};
 
-TransformSample ComposeFaceBone(const FaceOffset& base,const FaceOffset& offset) {
+Rotation MayaQuaternion(const FaceVector& rotation) {
   // Avatar rotations use Maya Euler angles in degrees. Match the Blender preview.
   constexpr float halfRadians=0.00872664626f;
-  const auto x=(base.rotation[0]+offset.rotation[0])*halfRadians;
-  const auto y=-(base.rotation[1]+offset.rotation[1])*halfRadians;
-  const auto z=-(base.rotation[2]+offset.rotation[2])*halfRadians;
+  const auto x=rotation[0]*halfRadians;
+  const auto y=-rotation[1]*halfRadians;
+  const auto z=-rotation[2]*halfRadians;
   using EiemAuthorBoneAnimation::Multiply;
-  const auto q=Multiply(Multiply({0,0,std::sin(z),std::cos(z)},{0,std::sin(y),0,std::cos(y)}),
-                        {std::sin(x),0,0,std::cos(x)});
+  return Multiply(Multiply({0,0,std::sin(z),std::cos(z)},{0,std::sin(y),0,std::cos(y)}),
+                  {std::sin(x),0,0,std::cos(x)});
+}
+
+TransformSample ComposeFaceBone(const FaceOffset& base,const FaceOffset& offset) {
+  const auto q=MayaQuaternion({base.rotation[0]+offset.rotation[0],
+                               base.rotation[1]+offset.rotation[1],
+                               base.rotation[2]+offset.rotation[2]});
   return {base.position[0]+offset.position[0],base.position[1]+offset.position[1],base.position[2]+offset.position[2],
           q[0],q[1],q[2],q[3],
           base.scale[0]+offset.scale[0],base.scale[1]+offset.scale[1],base.scale[2]+offset.scale[2]};
+}
+
+TransformSample ComposeAdditiveFaceBone(const TransformSample& current,const FaceOffset& rest,const FaceOffset& offset) {
+  using EiemAuthorBoneAnimation::Multiply;
+  using EiemAuthorBoneAnimation::Normalize;
+  const auto qRest=Normalize(MayaQuaternion(rest.rotation));
+  const auto qRestInv=Rotation{-qRest[0],-qRest[1],-qRest[2],qRest[3]};
+  const auto qTarget=Normalize(MayaQuaternion({rest.rotation[0]+offset.rotation[0],
+                                               rest.rotation[1]+offset.rotation[1],
+                                               rest.rotation[2]+offset.rotation[2]}));
+  const auto qDelta=Multiply(qRestInv,qTarget);
+  const auto qOut=Normalize(Multiply({current[3],current[4],current[5],current[6]},qDelta));
+  return {current[0]+offset.position[0],current[1]+offset.position[1],current[2]+offset.position[2],
+          qOut[0],qOut[1],qOut[2],qOut[3],
+          current[7]+offset.scale[0],current[8]+offset.scale[1],current[9]+offset.scale[2]};
+}
+
+bool SameFaceSample(const TransformSample& a,const TransformSample& b) {
+  return std::equal(a.begin(),a.begin()+3,b.begin())&&
+         RuntimeBones::SameRotation({a[3],a[4],a[5],a[6]},{b[3],b[4],b[5],b[6]})&&
+         std::equal(a.begin()+7,a.end(),b.begin()+7);
 }
 
 struct DirectFaceApi {
@@ -405,6 +433,628 @@ struct DirectFacePose {
     *this={};
   }
 };
+
+struct FaceLayerState {
+  struct Entry {
+    std::string control;
+    float weight=0;
+    EiemControlProgram::FaceRule::Mode mode=EiemControlProgram::FaceRule::Mode::Override;
+  };
+  std::vector<Entry> entries;
+  bool fullReplace=false;
+
+  bool HasWork() const {return fullReplace||!entries.empty();}
+
+  void BeginReplacePreset() {
+    entries.clear();
+    fullReplace=true;
+  }
+
+  void SetControl(const std::string& control,float weight,EiemControlProgram::FaceRule::Mode mode) {
+    using Mode=EiemControlProgram::FaceRule::Mode;
+    weight=std::clamp(weight,0.f,1.f);
+    if(mode==Mode::Replace)fullReplace=true;
+    if(mode==Mode::Additive&&weight<=0.f)return;
+    entries.push_back({control,weight,mode});
+  }
+};
+
+struct DynamicDirectFacePose {
+  struct Bone {
+    Ref transform;
+    FaceOffset rest;
+    std::optional<TransformSample> before,applied;
+  };
+  struct ControlDelta {
+    int boneId=-1;
+    FaceOffset offset;
+  };
+  struct Control {
+    uint32_t part=0;
+    std::vector<ControlDelta> deltas;
+  };
+  std::map<int,Bone> bones;
+  std::map<uint32_t,std::vector<int>> partBones;
+  std::map<std::string,Control> controls;
+  std::set<int> dirtyBones;
+
+  void Clear() noexcept {
+    bones.clear();
+    partBones.clear();
+    controls.clear();
+    dirtyBones.clear();
+  }
+
+  void Bind(void* avatar,const std::function<void*(int,size_t)>& resolve) {
+    Clear();
+    if(!avatar)return;
+    const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,api.controlNames));
+    const auto mappings=FullResourceReload::ReferenceArray(ReadReference(avatar,api.mappings),names.size());
+    const auto neutral=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.basePose));
+    std::map<int,size_t> bases;
+    for(size_t i=0;i<neutral.size();++i)
+      if(neutral[i])bases.emplace(DirectFacePose::Integer(neutral[i],directFaceApi.boneId),i);
+    for(const auto& [id,slot]:bases){
+      if(id<0)continue;
+      auto transform=resolve(id,slot);
+      if(!RuntimeShapes::Alive(transform))continue;
+      bones.emplace(id,Bone{Ref::Make(transform,true),DirectFacePose::Offset(neutral[slot]),{},{}});
+    }
+    if(bones.empty())return;
+    std::map<uint32_t,std::set<int>> uniquePartBones;
+    for(size_t i=0;i<names.size();++i){
+      if(!names[i]||!mappings[i])continue;
+      auto controlName=String(names[i]);
+      if(controlName.empty())continue;
+      uint32_t part=0;
+      if(api.mappingPart)il2cpp_field_get_value(mappings[i],api.mappingPart,&part);
+      Control entry{part,{}};
+      auto array=ReadReference(mappings[i],directFaceApi.mappingBones);
+      if(array)for(auto row:FullResourceReload::ReferenceArray(array)){
+        if(!row)continue;
+        auto id=DirectFacePose::Integer(row,directFaceApi.boneId);
+        auto base=bases.find(id);
+        if(id<0||base==bases.end()||!bones.count(id)||
+           DirectFacePose::Integer(neutral[base->second],directFaceApi.boneHash)!=
+           DirectFacePose::Integer(row,directFaceApi.boneHash))continue;
+        const auto offset=DirectFacePose::Offset(row);
+        if(std::any_of(offset.position.begin(),offset.position.end(),[](float value){return std::abs(value)>1.f;})||
+           (offset.position==FaceVector{}&&offset.rotation==FaceVector{}&&offset.scale==FaceVector{}))continue;
+        entry.deltas.push_back({id,offset});
+        if(part)uniquePartBones[part].insert(id);
+      }
+      controls.emplace(std::move(controlName),std::move(entry));
+    }
+    for(const auto& [part,ids]:uniquePartBones)
+      partBones.emplace(part,std::vector<int>(ids.begin(),ids.end()));
+    RuntimeBones::BindMethods();
+  }
+
+  void BuildForCore(void* core,void* avatar,const std::set<void*>& excluded={},
+                    const std::function<void*(void*)>& targetFor={}) {
+    if(!directFaceApi.complete||!core||!avatar)return;
+    Call(directFaceApi.complete,core);
+    const auto transforms=FullResourceReload::ReferenceArray(ReadReference(core,directFaceApi.transforms));
+    Bind(avatar,[&](int id,size_t){
+      void* args[]={&id};
+      const auto slot=Scalar<int>(directFaceApi.boneIndex,core,args);
+      auto transform=slot<0||size_t(slot)>=transforms.size()?nullptr:transforms[slot];
+      if(!RuntimeShapes::Alive(transform)||excluded.count(transform))return static_cast<void*>(nullptr);
+      return targetFor?targetFor(transform):transform;
+    });
+  }
+
+  void BuildForNamedTargets(void* avatar,const std::map<std::string,void*>& targets,
+                            const std::set<void*>& excluded={},
+                            const std::function<void*(void*)>& targetFor={}) {
+    if(!directFaceApi.boneNames||!avatar)return;
+    const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.boneNames));
+    const auto neutral=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.basePose));
+    Require(names.size()==neutral.size(),"facial Avatar bone names and base pose differ");
+    Bind(avatar,[&](int,size_t slot){
+      if(slot>=names.size()||!names[slot])return static_cast<void*>(nullptr);
+      auto found=targets.find(String(names[slot]));
+      if(found==targets.end()||!found->second||excluded.count(found->second))return static_cast<void*>(nullptr);
+      return targetFor?targetFor(found->second):found->second;
+    });
+  }
+
+  void ResolveControls(const std::string& name,std::vector<const Control*>& out) const {
+    if(auto found=controls.find(name);found!=controls.end()){out.push_back(&found->second);return;}
+    const bool sided=name.rfind("eye_",0)==0||name.rfind("brow_",0)==0;
+    const bool endsCtrl=name.size()>5&&name.compare(name.size()-5,5,"_ctrl")==0;
+    if(sided){
+      const bool hasSide=name.size()>7&&(name.compare(name.size()-7,7,"_L_ctrl")==0||name.compare(name.size()-7,7,"_R_ctrl")==0);
+      if(endsCtrl&&!hasSide){
+        const auto stem=name.substr(0,name.size()-5);
+        if(auto left=controls.find(stem+"_L_ctrl");left!=controls.end())out.push_back(&left->second);
+        if(auto right=controls.find(stem+"_R_ctrl");right!=controls.end())out.push_back(&right->second);
+        return;
+      }
+      if(!endsCtrl){
+        if(auto exact=controls.find(name+"_ctrl");exact!=controls.end()){out.push_back(&exact->second);return;}
+        if(auto left=controls.find(name+"_L_ctrl");left!=controls.end())out.push_back(&left->second);
+        if(auto right=controls.find(name+"_R_ctrl");right!=controls.end())out.push_back(&right->second);
+        return;
+      }
+    }else if(!endsCtrl&&name.rfind("mouth_",0)==0){
+      if(auto exact=controls.find(name+"_ctrl");exact!=controls.end())out.push_back(&exact->second);
+    }
+  }
+
+  static void RestoreBoneTransform(Bone& bone) noexcept {
+    if(!bone.before||!bone.applied)return;
+    try {
+      auto transform=bone.transform.Get();
+      if(RuntimeShapes::Alive(transform)){
+        const auto current=DirectFacePose::Current(transform);
+        auto restored=current;
+        const auto& applied=*bone.applied;
+        const auto& before=*bone.before;
+        if(std::equal(current.begin(),current.begin()+3,applied.begin()))
+          std::copy_n(before.begin(),3,restored.begin());
+        if(RuntimeBones::SameRotation({current[3],current[4],current[5],current[6]},
+                                      {applied[3],applied[4],applied[5],applied[6]}))
+          std::copy_n(before.begin()+3,4,restored.begin()+3);
+        if(std::equal(current.begin()+7,current.end(),applied.begin()+7))
+          std::copy_n(before.begin()+7,3,restored.begin()+7);
+        if(restored!=current)RuntimeBones::Write(transform,restored);
+      }
+    }catch(const std::exception& error){Log("[GAME-FACE-GAP] restore direct bone=%s",error.what());}
+    bone.before.reset();
+    bone.applied.reset();
+  }
+
+  void Apply(void* core,const FaceLayerState& state,bool display=false,bool stableDisplayBase=false) {
+    if(bones.empty())return;
+    if(!display&&core&&directFaceApi.complete)Call(directFaceApi.complete,core);
+    using Mode=EiemControlProgram::FaceRule::Mode;
+    std::map<const Control*,float> activeOverrides,activeAdditives;
+    uint32_t replacedParts=0;
+    std::vector<const Control*> resolved;
+    for(const auto& entry:state.entries){
+      resolved.clear();
+      ResolveControls(entry.control,resolved);
+      for(const auto* ctrl:resolved){
+        if(entry.mode==Mode::Additive){
+          if(entry.weight<=0.f)continue;
+          if(auto existing=activeOverrides.find(ctrl);existing!=activeOverrides.end())
+            existing->second=std::clamp(existing->second+entry.weight,0.f,1.f);
+          else
+            activeAdditives[ctrl]=std::clamp(activeAdditives[ctrl]+entry.weight,0.f,1.f);
+        }else{
+          replacedParts|=ctrl->part;
+          activeOverrides[ctrl]=std::clamp(entry.weight,0.f,1.f);
+          activeAdditives.erase(ctrl);
+        }
+      }
+    }
+    std::set<int> replacedBones;
+    if(state.fullReplace){
+      for(const auto& [id,bone]:bones)replacedBones.insert(id);
+    }else{
+      if(replacedParts)for(const auto& [part,ids]:partBones)
+        if((part&replacedParts)!=0)replacedBones.insert(ids.begin(),ids.end());
+      for(const auto& [ctrl,weight]:activeOverrides)
+        for(const auto& delta:ctrl->deltas)replacedBones.insert(delta.boneId);
+    }
+    std::map<int,FaceOffset> overrideAcc,additiveAcc;
+    const auto accumulate=[](FaceOffset& dst,const FaceOffset& src,float w){
+      for(size_t axis=0;axis<3;++axis){
+        dst.position[axis]+=src.position[axis]*w;
+        dst.rotation[axis]+=src.rotation[axis]*w;
+        dst.scale[axis]+=src.scale[axis]*w;
+      }
+    };
+    for(const auto& [ctrl,weight]:activeOverrides){
+      if(weight<=0.f)continue;
+      for(const auto& delta:ctrl->deltas)accumulate(overrideAcc[delta.boneId],delta.offset,weight);
+    }
+    for(const auto& [ctrl,weight]:activeAdditives){
+      for(const auto& delta:ctrl->deltas){
+        if(replacedBones.count(delta.boneId))accumulate(overrideAcc[delta.boneId],delta.offset,weight);
+        else accumulate(additiveAcc[delta.boneId],delta.offset,weight);
+      }
+    }
+    if(!display&&!dirtyBones.empty()){
+      for(auto it=dirtyBones.begin();it!=dirtyBones.end();){
+        const int id=*it;
+        if(replacedBones.count(id)||additiveAcc.count(id)){++it;continue;}
+        if(auto found=bones.find(id);found!=bones.end())RestoreBoneTransform(found->second);
+        it=dirtyBones.erase(it);
+      }
+    }
+    for(int id:replacedBones){
+      auto found=bones.find(id);
+      if(found==bones.end())continue;
+      auto& bone=found->second;
+      auto acc=overrideAcc.find(id);
+      if(stableDisplayBase&&acc==overrideAcc.end()&&bone.applied)continue;
+      auto transform=bone.transform.Get();
+      if(!RuntimeShapes::Alive(transform))continue;
+      const auto target=ComposeFaceBone(bone.rest,acc==overrideAcc.end()?FaceOffset{}:acc->second);
+      if(!display){
+        const auto current=DirectFacePose::Current(transform);
+        if(!bone.applied||!SameFaceSample(current,*bone.applied))bone.before=current;
+        if(bone.applied&&SameFaceSample(current,target)){dirtyBones.insert(id);continue;}
+      }
+      bone.applied=target;
+      dirtyBones.insert(id);
+      RuntimeBones::Write(transform,target);
+    }
+    for(const auto& [id,offset]:additiveAcc){
+      auto found=bones.find(id);
+      if(found==bones.end())continue;
+      auto& bone=found->second;
+      auto transform=bone.transform.Get();
+      if(!RuntimeShapes::Alive(transform))continue;
+      TransformSample basePose;
+      if(display){
+        basePose=DirectFacePose::Current(transform);
+      }else{
+        const auto current=DirectFacePose::Current(transform);
+        if(!bone.applied||!SameFaceSample(current,*bone.applied))bone.before=current;
+        basePose=*bone.before;
+      }
+      const auto target=ComposeAdditiveFaceBone(basePose,bone.rest,offset);
+      bone.applied=target;
+      dirtyBones.insert(id);
+      RuntimeBones::Write(transform,target);
+    }
+  }
+
+  void Restore(void* core) noexcept {
+    if(dirtyBones.empty())return;
+    if(core&&directFaceApi.complete)try {
+      if(!api.ready||Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
+    }catch(const std::exception& error){
+      Log("[GAME-FACE-GAP] complete dynamic pose=%s",error.what());
+      dirtyBones.clear();
+      return;
+    }
+    for(int id:dirtyBones)if(auto found=bones.find(id);found!=bones.end())RestoreBoneTransform(found->second);
+    dirtyBones.clear();
+  }
+};
+
+struct NativeFacePresets {
+  struct ListAccess {
+    void *field=nullptr,*items=nullptr,*size=nullptr;
+    bool valueType=false;
+    size_t elemSize=0,nameOffset=0,valueOffset=0;
+    void *nameField=nullptr,*valueField=nullptr;
+  };
+  struct PresetData {
+    bool isAnim=false;
+    float duration=0;
+    std::vector<std::pair<std::string,float>> staticControls;
+    std::vector<std::pair<std::string,Ref>> curves;
+  };
+  struct Request {
+    FullResourceReload::Lease lease;
+    PresetData data;
+    std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
+    bool ready=false,failed=false;
+    int used=-1;
+  };
+  Ref emotionType,poseType,animType,scriptableType;
+  void *exists=nullptr,*emotionPose=nullptr,*posePose=nullptr,*animDuration=nullptr,*curveEvaluate=nullptr;
+  std::array<ListAccess,6> poseLists{},curveLists{};
+  bool installed=false;
+  std::map<std::string,Request> requests;
+
+  static void* FindAnyClass(const char* name,void** assemblies,size_t count) {
+    if(auto found=FindClass("Beyond.Gameplay.Core",name,assemblies,count))return found;
+    if(auto found=FindClass("Beyond.Gameplay.View.SkeletalMorph",name,assemblies,count))return found;
+    return FindClass("Beyond.Gameplay",name,assemblies,count);
+  }
+
+  static void* OptionalField(void* klass,const char* name) {
+    for(unsigned d=0;klass&&d<32;++d,klass=il2cpp_class_get_parent(klass)){
+      void* it=nullptr;
+      while(auto f=il2cpp_class_get_fields(klass,&it)){
+        auto n=il2cpp_field_get_name(f);
+        if(n&&!std::strcmp(n,name)&&!(il2cpp_field_get_flags(f)&0x10))return f;
+      }
+    }
+    return nullptr;
+  }
+
+  static ListAccess BindList(void* ownerClass,const char* fieldName,const char* valueFieldName,bool expectFloat) {
+    ListAccess access;
+    auto field=OptionalField(ownerClass,fieldName);
+    if(!field)return access;
+    auto listClass=il2cpp_class_from_type(il2cpp_field_get_type(field));
+    if(!listClass)return access;
+    void* elementClass=nullptr;
+    if(auto items=OptionalField(listClass,"_items")){
+      auto size=OptionalField(listClass,"_size");
+      if(!size)return access;
+      auto arrayClass=il2cpp_class_from_type(il2cpp_field_get_type(items));
+      elementClass=arrayClass?il2cpp_class_get_element_class(arrayClass):nullptr;
+      access.items=items;
+      access.size=size;
+    }else{
+      elementClass=il2cpp_class_get_element_class(listClass);
+    }
+    if(!elementClass)return access;
+    auto nameField=OptionalField(elementClass,"_ctrlName");
+    if(!nameField)nameField=OptionalField(elementClass,"ctrlName");
+    auto valField=OptionalField(elementClass,valueFieldName);
+    if(!valField&&valueFieldName[0]=='_')valField=OptionalField(elementClass,valueFieldName+1);
+    if(!nameField||!valField)return access;
+    access.field=field;
+    access.nameField=nameField;
+    access.valueField=valField;
+    access.valueType=FullResourceReload::InheritsClass(elementClass,"System","ValueType");
+    if(access.valueType){
+      uint32_t alignment=0;
+      access.elemSize=il2cpp_class_value_size(elementClass,&alignment);
+      access.nameOffset=il2cpp_field_get_offset(nameField)-2*sizeof(void*);
+      access.valueOffset=il2cpp_field_get_offset(valField)-2*sizeof(void*);
+      if(access.elemSize<sizeof(void*)||access.nameOffset+sizeof(void*)>access.elemSize||
+         access.valueOffset+(expectFloat?sizeof(float):sizeof(void*))>access.elemSize)return {};
+    }
+    return access;
+  }
+
+  template<class Visitor>
+  static void ForEachItem(void* owner,const ListAccess& access,const Visitor& visit) {
+    if(!owner||!access.field)return;
+    auto container=Ref::Make(ReadReference(owner,access.field),false);
+    if(!container.Get())return;
+    void* array=container.Get();
+    size_t count=0;
+    if(access.items){
+      int listSize=0;
+      il2cpp_field_get_value(container.Get(),access.size,&listSize);
+      if(listSize<=0)return;
+      auto backing=Ref::Make(ReadReference(container.Get(),access.items),false);
+      if(!backing.Get())return;
+      size_t capacity=0;
+      if(!ArrayLength(backing.Get(),&capacity)||size_t(listSize)>capacity)return;
+      count=size_t(listSize);
+      array=backing.Get();
+      if(access.valueType){
+        const auto* bytes=static_cast<const char*>(array)+32;
+        for(size_t i=0;i<count;++i){
+          const auto* row=bytes+i*access.elemSize;
+          void* namePtr=nullptr;
+          if(!CopyRaw(row+access.nameOffset,&namePtr,sizeof(namePtr))||!namePtr)continue;
+          visit(String(namePtr),row+access.valueOffset,true);
+        }
+      }else{
+        for(size_t i=0;i<count;++i){
+          void* item=nullptr;
+          if(!CopyRaw(static_cast<const char*>(array)+32+i*sizeof(void*),&item,sizeof(item))||!item)continue;
+          auto nameObj=ReadReference(item,access.nameField);
+          if(!nameObj)continue;
+          visit(String(nameObj),item,false);
+        }
+      }
+      return;
+    }
+    if(!ArrayLength(array,&count)||!count)return;
+    if(access.valueType){
+      const auto* bytes=static_cast<const char*>(array)+32;
+      for(size_t i=0;i<count;++i){
+        const auto* row=bytes+i*access.elemSize;
+        void* namePtr=nullptr;
+        if(!CopyRaw(row+access.nameOffset,&namePtr,sizeof(namePtr))||!namePtr)continue;
+        visit(String(namePtr),row+access.valueOffset,true);
+      }
+    }else{
+      for(auto item:FullResourceReload::ReferenceArray(array)){
+        if(!item)continue;
+        auto nameObj=ReadReference(item,access.nameField);
+        if(!nameObj)continue;
+        visit(String(nameObj),item,false);
+      }
+    }
+  }
+
+  void Bind(void** assemblies,size_t count) {
+    try {
+      namespace R=FullResourceReload;
+      auto manager=FindClass("Beyond.Resource","ResourceManager",assemblies,count);
+      if(!manager||!R::api.load||!R::api.get||!R::api.done||!R::api.dispose)return;
+      exists=Exact(manager,"CheckExists",{"System.String","Beyond.Resource.RootCategory"},"System.Boolean",true);
+      if(!exists)return;
+      auto scriptable=FindClass("UnityEngine","ScriptableObject",assemblies,count);
+      if(scriptable)scriptableType=R::Type(scriptable);
+      auto emotion=FindAnyClass("SkeletalMorphEmotionSO",assemblies,count);
+      auto poseSo=FindAnyClass("SkeletalMorphPoseSO",assemblies,count);
+      auto animSo=FindAnyClass("SkeletalMorphAnimSO",assemblies,count);
+      void* poseClass=nullptr;
+      if(emotion){
+        emotionType=R::Type(emotion);
+        emotionPose=OptionalField(emotion,"_pose");
+        if(emotionPose)poseClass=il2cpp_class_from_type(il2cpp_field_get_type(emotionPose));
+      }
+      if(poseSo){
+        poseType=R::Type(poseSo);
+        posePose=OptionalField(poseSo,"_pose");
+        if(!poseClass&&posePose)poseClass=il2cpp_class_from_type(il2cpp_field_get_type(posePose));
+      }
+      constexpr const char* poseNames[]={"_browValueL","_browValueR","_eyeValueL","_eyeValueR","_mouthValue","_otherValue"};
+      if(poseClass)for(size_t i=0;i<poseLists.size();++i)
+        poseLists[i]=BindList(poseClass,poseNames[i],"_value",true);
+      constexpr const char* curveNames[]={"_browCurveL","_browCurveR","_eyeCurveL","_eyeCurveR","_mouthCurve","_otherCurve"};
+      if(animSo&&api.curveClass){
+        animType=R::Type(animSo);
+        animDuration=OptionalField(animSo,"_duration");
+        curveEvaluate=Exact(api.curveClass,"Evaluate",{"System.Single"},"System.Single",false);
+        for(size_t i=0;i<curveLists.size();++i)
+          curveLists[i]=BindList(animSo,curveNames[i],"_curve",false);
+      }
+      installed=bool(emotionPose||posePose||(animType.Get()&&curveEvaluate));
+      Log("[GAME-FACE-PRESET-READY] emotion=%d pose=%d anim=%d",
+          int(emotionPose!=nullptr),int(posePose!=nullptr),int(animType.Get()&&curveEvaluate));
+    }catch(const std::exception& error){Log("[GAME-FACE-PRESET-GAP] install=%s",error.what());}
+  }
+
+  void Start(Request& request,const std::string& expression) {
+    namespace R=FullResourceReload;
+    auto normalized=R::NormalizeAssetPath(expression);
+    std::vector<std::pair<std::string,void*>> candidates;
+    const auto withAsset=[](std::string p){
+      if(p.size()<6||p.compare(p.size()-6,6,".asset")!=0)p+=".asset";
+      return p;
+    };
+    const std::string base="assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphanim/";
+    if(normalized.find('/')!=std::string::npos){
+      auto path=withAsset(normalized);
+      if(path.rfind("assets/",0)==0)candidates.emplace_back(path,scriptableType.Get());
+      else{
+        candidates.emplace_back(base+path,scriptableType.Get());
+        candidates.emplace_back("assets/beyond/dynamicassets/gamedata/skeletalmorph/"+path,scriptableType.Get());
+      }
+    }else{
+      const auto assetFile=withAsset(normalized);
+      if(emotionType.Get())candidates.emplace_back(base+"emotion/"+assetFile,emotionType.Get());
+      if(poseType.Get())candidates.emplace_back(base+"pose/"+assetFile,poseType.Get());
+      if(animType.Get())candidates.emplace_back(base+"morphanimation/"+assetFile,animType.Get());
+    }
+    std::string selected;
+    void* targetType=nullptr;
+    for(const auto& [path,type]:candidates){
+      if(!type)continue;
+      auto name=Ref::Make(il2cpp_string_new(path.c_str()),false);
+      void* args[]={name.Get(),R::api.rootCategory.Data()};
+      if(!Scalar<unsigned char>(exists,nullptr,args))continue;
+      selected=path;
+      targetType=type;
+      break;
+    }
+    Require(!selected.empty(),"native facial preset absent from current resource catalog: "+expression);
+    request.lease.pathHash=R::Path(selected);
+    void* args[]={R::Self(request.lease.pathHash,R::api.pathClass),targetType,R::api.rootCategory.Data(),R::api.priority.Data()};
+    request.lease.handle=Ref::Make(Call(R::api.load,nullptr,args),false);
+    Require(request.lease.handle.Get(),"native facial preset request unavailable: "+selected);
+    Log("[GAME-FACE-PRESET] requested expr=%s path=%s",expression.c_str(),selected.c_str());
+  }
+
+  void ExtractPose(void* poseObj,PresetData& out) const {
+    if(!poseObj)return;
+    for(const auto& access:poseLists){
+      ForEachItem(poseObj,access,[&](std::string name,const void* source,bool isValue){
+        float value=0;
+        if(isValue){if(!CopyRaw(source,&value,sizeof(value)))return;}
+        else il2cpp_field_get_value(const_cast<void*>(source),access.valueField,&value);
+        if(!name.empty()&&std::isfinite(value))out.staticControls.emplace_back(std::move(name),value);
+      });
+    }
+  }
+
+  void ExtractAnim(void* animObj,PresetData& out) const {
+    out.isAnim=true;
+    float duration=0;
+    if(animDuration)il2cpp_field_get_value(animObj,animDuration,&duration);
+    out.duration=(std::isfinite(duration)&&duration>0.f)?duration:0.f;
+    for(const auto& access:curveLists){
+      ForEachItem(animObj,access,[&](std::string name,const void* source,bool isValue){
+        void* curvePtr=nullptr;
+        if(isValue){if(!CopyRaw(source,&curvePtr,sizeof(curvePtr)))return;}
+        else curvePtr=ReadReference(const_cast<void*>(source),access.valueField);
+        if(!name.empty()&&curvePtr)out.curves.emplace_back(std::move(name),Ref::Make(curvePtr,false));
+      });
+    }
+  }
+
+  void Poll(Request& request,bool use) {
+    namespace R=FullResourceReload;
+    auto& lease=request.lease;
+    if(lease.done||!lease.handle.Get())return;
+    const auto self=R::Self(lease.handle,R::api.handleClass);
+    if(!Scalar<unsigned char>(R::api.done,self))return;
+    lease.done=true;
+    if(!use)return;
+    Require(!Scalar<unsigned char>(R::api.error,self),"native facial preset request failed");
+    auto asset=Ref::Make(Call(R::api.get,self),false);
+    Require(RuntimeShapes::Alive(asset.Get()),"native facial preset asset is null");
+    auto klass=il2cpp_object_get_class(asset.Get());
+    const auto className=klass&&il2cpp_class_get_name(klass)?std::string_view(il2cpp_class_get_name(klass)):std::string_view{};
+    if(emotionPose&&(className=="SkeletalMorphEmotionSO"||R::InheritsClass(klass,"Beyond.Gameplay.Core","SkeletalMorphEmotionSO"))){
+      ExtractPose(ReadReference(asset.Get(),emotionPose),request.data);
+      request.ready=true;
+      return;
+    }
+    if(posePose&&(className=="SkeletalMorphPoseSO"||R::InheritsClass(klass,"Beyond.Gameplay.Core","SkeletalMorphPoseSO"))){
+      ExtractPose(ReadReference(asset.Get(),posePose),request.data);
+      request.ready=true;
+      return;
+    }
+    if(curveEvaluate&&(className=="SkeletalMorphAnimSO"||R::InheritsClass(klass,"Beyond.Gameplay.Core","SkeletalMorphAnimSO"))){
+      ExtractAnim(asset.Get(),request.data);
+      request.started=std::chrono::steady_clock::now();
+      request.ready=true;
+      return;
+    }
+    throw std::runtime_error("unsupported native facial preset asset type");
+  }
+
+  void Evaluate(const std::string& expression,float scale,int frame,
+                FaceLayerState& state,EiemControlProgram::FaceRule::Mode mode) noexcept {
+    if(expression.empty())return;
+    auto [entry,inserted]=requests.try_emplace(expression);
+    auto& request=entry->second;
+    request.used=frame;
+    if(inserted&&!request.ready){
+      if(!installed){request.failed=true;return;}
+      try{Start(request,expression);}
+      catch(const std::exception& error){
+        request.failed=true;
+        Log("[GAME-FACE-PRESET-GAP] expr=%s reason=%s",expression.c_str(),error.what());
+        return;
+      }
+    }
+    if(request.failed)return;
+    if(!request.ready){
+      try{Poll(request,true);}
+      catch(const std::exception& error){
+        request.failed=true;
+        Log("[GAME-FACE-PRESET-GAP] expr=%s poll=%s",expression.c_str(),error.what());
+        return;
+      }
+    }
+    if(!request.ready)return;
+    if(mode==EiemControlProgram::FaceRule::Mode::Replace)state.BeginReplacePreset();
+    scale=std::clamp(scale,0.f,1.f);
+    if(!request.data.isAnim){
+      for(const auto& [ctrl,val]:request.data.staticControls)
+        state.SetControl(ctrl,val*scale,mode);
+      return;
+    }
+    if(!curveEvaluate)return;
+    const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-request.started).count();
+    float time=request.data.duration>0.f?float(std::fmod(std::max(0.0,elapsed),double(request.data.duration))):0.f;
+    for(const auto& [ctrl,curve]:request.data.curves){
+      auto curvePtr=curve.Get();
+      if(!curvePtr)continue;
+      try {
+        void* args[]={&time};
+        const auto val=Scalar<float>(curveEvaluate,curvePtr,args);
+        if(std::isfinite(val))state.SetControl(ctrl,val*scale,mode);
+      }catch(const std::exception&){break;}
+    }
+  }
+
+  void RetireUnused(int frame) noexcept {
+    for(auto it=requests.begin();it!=requests.end();){
+      auto item=it++;
+      auto& request=item->second;
+      if(request.used==frame)continue;
+      try {
+        Poll(request,false);
+        if(request.lease.handle.Get()&&!request.lease.done)continue;
+        FullResourceReload::Dispose(request.lease);
+        requests.erase(item);
+      }catch(const std::exception& error){Log("[GAME-FACE-PRESET-GAP] release=%s",error.what());}
+    }
+  }
+} presets;
+
+void BindPresets(void** assemblies,size_t count) {presets.Bind(assemblies,count);}
 
 struct PoseParts {
   void* core;

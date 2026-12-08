@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -6,6 +8,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <windows.h>
+#include <winioctl.h>
 
 namespace EiemDemandGenerationDiff {
 struct Target {
@@ -41,6 +44,28 @@ struct Mod {
 
 using Snapshot = std::map<std::string, Mod>;
 
+inline USN ReadFileUsn(HANDLE file) {
+  READ_FILE_USN_DATA versions{2, 3};
+  alignas(USN_RECORD_V3) BYTE record[1024];
+  DWORD bytes = 0;
+  if (!DeviceIoControl(file, FSCTL_READ_FILE_USN_DATA, &versions, sizeof(versions),
+                       record, sizeof(record), &bytes, nullptr) ||
+      bytes < sizeof(USN_RECORD_COMMON_HEADER))
+    return 0;
+  USN_RECORD_COMMON_HEADER header{};
+  std::memcpy(&header, record, sizeof(header));
+  size_t offset = 0;
+  switch (header.MajorVersion) {
+    case 2: offset = offsetof(USN_RECORD_V2, Usn); break;
+    case 3: offset = offsetof(USN_RECORD_V3, Usn); break;
+    default: return 0;
+  }
+  USN usn = 0;
+  if (header.RecordLength <= bytes && header.RecordLength >= offset + sizeof(usn))
+    std::memcpy(&usn, record + offset, sizeof(usn));
+  return usn;
+}
+
 inline std::string FileFingerprint(const std::filesystem::path& path) {
   HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -48,9 +73,16 @@ inline std::string FileFingerprint(const std::filesystem::path& path) {
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error("cannot fingerprint declared resource file: " + path.u8string());
   BY_HANDLE_FILE_INFORMATION info{};
-  bool read = GetFileInformationByHandle(file, &info) != 0;
+  const bool regular = GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+  FILE_BASIC_INFO basic{};
+  // Last-write time can be preserved by the authoring tool. Use filesystem
+  // change metadata, including the journal sequence when available.
+  const bool hasChangeTime = regular &&
+      GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic));
+  const USN usn = regular ? ReadFileUsn(file) : 0;
   CloseHandle(file);
-  if (!read || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+  if (!regular)
     throw std::runtime_error("declared resource is not a regular file: " + path.u8string());
   auto number = [](DWORD high, DWORD low) {
     return std::to_string((uint64_t(high) << 32) | low);
@@ -58,7 +90,9 @@ inline std::string FileFingerprint(const std::filesystem::path& path) {
   return number(info.nFileSizeHigh, info.nFileSizeLow) + "/" +
       number(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime) + "/" +
       std::to_string(info.dwVolumeSerialNumber) + "/" +
-      number(info.nFileIndexHigh, info.nFileIndexLow);
+      number(info.nFileIndexHigh, info.nFileIndexLow) + "/" +
+      std::to_string(hasChangeTime ? basic.ChangeTime.QuadPart : 0) + "/" +
+      std::to_string(usn);
 }
 
 struct Delta {

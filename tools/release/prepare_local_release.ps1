@@ -7,9 +7,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'local_game_deployment.ps1')
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-$finalRoot = Join-Path $repoRoot "bin\local-releases\$Tag"
+$finalRoot = if ($SkipDeployment) {
+    Join-Path $repoRoot "bin\local-package-checks\$Tag-$runId"
+} else {
+    Join-Path $repoRoot "bin\local-releases\$Tag"
+}
 $stageRoot = Join-Path $repoRoot "bin\.release-preparation-$Tag-$runId"
 $assets = Join-Path $stageRoot 'assets'
 $reportRoot = Join-Path $repoRoot 'bin\local-release-receipts'
@@ -79,18 +84,9 @@ try {
     }
 
     if (-not $SkipDeployment) {
-        $gamePlugin = 'D:\Hypergryph Launcher\games\Endfield Game\plugin'
+        $gamePlugin = Get-GamePluginDirectory
         if (-not (Test-Path -LiteralPath $gamePlugin -PathType Container)) { throw "Game plugin directory not found: $gamePlugin" }
-        $gameRoot = [IO.Path]::GetFullPath((Split-Path -Parent $gamePlugin)).TrimEnd('\') + '\'
-        $gameProcesses = @(Get-Process -Name @('NTEGame', 'Endfield', 'EndfieldGame') -ErrorAction SilentlyContinue | Where-Object {
-            $processPath = $null
-            try { $processPath = $_.Path } catch { }
-            if (-not $processPath) { return $true }
-            return [IO.Path]::GetFullPath($processPath).StartsWith($gameRoot, [StringComparison]::OrdinalIgnoreCase)
-        })
-        if ($gameProcesses.Count -gt 0) {
-            throw "Close the installed Endfield Game process normally before local DLL deployment. Running process: $($gameProcesses.ProcessName -join ', ')"
-        }
+        Assert-GameClosed $gamePlugin
     }
 
     New-Item -ItemType Directory -Force -Path $assets | Out-Null
@@ -111,8 +107,12 @@ try {
     $legacySpec = Join-Path $legacyRoot 'spec'
     $blenderTools = Join-Path $repoRoot 'tools\Blender'
     $nativeExport = Join-Path $blenderTools 'eiem_native_export.py'
+    $exportUpdate = Join-Path $blenderTools 'eiem_export_update.py'
     $formatModule = Join-Path $blenderTools 'eiem_format.py'
     $effectDocument = Join-Path $blenderTools 'eiem_effect_document.py'
+    $effectSource = Join-Path $blenderTools 'eiem_effect_source.py'
+    $effectNative = Join-Path $blenderTools 'eiem_effect_native.py'
+    $effectTopology = Join-Path $blenderTools 'eiem_effect_topology.py'
     $sharedResources = Join-Path $blenderTools 'eiem_shared_resources.py'
     $textureCompression = Join-Path $blenderTools 'eiem_texture_compression.py'
     $inputKeys = Join-Path $repoRoot 'tools\nativepack\input_keys.def'
@@ -120,13 +120,21 @@ try {
         '-m', 'PyInstaller', '--clean', '--noconfirm', '--onefile', '--console', '--name', 'eff_migrate_mods',
         '--paths', '.', '--paths', $blenderTools,
         '--add-data', "$nativeExport;tools/Blender",
+        '--add-data', "$exportUpdate;tools/Blender",
         '--add-data', "$formatModule;tools/Blender",
         '--add-data', "$effectDocument;tools/Blender",
+        '--add-data', "$effectSource;tools/Blender",
+        '--add-data', "$effectNative;tools/Blender",
+        '--add-data', "$effectTopology;tools/Blender",
         '--add-data', "$sharedResources;tools/Blender",
         '--add-data', "$textureCompression;tools/Blender",
         '--add-data', "$inputKeys;tools/nativepack",
         '--collect-all', 'PIL', '--hidden-import', 'eiem_native_export',
+        '--hidden-import', 'eiem_export_update',
         '--hidden-import', 'eiem_effect_document',
+        '--hidden-import', 'eiem_effect_source',
+        '--hidden-import', 'eiem_effect_native',
+        '--hidden-import', 'eiem_effect_topology',
         '--hidden-import', 'eiem_texture_compression', '--hidden-import', 'eiem_shared_resources',
         '--hidden-import', 'eiem_format', '--distpath', $legacyDist, '--workpath', $legacyWork,
         '--specpath', $legacySpec, 'tools/nativepack/migrate_launcher.py'
@@ -173,11 +181,15 @@ try {
     Invoke-BuiltSmoke 'tools\diagnostics\build_control_program_smoke.cmd' 'bin/control-program/smoke.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_runtime_author_catalog_smoke.cmd') 'Runtime author catalog regression build and run'
     Invoke-Checked 'python' @('tools/Blender/test_author_format3.py') 'Logical Mesh route export and publication regressions'
+    Invoke-Checked 'python' @('tools/Blender/test_eiem_vmd_face.py') 'VMD facial lookup table and conversion regressions'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_demand_generation_diff_smoke.cmd') 'Demand generation diff regression build and run'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_demand_resource_regressions.cmd') 'Demand resource regression build'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_native_random_access_smoke.cmd') 'Demand native stream and live author replacement regressions'
     Invoke-BuiltSmoke 'tools\diagnostics\build_runtime_shape_bridge_smoke.cmd' 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe'
+    Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--material-switch') 'Shared Renderer material switch regression'
     Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--global-cloth') 'Global native cloth lifecycle regression'
+    Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--bone-pose') 'Bone pose rule and multi-clip layering regression'
+    Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--face-override') 'Visual-only facial expression override regression'
     Invoke-BuiltSmoke 'tools\diagnostics\build_production_dll_load_smoke.cmd' 'bin/production-dll-load/production_dll_load_smoke.exe' @((Resolve-Path 'bin/resource-directory-entry-format3/eff.dll').Path, "$env:WINDIR\System32")
     Invoke-BuiltSmoke 'tools\diagnostics\build_compiled_mod_set_smoke.cmd' 'bin/compiled-mod-set/compiled_mod_set_smoke.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_ui_page_bind_smoke.cmd') 'Game UI page binding regression build'
@@ -190,13 +202,22 @@ try {
     Invoke-Checked 'python' @('tools/release/package_runtime.py', '--tag', $Tag, '--output', $assets) 'Clean game runtime package'
     Invoke-Checked 'python' @('tools/release/verify_release_assets.py', '--directory', $assets, '--tag', $Tag) 'Final release asset and source exclusion verification'
 
+    $runtimeArchive = Join-Path $assets "EFF_${Tag}_dll.zip"
     $assetReceipts = @(
-        (Get-AssetReceipt (Join-Path $assets "EFF_${Tag}_dll.zip")),
+        (Get-AssetReceipt $runtimeArchive),
         (Get-AssetReceipt $nativeArchive),
         (Get-AssetReceipt $manifest)
     )
+    $deployment = $null
+    if (-not $SkipDeployment) {
+        & (Join-Path $PSScriptRoot 'build_deploy_local.ps1') -Component Dll -UseExistingDllBuild
+        if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Local DLL deployment failed; no final preparation receipt was created' }
+        $evidence = & python (Join-Path $PSScriptRoot 'package_runtime.py') --verify-installed $gamePlugin --archive $runtimeArchive
+        if ($LASTEXITCODE -ne 0 -or -not $evidence) { throw 'Installed runtime does not match the release ZIP' }
+        $deployment = $evidence | ConvertFrom-Json
+    }
     $receipt = [ordered]@{
-        format = 'EFF_LOCAL_RELEASE_PREPARATION/1'
+        format = 'EFF_LOCAL_RELEASE_PREPARATION/2'
         tag = $Tag
         sourceCommit = $rootRevision
         submodules = $frameworkCommits
@@ -205,15 +226,14 @@ try {
         tests = 'Completed once locally before packaging; upload script does not build or run tests.'
         transcript = $transcript
         deploymentSkipped = [bool]$SkipDeployment
+        deployment = $deployment
     }
     $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stageRoot 'preparation.json') -Encoding UTF8
 
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $finalRoot) | Out-Null
     Move-Item -LiteralPath $stageRoot -Destination $finalRoot
-    if (-not $SkipDeployment) {
-        & (Join-Path $PSScriptRoot 'build_deploy_local.ps1') -Component Dll -UseExistingDllBuild
-        if (-not $?) { throw 'Local DLL deployment failed after release preparation' }
-        if ($LASTEXITCODE -ne 0) { throw "Local DLL deployment failed with exit code $LASTEXITCODE" }
+    if ($SkipDeployment) {
+        Write-Warning 'Packaging only: without verified local deployment these assets cannot be published.'
     }
     Write-Host "Local release assets are ready: $(Join-Path $finalRoot 'assets')" -ForegroundColor Green
     Write-Host "Local preparation receipt: $(Join-Path $finalRoot 'preparation.json')" -ForegroundColor Green

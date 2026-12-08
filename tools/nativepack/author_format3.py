@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import configparser
+from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import struct
+import zlib
 
 from .input_keys import chord_text as _chord_text, key_chord as _key_chord
 from .type_tree import require
@@ -289,7 +291,7 @@ def _decode_bone_animation_payload(payload, label):
 def _controls_resource(mod_id, parts, switches, material_clips, effects,
                        state_defaults=None, persistent_states=None,
                        key_bindings=None, bone_animations=(), return_state=False,
-                       preserved_controls=None, preserved_bindings=None):
+                       preserved_controls=None, preserved_bindings=None, effect_bundle_paths=None):
     preserve_state = state_defaults is not None
     defaults = {key: float(value) for key, value in (state_defaults or {}).items()}
     persistent = set(persistent_states or ()) if preserve_state else set()
@@ -449,6 +451,7 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                 high = low + max(1.0, abs(low) * 0.01)
             default(variable, samples[0])
             controls[variable] = (clip["label"] + " " + target["property"], low, high)
+            authored_controls.add(variable)
             require(variable not in animation["tracks"],
                     "duplicate mixed Animation target: " + identity + "/" + variable)
             animation["tracks"][variable] = samples
@@ -562,9 +565,10 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
         label = effect.get("label") or effect.get("id") or native["key"]
         for index, _bundle in enumerate(native["bundles"]):
             effect_bundle_labels.setdefault((native["key"], index), []).append(label)
-    effect_bundle_paths = named_resource_paths(
-        [(key + "_" + str(index), sorted(labels, key=str.casefold)[0] + "_" + str(index))
-         for (key, index), labels in effect_bundle_labels.items()], "effects", ".effres")
+    if effect_bundle_paths is None:
+        effect_bundle_paths = named_resource_paths(
+            [(key + "_" + str(index), sorted(labels, key=str.casefold)[0] + "_" + str(index))
+             for (key, index), labels in effect_bundle_labels.items()], "effects", ".effres")
 
     for effect in effects:
         prefab = effect.get("targetPrefab", "")
@@ -587,16 +591,18 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             require(not effect.get("bone") or target_bones,
                     "Format 3 bone-mounted Effect requires a source bone palette")
         identity = effect["id"]
-        variable = "$fx_" + _identifier(identity)
+        control_identity = effect.get('authorMounts', {}).get('root', identity)
+        variable = "$fx_" + _identifier(control_identity)
         default(variable, int(effect.get("autoplay", True)))
         controls[variable] = (effect["label"], 0.0, 1.0)
         keys = effect.get("keys") or ([effect["key"]] if effect.get("key") else [])
-        for index, chord in enumerate(keys):
-            bindings.append(("KeyRuntime" + _identifier(identity) + ("" if index == 0 else "_K" + str(index + 1)),
-                variable, "cycle", *_key_chord(chord), 1.0, "", [0.0, 1.0]))
+        if identity == control_identity:
+            for index, chord in enumerate(keys):
+                bindings.append(("KeyRuntime" + _identifier(identity) + ("" if index == 0 else "_K" + str(index + 1)),
+                    variable, "cycle", *_key_chord(chord), 1.0, "", [0.0, 1.0]))
         native = effect["native"]
         runtime_part = _effect_runtime_part(effect, parts)
-        row = dict(id=identity, label=effect["label"], part=runtime_part,
+        row = dict(id=identity, controlIdentity=control_identity, label=effect["label"], part=runtime_part,
                    bone=effect.get("bone", ""), variable=variable,
                    autoplay=bool(effect.get("autoplay", True)),
                    position=effect["position"], rotation=effect["rotation"], scale=effect["scale"],
@@ -756,20 +762,26 @@ def _resource_stem(label, identity):
     return stem[:96].rstrip(" .") or "Resource"
 
 
-def named_resource_paths(rows, directory, extension):
+def named_resource_paths(rows, directory, extension, *, existing=None, reserved=()):
     """Allocate readable, deterministic filenames independently of resource IDs."""
     allocated = {}
-    used = set()
+    existing = existing or {}
+    used = {path.casefold() for path in reserved} | {path.casefold() for path in existing.values()}
     normalized = [(str(identity), _resource_stem(label, identity))
                   for identity, label in rows]
     for identity, stem in sorted(normalized, key=lambda row: (row[1].casefold(), row[0])):
+        if identity in existing:
+            allocated[identity] = existing[identity]
+            used.add(existing[identity].casefold())
+            continue
         candidate, suffix = stem, 2
-        while candidate.casefold() in used:
+        while (directory + "/" + candidate + extension).casefold() in used:
             tail = "_" + str(suffix)
             candidate = stem[:96-len(tail)].rstrip(" .") + tail
             suffix += 1
-        used.add(candidate.casefold())
-        allocated[identity] = directory + "/" + candidate + extension
+        path = directory + "/" + candidate + extension
+        used.add(path.casefold())
+        allocated[identity] = path
     return allocated
 
 
@@ -778,7 +790,7 @@ def named_resource_ids(rows, prefix):
     result, used = {}, set()
     for number, (identity, label) in enumerate(rows, 1):
         stem = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(label)).strip('._-')
-        stem = re.sub(r'(?:^|_)[0-9a-fA-F]{12,}$', '', stem).strip('._-')
+        stem = re.sub(r'(?:^|_)[0-9a-fA-F]{12,}(?=_|$)', '', stem).strip('._-')
         candidate = (prefix + '_' if prefix and stem else prefix) + (stem or str(number))
         base, suffix = candidate[:96], 2
         candidate = base
@@ -790,20 +802,52 @@ def named_resource_ids(rows, prefix):
     return result
 
 
-def _readable_public_ini(root, ini, stable_variables=()):
+def _retain_resource_ids(generated, existing, reserved):
+    used = set(reserved)
+    result = {}
+    for identity, name in generated.items():
+        if identity in existing:
+            result[identity] = existing[identity]
+            used.add(result[identity])
+            continue
+        base, suffix = name, 2
+        while name in used:
+            name = base + '_' + str(suffix)
+            suffix += 1
+        result[identity] = name
+        used.add(name)
+    return result
+
+
+def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, reserved_ids=()):
     """Hide generated identity suffixes without changing logical game paths."""
-    aliases, occupied = {}, set(ini.sections())
+    aliases = {}
+    occupied = set(ini.sections()) | set(reserved_ids)
+    claimed = set()
+    for section, public in (published_ids or {}).items():
+        if section in ini and public != section:
+            require(public not in ini and public not in claimed, 'Published resource ID collides: ' + public)
+            aliases[section] = public
+            claimed.add(public)
+            occupied.add(public)
     for section in ini.sections():
-        # Skeleton IDs are also stored in the resource envelope and referenced
-        # without the section prefix by Mesh and BoneTrack.
-        if section.startswith('Skeleton'):
+        if section in aliases or (published_ids or {}).get(section) == section:
+            continue
+        # Skeleton and ResourceEffect IDs are also stored inside their .effres
+        # resource envelopes before public INI shortening runs.
+        if section.startswith(('Skeleton', 'ResourceEffect')):
             continue
         if section.startswith('Parameter_') and ini[section].get('variable') in stable_variables:
             continue
         if not re.search(r'[0-9a-fA-F]{12,}', section):
             continue
         base = re.sub(r'(?:_?[0-9a-fA-F]{12,})+', '', section).rstrip('_.-') or 'Resource'
-        candidate, suffix = ('Animation_1' if base == 'Animation' else base), 2
+        bare_prefixes = {
+            'Animation', 'SourceSlots', 'Timeline', 'AttachEffect', 'ReplaceEffect',
+            'Bone', 'Rule', 'Transition', 'ClothProfile', 'Material', 'Texture',
+            'Mesh', 'Part', 'Replace', 'Resource', 'ResourceEffect', 'ResourceEffectAuthor',
+        }
+        candidate, suffix = ((base + '_1') if base in bare_prefixes else base), 2
         while candidate in occupied:
             candidate = base + '_' + str(suffix);suffix += 1
         aliases[section] = candidate;occupied.add(candidate)
@@ -846,9 +890,18 @@ def _readable_public_ini(root, ini, stable_variables=()):
                 return aliases.get(name, name) + separator
             return aliases.get(token[0], token[0])
 
+        def rewrite_clips(match):
+            items = []
+            for part in match[2].split(','):
+                token = part.strip()
+                name = 'Animation' + token
+                items.append(aliases.get(name, name)[len('Animation'):])
+            return match[1] + ', '.join(items)
+
         rewritten = re.sub(r'(?m)^[ \t]*[;#][^\n]*|"(?:\\.|[^"\\])*"|\$?[A-Za-z0-9_.-]+',
                            lambda token: token[0] if token[0].lstrip().startswith(('#', ';', '"')) else rewrite(token), text)
-        return re.sub(r'(?m)^([ \t]*(?:do[ \t]*=[ \t]*)?(?:play|pause|stop)[ \t]+)([A-Za-z0-9_.-]+)(?=[ \t\r]*$)',
+        rewritten = re.sub(r'(?m)^([ \t]*clips[ \t]*=[ \t]*)([^\r\n]+)', rewrite_clips, rewritten)
+        return re.sub(r'(?m)^([ \t]*(?:(?:do|code)[ \t]*=[ \t]*)?(?:play|pause|stop)[ \t]+)([A-Za-z0-9_.-]+)(?=[ \t\r]*$)',
                       rewrite_clip, rewritten)
     return text_references, aliases
 
@@ -926,22 +979,15 @@ def _logical_source_path(value):
             all(part not in ('', '.', '..') for part in value.split('/')))
 
 
-def _part_material_scope(values, section):
-    scope = values.get("material_scope")
-    prefix = "material_binding."
+def _material_bindings(values, section, prefix):
     bindings = {}
     for key, value in values.items():
         if key.startswith(prefix):
             index, _, field = key[len(prefix):].partition(".")
             require(index.isascii() and index.isdecimal() and len(index) <= 10 and
-                    index == str(int(index)), "invalid Part Material binding index: " + section)
+                    int(index) <= 0xFFFFFFFF and index == str(int(index)),
+                    "invalid Part Material binding index: " + section)
             bindings.setdefault(int(index), {})[field] = value
-    if scope is None:
-        require(not bindings, "Part Material bindings require a scope: " + section)
-        return
-    require(scope in ("visible", "shadows", "all") and values.get("material"),
-            "invalid Part Material scope: " + section)
-    require(scope != "all" or not bindings, "all Part Material scope cannot restrict its bindings: " + section)
     require(sorted(bindings) == list(range(len(bindings))), "Part Material binding indices are not contiguous: " + section)
     fields = ("mesh.path", "mesh.asset", "material.path", "material.asset")
     seen = set()
@@ -949,9 +995,76 @@ def _part_material_scope(values, section):
         require(set(row) == set(fields) and _logical_source_path(row["mesh.path"]) and
                 _logical_source_path(row["material.path"]) and row["mesh.asset"] and row["material.asset"],
                 "invalid Part Material binding: " + section)
-        identity = tuple(row[field] for field in fields)
+        identity = (row["mesh.path"].lower(), row["mesh.asset"],
+                    row["material.path"].lower(), row["material.asset"])
         require(identity not in seen, "duplicate Part Material binding: " + section)
         seen.add(identity)
+    return tuple(sorted(seen))
+
+
+def _source_slots(ini):
+    slots = {}
+    for section in ini.sections():
+        if not section.startswith('SourceSlots'):
+            continue
+        row = ini[section]
+        require(section != 'SourceSlots' and _identifier(section) == section and
+                all(field == 'scope' or field.startswith('binding.') for field in row),
+                "invalid SourceSlots declaration: " + section)
+        scope = row.get('scope')
+        bindings = _material_bindings(row, section, 'binding.')
+        require(scope in ('visible', 'shadows') and bindings,
+                "SourceSlots requires visible or shadows scope and at least one binding: " + section)
+        slots[section] = scope, bindings
+    return slots
+
+
+def _part_material_scope(values, section, source_slots, visible_by_default=False):
+    scope = values.get("material_scope")
+    bindings = _material_bindings(values, section, "material_binding.")
+    if scope is None:
+        require(not bindings, "Part Material bindings require a scope: " + section)
+        visible = (visible_by_default and values.get("material") and
+                   values.get("additive", "false") not in ("true", "1"))
+        return "visible" if visible else None, bindings
+    require(values.get("material"), "Part material_scope requires material: " + section)
+    if scope.startswith('SourceSlots'):
+        require(scope in source_slots, "Part SourceSlots reference is unresolved: " + section + "/" + scope)
+        require(not bindings, "Part cannot mix SourceSlots and inline material bindings: " + section)
+        return source_slots[scope]
+    require(scope in ("legacy", "visible", "shadows", "all"), "invalid Part Material scope: " + section)
+    require(scope in ("visible", "shadows") or not bindings,
+            "Part Material scope cannot restrict its bindings: " + section)
+    return scope, bindings
+
+
+def _share_part_material_bindings(ini):
+    source_slots = _source_slots(ini)
+    shared = {binding: section for section, binding in source_slots.items()}
+    ordinal = 1
+    for section in ini.sections():
+        if not section.startswith('Part'):
+            continue
+        values = ini[section]
+        scope, bindings = _part_material_scope(values, section, source_slots)
+        inline = [key for key in values if key.startswith('material_binding.')]
+        if not inline:
+            continue
+        group = scope, bindings
+        if group not in shared:
+            while f'SourceSlots{ordinal}' in ini:
+                ordinal += 1
+            source = f'SourceSlots{ordinal}'
+            slots = {'scope': scope}
+            fields = ('mesh.path', 'mesh.asset', 'material.path', 'material.asset')
+            for index, identities in enumerate(bindings):
+                for field, identity in zip(fields, identities):
+                    slots[f'binding.{index}.{field}'] = identity
+            ini[source] = slots
+            shared[group] = source
+        values['material_scope'] = shared[group]
+        for key in inline:
+            del values[key]
 
 
 _ANIMATION_BINDING_MAGIC = b'EFFANM2\0'
@@ -1052,7 +1165,7 @@ def read_controls_ini(root, ini, native_library=None):
         if persist:
             persistent.add(variable)
     if script_version or any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
-                         'Dissolve', 'CharacterSurface', 'Rule', 'Transition')) for s in ini.sections()):
+                         'Dissolve', 'CharacterSurface', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline')) for s in ini.sections()):
         from .control_program import describe
         source = (root / 'mod.ini').read_text(encoding='utf-8-sig')
         program = describe(source, native_library)
@@ -1064,7 +1177,8 @@ def read_controls_ini(root, ini, native_library=None):
             if item['variable'] not in speeds:
                 controls[item['variable']] = dict(label=item['label'], minimum=item['min'], maximum=item['max'])
         for binding in program['bindings']:
-            controls[binding['variable']] = dict(label=binding['id'], minimum=-1.7976931348623157e308, maximum=1.7976931348623157e308)
+            if not binding.get('sampled'):
+                controls[binding['variable']] = dict(label=binding['id'], minimum=-1.7976931348623157e308, maximum=1.7976931348623157e308)
     for section in ini.sections():
         row = ini[section]
         if section.startswith(('Control', 'ShapeControl')):
@@ -1084,6 +1198,10 @@ def read_controls_ini(root, ini, native_library=None):
                      if kind == 'cycle' else len(values) == 1), 'INI key domain differs: ' + section)
             bindings.append(dict(id=section, variable=variable, type=kind, key=row['key'],
                                  speed=speed, label=row.get('label', ''), values=values))
+    for binding in program['bindings'] if program else ():
+        if binding.get('sampled'):
+            require(binding['variable'] in controls,
+                    'INI sampled channel requires a control range: ' + binding['id'])
     for section in ini.sections():
         row = ini[section]
         if section.startswith('MaterialTrack'):
@@ -1095,11 +1213,12 @@ def read_controls_ini(root, ini, native_library=None):
     for section in ini.sections():
         row = ini[section]
         if section.startswith('Part'):
-            visible_variables = set(re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', row['visible']))
+            visible = row.get('visible', '1')
+            visible_variables = set(re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', visible))
             require(visible_variables <= defaults.keys(), 'INI visibility variable is unresolved: ' + section)
             parts[section] = dict(mesh=row.get('mesh', ''), material=row.get('material', ''),
                                   slot=int(row.get('material_slot', '0')),
-                                  visible=row['visible'], shapes={}, source_shapes={})
+                                  visible=visible, shapes={}, source_shapes={})
             for key, variable in row.items():
                 if key.startswith('shape.'):
                     require(key[6:] and variable in controls, 'INI shape control is unresolved: ' + section)
@@ -1327,12 +1446,21 @@ def read_controls_ini(root, ini, native_library=None):
                 }[binding['target']]
                 component = channels.index(binding['channel']) if channels else 0
                 part = binding['part']
-                require(not any(t['material'] == material and t['property'] == binding['property'] and
+                sampled = bool(binding.get('sampled'))
+                driver = binding['variable']
+                if sampled and driver in material_tracks:
+                    driver = '$binding_' + binding['id']
+                sample_variable = binding['variable'] if sampled else ''
+                require(driver not in material_tracks and
+                        not any(t['material'] == material and t['property'] == binding['property'] and
                                 (not t.get('part') or not part or t['part'] == part) and
                                 (t['kind'] != kind or t['component'] == component)
                                 for t in material_tracks.values()), 'duplicate or incompatible material channel driver')
-                material_tracks[binding['variable']] = dict(material=material, property=binding['property'],
-                                                            kind=kind, component=component, part=part)
+                track_entry = dict(material=material, property=binding['property'],
+                                   kind=kind, component=component, part=part)
+                if sample_variable:
+                    track_entry['sample_variable'] = sample_variable
+                material_tracks[driver] = track_entry
             else:
                 require(binding['part'] in parts, 'INI binding Part unresolved')
                 if binding['target'] == 'shape.weight':
@@ -1340,19 +1468,29 @@ def read_controls_ini(root, ini, native_library=None):
                     parts[binding['part']]['shapes'][binding['channel']] = binding['variable']
     shape_variables = {variable for part in parts.values() for group in ('shapes', 'source_shapes')
                        for variable in part[group].values()}
+    sampled_variables = set()
+    material_variables = {t.get('sample_variable') or key for key, t in material_tracks.items()}
     for clip in animations.values():
+        sampled_variables.update(clip['tracks'])
         if clip.get('clock') in ('game', 'clip'):
-            require(clip['tracks'].keys() <= shape_variables and not (clip['tracks'].keys() & material_tracks.keys()),
-                    'game rig Animation scalar must bind to a Part shape: ' + clip['id'])
+            for variable in clip['tracks']:
+                require(variable in shape_variables or clip['clock'] == 'clip' and variable in material_variables,
+                        'game rig Animation scalar must bind to a Part shape or a clip-clock material: ' + variable)
+    program_bindings = [b for b in program['bindings'] if not b.get('sampled')] if program else []
+    for binding in program['bindings'] if program else ():
+        if binding.get('sampled'):
+            require(binding['variable'] in sampled_variables, binding['id'] + ': no Animation samples ' + binding['variable'])
     speeds = [clip['speedVariable'] for clip in animations.values()]
     require(len(set(speeds)) == len(speeds), 'INI animation speed variables alias another group')
     return dict(defaults=defaults, persistent=persistent, controls=controls, bindings=bindings,
                 parts=parts, animations=animations, material_tracks=material_tracks, effects=effects,hierarchies=hierarchies,
                 program_source=program['source'] if program else {},
+                material_sample_rules={b['id']: b['variable'] for b in program['bindings'] if b.get('sampled')}
+                if program else {},
                 script_version=int(script_version or '0'),
                 program_parameters=[p['variable'] for p in program['parameters']] if program else [],
-                program_bindings=[b['variable'] for b in program['bindings']] if program else [],
-                program_rule_bindings=[b for b in program['bindings'] if b['id'].startswith('Rule')] if program else [])
+                program_bindings=[b['variable'] for b in program_bindings],
+                program_rule_bindings=[b for b in program_bindings if b['id'].startswith('Rule')])
 
 
 def validate_author_hierarchy(graph):
@@ -1390,10 +1528,18 @@ def read_hierarchies(ini):
     return result
 
 
-def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, animation_library=None):
+def material_rule(material, target, prop, channel, variable):
+    field = 'target.' + target.removeprefix('material.') + '.' + prop
+    if channel:
+        field += '.' + channel
+    return dict(target=material, do=field + ' = ' + variable)
+
+
+def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, animation_library=None,
+                        declared_samples=()):
     # UUIDs stay author provenance. Public switches use the same readable
     # relationship name as the attachment rather than the internal scene ID.
-    aliases = {effect['variable']: '$fx_' + (effect_ids or {}).get(identity, identity)
+    aliases = {effect['variable']: '$fx_' + (effect_ids or {}).get(effect['controlIdentity'], effect['controlIdentity'])
                for identity, effect in state['effects'].items()}
     if any(key != value for key, value in aliases.items()):
         import copy
@@ -1419,10 +1565,20 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             ini[identity]['label'] = label
         if speed != 1:
             ini[identity]['speed'] = _number(speed)
-    for variable, track in sorted(state['material_tracks'].items()):
-        ini['MaterialTrack' + str(len([s for s in ini if s.startswith('MaterialTrack')]) + 1)] = {
-            'variable': variable, 'material': track['material'], 'property': track['property'],
-            'kind': track['kind'], 'component': str(track['component'])}
+    for index, (variable, track) in enumerate(sorted(state['material_tracks'].items()), 1):
+        if variable in declared_samples:
+            continue
+        if ini.getint('Mod', 'script_version', fallback=0) >= 2:
+            kind = track['kind']
+            channels = {'FLOAT': '', 'COLOR': 'rgba', 'VECTOR': 'xyzw'}[kind]
+            channel = channels[track['component']] if channels else ''
+            section = 'RuleMaterialSample_' + variable[1:]
+            row = material_rule(track['material'], kind.lower(), track['property'], channel, variable)
+            ini[section] = dict(target=row['target'], when=f'animation.sampled({variable})', do=row['do'])
+        else:
+            ini['MaterialTrack' + str(index)] = {
+                'variable': variable, 'material': track['material'], 'property': track['property'],
+                'kind': track['kind'], 'component': str(track['component'])}
     paths = named_resource_paths([(identity, clip['label'] or identity)
                                  for identity, clip in state['animations'].items()],
                                 'animations', '.effanim')
@@ -1584,7 +1740,7 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
 
 def _shortcut_program_source(actions, state, effect_ids, occupied, script_version=0):
     clips = {group: _identifier(clip) for clip, group in state['animation_groups'].items()}
-    effects = {identity: '$fx_' + effect_ids[identity]
+    effects = {identity: '$fx_' + effect_ids[row['controlIdentity']]
                for identity, row in state['effects'].items() if row['targetPath']}
     events = {}
     for key, trigger, verb, target, scope, *owner in actions:
@@ -1655,7 +1811,9 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                             preserved_controls=None, preserved_bindings=None,
                             skeletons=(), bone_animations=(), mod_type="", texture_template=None,
                             control_program_source=None, extra_resources=None, animation_library=None,
-                            shortcut_actions=(), script_version=0):
+                            shortcut_actions=(), script_version=0, existing_paths=None,
+                            published_ids=None, reserved_ids=(), existing_effects=None,
+                            part_mesh_ids=None):
     """Write one final Format 3 author directory from typed Blender records."""
     import hashlib
     import os
@@ -1669,6 +1827,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     author_files = dict(author_files or {})
     target_bundles = dict(target_bundles or {})
     extra_resources = extra_resources or {}
+    existing_paths = existing_paths or {}
+    reserved = {path for paths in existing_paths.values() for path in paths.values()}
     materials = dict(materials)
     for identity, row in extra_resources.get('materials', {}).items():
         require(identity not in materials, 'duplicate public Material: ' + identity)
@@ -1676,12 +1836,12 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     textures = list(textures) + list(extra_resources.get('textures', ()))
     ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
     ini.optionxform = str
-    ini["Mod"] = {"format": "3", "id": mod_id, "controls": "ini",
+    ini["Mod"] = {"format": "3", "id": mod_id, "controls": "ini", "assembly_version": "1",
                    "key_switch_enabled": "1" if key_switch_enabled else "0"}
     if script_version:
         from .control_program import script_version as supported_script_version
-        require(script_version == 1 and supported_script_version(animation_library) >= script_version,
-                'INI v1 requires the current EFF shared author tools')
+        require(script_version in (1, 2) and supported_script_version(animation_library) >= script_version,
+                f'INI v{script_version} requires the current EFF shared author tools')
         ini['Mod']['script_version'] = str(script_version)
     require(mod_type in ("", "effect"), "Format 3 Mod type is invalid")
     if mod_type:
@@ -1690,11 +1850,11 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     texture_ids = {}
     texture_paths = named_resource_paths(
         [(texture["id"], texture.get("pixelLabel", texture["id"]))
-         for texture in textures], "textures", ".effres")
+         for texture in textures], "textures", ".dds",
+        existing=existing_paths.get('textures'), reserved=reserved)
     for texture in textures:
         identity = _identifier(texture["id"])
-        path = texture_paths[texture["id"]]
-        dds = path[:-len(".effres")] + ".dds"
+        dds = texture_paths[texture["id"]]
         texture_ids[identity] = identity
         template = dict(path=texture.get("sourcePath", ""), asset=texture.get("sourceAsset", ""))
         if texture.get('gameOnly') or not any(k in texture for k in ('pixels', 'ddsSourcePath')):
@@ -1710,7 +1870,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         for key, value, default in (("linear", texture["colorSpace"] == 0, False),
                                     ("filter", texture["filter"], 1), ("wrap", texture["wrap"], 0),
                                     ("aniso", texture["aniso"], 1), ("mip_bias", texture["mipBias"], 0.0)):
-            values[key] = str(value).lower() if isinstance(value, bool) else str(value)
+            if key == 'linear' or value != default:
+                values[key] = str(value).lower() if isinstance(value, bool) else str(value)
         ini[identity] = values
         relative = (root / dds).resolve()
         require(root in relative.parents, "Format 3 DDS path escapes Mod")
@@ -1729,7 +1890,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     material_ids = {}
     material_paths = named_resource_paths(
         [(material["id"], material.get("label", material.get("sourceAsset", material["id"])))
-         for material in materials.values()], "materials", ".effres")
+         for material in materials.values()], "materials", ".effres",
+        existing=existing_paths.get('materials'), reserved=reserved)
     for material in materials.values():
         identity = _identifier(material["id"]); file = material_paths[material["id"]]
         material_ids[identity] = identity
@@ -1751,9 +1913,16 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
 
     ids_by_part = {}
     shape_variables = {}
-    mesh_paths = named_resource_paths(
-        [(part["partId"], part.get("object", part["partId"])) for part in parts],
-        "meshes", ".effres")
+    part_mesh_ids = part_mesh_ids or {}
+    mesh_labels = {}
+    for part in parts:
+        if part.get("animationOnly"):
+            continue
+        part_id = part["partId"]
+        mesh_id = part_mesh_ids.get(part_id, "Mesh_" + _part_id(part_id))
+        mesh_labels.setdefault(mesh_id, part.get("object", part_id))
+    mesh_paths = named_resource_paths(mesh_labels.items(), "meshes", ".effres",
+                                      existing=existing_paths.get('meshes'), reserved=reserved)
     for part in parts:
         section = _part_id(part["partId"])
         ids_by_part[part["partId"]] = section
@@ -1770,17 +1939,19 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         section = ids_by_part[part["partId"]]
         if part.get("animationOnly"):
             skeleton = _identifier(part["gameSkeleton"])
-            values = {"visible": "1", "additive": "true", "game_skeleton": skeleton}
+            values = {"additive": "true", "game_skeleton": skeleton}
             for shape, variable in shape_variables[section].items():
                 values["source_shape." + shape] = variable
             ini[section] = values
             continue
-        mesh_id = _identifier("Mesh_" + section)
-        mesh_file = mesh_paths[part["partId"]]
+        mesh_id = _identifier(part_mesh_ids.get(part["partId"], "Mesh_" + section))
+        mesh_file = mesh_paths[mesh_id]
         mesh_values = {"path": mesh_file}
         skeleton_id = part.get("skeleton", "")
         if skeleton_id:
             mesh_values["skeleton"] = _identifier(skeleton_id)
+        require(mesh_id not in ini or dict(ini[mesh_id]) == mesh_values,
+                "Format 3 shared Mesh has different Skeleton declarations: " + mesh_id)
         ini[mesh_id] = mesh_values
         visible = _part_visibility(part)
         # Format 3 retains the same small expression grammar in mod.ini.
@@ -1799,12 +1970,16 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                 return "(" + rendered + ")"
             raise ValueError("unsupported visibility expression")
         material_id = part.get("material", "")
-        values = {"mesh": mesh_id, "visible": show(visible)}
+        values = {"mesh": mesh_id}
+        visibility = show(visible)
+        if visibility != "1":
+            values["visible"] = visibility
         material_slot = part.get("materialSlot", 0)
         require(isinstance(material_slot, int) and not isinstance(material_slot, bool) and
                 0 <= material_slot <= 0xFFFFFFFF,
                 "Format 3 Part source Material slot is invalid: " + section)
-        values["material_slot"] = str(material_slot)
+        if material_slot:
+            values["material_slot"] = str(material_slot)
         afterimage = part.get("afterimage", True)
         require(isinstance(afterimage, bool), "Format 3 Part afterimage setting is invalid: " + section)
         if not afterimage:
@@ -1823,30 +1998,31 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             require(material_id in material_ids,
                     "Format 3 Part Material is not declared: " + section)
             values["material"] = material_id
-        if "materialScope" in part:
-            values["material_scope"] = part["materialScope"]
-        for index, identities in enumerate(part.get("materialBindings", ())):
+        material_bindings = part.get("materialBindings", ())
+        scope = part.get("materialScope")
+        if scope and (scope != "visible" or additive or material_bindings):
+            values["material_scope"] = scope
+        for index, identities in enumerate(material_bindings):
             for field, identity in zip(("mesh.path", "mesh.asset", "material.path", "material.asset"), identities):
                 values[f"material_binding.{index}.{field}"] = identity
-        _part_material_scope(values, section)
         for shape, variable in shape_variables[section].items(): values["shape." + shape] = variable
         for shape, variable in part.get("sourceShapes", {}).items():
             require(additive and shape, "Format 3 source shape requires an additive Part and a channel name: " + section)
             values["source_shape." + shape] = variable
         ini[section] = values
 
+    _share_part_material_bindings(ini)
+
     independent_meshes = list(extra_resources.get('meshes', ()))
+    part_files = {v['path'] for k, v in ini.items() if k.startswith('Mesh')}
     independent_paths = named_resource_paths([(m['id'], m['label']) for m in independent_meshes],
-                                             'meshes', '.effres')
-    used_mesh_paths = {v['path'].casefold() for k, v in ini.items() if k.startswith('Mesh')}
+                                             'meshes', '.effres',
+                                             existing=existing_paths.get('independent'),
+                                             reserved=reserved | part_files)
     for mesh in independent_meshes:
         identity = _identifier(mesh['id'])
         require(identity not in ini, 'duplicate public Mesh: ' + identity)
         relative = independent_paths[identity]
-        base, suffix = relative, 2
-        while relative.casefold() in used_mesh_paths:
-            relative = base[:-len('.effres')] + '_' + str(suffix) + '.effres'; suffix += 1
-        used_mesh_paths.add(relative.casefold())
         target = root / relative;target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(encode_standalone_mesh(mesh, relative))
         ini[identity] = {'path': relative}
@@ -1889,13 +2065,19 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         if bundle: values["target.bundle"] = bundle
         if rule["hidden"]: values["handling"] = "skip"
         else: values["parts"] = ",".join(ids_by_part[row] for row in rule["parts"])
+        paths = Counter(target["sourcePath"] for target in rule["targets"] if target["level"])
+        shared_path = next((path for path in sorted(paths, key=lambda path: (-paths[path], path))
+                            if paths[path] > 1), None)
+        if shared_path:
+            values["lod.path"] = shared_path
         levels = set()
         for target in rule["targets"]:
             level = target["level"]
             require(level not in levels, "duplicate Replace LOD target")
             levels.add(level)
             if level:
-                values["lod." + str(level) + ".path"] = target["sourcePath"]
+                if target["sourcePath"] != shared_path:
+                    values["lod." + str(level) + ".path"] = target["sourcePath"]
                 values["lod." + str(level) + ".asset"] = target["sourceAsset"]
                 bundle = target_bundles.get((target["sourcePath"], target["sourceAsset"]))
                 if bundle: values["lod." + str(level) + ".bundle"] = bundle
@@ -1906,7 +2088,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     retargets_by_skeleton = {}
     skeleton_paths = named_resource_paths(
         [(skeleton["id"], skeleton.get("label", skeleton["id"])) for skeleton in skeletons],
-        "skeletons", ".effres")
+        "skeletons", ".effres", existing=existing_paths.get('skeletons'), reserved=reserved)
     for skeleton in skeletons:
         resource_id = _identifier(skeleton["id"])
         require(resource_id not in skeleton_ids, "duplicate Format 3 Skeleton: " + resource_id)
@@ -1962,15 +2144,9 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         relative = physics_paths[resource["id"]]
         require(resource_id not in ini, "Format 3 Physics section collides: " + resource_id)
         physics_files.append((resource_id, relative, resource))
-        target_rules = set()
         wanted_targets = {tuple(target) for target in resource["targets"]}
-        for rule in rules:
-            if any((target["sourcePath"], target["sourceAsset"]) in wanted_targets
-                   for target in rule["targets"]):
-                target_rules.add(rule_sections[id(rule)])
-        require(target_rules, "Format 3 Physics has no declared Mesh targets: " + resource_id)
-        ini[resource_id] = {"type": "physics", "path": relative,
-                            "targets": ",".join(sorted(target_rules))}
+        require(wanted_targets, "Format 3 Physics has no declared Mesh targets: " + resource_id)
+        ini[resource_id] = {"type": "physics", "path": relative}
         if resource.get("skeleton"):
             skeleton_id = _identifier(resource["skeleton"])
             require(skeleton_id in skeleton_ids, "Physics references an undeclared Skeleton")
@@ -1983,30 +2159,46 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                     bindings.append((identity, rule_sections[id(rule)], target["level"]))
         require({row[0] for row in bindings} == wanted_targets,
                 "Physics source target has no Replace rule binding")
-        for index, (identity, rule_id, level) in enumerate(sorted(bindings)):
+        for index, (_, rule_id, level) in enumerate(sorted(bindings)):
             prefix = "bind." + str(index) + "."
-            ini[resource_id].update({prefix + "rule": rule_id,
-                prefix + "lod": str(level), prefix + "source.path": identity[0],
-                prefix + "source.asset": identity[1]})
+            ini[resource_id].update({prefix + "rule": rule_id, prefix + "lod": str(level)})
 
-    effect_bundle_labels = {}
+    existing_effects = existing_effects or {}
+    effect_bundle_labels, existing_bundles, claimed_bundles = {}, {}, set()
     for effect in effects:
         source = effect["native"]
         label = effect.get("label") or effect.get("id") or source["key"]
         for index, _bundle in enumerate(source["bundles"]):
-            effect_bundle_labels.setdefault((source["key"], index), []).append(label)
+            key = source["key"] + "_" + str(index)
+            effect_bundle_labels.setdefault(key, []).append(label + "_" + str(index))
+            previous = existing_effects.get(effect['id'], {}).get('bundles', ())
+            if index < len(previous):
+                identity, relative = previous[index]
+                if key not in existing_bundles and relative not in claimed_bundles:
+                    existing_bundles[key] = (identity, relative)
+                    claimed_bundles.add(relative)
     effect_bundle_paths = named_resource_paths(
-        [(key + "_" + str(index), sorted(labels, key=str.casefold)[0] + "_" + str(index))
-         for (key, index), labels in effect_bundle_labels.items()], "effects", ".effres")
-    effect_resources, effect_authors, effect_rules = {}, {}, {}
+        [(key, min(labels, key=str.casefold)) for key, labels in effect_bundle_labels.items()],
+        "effects", ".effres", existing={key: row[1] for key, row in existing_bundles.items()},
+        reserved=reserved)
+    effect_resources, effect_rules = {}, {}
+    def author_identity(effect):
+        return effect.get('authorMounts', {}).get('root', effect['id']) if '_authorMount' in effect else effect['id']
+
+    authors = {author_identity(effect): effect.get('label') or effect['id']
+               for effect in effects}
     # The public attachment ID also forms an INI variable name.
     effect_ids = named_resource_ids([
         (effect['id'], re.sub(r'[^A-Za-z0-9_]+', '_',
-            (effect.get('label') or 'Effect') if re.fullmatch(r'[0-9a-fA-F]{12,}', effect['id'])
+            (effect.get('label') or 'Effect') if effect.get('authorMounts') or re.fullmatch(r'[0-9a-fA-F]{12,}', effect['id'])
             else effect['id']))
         for effect in effects], '')
-    bundle_ids = named_resource_ids([(relative, Path(relative).stem)
-        for relative in effect_bundle_paths.values()], 'ResourceEffect')
+    effect_ids = _retain_resource_ids(effect_ids, {key: row['attachment'] for key, row in existing_effects.items()},
+                                     [s.removeprefix('AttachEffect').removeprefix('ReplaceEffect') for s in reserved_ids
+                                      if s.startswith(('AttachEffect', 'ReplaceEffect'))])
+    bundle_ids = _retain_resource_ids(named_resource_ids(
+        [(relative, Path(relative).stem) for relative in effect_bundle_paths.values()], 'ResourceEffect'),
+        {relative: identity for identity, relative in existing_bundles.values()}, reserved_ids)
     for effect in effects:
         source = effect["native"]
         for index, bundle in enumerate(source["bundles"]):
@@ -2022,15 +2214,14 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                 pass
             elif effect.get("part"):
                 for rule in rules:
-                    if effect["part"] in rule["parts"]:
+                    if any(effect["part"] in (part_id, _part_id(part_id), ids_by_part.get(part_id))
+                           for part_id in rule["parts"]):
                         effect_rules.setdefault(relative, set()).add(rule_sections[id(rule)])
             else:
                 for rule in rules:
                     if any((target["sourcePath"], target["sourceAsset"]) ==
                            (effect.get("targetPath"), effect.get("targetAsset")) for target in rule["targets"]):
                         effect_rules.setdefault(relative, set()).add(rule_sections[id(rule)])
-        author_name = _identifier(effect["id"]) + ".effeffect"
-        require(author_name in author_files, "Format 3 Effect author snapshot is absent: " + author_name)
 
     owned_effects = {row[3] for row in shortcut_actions
                      if len(row) >= 6 and row[2] in ('show', 'hide')}
@@ -2040,7 +2231,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         mod_id, parts, switches, material_clips, control_effects,
         state_defaults=state_defaults, persistent_states=persistent_states,
         key_bindings=key_bindings, bone_animations=bone_animations, return_state=True,
-        preserved_controls=preserved_controls, preserved_bindings=preserved_bindings)
+        preserved_controls=preserved_controls, preserved_bindings=preserved_bindings,
+        effect_bundle_paths=effect_bundle_paths)
     if shortcut_actions:
         owned_animations = {row[3] for row in shortcut_actions
                             if len(row) >= 6 and row[2] in ('play', 'pause', 'stop')}
@@ -2054,41 +2246,47 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         if targets: values["targets"] = ",".join(targets)
         ini[identity] = values
     effect_author_paths = named_resource_paths(
-        [(effect["id"], effect.get("label") or effect["id"]) for effect in effects],
-        "effects/author", ".effres")
-    author_ids = named_resource_ids([(e['id'], e.get('label') or 'Effect') for e in effects],
-                                    'ResourceEffectAuthor')
+        list(authors.items()),
+        "effects/author", ".effres", existing={k: row['author'][1] for k, row in existing_effects.items()},
+        reserved=reserved)
+    author_ids = named_resource_ids(list(authors.items()), 'ResourceEffectAuthor')
+    author_ids = _retain_resource_ids(author_ids, {k: row['author'][0] for k, row in existing_effects.items()},
+                                     reserved_ids)
+    for key, relative in effect_author_paths.items():
+        author_name = _identifier(key) + '.effeffect'
+        require(author_name in author_files, "Format 3 Effect author snapshot is absent: " + author_name)
+        identity = author_ids[key]
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_bytes(encode_effect_author_resource(identity, relative, author_files[author_name]))
+        ini[identity] = {"type": "effect-author", "path": relative}
     for effect in effects:
-        payload = bytes(author_files[_identifier(effect["id"]) + ".effeffect"])
-        relative = effect_author_paths[effect["id"]]
-        identity = author_ids[effect['id']]
-        if identity not in effect_authors:
-            (root / relative).parent.mkdir(parents=True, exist_ok=True)
-            (root / relative).write_bytes(encode_effect_author_resource(identity, relative, payload))
-            effect_authors[identity] = relative
-            ini[identity] = {"type": "effect-author", "path": relative}
-        source = effect['native']
-        relative = effect_bundle_paths[source['key'] + '_' + str(source['root'])]
-        ini[effect_resources[relative]]['author'] = identity
         prefix = 'ReplaceEffect' if effect.get('mode') == 'replace_game_prefab' else 'AttachEffect'
-        ini[prefix + effect_ids[effect['id']]] = {}
+        values = {'author': author_ids[author_identity(effect)]}
+        if effect.get('_authorMount'):
+            values['author_mount'] = str(effect['_authorMount'])
+        ini[prefix + effect_ids[effect['id']]] = values
     text = ''
     owned = set()
+    declared_samples = set()
     occupied = set(ini.sections())
     if control_program_source:
         text = ''.join(v if v.endswith('\n') else v + '\n' for v in control_program_source.values()) if isinstance(control_program_source, dict) else str(control_program_source)
         extra = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         extra.optionxform = str
         extra.read_string(text)
-        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile'))
+        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline'))
                     for s in extra.sections()),
-                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile sections')
+                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile/Bone/Timeline sections')
         require(not set(extra.sections()) & set(ini.sections()), 'Control program section ID collision')
         occupied.update(extra.sections())
         text = _widget_control_program_source(text, extra, state)
         owned = {extra[s]['variable'] for s in extra.sections() if s.startswith('Parameter')}
+        declared_samples = {match[1] for s in extra.sections() if s.startswith('Rule')
+                            if (match := re.fullmatch(r'animation\.sampled\(\s*(\$[A-Za-z_][A-Za-z0-9_]*)\s*\)',
+                                                      extra[s].get('when', '')))}
         generated = {'$binding_' + s for s in extra.sections() if s.startswith('Binding') or
-                     (s.startswith('Rule') and not extra[s].get('on') and extra[s].get('scope', 'mod') == 'mod')}
+                     (s.startswith('Rule') and not extra[s].get('on') and
+                      not extra[s].get('source') and extra[s].get('scope', 'mod') == 'mod')}
         for variable in generated:
             state['defaults'].pop(variable, None)
             state['controls'].pop(variable, None)
@@ -2099,8 +2297,12 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         shortcut_text = _shortcut_program_source(shortcut_actions, state, effect_ids, occupied, script_version)
         if shortcut_text:
             text = (text.rstrip() + '\n\n' if text else '') + shortcut_text
-    _write_controls_ini(root, ini, state, effect_resources, effect_ids, animation_library)
-    stable_variables = set()
+    declared_resources = set(ini.sections())
+    _write_controls_ini(root, ini, state, effect_resources, effect_ids, animation_library, declared_samples)
+    collision = (set(ini.sections()) - declared_resources) & occupied
+    require(not collision, 'Generated control section ID collision: ' + ', '.join(sorted(collision)))
+    stable_variables = set(state_defaults or ()) | owned
+    constants = ini['Constants']
     if script_version:
         for variable, values in state['switch_values'].items():
             if not variable.startswith('$switch'):
@@ -2113,18 +2315,43 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             saved = variable in state['persistent']
             ini[name] = dict(variable=variable, type='int', default=_number(state['defaults'][variable]),
                              min=_number(min(values)), max=_number(max(values)), persist=str(saved).lower())
-            ini['Constants'].pop(('persist ' if saved else '') + variable, None)
-    if text:
-        for key in list(ini['Constants']):
-            if (key[8:] if key.startswith('persist ') else key) in owned:
-                del ini['Constants'][key]
-        for section in list(ini.sections()):
-            if section.startswith(('Control', 'ShapeControl')) and ini[section].get('variable') in owned:
-                del ini[section]
+            constants.pop(('persist ' if saved else '') + variable, None)
+    effect_variables = {ini[s]['variable'] for s in ini.sections()
+                        if s.startswith(('AttachEffect', 'ReplaceEffect')) and 'variable' in ini[s]}
+    material_variables = state['material_tracks'].keys()
+    for section in list(ini.sections()):
+        if not section.startswith(('Control', 'ShapeControl')):
+            continue
+        row = ini[section]
+        variable = row['variable']
+        persisted = 'persist ' + variable
+        saved = persisted in constants
+        default_key = persisted if saved else variable
+        if variable not in owned and script_version:
+            name = 'Parameter_' + variable[1:]
+            if name not in ini:
+                require(name not in occupied, 'Control Parameter ID collides: ' + name)
+                ini[name] = dict(variable=variable, default=constants[default_key],
+                                 label=row['label'], min=row['min'], max=row['max'])
+                if saved:
+                    ini[name]['persist'] = 'true'
+            if variable not in effect_variables and variable not in material_variables:
+                ini[name]['public'] = 'true'
+        if script_version or variable in owned:
+            constants.pop(default_key, None)
+            del ini[section]
+    for key in list(constants):
+        if (key[8:] if key.startswith('persist ') else key) in owned:
+            del constants[key]
+    if not constants:
+        del ini['Constants']
     resource_locations = {s: {'id': s, 'path': v.get('dds') or v.get('path', '')}
                           for s, v in ini.items() if s.startswith(('Mesh', 'Material', 'Texture'))
                           and not s.startswith(('MaterialTrack', 'MaterialAnimation'))}
-    translate, aliases = _readable_public_ini(root, ini, stable_variables)
+    translate, aliases = _readable_public_ini(root, ini, stable_variables, published_ids, reserved_ids)
+    for identity in material_ids:
+        row = ini[aliases.get(identity, identity)]
+        del row['source.path'], row['source.asset']
     for old, row in resource_locations.items():row['id'] = aliases.get(old, old)
     # The Physics envelope must use the final INI section ID.
     for identity, relative, resource in physics_files:
@@ -2138,7 +2365,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         with (root / 'mod.ini').open('a', encoding='utf-8', newline='\n') as stream:
             stream.write('\n' + text.rstrip('\r\n') + '\n')
         ini.read_string(text)
-    return dict(format=3, modId=mod_id, _ini=ini, _resourceLocations=resource_locations)
+    return dict(format=3, modId=mod_id, _ini=ini, _resourceLocations=resource_locations,
+                _partIds={section: aliases.get(section, section) for section in part_ids})
 
 
 def _controls_animation_ids(parts, material_clips, bone_animations=()):
@@ -2166,7 +2394,11 @@ def _template(source, kind, path, asset, resource, verified_snapshots):
     require(package in snapshot.parents and snapshot.is_file(), "EFFSOURCE snapshot path is invalid")
     key = snapshot, file["snapshot"]["sha256"]
     if key not in verified_snapshots:
-        require(_digest(snapshot) == key[1], "EFFSOURCE snapshot checksum differs: " + native["cab"])
+        verify_snapshot = getattr(source, 'verify_snapshot', None)
+        if verify_snapshot is not None:
+            require(verify_snapshot(native['cab'])[0] == snapshot, "EFFSOURCE snapshot path changed")
+        else:
+            require(_digest(snapshot) == key[1], "EFFSOURCE snapshot checksum differs: " + native["cab"])
         verified_snapshots.add(key)
     return [kind, path, asset, native["cab"], str(native["pathId"]), str(snapshot), file["snapshot"]["sha256"]], file
 
@@ -2407,6 +2639,25 @@ def _validate_retarget_animation_ownership(retargets_by_skeleton, animations):
                         "同一骨骼不能同时由重定向和 EFF 动画驱动：" + track["path"])
 
 
+def _validate_bone_pose_routes(ini, skeleton_ownership, retargets_by_skeleton):
+    for section in ini.sections():
+        rule = ini[section]
+        if not section.startswith("Rule") or "source" not in rule:
+            continue
+        source, target = ini[rule["source"]], ini[rule["target"]]
+        skeleton = source["skeleton"]
+        ownership = skeleton_ownership[skeleton.removeprefix("Skeleton")]
+        for alias in (source, target):
+            require(alias["path"] in ownership,
+                    f"[{section}] 的骨骼不在 [{skeleton}] 中：{alias['path']}")
+        source_path, target_path = source["path"], target["path"]
+        retargets = retargets_by_skeleton.setdefault(skeleton.removeprefix("Skeleton"), {})
+        require(target_path not in retargets,
+                f"[{section}] 的目标骨已有重定向：{target_path}")
+        _validate_skeleton_retargets({target_path: source_path}, ownership)
+        retargets[target_path] = source_path
+
+
 def _decode_author_skeleton(data, label):
     reader = _AuthorPayloadReader(data, label)
     require(reader.take(8) == b"EFFSKA1\0", label + " signature differs")
@@ -2535,6 +2786,56 @@ def is_logical_resource_path(path):
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
+def mesh_lod_targets(values, rule):
+    result = {0: (values.get('target.path', ''), values.get('target.asset', ''))}
+    lods = {}
+    for key, value in values.items():
+        if not key.startswith('lod.') or key == 'lod.path':
+            continue
+        match = re.fullmatch(r'lod\.([1-9][0-9]*)\.(path|asset|bundle)', key)
+        require(match, 'invalid Mesh LOD field: ' + rule + '/' + key)
+        lods.setdefault(int(match[1]), {})[match[2]] = value
+    require('lod.path' not in values or lods, 'shared Mesh LOD path has no targets: ' + rule)
+    for level, fields in lods.items():
+        result[level] = fields.get('path', values.get('lod.path', '')), fields.get('asset', '')
+    require(all(path and asset for path, asset in result.values()), 'incomplete Mesh target: ' + rule)
+    return result
+
+
+def physics_target_bindings(ini, section, original):
+    row = ini[section]
+    routes = {}
+    for key, value in row.items():
+        if not key.startswith('bind.'):
+            continue
+        match = re.fullmatch(r'bind\.([^.]+)\.(rule|lod|source\.path|source\.asset)', key)
+        require(match, 'invalid Physics binding field: ' + section + '/' + key)
+        routes.setdefault(match[1], {})[match[2]] = value
+    rule_ids = {v.strip() for v in row.get('targets', '').split(',') if v.strip()}
+    if 'targets' not in row:
+        rule_ids = {fields.get('rule', '') for fields in routes.values()}
+    require(all(rule in ini and rule.startswith('Replace') and not rule.startswith('ReplaceEffect')
+                for rule in rule_ids), 'unresolved Physics Replace rule: ' + section)
+    targets = {rule: mesh_lod_targets(ini[rule], rule) for rule in rule_ids}
+    if not routes:
+        current = {identity for lods in targets.values() for identity in lods.values()}
+        require(original == current or len(rule_ids) == 1,
+                'Physics Mesh targets require explicit source bindings after multi-rule retarget: ' + section)
+        return rule_ids, {}
+    bindings = {}
+    for fields in routes.values():
+        rule, level = fields.get('rule'), fields.get('lod', '')
+        require(rule in targets and level.isascii() and level.isdecimal() and int(level) in targets[rule]
+                and ('source.path' in fields) == ('source.asset' in fields),
+                'Physics source binding is incomplete or unresolved: ' + section)
+        current = targets[rule][int(level)]
+        source = (fields['source.path'], fields['source.asset']) if 'source.path' in fields else current
+        require(source in original and source not in bindings, 'Physics source binding differs: ' + section)
+        bindings[source] = current
+    require(bindings.keys() == original, 'Physics source binding coverage differs: ' + section)
+    return rule_ids, bindings
+
+
 def _validate_material_resource(root, relative, section, ini, payload_bytes):
     path = root / relative
     with path.open("rb") as stream:
@@ -2548,9 +2849,10 @@ def _validate_material_resource(root, relative, section, ini, payload_bytes):
             reader.string() for _ in range(4))
         author_bytes, author_hash = reader.integer(), reader.string()
         reader.end()
+        declaration = ini[section]
+        legacy_source = (declaration.get("source.path"), declaration.get("source.asset"))
         require(material_id == section and resource_file and is_logical_resource_path(source_path) and
-                source_path == ini[section].get("source.path") and
-                source_asset == ini[section].get("source.asset") and
+                source_asset and legacy_source in ((None, None), (source_path, source_asset)) and
                 len(author_hash) == 64 and author_hash.upper() == author_hash and
                 author_bytes > 0 and author_bytes == payload_bytes,
                 "format-3 Material identity/extents differ from mod.ini: " + section)
@@ -2617,45 +2919,7 @@ def _validate_physics_resource(root, relative, section, ini, payload_bytes):
             author[28:36] == b"EFFPHYS\0" and
             author[28 + document_bytes:36 + document_bytes] == b"EFFSKEL\0",
             "format-3 Physics author snapshot dependencies/extents differ: " + section)
-    rule_ids = {item.strip() for item in ini[section].get("targets", "").split(",") if item.strip()}
-    declared_targets = set()
-    for rule in rule_ids:
-        if rule not in ini:
-            continue
-        values = ini[rule]
-        declared_targets.add((values.get("target.path", ""), values.get("target.asset", "")))
-        lod_levels = set()
-        for key in values:
-            if not key.startswith("lod."):
-                continue
-            match = re.fullmatch(r"lod\.([1-9][0-9]*)\.(path|asset|bundle)", key)
-            require(match, "format-3 Physics rule has an invalid LOD target: " + rule)
-            lod_levels.add(match.group(1))
-        for level in lod_levels:
-            path_key, asset_key = "lod." + level + ".path", "lod." + level + ".asset"
-            require(path_key in values and asset_key in values,
-                    "format-3 Physics rule has an incomplete LOD target: " + rule)
-            declared_targets.add((values[path_key], values[asset_key]))
-    bindings = {key[:key.index('.', 5) + 1] for key in ini[section]
-                if re.fullmatch(r"bind\.[^.]+\.(rule|lod|source\.path|source\.asset)", key)}
-    if bindings:
-        sources = set()
-        for prefix in bindings:
-            require(all(prefix + key in ini[section]
-                        for key in ("rule", "lod", "source.path", "source.asset")),
-                    "format-3 Physics source binding is incomplete: " + section)
-            binding = ini[section]
-            source = binding[prefix + 'source.path'], binding[prefix + 'source.asset']
-            require(source in targets and source not in sources and
-                    binding[prefix + 'rule'] in rule_ids and
-                    binding[prefix + 'rule'] in ini and
-                    binding[prefix + 'lod'].isdigit(),
-                    "format-3 Physics source binding differs: " + section)
-            sources.add(source)
-        require(sources == targets, "format-3 Physics source binding coverage differs: " + section)
-    else:
-        require(targets == declared_targets or len(rule_ids) == 1,
-                "format-3 Physics Mesh targets require explicit source bindings after multi-rule retarget: " + section)
+    physics_target_bindings(ini, section, targets)
 
 
 def _parse_dds(path):
@@ -2730,6 +2994,8 @@ def read_format3_directory(root, native_library=None):
     with (root / "mod.ini").open(encoding="utf-8-sig") as stream:
         ini.read_file(stream)
     require(ini.get("Mod", "format", fallback="") == "3", "format-3 manifest is absent")
+    assembly_version = ini.get("Mod", "assembly_version", fallback=None)
+    require(assembly_version in (None, "0", "1"), "unsupported Format 3 assembly version")
     require(ini.has_option("Mod", "id") and ini.get("Mod", "id").strip(), "format-3 Mod id is absent")
     mod_type = ini.get("Mod", "type", fallback="")
     require(mod_type in ("", "effect", "logic"), "format-3 Mod type is invalid")
@@ -2738,9 +3004,15 @@ def read_format3_directory(root, native_library=None):
     referenced = {"mod.ini"}
     resources = {}
     dds_rows = {}
+    source_slots = _source_slots(ini)
+    require(mod_type == '' or not source_slots, 'standalone Mod cannot declare SourceSlots')
     for section in ini.sections():
+        if section in source_slots:
+            continue
+        if section.startswith('Replace') and not section.startswith('ReplaceEffect'):
+            mesh_lod_targets(ini[section], section)
         if section.startswith("Part"):
-            _part_material_scope(ini[section], section)
+            _part_material_scope(ini[section], section, source_slots, assembly_version == "1")
             require(ini[section].get("afterimage", "true") in ("true", "false", "1", "0"),
                     "Format 3 Part afterimage setting is invalid: " + section)
             additive = ini[section].get("additive", "false")
@@ -2750,7 +3022,7 @@ def read_format3_directory(root, native_library=None):
                     "Format 3 Part source shapes require an additive Part: " + section)
             game_skeleton = ini[section].get("game_skeleton")
             if "mesh" not in ini[section]:
-                require(ini[section].get("visible") == "1" and game_skeleton and
+                require(ini[section].get("visible", "1") == "1" and game_skeleton and
                         all(key in ("visible", "additive", "game_skeleton") or key.startswith("source_shape.")
                             for key in ini[section]),
                         "invalid Format 3 animation-only Part: " + section)
@@ -2765,7 +3037,7 @@ def read_format3_directory(root, native_library=None):
         if section.startswith(('Dissolve', 'CharacterSurface')):
             require(mod_type == 'logic', 'global render rules require a functional Mod: ' + section)
             continue
-        if section.startswith(('Rule', 'Transition')):
+        if section.startswith(('Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline')):
             require(ini['Mod'].get('controls', 'ini') == 'ini', 'Rules require controls=ini: ' + section)
             continue
         if section in ("Mod", "Constants") or section.startswith(("Part", "Replace", "AttachEffect", "Key", "Control", "ShapeControl", "Animation", "MaterialTrack", "Parameter", "Action", "Event", "Binding", "UI", "Hierarchy")):
@@ -2859,8 +3131,9 @@ def read_format3_directory(root, native_library=None):
         require(not metadata and resource_metadata[relative][1] > 0,
                 "format-3 Texture must contain only a native Texture2D scaffold: " + relative)
         _parse_dds(root / dds_relative)
-    skeleton_paths = {}
+    skeleton_ownership = {}
     retargets_by_skeleton = {}
+    effect_authors = {}
     for section in ini.sections():
         if section.startswith("Material") and not section.startswith(("MaterialTrack", "MaterialAnimation")):
             _validate_material_resource(root, ini[section]["path"], section, ini,
@@ -2869,28 +3142,32 @@ def read_format3_directory(root, native_library=None):
             _validate_physics_resource(root, ini[section]["path"], section, ini,
                                        resource_metadata[ini[section]["path"]][1])
         elif section.startswith("Resource") and ini[section].get("type") == "effect-author":
-            _validate_effect_author_resource(root, ini[section]["path"], section,
-                                             resource_metadata[ini[section]["path"]][1])
+            effect_authors[section] = _validate_effect_author_resource(
+                root, ini[section]["path"], section, resource_metadata[ini[section]["path"]][1])
         elif section.startswith("Skeleton"):
             skeleton_id = section[len("Skeleton"):]
-            require(skeleton_id and skeleton_id not in skeleton_paths,
+            require(skeleton_id and skeleton_id not in skeleton_ownership,
                     "format-3 Skeleton id is empty or duplicated: " + section)
             relative = ini[section]["path"]
             ownership = _decode_author_skeleton(read_skeleton_resource(
                 root, relative, section, resource_metadata[relative][1]), section)
-            skeleton_paths[skeleton_id] = set(ownership)
+            skeleton_ownership[skeleton_id] = ownership
             retargets = read_skeleton_retargets(ini[section], ownership)
             if retargets:
                 retargets_by_skeleton[skeleton_id] = retargets
-        elif section.startswith(("EffectAttachment", "AttachEffect", "ReplaceEffect")):
+    for section in ini.sections():
+        if section.startswith(("EffectAttachment", "AttachEffect", "ReplaceEffect")):
             author_id = ini[section].get("author", "")
             if ini[section].get('effect'):
                 resource = ini[section]['effect']
                 require(resource in ini and ini[resource].get('type') == 'effect',
                         'effect resource is unresolved: ' + section)
-                author_id = ini[resource].get('author', '')
-            require(author_id in ini and ini[author_id].get("type") == "effect-author",
+                author_id = author_id or ini[resource].get('author', '')
+            require(author_id in effect_authors,
                     "format-3 EffectAttachment author resource is unresolved: " + section)
+            index = ini[section].get('author_mount', '0')
+            require(index.isdecimal() and len(index) <= 10 and int(index) < effect_authors[author_id],
+                    "format-3 EffectAttachment author mount is unresolved: " + section)
 
     control_mode = ini.get('Mod', 'controls', fallback='resource' if 'ResourceControls' in ini else 'ini')
     require(control_mode in ('ini', 'resource') and (control_mode == 'ini' or 'ResourceControls' in ini),
@@ -2901,6 +3178,7 @@ def read_format3_directory(root, native_library=None):
                 'logic Mod requires inline controls and cannot declare replacement resources')
     if control_mode == 'ini':
         controls = read_controls_ini(root, ini, native_library)
+        _validate_bone_pose_routes(ini, skeleton_ownership, retargets_by_skeleton)
         _validate_retarget_animation_ownership(retargets_by_skeleton, controls["animations"])
     files = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
     if mod_type == "effect":
@@ -2941,15 +3219,25 @@ def _validate_effect_author_resource(root, relative, section, payload_bytes):
             "format-3 Effect author snapshot header differs: " + section)
     version, archive_bytes, state_bytes = struct.unpack_from("<IQQ", author, 8)
     archive_hash, state_hash = author[28:60], author[60:92]
-    require(version == 1 and archive_bytes > 0 and state_bytes > 0 and
+    require(version in (1, 2) and archive_bytes > 0 and state_bytes > 0 and
             archive_bytes + state_bytes == len(author) - 92 and
             hashlib.sha256(author[92:92 + archive_bytes]).digest() == archive_hash and
             hashlib.sha256(author[92 + archive_bytes:]).digest() == state_hash,
             "format-3 Effect author snapshot extents/checksum differ: " + section)
     try:
-        value = json.loads(author[92 + archive_bytes:].decode("utf-8", "strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        state = author[92 + archive_bytes:]
+        if version == 2:
+            inflater = zlib.decompressobj()
+            state = inflater.decompress(state, 256 * 1024 * 1024 + 1)
+            require(inflater.eof and not inflater.unused_data and len(state) <= 256 * 1024 * 1024,
+                    "format-3 Effect compressed author extent differs: " + section)
+        value = json.loads(state.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError, zlib.error) as error:
         raise ValueError("format-3 Effect author document is invalid: " + section) from error
-    require(value.get("format") == "EFF_EFFECT_AUTHOR3" and value.get("version") == 1 and
-            isinstance(value.get("workspace"), dict) and isinstance(value.get("attachment"), dict),
+    require(isinstance(value, dict) and value.get("format") == "EFF_EFFECT_AUTHOR3" and
+            value.get("version") == version and isinstance(value.get("attachment"), dict) and
+            (version == 2 or isinstance(value.get("workspace"), dict)) and
+            isinstance(value.get('mounts', []), list) and
+            all(isinstance(row, dict) for row in value.get('mounts', [])),
             "format-3 Effect author document structure differs: " + section)
+    return 1 + len(value.get('mounts', []))

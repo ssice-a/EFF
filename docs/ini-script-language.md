@@ -1,6 +1,8 @@
-# EFF INI 脚本语言 v1 规范草案
+# EFF INI 脚本语言
 
-本页定义第一版语法、作用域和执行顺序。首批实现包含 Blender 默认的 `script_version=1` 导出、参数变更规则的 `event.old` / `event.new`、嵌套 `if` / `elseif` / `else` 以及换装动作往返。`let`、通用 `event.source` 表达式、纯函数和更多目标仍为草案。已发布 DLL 的写法见 [INI 控制程序](ini-control-program.md) 和 [INI 规则](ini-rule-syntax.md)。
+本页定义 INI 脚本的语法、作用域和执行顺序。已发布的 v2.0.25 支持 `script_version=1`、参数变更规则的 `event.old` / `event.new` 和嵌套分支。当前源码支持事件动作、骨骼规则和持续绑定共用的 `let`、分支及 `min`、`max`、`clamp`、`lerp`。通用字符串比较、缺值传播和 `known()` 仍为草案。实现入口见 [INI 控制程序](ini-control-program.md) 和 [INI 规则](ini-rule-syntax.md)。
+
+`script_version=2` 扩展材质规则。`target=Material…` 指定已声明的作者材质，`when=animation.sampled($channel)` 将其属性绑定到播放器的当前采样输出。原有部件材质槽与骨骼规则见 [INI 规则](ini-rule-syntax.md#材质与动画使用同一套规则)。
 
 ## 1. 范围与文件格式
 
@@ -11,10 +13,10 @@
 format=3
 id=CoatExample
 controls=ini
-script_version=1
+script_version=2
 ```
 
-- `script_version` 适用于该 Mod 的控制语法。`script_version=1` 要求 EFF v2.0.25 或更新版本。省略时使用旧版兼容语义。支持此字段的 DLL 对未知版本报告错误。
+- `script_version` 适用于该 Mod 的控制语法。`script_version=1` 从 EFF v2.0.25 起可用。`script_version=2` 需要配套更新游戏 DLL 与作者工具。省略时使用旧版兼容语义。支持此字段的 DLL 对未知版本报告错误。
 - 文件使用 UTF-8，可带 BOM，接受 LF 和 CRLF。节标题与字段从行首开始。节名沿用 ASCII 字母、数字、下划线、点和连字符。节名和字段名区分大小写，重复声明报错。
 - `do`、`code`、`when` 可写为一行，或在字段之后使用缩进续行。空格和 Tab 都可续行，推荐每层四空格。`when` 的续行合成一个表达式，`do` 与 `code` 保留语句换行。新增的多行语法仅影响这三个字段，旧过渡及骨链配置沿用原续行规则。
 - 行首第一个非空白字符为 `#` 或 `;` 时为整行注释。字符串内的这两个字符是字面内容。一条动作语句占一个逻辑行。最后一行可省略换行。
@@ -60,10 +62,10 @@ value=$strength * 0.6
 
 | 字段 | 要求与默认行为 |
 | --- | --- |
-| `do` | 必填。有 `on` 时按动作语法执行。持续规则写一条目标属性赋值。 |
-| `on` | 省略时为持续绑定。有值时，每次事件对每个符合条件的目标执行一次。 |
-| `target` | 局部持续规则必须明确目标。事件规则省略目标时以本 Mod 为作用域，执行一次。 |
-| `when` | 可省略，默认为 `true`。可以组合参数、当前事件字段及目标支持的属性。 |
+| `do` | 必填。事件规则执行动作，持续规则计算目标字段，骨骼规则可写姿势偏移。 |
+| `on` | 省略时为持续绑定。有值时，由对应事件触发。 |
+| `target` | 局部持续规则明确指定目标。局部事件规则省略目标，在本 Mod 内执行动作。全局事件使用该事件支持的目标。 |
+| `when` | 选填。条件能读取的字段取决于事件和目标。材质采样绑定使用 `animation.sampled($channel)`。 |
 | `scope` / `priority` | 默认作用域为本 Mod。全局功能沿用 `scope=global`、`type=logic` 及现有优先级。 |
 
 ### 首版事件
@@ -74,18 +76,21 @@ value=$strength * 0.6
 | `key.release(F7)` | 按键从按下变为松开，并且当时允许处理该快捷键。 |
 | `key.hold(F7)` | 按住且允许输入期间，沿用现有 `$dt` 秒数。面板单次动作的 `$dt` 为 0。 |
 | `parameter.changed($style)` | 基础设定值成功提交并发生变化后。可读取 `event.old`、`event.new`，以及现有调用链能确认的 `event.source`。动画逐帧采样和 F10 状态迁移沿用现有静默边界。 |
-| `part.visibility.changed` | 现有换装流程产生显隐变化时，针对事件携带的部件。首版保留既有消融用途及生效时机。 |
+| `part.visibility.changed` | EFF 提交状态或采样动画，使一个 Part 的显隐条件发生变化时。当前由全局材质过渡消费。F10 状态迁移不触发。 |
 
-`event.source` 可识别的标签首批为 `"keyboard"` 和 `"panel"`。其他调用路径需要经过验证才赋予标签，来源缺失时为 `unknown`。键盘、面板快捷键按钮在现有消融配置中的语义跟随原有输入来源规则。物理按键继续受游戏焦点、Ins、保留键及 Mod 按键授权约束。普通模型 Mod 的物理按键继续要求画面中有该 Mod 实例，款式值仍由同一安装实例的模型共享。
+`when=` 开头可用 `event.source == "…"` 筛来源，再用 `&&` 接其余条件。`"keyboard"` 包含物理键盘、鼠标和手柄快捷键，`"panel"` 包含 Ins 直接编辑和快捷键按钮，`"external"` 表示外部控制入口。`"animation"` 供显隐规则匹配动画逐帧采样。点击播放或拖动时间轴得到的即时变化按操作来源归类。省略来源时，v1 的显隐规则接受这些来源，旧版显隐规则继续接受快捷键入口。物理按键继续受游戏焦点、Ins、保留键及 Mod 按键授权约束。普通模型 Mod 的物理按键继续要求画面中有该 Mod 实例，款式值仍由同一安装实例的模型共享。
 
 参数规则用这次提交前后的设定值作为 `event.old` 和 `event.new`。一次输入级联中同一参数规则最多执行一次。每批新提交的规则依节 ID 排序，排在已待执行的规则之后。`event.new` 保留原事件的值，直接读取 `$变量` 会取得当前生效值。
 
-### 首版目标和条件字段
+### 规则目标和条件字段
 
 | 写法 | 用途 |
 | --- | --- |
 | `target=PartCoat` | 选已声明部件的实际实例，可写显隐或形态键。 |
 | `target=PartCoat.material_slots[0]` | 选作者 Part 的材质槽。索引从 0 开始，首版沿用每个作者 Part 对应一个材质槽。 |
+| `target=MaterialCoat` | v2，作用于使用该作者材质的部件。可持续计算数值或连接动画采样。 |
+| `target=game.character.face` | v2，驱动角色原生 `SkeletalMorph` 表情通道（`target.face.<ctrl>`）或原生表情预设（`do=expression <preset> [weight]`），支持 `scope=mod` / `scope=global`、`match=`、`mode=override\|replace\|additive` 与视觉层剧情覆盖。 |
+| `source=BoneThigh` 与 `target=BoneGuide` | 读取同一实例的源骨姿势，写入目标辅助骨的姿势偏移。 |
 | `target=event.part.material_slots` | 选这次换装事件携带的材质槽，供现有全局过渡使用。 |
 | `target.shader` | 材质槽兼容判断，可用 `==`、`!=` 和布尔组合。 |
 
@@ -113,6 +118,24 @@ do=
 ```
 
 上例假定已在现有资源节声明 `Entry` 与 `Alternate`，切换时的片段互斥关系沿用播放器配置。若两段片段可以同时播放、作者希望换款时强制互斥，可以在对应 `play` 前显式写 `stop`。
+
+### 并播与共享时间轴
+
+同一个动作中的多条 `play` 会一起提交。互不冲突的片段可以各自播放。需要共用定位、暂停和速度时，给它们声明一条时间轴。以下假定已有 `[AnimationBody]` 和 `[AnimationProp]`：
+
+```ini
+[TimelineEntry]
+clips=Body, Prop
+loop=false
+
+[RulePlayEntry]
+on=key.press(NUMPAD0)
+do=play TimelineEntry
+```
+
+`clips` 第一段提供速度，时间轴总长取最长段。短段按自身 `loop` 设置循环或保持末帧，整组结束同时清除输出。也可以在 Ins 的动画下拉框启动时间轴，拖动时间、暂停或继续都会作用于整组。拖到末端时，与时间轴等长的片段显示自己的最后一帧。单独停止某段后，其余成员继续。要停止整组，用 `stop TimelineEntry` 或 Ins 的「停止整组」。
+
+两段作者骨骼动画写到同一骨骼时，条目顺序靠后的段优先，剩余轨道继续各自播放。占用同一标量通道、作者 Transform 或原生特效层级的片段有独占关系。同一时间轴内最多允许一段接管游戏身体骨骼的动画与一段独立的表情动画配对并播，不允许两段同时接管游戏身体或两段同时写入表情轨道。跟随游戏 Animator 状态的片段使用游戏时钟。
 
 | 语句 | 语义 |
 | --- | --- |
@@ -168,13 +191,18 @@ query         = function_name, "(", [ expression, { ",", expression } ], ")" ;
 
 ## 7. 持续绑定
 
-持续规则省略 `on`。其 `do` 为一条赋值，允许读取变量和纯函数。材质与形态键在参与的实例上写入，部件显隐条件与该 Part 本身的 `visible=` 同时满足时显示。
+持续规则省略 `on`。其 `do` 可以是一条赋值，也可以用 `let` 和分支计算一个输出。同块所有赋值必须写同一目标字段，每条分支路径都必须给出该字段的值。材质与形态键在参与的实例上写入，部件显隐与该 Part 本身的 `visible=` 同时满足时显示。
 
 ```ini
 [RuleCoatOpacity]
 target=PartCoat.material_slots[0]
-when=$style == 2
-do=target.color._BaseColor.a = $strength
+do=
+    let strength = clamp($strength, 0, 1)
+    if $style == 2
+        target.color._BaseColor.a = lerp(0.5, 1, strength)
+    else
+        target.color._BaseColor.a = 1
+    endif
 
 [RuleCoatVisible]
 target=PartCoat
@@ -187,7 +215,7 @@ do=target.shape.Fold = $fold
 
 材质字段沿用 `float.<属性>`、`color.<属性>.<rgba>`、`vector.<属性>.<xyzw>`。示例的属性和形态通道须由目标实际提供。特效可继续通过挂载声明的 `variable=$开关` 驱动，动作赋值或 UI 都写同一份状态。网格款式由既有 Part 和开关管理。V1 中资源结构仍由声明决定。切换贴图、Mesh 或物理结构的命令留在后续能力设计。
 
-规则根据依赖提交或目标注册、换材质等现有生命周期更新。条件为假或未知、右侧值暂时未知及规则退出时撤回此规则的写入。材质回到仍生效的规则或游戏当前值。显隐回到其他有效条件。相同 Mod 对同一材质分量或形态通道的重复写入继续按现有归属校验。多 Mod 使用既有重叠规则，新增操作须单独明确竞争行为。
+规则根据控制状态变化和目标注册等现有生命周期更新。部件显隐的 `when` 为假时由 Part 自身的条件决定。持续写入材质和形态键时，用 `if / else` 给出各分支的输出。DLL 可以让多条材质规则读取同一个动画通道，播放结束或停播后撤回各自的覆盖。一个 Mod 对同一材质分量或形态通道只能声明一个写入来源。
 
 ## 8. 快捷键与 Ins
 
@@ -268,15 +296,16 @@ order=2
 
 ## 10. Blender 导出与往返
 
-Blender 的可视控件生成本规范的 Format 3 `mod.ini`。作者可以读懂导出的文件，也可以在其中补写规则。网格、贴图、动画采样和特效继续使用已有的资源导出链路，脚本引用同一份 INI 中的声明。作者工具和游戏 DLL 使用同一套 C++ 编译规则。现行的 `_shortcut_program_source` 已能生成条件动作和 `parameter.changed` 规则，Python 作者工具已通过 `EFF_ControlProgram_Describe` 调用共享编译器。以下是 v1 对该链路的要求。
+Blender 的可视控件生成本规范的 Format 3 `mod.ini`。作者可以在导出的文件中补写规则。网格、贴图、动画采样和特效使用现有资源导出链路，脚本引用同一份 INI 中的声明。作者工具和游戏 DLL 使用同一套 C++ 编译规则。Python 作者工具通过 `EFF_ControlProgram_Describe` 调用共享编译器。
 
-| Blender 作者操作 | v1 导出 |
+| Blender 作者操作 | 默认导出 |
 | --- | --- |
 | 设置网格款式、显隐或循环按键 | 用 `[Parameter…]` 保存款式状态，用 `[Key…]` 提交切换值，Part 通过 `visible=` 读取它。快捷键和 Ins 的款式控件写同一个变量。 |
 | 设置同一槽位的材质选项 | 继续生成引用不同材质的 Part 变体，各自用 `visible=` 匹配材质选项值。更换材质与播放动画可由同一个切换组触发。 |
 | 给某个款式添加动画或挂载特效 | 追加 `on=parameter.changed($款式变量)` 规则。用 `event.new` 选择动作，动画用 `play` / `stop`，特效沿用 `[AttachEffect…]` 的 `variable=` 开关。 |
 | 新建独立的动画或特效快捷键组 | 用 `on=key.press(...)` 或 `on=key.release(...)` 触发动作。需要共用动作时生成 `[Action…]`。若该快捷键还要沿用 Ins 的「按键切换」入口，使用 `[Event…]` 引用同一个 Action。一个操作只生成一个物理按键入口。 |
-| 公开材质或形态键参数 | 用 `[Parameter…]` 声明默认值、范围与公开方式。局部材质属性用持续 `[Rule…]` 绑定到指定 Part 槽，形态键可直接沿用 `shape.<通道>=`。需要显式安排 Ins 布局时才生成对应 `[UI…]`。 |
+| 公开材质或形态键参数 | 用 `[Parameter…]` 声明默认值、范围与公开方式。v2 用持续 `[Rule…]` 绑定到材质或指定 Part 槽。形态键可直接沿用 `shape.<通道>=`。需要显式安排 Ins 布局时才生成对应 `[UI…]`。 |
+| 导出材质关键帧 | v2 用 `when=animation.sampled($channel)` 和 `do=target.<属性> = $channel` 将属性连接到 `[Animation…]` 的标量轨道。采样资源、时间轴与骨骼轨道沿用现有声明。 |
 | 选择要导出的资源 | 动画、网格、材质、挂载与物理保持各自的声明。切换组依赖的导出资源按已有范围规则收集，最终校验所有引用。 |
 
 例如在 Blender 建一个 F7 循环的外套款式组，给款式 1 添加入场动画和挂载光效。下面是导出的控制部分，假定包内已声明 `PartCoat`、`AnimationEntry`，且 `AttachEffectCoatGlow` 的 `variable=$coat_glow`。
@@ -286,7 +315,7 @@ Blender 的可视控件生成本规范的 Format 3 `mod.ini`。作者可以读�
 format=3
 id=CoatExample
 controls=ini
-script_version=1
+script_version=2
 
 [ParameterCoatStyle]
 variable=$coat_style
@@ -323,11 +352,12 @@ do=
 ### 生成内容与手写内容
 
 - Blender 恢复它能表达的控件，并保留对应节 ID、变量 ID、资源引用和控件布局。停留在文本中的复杂分支或自定义布局按原节往返，保留注释、字符串和语句缩进。导入时只有能够完整映射到现有控件的行为才转入控件，避免再导出时为同一个快捷键多生成一份逻辑。
+- 导入的材质采样规则随其动画通道一起导出。完整导出时，如果该通道已停用或未选入，导出会移除对应的采样规则。覆盖原目录时，若规则已在导入后被手动修改，导出会指出冲突。
 - 生成 ID 在作者项目中保存。改标签、排序或增添同名条目时，已有引用仍指向同一个对象。确需改 ID 时，引用更新依据解析后的类型和源位置，字符串、注释与逻辑资源路径均按原文本保存。无法安全解析或改写的引用应报告所属节。
 - 覆盖同一个 Mod 目录时，先读取现有 `mod.ini`。手写的独立节一并保留。对能够映射到同一控件的节，用项目保存的上次导出值区分文件改动和 Blender 改动。只有一侧变更时采用其值，双方对同一字段写入不同值时报告冲突。旧工程缺少对照值且两侧字段值不同时，提示作者选择。另存新目录时，以当前项目携带的规则为输入。
 - 全量和选中导出都在暂存目录校验最终生成的 `mod.ini`。随包保留的规则若引用了未随范围发布的动画、挂点或 Part，提示缺少的 ID 及引用位置。通过校验后沿用既有的发布顺序，最后替换 `mod.ini`。C++ 编译器报告语法和引用错误，定位到文件、节、字段、行和列。一个可视控件只生成一套输入绑定。作者显式声明的两个独立入口仍按第 9 节执行。
 
 ### 版本与验收
 
-- Blender 统一导出 `script_version=1`，从旧 `.blend` 重新导出也使用 v1。共享作者工具须支持该版本，游戏端需要 EFF v2.0.25 或更新版本。覆盖旧包时，已有声明仍经过合并校验，无法对应的旧控制组会报告冲突。
+- Blender 统一导出 `script_version=2`，从旧 `.blend` 重新导出也使用 v2。共享作者工具和游戏 DLL 均须支持此版本。覆盖旧包时，已有声明仍经过合并校验，无法对应的旧控制组会报告冲突。
 - 首批端到端验收使用同一个普通模型 Mod。全量导出后验证 F7 和 Ins 触发同一款式及动画/特效逻辑，然后在 INI 加一条多层分支和一个自定义控件。导入后改材质或网格并再次导出，再以未导入成品 Mod 的旧 `.blend` 覆盖同一目录。核对手写规则文本、ID、触发次数与布局。另检查选中导出、同字段冲突、缺失引用、旧版导出和 F10。全量与选中样本使用同一游戏 DLL 和对应的共享作者编译器。

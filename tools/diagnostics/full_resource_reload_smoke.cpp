@@ -2242,8 +2242,9 @@ void IniRenderGenerationRegression(){
          owner.program->ui.count("UIWeatherOverride")&&added->delta.addedPackages.count(instance)&&
          added->snapshot.at(instance).files.size()==1,"native functional Mod lost rules, UI or INI-only identity");
  auto controls=RuntimeControls::PrepareInstalled(added->packages,added->standalone,EiemGlobalConfig{});
- Require(controls.renderRules.keyboardDissolves&&controls.renderRules.keyboardDissolves->size()==4&&
-         !controls.renderRules.uiDissolves&&controls.renderRules.surfaces.size()==2&&
+ Require(controls.renderRules.dissolves.size()==1&&controls.renderRules.dissolves.front().rule->profiles.size()==4&&
+         controls.renderRules.dissolves.front().rule->sources==EiemControlRenderRules::SourceBit(EiemControlRenderRules::EventSource::Keyboard)&&
+         controls.renderRules.surfaces.size()==2&&
          controls.customGuiEnabled.empty(),"native render rules were not prepared before publication");
  D::PublishInstalledGeneration(added);
  auto changed=source;changed.replace(changed.find("seconds=0.78"),12,"seconds=0.90");
@@ -4533,21 +4534,41 @@ void PrimaryRendererPartRegression() {
  auto specs=RuntimeControls::specs;
  RuntimeShapes::api.rendererGameObject=(void*)0x928F;
  RuntimeControls::primaryMeshNames={"Body"};
- RuntimeControls::Spec part{"npc-mod","BodyPart","exact-part-binding"};
+ RuntimeControls::Spec part{"npc-mod","BodyPart","Body__EFF_PART_"+std::string(64,'A')};
+ const auto shapeMarker="Body__EFF_SHAPE_"+std::string(64,'A');
+ std::string meshName="Body",ownerMarker,anchorMarker=part.marker;
  part.vertices=2;
  part.target={"assets/actor/body.mesh","Body"};
  RuntimeControls::specs={{part.marker,part}};
  auto parents=transformParents;
  transformParents={{right,prefabTransform}};
+ static std::string *mockMeshName,*mockOwnerMarker,*mockAnchorMarker;
+ mockMeshName=&meshName;mockOwnerMarker=&ownerMarker;mockAnchorMarker=&anchorMarker;
  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void* {
   if(method==(void*)0x928F)return self==oldRenderer?oldRoot:nullptr;
-  if(method==(void*)4&&self==oldMesh)return StringValue("Body");
-  if(method==(void*)4&&self==right)return StringValue(RendererPartTag("","exact-part-binding"));
+  if(method==(void*)4&&self==oldMesh)return StringValue(*mockMeshName);
+  if(method==(void*)4&&self==oldRoot&&!mockOwnerMarker->empty())return StringValue(RendererPartTag("Body",*mockOwnerMarker));
+  if(method==(void*)4&&self==right)return StringValue(RendererPartTag("",*mockAnchorMarker));
   return Invoke(method,self,args,error);
  };
  auto found=RuntimeShapes::Match(oldRenderer,oldMesh);
  Require(found&&found->package==part.package&&found->part==part.part,
          "NPC native-named Mesh lost the exact Renderer binding");
+ anchorMarker=shapeMarker;
+ Require(RuntimeShapes::Match(oldRenderer,oldMesh)==found,
+         "native-named Mesh lost its Renderer anchor when deferred metadata added a channel");
+ anchorMarker=part.marker;
+ meshName=shapeMarker;
+ Require(RuntimeShapes::Match(oldRenderer,oldMesh)==found,
+         "deferred Mesh with a channel did not match its metadata-only Catalog Part");
+ ownerMarker=shapeMarker;
+ meshName="Body (Clone)";
+ Require(RuntimeShapes::Match(oldRenderer,oldMesh)==found,
+         "deferred appended Renderer lost its Catalog marker after Mesh cloning");
+ ownerMarker.back()='B';
+ Require(!RuntimeShapes::Match(oldRenderer,oldMesh),"an unrelated Part digest matched the cloned Mesh");
+ ownerMarker.clear();
+ meshName="Body";
  auto& declared=RuntimeControls::specs.at(part.marker);
  declared.vertices=3;
  Require(!RuntimeShapes::Match(oldRenderer,oldMesh),"known Mesh size mismatch accepted the primary Part anchor");
@@ -4847,6 +4868,13 @@ void GameRigSkinBoundsRegression() {
  auto unmatched=clip;
  unmatched.id="Unmatched";unmatched.boneTracks.front().path="Missing";
  package.shapeAnimations[unmatched.id]=unmatched;
+ ShapeAnimation independent;
+ independent.id="Independent";independent.duration=4;independent.speedVariable="$independent_speed";
+ independent.tracks["$independent_track"]={0,1};
+ independent.boneTracks.push_back({companionKey.first,"Root/Guide",{pose,companionEnd}});
+ package.defaults["$independent_speed"]=1;
+ package.defaults["$independent_track"]=0;
+ package.shapeAnimations[independent.id]=independent;
  auto graph=std::make_shared<const std::vector<Package>>(std::vector<Package>{package});
  auto controls=RuntimeControls::Prepare(graph,EiemGlobalConfig{});
  RuntimeControls::Swap(controls);
@@ -4943,7 +4971,10 @@ void GameRigSkinBoundsRegression() {
  Require(fixture.animatorEnabled&&fixture.position[0]==2&&fixture.sourceShape==80&&
          fixture.companionPosition[0]==2.5f&&fixture.authorShape==50&&fixture.dynamic.at(Test::newRenderer)==0,
          "story seek did not isolate the authored bone and shape from native output");
+ storyPlayer.Play(independent);
  Require(RuntimeControls::SwitchAnimationGroup(graph->front(),clip,changed),"story rejected animation group selection");
+ Require(storyPlayer.clips.at(independent.id).playing,"starting a game rig clip stopped an independent animation");
+ storyPlayer.Stop(independent);
  RuntimeControls::AdvanceAnimations(3);
  ++fixture.frame;
  const auto previousCloth=originalCloth;
@@ -5365,6 +5396,66 @@ void GameRigSkinBoundsRegression() {
          fixture.dynamic.at(Test::newRenderer)==0&&skinPlans==0&&skinOwners.empty()&&rigs.empty(),
          "retiring the last animation binding left the other Mod's skin flag active");
  originalIk=previousIk;
+ using PoseRule=EiemControlProgram::BonePoseRule;
+ RuntimeBones::methods.getPosition=api.position;
+ RuntimeBones::methods.getScale=api.scale;
+ const auto priorPoseFrame=RuntimeBones::lastPoseFrame;
+ const auto hidden=RuntimeControls::panel.modsHidden.load();
+ RuntimeControls::panel.modsHidden=false;
+ const std::string poseSource=R"ini([Mod]
+controls=ini
+script_version=2
+[SkeletonFixture]
+type=skeleton
+[BoneSource]
+skeleton=SkeletonFixture
+path=Root/Source
+[BoneTarget]
+skeleton=SkeletonFixture
+path=Root/Guide
+[RulePose]
+source=BoneSource
+target=BoneTarget
+limits.position=-1,1
+limits.scale=0.5,2
+do=
+    target.position_offset.x = source.position.x
+    target.scale_multiplier.z = source.scale.y
+)ini";
+ const auto sections=ParseIni(Bytes(poseSource.begin(),poseSource.end()));
+ EiemVariables defaults;
+ std::set<std::string> saved;
+ auto program=EiemControlProgram::Declare(sections,defaults,saved);
+ EiemControlProgram::Compile(*program,sections,defaults,{});
+ RuntimeBones::Bone guide;
+ guide.transform=Ref::Make(companionBone,false);
+ guide.rest={0,0,0,0,0,0,1,1,1,1};
+ guide.live.emplace();
+ guide.live->source=Ref::Make(Test::leftBone,false);
+ guide.live->sample=std::make_shared<RuntimeBones::PoseSample>();
+ guide.live->pose=program->bonePoses.front();
+ guide.live->inputs.resize(guide.live->pose->InputCount());
+ RuntimeBones::poseBones.emplace(companionBone,&guide);
+ fixture.physicsLocal={3,0,0};
+ fixture.companionPosition={};
+ fixture.scale={1,1.25f,1};
+ originalCloth=[](void*,void*){
+  Require(fixture.companionPosition[0]==1&&fixture.scale[2]==1.25f,
+          "cloth did not see the limited auxiliary Transform");
+ };
+ ++fixture.frame;
+ UpdateCloth(nullptr,nullptr);
+ originalCloth=previousCloth;
+ fixture.physicsLocal[0]=-2;
+ RuntimeBones::ApplyBonePoses(fixture.frame);
+ Require(fixture.companionPosition[0]==1,"a second callback evaluated the rule in the same frame");
+ RuntimeControls::panel.modsHidden=true;
+ RuntimeBones::ApplyBonePoses(++fixture.frame);
+ Require(fixture.companionPosition[0]==0&&fixture.scale[2]==1&&!guide.live->poseApplied,
+         "disabling Mods did not restore the auxiliary Transform");
+ RuntimeControls::panel.modsHidden=hidden;
+ RuntimeBones::poseBones.erase(companionBone);
+ RuntimeBones::lastPoseFrame=priorPoseFrame;
  RuntimeShapes::enabled=previousShapeEnabled;
  RuntimeShapes::visibilityThread=previousVisibilityThread;
  solverOwners.erase(solver);

@@ -1,17 +1,105 @@
 import hashlib
 import importlib.util
 import json
+from pathlib import Path
+import struct
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from tools.nativepack import author_format3
+from tools.nativepack import author_format3, migrate_format2
 from tools.nativepack.migrate_format2 import (
     _prepare_textures,
     _srgb_property,
     _verify_effect_resource_payload,
 )
+
+
+class MeshReuseMigrationTests(unittest.TestCase):
+    def test_migration_shares_identical_meshes_and_keeps_each_part_choice(self):
+        with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1] / 'Blender'), *sys.path]):
+            eiem_format = importlib.import_module('eiem_format')
+            eiem_native_export = importlib.import_module('eiem_native_export')
+
+        names = ('A_0123456789ab', 'B', 'C')
+        fields = ('m_SubMeshes', 'm_Shapes', 'm_BindPose', 'm_BoneNameHashes',
+                  'm_BonesAABB', 'm_VariableBoneCountWeights', 'm_MeshCompression',
+                  'm_IndexFormat', 'm_IndexBuffer', 'm_VertexData', 'm_CompressedMesh',
+                  'm_LocalAABB', 'm_StreamData', 'm_BonesPerVertex')
+        parts, resources = [], {}
+        for index, name in enumerate(names):
+            blocks = dict.fromkeys(fields, b'geometry')
+            blocks['m_VertexData'] = b'different weights' if index == 2 else b'same weights'
+            resources[name] = {'blocks': blocks}
+            parts.append(dict(partId=name, object=name, vertices=3, indices=3,
+                              bonePaths=[], shapeNames=[], nativeTypeHash='mesh-type',
+                              nativeFields=[dict(file=name, name=field) for field in fields],
+                              shapeBindings={}, visible=SimpleNamespace(tree=(
+                                  '==', ('var', '$style'), ('literal', index)))))
+        package = dict(format='EFF_NATIVE_MOD_DIRECTORY', version=2, modId='MeshReuse',
+                       _resources=resources, parts=parts, materials=[], textures=[], effects=[],
+                       rules=[dict(hidden=False, parts=list(names), targets=[dict(
+                           level=0, sourcePath='assets/game/body.mesh', sourceAsset='Body')])],
+                       materialAnimations=[], shapeAnimations=[], shapeControls=[],
+                       states={'$style': 0}, persistentStates=set(), keyBindings=[],
+                       keySwitchEnabled=True)
+
+        class Tree(dict):
+            @property
+            def data(self):
+                return self
+
+        source = Mock(spec=['assert_current', 'find_all', 'tree', 'migration_priority'])
+        source.migration_priority = 0
+        source.find_all.return_value = [{'native': {'typeHash': 'mesh-type'}}]
+        source.tree.side_effect = lambda _row: Tree.fromkeys(fields, SimpleNamespace(schema=None))
+
+        def snapshot(row):
+            writer = eiem_format.Writer()
+            writer.raw(eiem_format.MAGIC_MESH + struct.pack('<I', 6))
+            for value in ('Unity', row['source'], row['name']):
+                writer.string(value)
+            writer.raw(row['geometry'])
+            return bytes(writer.data)
+
+        def typed_writer(_library, _mod, _templates, meshes, _textures, output):
+            manifest = author_format3.configparser.ConfigParser(interpolation=None)
+            manifest.read(output / 'mod.ini', encoding='utf-8')
+            published = eiem_native_export.published_native_meshes(meshes, manifest)
+            self.assertEqual({row['partId'] for row in published}, {'PartA', 'PartC'})
+            for row in published:
+                mesh = output / row['path']
+                mesh.parent.mkdir(parents=True, exist_ok=True)
+                mesh.write_bytes(author_format3.encode_resource_file(1, b'metadata', b'mesh'))
+
+        with TemporaryDirectory() as temporary, \
+                patch.object(migrate_format2, 'read_package', return_value=package), \
+                patch.object(migrate_format2, 'AuthorCore'), \
+                patch.object(migrate_format2, '_source_packages', return_value=[source]), \
+                patch.object(migrate_format2, 'resolve_templates', return_value=[]), \
+                patch.object(migrate_format2, 'decode', side_effect=lambda _, data: data), \
+                patch.object(migrate_format2, 'encode', side_effect=lambda data: data), \
+                patch.object(migrate_format2, '_prepare_migrated_mesh_fields'), \
+                patch.object(migrate_format2, 'decode_native_mesh', side_effect=lambda tree, _: {
+                    'geometry': tree['m_VertexData']}), \
+                patch.object(sys, 'path', list(sys.path)), \
+                patch.object(eiem_format, 'encode_mesh', side_effect=snapshot), \
+                patch.object(eiem_native_export, 'write_format3_native_assets', side_effect=typed_writer):
+            root = Path(temporary)
+            output = root / 'format3'
+            result = migrate_format2.migrate_package(root / 'format2', output,
+                workspace=root, author_core=None, author_assets=None, texconv=None)
+            self.assertEqual(result['parts'], 3)
+            ini = author_format3.configparser.ConfigParser(interpolation=None)
+            ini.read(output / 'mod.ini', encoding='utf-8')
+            self.assertEqual(ini['ReplaceBody']['parts'], 'PartA,PartB,PartC')
+            self.assertEqual(ini['PartA']['mesh'], ini['PartB']['mesh'])
+            self.assertNotEqual(ini['PartA']['mesh'], ini['PartC']['mesh'])
+            self.assertEqual([ini[part]['visible'] for part in ('PartA', 'PartB', 'PartC')],
+                             ['($style == 0)', '($style == 1)', '($style == 2)'])
+            self.assertEqual(len(list((output / 'meshes').glob('*.effres'))), 2)
 
 
 class TextureColorSpaceTests(unittest.TestCase):
@@ -165,6 +253,27 @@ class EffectResourceMigrationTests(unittest.TestCase):
             _verify_effect_resource_payload(path, relative, native)
             with self.assertRaises(ValueError):
                 _verify_effect_resource_payload(path, relative, native + b"changed")
+            # Dynamic resource_id and EFF_EFFECT_LAYOUT/1 payload prefix
+            layout_path = Path(temporary) / "effect_layout.effres"
+            custom_id = "ResourceEffectCustom"
+            layout_data = dict(prefab="assets/fx/test.prefab", rootName="Root", root=0, particles=1)
+            layout_path.write_bytes(author_format3.encode_effect_resource(
+                custom_id, relative, native, layout=layout_data))
+            _verify_effect_resource_payload(
+                layout_path, relative, native, resource_id=custom_id, expect_layout=True)
+
+    def test_state_rules_precedence_and_visibility_arithmetic(self):
+        from tools.nativepack import state_rules
+        from tools.nativepack.migrate_format2 import _visibility_expression
+
+        parsed = state_rules.Condition("$a < $b == 1").tree
+        self.assertEqual(parsed[0], "==")
+        self.assertEqual(parsed[1][0], "<")
+        self.assertEqual(
+            _visibility_expression(state_rules.Condition("-$x + 2").tree),
+            ("add", 0.0, "", ("negative", 0.0, "", ("variable", 0.0, "$x", None, None), None),
+             ("number", 2.0, "", None, None)),
+        )
 
 
 class FrozenEffectImportTests(unittest.TestCase):
@@ -201,6 +310,24 @@ class FrozenEffectImportTests(unittest.TestCase):
                 state = module.load_source(root)
 
         self.assertEqual(state["format"], "EFF_EFFECT_WORKSPACE")
+
+    def test_release_migrator_bundles_required_blender_modules(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        script = (repo_root / "tools" / "release" / "prepare_local_release.ps1").read_text(encoding="utf-8-sig")
+        for module_name in (
+            "eiem_native_export",
+            "eiem_export_update",
+            "eiem_format",
+            "eiem_effect_document",
+            "eiem_effect_source",
+            "eiem_effect_native",
+            "eiem_effect_topology",
+            "eiem_shared_resources",
+            "eiem_texture_compression",
+        ):
+            self.assertTrue((repo_root / "tools" / "Blender" / f"{module_name}.py").is_file(), module_name)
+            self.assertIn(f"'{module_name}.py'", script)
+            self.assertIn(f"'--hidden-import', '{module_name}'", script)
 
 
 if __name__ == "__main__":

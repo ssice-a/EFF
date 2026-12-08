@@ -38,6 +38,15 @@ class PerformanceAnalysis(unittest.TestCase):
         self.assertEqual(material['mainMsPerPluginFrame'],.02)
         self.assertIn('不是整段精确 P95/P99',markdown(report))
 
+    def test_prefab_assembly_counts_are_kept_per_bundle(self):
+        text='\n'.join([line('[BUILD] resource-directory-entry'),
+            line('[DEBUG-loadperf] prefabAssembly=1 token=1 bundle=CAB-123 matchedSourceRenderers=5 '
+                 'addedRenderers=20 addedSkinnedRenderers=15 mergedSourceRenderers=2 outgoingRenderers=1 '
+                 'authoredMaterialInputs=4 authoredTextureInputs=8')])
+        report=analyze(text)
+        self.assertEqual(report['prefabAssemblies'][0]['addedSkinnedRenderers'],15)
+        self.assertIn('| CAB-123 | 5 | 20 | 15 | 2 | 1 | 4 | 8 |',markdown(report))
+
     def test_only_full_uptime_windows_are_attributed_to_scenarios(self):
         rows=[line('[BUILD] resource-directory-entry',19),stage(calls=9999),line('[BUILD] resource-directory-entry')]
         for index in range(4):

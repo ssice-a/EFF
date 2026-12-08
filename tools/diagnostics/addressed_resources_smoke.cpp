@@ -263,12 +263,16 @@ void TextureStreamingLayout(){
  const auto& type=setup.fixture.T(400);
  auto& donorTexture=setup.fixture.V(400);
  SetInteger(type,Child(type,donorTexture,"m_StreamingMipmapsPriority"),3);
- struct Case {unsigned format,mips,cap;bool sourceStream,readable,expectedStream;};
- for(const Case& test:std::vector<Case>{{25,5,0,true,false,true},{27,5,8,true,false,true},
-     {25,1,0,true,false,false},{25,3,0,true,false,false},{4,5,0,true,false,false},
-     {25,5,0,false,false,false},{25,5,0,true,true,false}}){
+ struct Case {unsigned format,mips,cap;bool externalPixels,sourceStream,readable,expectedStream;};
+ for(const Case& test:std::vector<Case>{{25,5,0,true,true,false,true},{27,5,8,true,true,false,true},
+     {25,1,0,true,true,false,false},{25,3,0,true,true,false,false},{4,5,0,true,true,false,true},
+     {25,5,0,true,false,false,false},{25,5,0,true,true,true,false},
+     {25,5,0,false,false,false,false},{25,5,0,false,true,false,false}}){
   SetInteger(type,Child(type,donorTexture,"m_StreamingMipmaps"),test.sourceStream);
   SetInteger(type,Child(type,donorTexture,"m_IsReadable"),test.readable);
+  auto& donorStream=Child(type,donorTexture,"m_StreamData");
+  SetString(type,Child(type,donorStream,"path"),test.externalPixels?"archive:/"+setup.fixture.cab+"/"+setup.fixture.cab+".resS":"");
+  SetInteger(type,Child(type,donorStream,"size"),test.externalPixels?4:0);
   auto donor=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),
     {{setup.fixture.cab,4,setup.fixture.BytesOf()}, {setup.fixture.cab+".resS",0,Bytes(4,0xCD)}});
   Random::ReadRange read=[&](size_t at,unsigned char* out,size_t size){memcpy(out,donor.data()+at,size);};
@@ -293,7 +297,7 @@ void TextureStreamingLayout(){
   for(const auto& view:{native->input,isolated}){
    Bytes bytes(view->Size());Require(view->ReadAt(0,bytes.data(),bytes.size())==bytes.size(),"Texture archive read truncated");
    const auto bundle=EndfieldInput::Decode(bytes);
-   Require(bundle.members.size()==(test.expectedStream?2:1),"Texture archive has the wrong resource members");
+   Require(bundle.members.size()==(test.externalPixels?2:1),"Texture archive has the wrong resource members");
    const auto& member=bundle.members.front();
    const auto emittedLayout=ParseSerialized(member.bytes);
    const auto& textureType=emittedLayout.types.at(emittedLayout.objects.at(native->id).type);
@@ -309,7 +313,7 @@ void TextureStreamingLayout(){
      Integer(Child(textureType,texture,"m_Width"))==effective.width&&
      Integer(Child(textureType,texture,"m_MipCount"))==effective.mips&&
      Integer(Child(textureType,stream,"offset"))==0,"Texture streaming metadata differs");
-   if(test.expectedStream){
+   if(test.externalPixels){
     const auto& pixels=bundle.members.at(1);
     Require(inlinePixels.empty()&&pixels.name==member.name+".resS"&&
       Text(path.data(),path.size())=="archive:/"+member.name+"/"+pixels.name&&
@@ -319,14 +323,15 @@ void TextureStreamingLayout(){
      "fallback Texture does not preserve the inline DDS layout");
   }
  }
- std::cout<<"PASS BC7/BC5 streaming DDS members, mip cap, generation remap and inline fallback\n";
+ std::cout<<"PASS DDS storage and mip residency, mip cap, generation remap and inline layout\n";
 }
 void TextureMipCapVariants(){
  namespace Demand=EiemDemandAuthorResources;
  namespace Dds=EiemDdsTexture;
  namespace Random=EiemNativeRandomAccess;
  Setup setup;
- auto donor=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{setup.fixture.cab,4,setup.pristine}});
+ auto donor=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),
+   {{setup.fixture.cab,4,setup.pristine},{setup.fixture.cab+".resS",0,Bytes(4,0xCD)}});
  Random::ReadRange read=[&](size_t at,unsigned char* out,size_t size){memcpy(out,donor.data()+at,size);};
  Random::Reader reader(donor.size(),read);
  const auto& member=reader.directory.members.at(0);
@@ -349,7 +354,7 @@ void TextureMipCapVariants(){
  const auto originalBytes=Dds::MipBytes(originalSize,originalSize,mips,format);
  const auto cappedBytes=Dds::MipBytes(cappedSize,cappedSize,mips-1,format);
  std::set<std::string> nativeCabs;
- size_t fullTotal=0,cappedTotal=0;
+ size_t fullTotal=0,cappedTotal=0,singleMipTotal=0;
  for(unsigned variant=0;variant<3;++variant){
   Demand::D::TextureAsset declaration;
   declaration.id="TextureColor"+std::to_string(variant);
@@ -383,22 +388,46 @@ void TextureMipCapVariants(){
    const size_t expectedBytes=limit?cappedBytes:originalBytes;
    const unsigned size=limit?cappedSize:originalSize;
    const auto image=emitted.Ranges(textureMember,schema,native->id).at("image data");
+   const auto& pixels=emitted.directory.members.at(1);
    Require(Integer(fields.at("m_Width"))==size&&Integer(fields.at("m_Height"))==size&&
      Integer(fields.at("m_MipCount"))==(limit?mips-1:mips)&&Integer(fields.at("m_TextureFormat"))==format&&
      Integer(fields.at("m_CompleteImageSize"))==expectedBytes&&
-     Le(emitted.ReadAt(image.offset,4,4),0,4)==expectedBytes,
+     Le(emitted.ReadAt(image.offset,4,4),0,4)==0&&pixels.size==expectedBytes,
      "native Texture2D DDS extent differs from selected mip chain");
-   Require(emitted.ReadAt(image.offset+4,1,1).front()==(limit?firstRetained:0x12)&&
-     emitted.ReadAt(image.offset+4+expectedBytes-1,1,1).front()==lastRetained,
+   Require(emitted.ReadAt(pixels.offset,1,1).front()==(limit?firstRetained:0x12)&&
+     emitted.ReadAt(pixels.offset+expectedBytes-1,1,1).front()==lastRetained,
      "native Texture2D points to the wrong DDS mip bytes");
    Require(author->dds->SnapshotBytes()==(limit?cappedBytes:header.size()+originalBytes),
      "DDS snapshot retained bytes outside its allowed extent");
    (limit?cappedTotal:fullTotal)+=expectedBytes;
   }
   Require(std::filesystem::file_size(path)==header.size()+originalBytes,"DDS limit changed the fixture file");
+  const auto singleMipHeader=Dds::Header(originalSize,originalSize,1,format,false);
+  const auto singleMipBytes=Dds::MipBytes(originalSize,originalSize,1,format);
+  {
+   std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+   file.write(reinterpret_cast<const char*>(singleMipHeader.data()),singleMipHeader.size());
+   file.close();
+   Require(bool(file),"could not write the single-mip DDS header");
+  }
+  std::filesystem::resize_file(path,singleMipHeader.size()+singleMipBytes);
+  const auto single=Demand::OpenTexture(root,declaration,{},cappedSize);
+  const auto native=EiemDemandTextureBuild::Build(*single,reader,0,layout,400,read);
+  Require(single->replacement.width==originalSize&&single->replacement.mips==1&&
+    single->replacement.bytes==singleMipBytes&&!native->nativeMipStreaming,
+    "legacy single-mip 8K DDS without a logical fallback unexpectedly changed");
+  singleMipTotal+=single->replacement.bytes;
+  declaration.source={"assets/example/texture.png","SourceTexture"};
+  const auto fallback=Demand::OpenTexture(root,declaration,{},cappedSize);
+  Require(fallback->GameOwned()&&!fallback->dds&&!fallback->input&&
+    fallback->source.path==declaration.source.path&&fallback->source.asset==declaration.source.asset,
+    "single-mip 8K DDS with a logical fallback bypassed the configured cap");
+  const auto uncapped=Demand::OpenTexture(root,declaration);
+  Require(!uncapped->GameOwned()&&uncapped->replacement.width==originalSize,
+    "an unset DDS cap should preserve the authored texture");
  }
  std::cout<<"PASS three 8K BC7 variants: nativeTextureBytes="<<fullTotal<<" cappedTextureBytes="<<cappedTotal
-   <<" omittedBytes="<<fullTotal-cappedTotal<<"\n";
+   <<" omittedBytes="<<fullTotal-cappedTotal<<" singleMipBytesAfterCap="<<singleMipTotal<<"\n";
 }
 } // namespace AddressedTest
 #ifndef EIEM_ADDRESSED_FIXTURE_ONLY
@@ -407,6 +436,6 @@ int main(int argc,char** argv){try{
  if(argc==2&&std::string(argv[1])=="--texture-streaming"){AddressedTest::TextureStreamingLayout();return 0;}
  if(argc==2&&std::string(argv[1])=="--texture-mip-cap"){AddressedTest::TextureMipCapVariants();return 0;}
  if(argc==2&&std::string(argv[1])=="--split-bounds"){AddressedTest::SplitBoundsReplay();return 0;}
- AddressedTest::MixedReplay();AddressedTest::Fallbacks();AddressedTest::MappedAuthorResources();AddressedTest::DuplicateGeneratedContexts();AddressedTest::SplitBoundsReplay();AddressedTest::TextureDdsResize();AddressedTest::TextureStreamingLayout();return 0;
+ AddressedTest::MixedReplay();AddressedTest::Fallbacks();AddressedTest::MappedAuthorResources();AddressedTest::DuplicateGeneratedContexts();AddressedTest::SplitBoundsReplay();AddressedTest::TextureDdsResize();AddressedTest::TextureStreamingLayout();AddressedTest::TextureMipCapVariants();return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL addressed resources: "<<e.what()<<'\n';return 1;}}
 #endif

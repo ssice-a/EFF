@@ -85,9 +85,222 @@ void CheckRetarget() {
   }
 }
 
+EiemDirectory::Package LayeredPackage() {
+  EiemDirectory::Package package;
+  auto add = [&](const std::string& id, float offset,
+                 std::initializer_list<const char*> paths) {
+    EiemDirectory::ShapeAnimation clip;
+    clip.id = id;
+    clip.duration = 2;
+    clip.speedVariable = "$speed_" + id;
+    package.defaults[clip.speedVariable] = 1;
+    for (const auto* path : paths)
+      clip.boneTracks.push_back({"rig", path, {
+        TransformSample{offset,0,0,0,0,0,1,1,1,1},
+        TransformSample{offset+2,0,0,0,0,0,1,1,1,1}}});
+    package.shapeAnimations.emplace(id, std::move(clip));
+  };
+  // IDs intentionally sort in the opposite order to initial playback.
+  add("z_first", 0, {"Root/A", "Root/Shared"});
+  add("a_last", 10, {"Root/Shared", "Root/B"});
+  add("parent", 20, {"Root"});
+  return package;
+}
+
+void CheckLayeredPlayback() {
+  using EiemDirectory::Require;
+  auto package = LayeredPackage();
+  const auto& first = package.shapeAnimations.at("z_first");
+  const auto& last = package.shapeAnimations.at("a_last");
+  const auto& parent = package.shapeAnimations.at("parent");
+  const EiemShapeAnimation::BoneTarget shared{"rig", "Root/Shared"};
+  EiemShapeAnimation::Player player;
+  auto value = [&](const char* path) { return player.boneOutput.at({"rig", path})[0]; };
+  auto closeEnough = [](double actual, double expected) { return std::abs(actual-expected)<1e-5; };
+
+  player.Prepare(package);
+  player.Play(first);
+  player.Advance(package, package.defaults, .25);
+  player.Play(last);
+  player.Advance(package, package.defaults, .25);
+  Require(player.ActiveCount()==2 && player.boneOutput.size()==3 &&
+          closeEnough(value("Root/A"), .5) && closeEnough(value("Root/Shared"), 10.25) &&
+          closeEnough(value("Root/B"), 10.25), "per-bone concurrent clocks or last-started ownership failed");
+  Require(player.LastBoneSamples()==3, "covered Bone track was interpolated");
+  player.Play(parent);
+  player.Advance(package, package.defaults, .125);
+  Require(player.ActiveCount()==3 && closeEnough(value("Root"), 20.125) &&
+          player.LastBoneSamples()==4, "parent path incorrectly conflicted with child tracks");
+
+  player.Pause(last);
+  auto activation = player.clips.at(last.id).activation;
+  player.Advance(package, package.defaults, .25);
+  Require(closeEnough(value("Root/Shared"), 10.375) && player.LastBoneSamples()==2,
+          "paused winner advanced or repeatedly sampled");
+  player.Pause(first);
+  player.Play(first);
+  Require(player.clips.at(first.id).activation<activation,
+          "resuming an earlier animation changed its cover priority");
+  player.Play(last);
+  Require(player.clips.at(last.id).activation==activation, "resuming winner changed its cover priority");
+  player.Stop(last);
+  player.ResolveBoneOutputs(package);
+  Require(closeEnough(value("Root/Shared"), .875) && !player.boneOutput.count({"rig", "Root/B"}),
+          "stopping winner did not immediately restore the earlier animation's current pose");
+
+  player.Play(last);
+  player.Stop(first);
+  player.ResolveBoneOutputs(package);
+  Require(closeEnough(value("Root/Shared"), 10) && !player.boneOutput.count({"rig", "Root/A"}),
+          "stopping a covered animation erased the winner");
+  player.Prepare(package);
+  player.Play(first);
+  player.Play(last);
+  player.Seek(first, .75);
+  player.Seek(last, 1.25);
+  player.Advance(package, package.defaults, .5);
+  Require(closeEnough(value("Root/A"), .75) && closeEnough(value("Root/Shared"), 11.25) &&
+          player.LastBoneSamples()==0, "seek/pause lost the overlapping held pose");
+  player.Stop(last);
+  player.ResolveBoneOutputs(package);
+  Require(closeEnough(value("Root/Shared"), .75), "paused fallback was not sampled after its covering clip stopped");
+
+  // A command transaction's mutable owners and outputs must stay isolated.
+  player.Play(last);
+  auto copy = player;
+  copy.Stop(last);
+  copy.ResolveBoneOutputs(package);
+  Require(closeEnough(value("Root/Shared"), 10) && closeEnough(copy.boneOutput.at(shared)[0], .75),
+          "copied Player mutated live output/ownership");
+  std::swap(copy, player);
+  Require(closeEnough(value("Root/Shared"), .75), "Player swap retained pointers into another playback state");
+
+  // Finish in both map iteration orders, including both clips finishing.
+  for (const auto* firstId : {"z_first", "a_last"}) {
+    auto once = LayeredPackage();
+    const std::string lastId = std::string(firstId)=="z_first" ? "a_last" : "z_first";
+    auto& base = once.shapeAnimations.at(firstId);
+    auto& overlay = once.shapeAnimations.at(lastId);
+    overlay.loop = false;
+    once.defaults[overlay.speedVariable] = 4;
+    player.Prepare(once);
+    player.Play(base);
+    player.Play(overlay);
+    player.Advance(once, once.defaults, .5);
+    const auto expected = std::string(firstId)=="z_first" ? .5 : 10.5;
+    Require(!player.clips.at(lastId).playing && closeEnough(player.boneOutput.at(shared)[0], expected),
+            "natural completion restored an earlier-frame sample");
+    auto& baseOnce = once.shapeAnimations.at(firstId);
+    baseOnce.loop = false;
+    player.Prepare(once);
+    player.Play(baseOnce);
+    player.Play(overlay);
+    player.Advance(once, once.defaults, 2);
+    Require(player.boneOutput.empty(), "simultaneous completion left a stale output");
+  }
+
+  // F10 preserves time, pause, relative activation and new topology ownership.
+  player.Prepare(package);
+  player.Play(first);
+  player.Advance(package, package.defaults, .25);
+  player.Play(last);
+  player.Advance(package, package.defaults, .25);
+  player.Pause(last);
+  auto next = package;
+  next.shapeAnimations.at(first.id).autoplay = true;
+  next.shapeAnimations.at(last.id).autoplay = true;
+  EiemShapeAnimation::Player reloaded;
+  reloaded.Prepare(next);
+  reloaded.RetainCompatible(next, package, player);
+  Require(reloaded.clips.at(last.id).paused && reloaded.clips.at(first.id).time==.5 &&
+          reloaded.clips.at(first.id).activation==player.clips.at(first.id).activation &&
+          reloaded.clips.at(last.id).activation==player.clips.at(last.id).activation &&
+          closeEnough(reloaded.boneOutput.at(shared)[0], 10.25), "F10 reversed same-bone ownership or restarted a clock");
+  reloaded.Stop(next.shapeAnimations.at(last.id));
+  reloaded.ResolveBoneOutputs(next);
+  Require(closeEnough(reloaded.boneOutput.at(shared)[0], .5), "F10 fallback used old topology or a stale sample");
+
+  // Shared scalar channels, shared native/author bones and two face clips conflict.
+  for (unsigned mode = 0; mode<3; ++mode) {
+    auto exclusive = LayeredPackage();
+    auto& a = exclusive.shapeAnimations.at(first.id);
+    auto& b = exclusive.shapeAnimations.at(last.id);
+    if (mode==0) { a.tracks["$shape"]={0,1}; b.tracks["$shape"]={1,0}; }
+    if (mode==1) b.clipClock=true;
+    if (mode==2) {
+      a.faceTracks.push_back({"rig", "blink", {0,1}});
+      b.faceTracks.push_back({"rig", "smile", {0,1}});
+    }
+    player.Prepare(exclusive);
+    player.Play(a);
+    player.Pause(a);
+    player.Play(b);
+    player.ResolveBoneOutputs(exclusive);
+    Require(!player.clips.at(a.id).playing && player.clips.at(b.id).playing,
+            "scalar/game/face exclusivity changed");
+  }
+}
+
+void CheckLayeredResidency() {
+  using namespace EiemAnimationSamples;
+  using EiemDirectory::Require;
+  auto package = LayeredPackage();
+  package.shapeAnimations.erase("parent");
+  size_t reads = 0;
+  for (auto& row : package.shapeAnimations) {
+    auto source = std::make_shared<Source>();
+    source->identity = row.first;
+    source->activity = std::make_shared<Activity>();
+    Data payload;
+    for (auto& track : row.second.boneTracks) {
+      track.channel = payload.bone.size();
+      payload.bone.push_back(std::move(track.samples));
+    }
+    source->read = [&, payload] { ++reads; return payload; };
+    row.second.sampleSource = source;
+  }
+  const auto& first = package.shapeAnimations.at("z_first");
+  const auto& last = package.shapeAnimations.at("a_last");
+  const EiemShapeAnimation::BoneTarget shared{"rig", "Root/Shared"};
+  EiemShapeAnimation::Player player;
+  player.Prepare(package);
+  player.Play(first);
+  player.Play(last);
+  Require(reads==0 && player.boneOutput.empty(), "inactive layered Play opened sample payloads");
+  auto firstOwner = std::make_unique<Owner>(first.sampleSource->activity);
+  auto lastOwner = std::make_unique<Owner>(last.sampleSource->activity);
+  player.Advance(package, package.defaults, .25);
+  Require(reads==2 && player.boneOutput.at(shared)[0]==10.25f && player.LastBoneSamples()==3,
+          "active layered samples did not load once or sampled covered bones");
+  player.Pause(last);
+  lastOwner.reset();
+  player.Advance(package, package.defaults, .25);
+  Require(!last.sampleSource->Loaded() && player.boneOutput.at(shared)[0]==.5f,
+          "inactive paused winner retained samples or prevented fallback");
+  lastOwner = std::make_unique<Owner>(last.sampleSource->activity);
+  player.Advance(package, package.defaults, .25);
+  Require(reads==3 && player.boneOutput.at(shared)[0]==10.25f,
+          "paused winner did not recover its held pose when its owner returned");
+  firstOwner.reset();
+  // Stop between frames must consult current activity before opening a fallback.
+  player.Stop(last);
+  player.ResolveBoneOutputs(package);
+  Require(player.boneOutput.count(shared)==0 && reads==3,
+          "stopping winner sampled a fallback whose last game owner had retired");
+  player.Advance(package, package.defaults, .1);
+  Require(!first.sampleSource->Loaded() && !last.sampleSource->Loaded() && player.boneOutput.empty(),
+          "retired layered animations leaked sample leases or output");
+  firstOwner = std::make_unique<Owner>(first.sampleSource->activity);
+  player.Advance(package, package.defaults, .25);
+  Require(reads==4 && player.boneOutput.at(shared)[0]==1.f,
+          "covered/inactive clip failed to resume with its frozen resource clock");
+}
+
 int main() {
   try {
     CheckRetarget();
+    CheckLayeredPlayback();
+    CheckLayeredResidency();
     const auto skeletonBytes = SkeletonBytes();
     const auto skeleton = DecodeSkeleton(skeletonBytes.data(), skeletonBytes.size());
     const auto ownedBytes=SkeletonBytes(true);
@@ -170,14 +383,14 @@ int main() {
     player.Prepare(package);
     player.Play(package.shapeAnimations.at(mixed.id));
     player.Play(package.shapeAnimations.at(competing.id));
-    if (player.clips.at(mixed.id).playing || player.output.count("shape_channel") ||
-        player.boneOutput.count(target)||
+    if (!player.clips.at(mixed.id).playing || !player.output.count("shape_channel") ||
+        !player.boneOutput.count(target)||
         std::abs(player.boneOutput.at({"weapon_rig","WeaponRoot"})[1] - .75f) > 1e-6f)
-      throw std::runtime_error("Action on disjoint bones did not retire the same Skeleton's previous clip");
+      throw std::runtime_error("Action on disjoint bones stopped the same Skeleton's previous clip");
 
     std::cout << "AUTHOR_BONE_ANIMATION_OK nodes=" << skeleton.nodes.size()
               << " tracks=" << clip.tracks.size() << " midpointY=" << middle[1]
-              << " sharedClock=1 pauseStop=1 conflictStop=1\n";
+              << " sharedClock=1 pauseStop=1 layeredPlayback=1 residency=1\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

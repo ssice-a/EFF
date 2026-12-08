@@ -5,6 +5,13 @@
 
 namespace EiemPhysicsComponentIdentity {
 constexpr char Prefix[] = "__EFF_";
+constexpr char IndexedMeshClothPrefix[] = "__EFF_MESH_INDEX1_";
+constexpr char DynamicMeshChannel[] = "__EFF_MeshCloth";
+
+inline std::string MeshClothName(const std::string& package, const std::string& scope,
+                                const std::string& component) {
+  return IndexedMeshClothPrefix + package + "_" + scope + "_" + component;
+}
 
 inline std::string Name(const std::string& package, const std::string& component) {
   return Prefix + package + "_" + component;
@@ -24,6 +31,11 @@ inline bool IsGeneratedName(std::string_view name) {
           (c >= 'A' && c <= 'F'))) return false;
   }
   return true;
+}
+
+inline bool IsIndexedMeshClothName(std::string_view name) {
+  return name.substr(0, sizeof(IndexedMeshClothPrefix) - 1) == IndexedMeshClothPrefix &&
+         IsGeneratedName(name);
 }
 
 }  // namespace EiemPhysicsComponentIdentity

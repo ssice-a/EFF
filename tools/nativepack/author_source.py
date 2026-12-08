@@ -87,6 +87,7 @@ class AuthorSource:
             if identity is not None:
                 self._resources_by_identity.setdefault(identity, row)
         self.files = {}
+        self._verified_snapshots = set()
     def assert_current(self):
         require(sha256_bytes((self.package/'source/manifest.json').read_bytes()) == self.manifest_hash,
                 '解包来源在导出期间发生更新，暂存结果未发布；请重新导出')
@@ -103,15 +104,25 @@ class AuthorSource:
         resource = self._resources_by_identity.get(identity)
         require(resource is not None, 'source resource identity is absent: ' + str(identity))
         return resource
+    def verify_snapshot(self, cab, *, read=False):
+        """Check each exact snapshot once per source read transaction."""
+        snapshot = self.rows[cab]['snapshot']
+        path = (self.package / snapshot['file']).resolve()
+        require(self.package in path.parents and path.is_file(), 'EFFSOURCE snapshot path is invalid')
+        stat = path.stat()
+        identity = (path, snapshot['sha256'], stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if read or identity not in self._verified_snapshots:
+            data = path.read_bytes()
+            require(sha256_bytes(data).hex().upper() == snapshot['sha256'], 'source snapshot hash: ' + cab)
+            self._verified_snapshots.add(identity)
+            if read:
+                return path, data
+        return path, None
     def file(self, resource):
         cab = resource['native']['cab']
         if cab not in self.files:
-            row = self.rows[cab]
-            path = (self.package/row['snapshot']['file']).resolve()
-            require(self.package in path.parents, 'source snapshot escapes baseline')
-            data = path.read_bytes()
-            require(sha256_bytes(data).hex().upper() == row['snapshot']['sha256'], 'source snapshot hash')
-            self.files[cab] = SerializedFile(data, row, self.core.schema(data))
+            _, data = self.verify_snapshot(cab, read=True)
+            self.files[cab] = SerializedFile(data, self.rows[cab], self.core.schema(data))
         return self.files[cab]
     def tree(self, resource):
         return self.file(resource).tree(resource['native']['pathId'])

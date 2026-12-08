@@ -4,7 +4,7 @@
 
 EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeStudio 导出来源，Blender 制作并编译独立 Mod，EFF DLL 读取结果并完成游戏内加载与热重载。
 
-配套发布：**EFF v2.0.19、EFF Blender v0.50.39、AnimeStudio v1.9.9**。DLL 仅接受 Format 3；旧格式由 EFF Mod Manager v0.2.8 离线迁移。
+配套发布：**EFF v2.0.26、EFF Blender v0.50.43、AnimeStudio v1.9.10**。DLL 仅接受 Format 3；旧格式由 EFF Mod Manager v0.2.9 离线迁移。
 
 首次制作 Mod 可先阅读带截图的简易教程：[中文](Mod%20Tutorial.md) · [English](Mod%20Tutorial_EN.md)。
 
@@ -21,7 +21,7 @@ EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeS
 
 ## 安装
 
-从 [EFF Releases](https://github.com/ssice-a/EFF/releases) 下载 `EFF_v2.0.19_dll.zip`。退出游戏，将 ZIP 解压到 `Endfield.exe` 所在目录。当前代理转发支持 Windows 系统目录为 `C:\Windows` 的安装；其他系统目录尚不支持。更新时保留自己的 `plugin/eff.ini`、`plugin/mods/` 和各 Mod 的 `state.ini`。
+从 [EFF Releases](https://github.com/ssice-a/EFF/releases) 下载 `EFF_v2.0.26_dll.zip`。退出游戏，将 ZIP 解压到 `Endfield.exe` 所在目录。当前代理转发支持 Windows 系统目录为 `C:\Windows` 的安装；其他系统目录尚不支持。更新时保留自己的 `plugin/eff.ini`、`plugin/mods/` 和各 Mod 的 `state.ini`。
 
 ```text
 d3dcompiler_47.dll
@@ -68,7 +68,7 @@ disable_camera_fade=true
 mod_texture_max_size=0
 ```
 
-`mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。如果 mip 链太短，或下一级的边长小于 BC 压缩块，EFF 会用最小可用级别并记录 `capUnmet=1`。此选项只作用于 Mod 自带的 DDS。
+`mod_texture_max_size` 默认保留 Mod DDS 的原始分辨率。显存吃紧时可设为 `4096` 或 `2048`，按 F10 应用。EFF 从 DDS 已有的 mip 中选择符合上限的尺寸，只提交其余 mip。如果没有可用 mip 符合上限，带逻辑来源的作者 DDS 会改用声明的游戏原贴图并记录 `[MOD-DDS-SOURCE-FALLBACK]`；仅有旧版 scaffold、无逻辑来源的资源会保留最小可用级别并记录 `capUnmet=1`。此选项只作用于 Mod 自带的 DDS。
 
 旧 Mod 的 BC5／BC7 DDS 如果原始宽或高小于 4 像素，EFF 会使用其声明的游戏原贴图并记录 `[MOD-DDS-SOURCE-FALLBACK]`。作者可以用更新后的 Blender 插件重新导出这些贴图，或将 DDS 转为 RGBA8，保留原有尺寸和 mip。
 

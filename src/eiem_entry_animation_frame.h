@@ -5,6 +5,9 @@ namespace RuntimeAnimations {
 // this one clock, after input and generation publication. Binding attachments
 // can create author nodes; sample those nodes in the same frame before render.
 void Frame(double elapsed,int frame) {
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  DemandLoadingProbe::MaterialSwitchFrame();
+#endif
   {EiemLoadPerformance::Scope animation(EiemLoadPerformance::ShapeAnimation);
     RuntimeControls::AdvanceAnimations(elapsed);}
   RuntimeMaterials::DissolveFrame(elapsed);

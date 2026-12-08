@@ -22,12 +22,15 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
     "logical Texture template must be an ordinary 2D texture");
   const auto& d=author.replacement;Require(d.bytes<=INT_MAX,"DDS pixels exceed native Texture2D size");
   auto& stream=fields.at("m_StreamData");
+  auto& streamPath=Child(type,stream,"path");
+  auto& streamSize=Child(type,stream,"size");
   auto& streamingFlag=fields.at("m_StreamingMipmaps");
   const auto readable=fields.find("m_IsReadable");
   const bool fullChain=(std::max(d.width,d.height)>>(d.mips-1))==1;
-  const bool streamed=(d.format==25||d.format==27)&&d.mips>1&&fullChain&&
-    readable!=fields.end()&&!Integer(readable->second)&&Integer(streamingFlag)&&
-    Integer(Child(type,stream,"size"))&&!Child(type,stream,"path").raw.empty();
+  // External pixel storage and residency policy are independent in Texture2D.
+  const bool externalPixels=Integer(streamSize)&&!streamPath.raw.empty();
+  const bool streamed=externalPixels&&d.mips>1&&fullChain&&Integer(streamingFlag)&&
+    readable!=fields.end()&&!Integer(readable->second);
   for(const auto& edit:std::vector<std::pair<const char*,uint64_t>>{{"m_Width",d.width},{"m_Height",d.height},
       {"m_MipCount",d.mips},{"m_TextureFormat",d.format},{"m_CompleteImageSize",d.bytes},
       {"m_MipsStripped",0},{"m_IsPreProcessed",0}})
@@ -38,9 +41,8 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
   auto& sampling=fields.at("m_TextureSettings");SetInteger(type,Child(type,sampling,"m_FilterMode"),author.settings.filter);
   SetInteger(type,Child(type,sampling,"m_Aniso"),author.settings.aniso);SetFloat(type,Child(type,sampling,"m_MipBias"),author.settings.mipBias);
   for(const auto* name:{"m_WrapU","m_WrapV","m_WrapW"})SetInteger(type,Child(type,sampling,name),author.settings.wrap);
-  auto& streamPath=Child(type,stream,"path");
   SetString(type,streamPath,"");
-  SetInteger(type,Child(type,stream,"offset"),0);SetInteger(type,Child(type,stream,"size"),streamed?d.bytes:0);
+  SetInteger(type,Child(type,stream,"offset"),0);SetInteger(type,streamSize,externalPixels?d.bytes:0);
 
   EiemRuntimeAuthorDirectory::Writer identity;identity.S("eff-dds-texture/2");identity.S(author.ownerRoot.u8string());
   identity.S(author.declaration.id);identity.S(author.declaration.ddsFile);identity.S(author.source.path);identity.S(author.source.asset);
@@ -53,7 +55,7 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
   auto digest=Sha(identity.b.data(),identity.b.size());
   auto token=Hex(digest.data(),digest.size());
   std::transform(token.begin(),token.end(),token.begin(),[](unsigned char c){return char(std::tolower(c));});
-  if(streamed){
+  if(externalPixels){
     const auto cab="CAB-"+token.substr(0,32);
     SetString(type,streamPath,"archive:/"+cab+"/"+cab+".resS");
   }
@@ -64,16 +66,16 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
   for(auto node:type.nodes[0].children){const auto& name=type.nodes[node].name;
     if(name=="image data"){
       Require(type.nodes[node].type=="TypelessData","Texture2D image schema differs");
-      Bytes count;AppendInteger(count,streamed?0:d.bytes,4);auto literal=std::make_shared<const Bytes>(std::move(count));
+      Bytes count;AppendInteger(count,externalPixels?0:d.bytes,4);auto literal=std::make_shared<const Bytes>(std::move(count));
       payload.pieces.push_back({0,4,literal,{}});output+=4;
-      if(!streamed){payload.pieces.push_back({0,d.bytes,{},pixels});output+=d.bytes;}
+      if(!externalPixels){payload.pieces.push_back({0,d.bytes,{},pixels});output+=d.bytes;}
       if(type.nodes[node].align&&(output&3)){auto pad=std::make_shared<const Bytes>(4-(output&3),0);payload.pieces.push_back({0,pad->size(),pad,{}});output+=pad->size();}
     }else{Bytes encoded(output&3);WriteValue(type,fields.at(name),encoded);encoded.erase(encoded.begin(),encoded.begin()+(output&3));
       auto literal=std::make_shared<const Bytes>(std::move(encoded));payload.pieces.push_back({0,literal->size(),literal,{}});output+=literal->size();}
   }
   if(type.nodes[0].align&&(output&3)){auto pad=std::make_shared<const Bytes>(4-(output&3),0);payload.pieces.push_back({0,pad->size(),pad,{}});}
   std::vector<S::StreamRange> streams;
-  if(streamed)streams.push_back({0,d.bytes,pixels});
+  if(externalPixels)streams.push_back({0,d.bytes,pixels});
   auto native=S::Build(reader,memberIndex,layout,sourceId,layout,
     std::move(payload),token,{},std::move(lease),{},streams);
   auto result=std::make_shared<A::Texture>(author);result->input=native.view;result->cab=native.cab;result->id=native.asset.second;result->name=author.declaration.id;

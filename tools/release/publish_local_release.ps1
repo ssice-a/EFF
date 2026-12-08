@@ -6,10 +6,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'local_game_deployment.ps1')
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $repository = 'ssice-a/EFF'
 $releaseRoot = Join-Path $repoRoot "bin\local-releases\$Tag"
 $assets = Join-Path $releaseRoot 'assets'
+$runtime = Join-Path $assets "EFF_${Tag}_dll.zip"
+$receiptPath = Join-Path $releaseRoot 'preparation.json'
 $remoteRoot = Join-Path $releaseRoot ('.remote-verification-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 
 function Invoke-Git([string[]]$Arguments, [string]$Name) {
@@ -46,9 +49,14 @@ function Get-RemoteTagCommit {
     return ($line -split '\s+')[0]
 }
 
+function Assert-InstalledRuntime {
+    & python (Join-Path $PSScriptRoot 'package_runtime.py') --verify-installed (Get-GamePluginDirectory) --archive $runtime --preparation $receiptPath
+    if ($LASTEXITCODE -ne 0) { throw 'Verified local deployment is required; prepare the release with deployment before publishing' }
+}
+
 if (-not (Test-Path -LiteralPath $assets -PathType Container)) { throw "Prepared local release assets not found: $assets" }
-if (-not (Test-Path -LiteralPath (Join-Path $releaseRoot 'preparation.json') -PathType Leaf)) { throw "Preparation receipt missing for $Tag" }
-$receipt = Get-Content -LiteralPath (Join-Path $releaseRoot 'preparation.json') -Raw | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw "Preparation receipt missing for $Tag" }
+$receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
 $head = (& git -C $repoRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $receipt.tag -ne $Tag -or $receipt.sourceCommit -ne $head) { throw 'Prepared release receipt does not match the current local source' }
 if ((& git -C $repoRoot rev-parse "$Tag^{commit}").Trim() -ne $head) { throw "Local tag $Tag does not point at HEAD" }
@@ -76,12 +84,12 @@ if ($LASTEXITCODE -eq 0 -and $existingRelease) {
 
 & gh auth status
 if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI is not authenticated' }
+Assert-InstalledRuntime
 Invoke-Git @('push', 'origin', 'HEAD:refs/heads/main') 'Push exact local source commit to remote main'
 if (-not $remoteTagCommit) {
     Invoke-Git @('push', 'origin', "refs/tags/$Tag") 'Push local release tag'
 }
 
-$runtime = Join-Path $assets "EFF_${Tag}_dll.zip"
 $tools = Join-Path $assets "EFF_Shared_Native_Tools_${Tag}.zip"
 $manifest = Join-Path $assets 'eff-native-tools.json'
 if ($resumeDraft) {
@@ -115,6 +123,7 @@ foreach ($name in $expectedNames) {
     if ($localHash -ne $remoteHash) { throw "Uploaded asset differs from local build: $name" }
 }
 
+Assert-InstalledRuntime
 & gh release edit $Tag --repo $repository --draft=false --latest
 if ($LASTEXITCODE -ne 0) { throw "Assets verified, but GitHub could not publish draft $Tag" }
 Write-Host "Published $Tag from local commit $head. No cloud build or test job was run." -ForegroundColor Green

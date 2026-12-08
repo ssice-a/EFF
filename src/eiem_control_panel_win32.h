@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <fstream>
 #if defined(EIEM_STATIC_RUNTIME)
@@ -541,11 +542,26 @@ class Window {
     const bool pickGroup=ImGui::BeginCombo("##AnimationGroup",preview);
     Item(Action::AnimationSelect,p.id);
     if(pickGroup){
+      if(p.program)for(const auto& [id,group]:p.program->timelines){
+        ImGui::PushID(id.c_str());
+        const auto active=view->activeTimelines.find(p.id);
+        auto label=id.substr(8)+Localized(u8"（共享时间轴）"," (shared timeline)");
+        if(active!=view->activeTimelines.end()&&active->second.count(id))
+          label+=Localized(u8"（已启用）"," (active)");
+        if(ImGui::Selectable(label.c_str()))Send(Action::AnimationSelect,p.id,id);
+        Item(Action::AnimationSelect,p.id,id);
+        ImGui::PopID();
+      }
       for(auto option=p.shapeAnimations.begin();option!=p.shapeAnimations.end();++option){
         const auto& clip=option->second;
         ImGui::PushID(clip.id.c_str());
         auto label=clip.key.vk?clip.label+"  ["+EiemFormatKeyChord(clip.key)+"]":clip.label;
         if(view->boundAnimations.count({p.id,clip.id}))label+=Localized(u8"（已接管）"," (active)");
+        else if(!clip.DrivesGameRig()&&clip.faceTracks.empty()){
+          const auto& state=view->animations.at(p.id).at(clip.id);
+          if(state.playing)label+=state.paused?Localized(u8"（已暂停）"," (paused)"):
+                                                   Localized(u8"（播放中）"," (playing)");
+        }
         if(ImGui::Selectable(label.c_str(),option==current))Send(Action::AnimationSelect,p.id,clip.id);
         Item(Action::AnimationSelect,p.id,clip.id);
         if(option==current)ImGui::SetItemDefaultFocus();
@@ -573,14 +589,26 @@ class Window {
         ImGui::SameLine();
         if(ImGui::Button(Localized(u8"停止","Stop")))Send(Action::AnimationStop,p.id,clip.id);
         Item(Action::AnimationStop,p.id,clip.id);
-        double time=playback.time;
+        const auto timeline=view->animationTimelines.find(p.id);
+        const bool shared=timeline!=view->animationTimelines.end();
+        if(shared){
+          ImGui::SameLine();
+          if(ImGui::Button(Localized(u8"停止整组","Stop timeline")))
+            Send(Action::AnimationStop,p.id,timeline->second.id);
+          Item(Action::AnimationStop,p.id,timeline->second.id);
+        }
+        const double duration=shared?timeline->second.duration:clip.duration;
+        double time=shared?timeline->second.seconds:playback.time;
         char timelineLabel[96];
-        std::snprintf(timelineLabel,sizeof(timelineLabel),Localized(u8"时间轴（总长 %.6g 秒）","Timeline (%.6g s total)"),clip.duration);
+        const auto format=shared?Localized(u8"共享时间轴（总长 %.6g 秒）","Shared timeline (%.6g s total)"):
+                                 Localized(u8"时间轴（总长 %.6g 秒）","Timeline (%.6g s total)");
+        std::snprintf(timelineLabel,sizeof(timelineLabel),format,duration);
         ImGui::PushID("timeline");
-        if(SliderWithNumber(timelineLabel,time,0,clip.duration,"%.2f s",Action::AnimationSeek,p.id,clip.id))
+        if(SliderWithNumber(timelineLabel,time,0,duration,"%.2f s",Action::AnimationSeek,p.id,clip.id))
           Send(Action::AnimationSeek,p.id,clip.id,time);
         ImGui::PopID();
-        double speed=view->values.at(p.id).at(clip.speedVariable),low=.1,high=4;
+        const auto& leader=shared?p.shapeAnimations.at(p.program->timelines.at(timeline->second.id).clips.front()):clip;
+        double speed=view->values.at(p.id).at(leader.speedVariable),low=.1,high=4;
         if(SliderWithNumber(Localized(u8"速度倍率","Playback speed"),speed,low,high,"%.2fx",Action::AnimationSpeed,p.id,clip.id)&&std::isfinite(speed)&&speed>0)
           Send(Action::AnimationSpeed,p.id,clip.id,speed);
         if(ImGui::Button(Localized(u8"恢复作者默认","Restore author defaults")))Send(Action::AnimationReset,p.id,clip.id);
@@ -619,13 +647,19 @@ class Window {
       const auto& p=view->graph->at(member.package);
       ImGui::PushID(p.id.c_str());
       if(group.id.empty()||member.additive)ImGui::TextWrapped("%s",Label(p).c_str());
+      std::set<std::string> effectVariables;
       if(member.additive)for(const auto& [id,effect]:p.effects){
+        if(!effectVariables.insert(effect.variable).second)continue;
         auto control=p.controls.find(effect.variable);
         auto values=view->values.find(p.id);
         if(control==p.controls.end()||values==view->values.end()||!values->second.count(effect.variable))continue;
+        if(p.program){
+          auto param=p.program->parameters.find(effect.variable);
+          if(param!=p.program->parameters.end()&&(!param->second.exposed||param->second.computed))continue;
+        }
         bool enabled=values->second.at(effect.variable)>=.5;
-        ImGui::PushID(id.c_str());
-        if(ImGui::Checkbox(effect.label.c_str(),&enabled))Send(Action::Value,p.id,effect.variable,enabled?1:0);
+        ImGui::PushID(effect.variable.c_str());
+        if(ImGui::Checkbox(control->second.label.c_str(),&enabled))Send(Action::Value,p.id,effect.variable,enabled?1:0);
         Item(Action::Value,p.id,effect.variable);
         ImGui::PopID();
       }

@@ -5,6 +5,7 @@
 #include "eiem_load_performance.h"
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <list>
 #include <optional>
 
@@ -47,6 +48,7 @@ class File {
     ~SourceHandle() { CloseHandle(value); }
   };
   using SnapshotKey = std::array<uint64_t,8>;
+  static constexpr size_t snapshotChunkBytes = 256 * 1024;
   File() = default;
 public:
   File(const std::filesystem::path& path, uint64_t offset, bool immutableAuthor = false) : offset_(offset) {
@@ -97,18 +99,20 @@ public:
       (uint64_t(stamp_.nFileIndexHigh) << 32) | stamp_.nFileIndexLow,
       uint64_t(offset_ + available_), uint64_t(info.CreationTime.QuadPart),
       uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length};
-    // Never keep a snapshot alive via the index. Only existing stream leases
-    // can share it, and in-place edits and atomic replacement change the key.
+    // Timestamps can collide after in-place edits. Use them to find a live
+    // candidate, not as proof that the protected source still has its bytes.
     static std::mutex indexMutex;
     static std::map<SnapshotKey,std::weak_ptr<File>> snapshots;
+    std::shared_ptr<File> candidate;
     {
       std::lock_guard<std::mutex> indexLock(indexMutex);
       auto found = snapshots.find(key);
       if (found != snapshots.end()) {
-        if (auto live = found->second.lock()) return live;
-        snapshots.erase(found);
+        candidate = found->second.lock();
+        if (!candidate) snapshots.erase(found);
       }
     }
+    if (candidate && MatchesSnapshot(source.value, start, length, *candidate)) return candidate;
     std::shared_ptr<File> snapshot = CopyRangeFrom(source.value, start, length);
     std::lock_guard<std::mutex> indexLock(indexMutex);
     constexpr size_t indexLimit = 4096;
@@ -120,7 +124,9 @@ public:
     }
     if (snapshots.size() < indexLimit) {
       auto& slot = snapshots[key];
-      if (auto live = slot.lock()) return live;
+      // A different candidate was published concurrently while this handle
+      // denied writes to the source. Both workers observed the same bytes.
+      if (auto live = slot.lock(); live && live != candidate) return live;
       slot = snapshot;
     }
     return snapshot;
@@ -132,6 +138,34 @@ private:
     auto handle = ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN);
     Require(handle != INVALID_HANDLE_VALUE, "author resource is being written; retry loading after replacement completes");
     return {handle};
+  }
+  void SeekSnapshotSource(HANDLE source, size_t start) const {
+    LARGE_INTEGER position{}; position.QuadPart = LONGLONG(offset_ + start);
+    Require(SetFilePointerEx(source, position, nullptr, FILE_BEGIN), "author snapshot source seek failed");
+  }
+  static void ReadSnapshotSource(HANDLE source, unsigned char* output, DWORD count) {
+    DWORD read = 0;
+    Require(ReadFile(source, output, count, &read, nullptr) && read == count,
+            "author snapshot source read truncated");
+  }
+  bool MatchesSnapshot(HANDLE source, size_t start, size_t length, File& snapshot) const {
+    if (!length) return true;
+    SeekSnapshotSource(source, start);
+    const auto chunk = std::min(length, snapshotChunkBytes);
+    std::unique_ptr<unsigned char[]> scratch(new unsigned char[2 * chunk]);
+    for (size_t at = 0; at < length;) {
+      const auto count = DWORD(std::min(length - at, chunk));
+      {
+        EiemLoadPerformance::Scope performance(EiemLoadPerformance::NativeRead);
+        performance.hit = true;
+        ReadSnapshotSource(source, scratch.get(), count);
+        EiemLoadPerformance::Bytes(EiemLoadPerformance::NativeRead, count);
+      }
+      snapshot.ReadAt(at, scratch.get() + chunk, count);
+      if (std::memcmp(scratch.get(), scratch.get() + chunk, count)) return false;
+      at += count;
+    }
+    return true;
   }
   std::unique_ptr<File> CopyRange(size_t start, size_t length) {
     auto source = ProtectSource();
@@ -197,14 +231,12 @@ private:
       throw SnapshotStorageError(int(error), std::system_category(),
           "author resource snapshot creation failed: " + directory.u8string());
     }
-    LARGE_INTEGER position{}; position.QuadPart = LONGLONG(offset_ + start);
-    Require(SetFilePointerEx(source, position, nullptr, FILE_BEGIN), "author snapshot source seek failed");
-    const size_t chunk = std::min(length, size_t(256 * 1024));
+    SeekSnapshotSource(source, start);
+    const size_t chunk = std::min(length, snapshotChunkBytes);
     std::unique_ptr<unsigned char[]> scratch(new unsigned char[chunk]);
     for (size_t at = 0; at < length;) {
-      auto count = DWORD(std::min(length - at, chunk)); DWORD read = 0, written = 0;
-      Require(ReadFile(source, scratch.get(), count, &read, nullptr) && read == count,
-              "author snapshot source read truncated");
+      auto count = DWORD(std::min(length - at, chunk)); DWORD written = 0;
+      ReadSnapshotSource(source, scratch.get(), count);
       const auto writeOk = WriteFile(snapshot->handle_, scratch.get(), count, &written, nullptr);
       if (!writeOk || written != count) {
         const auto error = writeOk ? ERROR_WRITE_FAULT : GetLastError();
@@ -505,7 +537,18 @@ public:
   // checked by the consumer's Child() access, before any input is published.
   Value Project(const EiemNativeViewWriter::Member& member,const SerializedLayout& layout,int64_t id,
       const std::set<std::string>& wanted) {
-    const auto& type=layout.types.at(layout.objects.at(id).type);std::set<std::string> present;
+    const auto& object=layout.objects.at(id);
+    const auto& type=layout.types.at(object.type);
+    // Hierarchy metadata consists mostly of tiny GameObjects and Transforms.
+    // One bounded read avoids a block lookup and byte buffer for each field.
+    if(!wanted.empty()&&type.nodes.front().uniqueFields&&
+        (type.classId==1||type.classId==4||type.classId==224)&&
+        object.size<=std::min(limits.fieldBytes,size_t(512))){
+      const auto bytes=ReadAt(AddSize(member.offset,object.offset),object.size,limits.fieldBytes);
+      EiemNativeInput::Reader input(bytes);
+      return ProjectObjectFields(type,input,wanted);
+    }
+    std::set<std::string> present;
     for(auto child:type.nodes.at(0).children)if(wanted.count(type.nodes.at(child).name))present.insert(type.nodes.at(child).name);
     Value result;
     if(type.nodes.front().uniqueFields){

@@ -28,11 +28,24 @@ class Inspection {
      });
   }
  };
- std::map<EiemNativeRandomAccess::Reader*,std::map<size_t,Member>> layouts_;
+ // An empty entry records a member whose metadata proves it has no Mesh
+ // route. Keep that result for the rest of this request without a TypeTree.
+ std::map<EiemNativeRandomAccess::Reader*,std::map<size_t,std::optional<Member>>> layouts_;
  Member& Metadata(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
   auto& layouts=layouts_[&reader];auto found=layouts.find(member.offset);
-  if(found==layouts.end())found=layouts.try_emplace(member.offset,reader.Layout(member)).first;
-  return found->second;
+  if(found==layouts.end())found=layouts.try_emplace(member.offset,std::in_place,reader.Layout(member)).first;
+  else if(!found->second)found->second.emplace(reader.Layout(member));
+  return *found->second;
+ }
+ Member* MeshMetadata(EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
+  auto& layouts=layouts_[&reader];auto found=layouts.find(member.offset);
+  if(found==layouts.end()){
+   auto layout=reader.MeshRoutingLayout(member);
+   if(layout)found=layouts.try_emplace(member.offset,std::in_place,std::move(*layout)).first;
+   else found=layouts.try_emplace(member.offset,std::nullopt).first;
+  }
+  if(!found->second||!found->second->canContainTarget)return nullptr;
+  return &*found->second;
  }
  const std::map<std::string,std::vector<EiemNativeRandomAccess::Reader::ContainerEntry>>& Containers(
      EiemNativeRandomAccess::Reader& reader,const EiemNativeViewWriter::Member& member){
@@ -104,36 +117,25 @@ public:
   auto readers=layouts_.find(&reader);
   if(readers!=layouts_.end()){
    auto cached=readers->second.extract(member.offset);
-   if(cached)return std::move(cached.mapped().layout);
+   if(cached&&cached.mapped())return std::move(cached.mapped()->layout);
   }
   return reader.Layout(member);
  }
  bool MayContainMeshRoutes(EiemNativeRandomAccess::Reader& reader){
-  auto& layouts=layouts_[&reader];
-  for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;
-   auto found=layouts.find(member.offset);
-   if(found==layouts.end()){
-    auto layout=reader.MeshRoutingLayout(member);
-    if(!layout)continue;
-    layouts.try_emplace(member.offset,std::move(*layout));return true;
-   }
-   const auto& layout=found->second.layout;
-   if(!layout.externals.empty()||std::any_of(layout.objects.begin(),layout.objects.end(),[&](const auto& object){
-      return layout.types.at(object.second.type).classId==43;
-   }))return true;
-  }
+  for(const auto& member:reader.directory.members)
+   if((member.flags&4)&&MeshMetadata(reader,member))return true;
   return false;
  }
  template<class MatchesPath>
  bool NeedsRootMeshDiscovery(EiemNativeRandomAccess::Reader& reader,MatchesPath&& matchesPath){
-  if(!MayContainMeshRoutes(reader))return false;
   for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;
-   const auto& metadata=Metadata(reader,member);const auto& layout=metadata.layout;
+   const auto* metadata=MeshMetadata(reader,member);
+   if(!metadata)continue;
+   const auto& layout=metadata->layout;
    for(const auto& row:layout.objects){
     const auto kind=layout.types.at(row.second.type).classId;
     if(kind==1||kind==4||kind==33||kind==137||kind==224||kind==1001)return true;
    }
-   if(!metadata.canContainTarget)continue;
    const auto local=SerializedAssetCabKey(member.name);
    for(const auto& [path,entries]:Containers(reader,member)){
     // A Mesh alone does not require dependency discovery. An exact path can
@@ -169,7 +171,9 @@ public:
  std::set<std::string> MeshSources(EiemNativeRandomAccess::Reader& reader){
   std::set<std::string> result;
   for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;
-   auto& metadata=Metadata(reader,member);const auto& layout=metadata.layout;
+   auto* candidate=MeshMetadata(reader,member);
+   if(!candidate)continue;
+   auto& metadata=*candidate;const auto& layout=metadata.layout;
    if(std::none_of(layout.externals.begin(),layout.externals.end(),GameBundleSource))continue;
    if(!metadata.hasMeshSources){std::set<std::string> sources;std::map<size_t,std::set<std::string>> fieldsByType;
     std::vector<bool> externalFiles(layout.externals.size());
@@ -217,8 +221,7 @@ bool ReferencedMesh(EiemNativeRandomAccess::Reader& reader,const NativeReference
 template<class Resolve>
 std::vector<Asset> Find(EiemNativeRandomAccess::Reader& reader,const Identity& identity,Resolve&& resolve){
  std::map<NativeReference,Asset> matches;
- for(const auto& member:reader.directory.members){if(!(member.flags&4))continue;auto& metadata=Metadata(reader,member);
-  if(!metadata.canContainTarget)continue;
+ for(const auto& member:reader.directory.members){if(!(member.flags&4)||!MeshMetadata(reader,member))continue;
   const auto& containers=Containers(reader,member);
   auto rows=containers.find(identity.path);if(rows==containers.end())continue;
   std::set<NativeReference> references;

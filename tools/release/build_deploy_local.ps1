@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'local_game_deployment.ps1')
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $runRoot = Join-Path $repoRoot "bin\local-deployments\$runId"
@@ -43,23 +44,6 @@ function Assert-ProcessClosed([string[]]$Names, [string]$Purpose) {
     }
 }
 
-function Assert-GameClosed([string]$PluginDirectory) {
-    $gameRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PluginDirectory)).TrimEnd('\') + '\'
-    $running = @(Get-Process -Name @('NTEGame', 'Endfield', 'EndfieldGame') -ErrorAction SilentlyContinue | Where-Object {
-        $processPath = $null
-        try { $processPath = $_.Path } catch { }
-        # An elevated/protected game can hide Path. Treat a matching process
-        # name as running rather than replacing its DLL under that process.
-        if (-not $processPath) { return $true }
-        $fullProcessPath = [IO.Path]::GetFullPath($processPath)
-        return $fullProcessPath.StartsWith($gameRoot, [StringComparison]::OrdinalIgnoreCase)
-    })
-    if ($running.Count -gt 0) {
-        $details = ($running | ForEach-Object { "$($_.ProcessName) (PID $($_.Id), $($_.Path))" }) -join ', '
-        throw "Game DLL deployment requires the Endfield Game process to exit normally: $details"
-    }
-}
-
 function New-Receipt([string]$Name, [string]$Revision, [string]$Target, [string]$Backup, [string[]]$Files, [hashtable]$Details = @{}) {
     $entries = foreach ($file in $Files) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Deployment output is missing: $file" }
@@ -81,8 +65,7 @@ function New-Receipt([string]$Name, [string]$Revision, [string]$Target, [string]
 }
 
 function Deploy-Dll([string]$BuildRoot, [string]$Revision) {
-    $plugin = 'D:\Hypergryph Launcher\games\Endfield Game\plugin'
-    $gameRoot = Split-Path -Parent $plugin
+    $plugin = Get-GamePluginDirectory
     if (-not (Test-Path -LiteralPath $plugin -PathType Container)) { throw "Game plugin directory not found: $plugin" }
     Assert-GameClosed $plugin
 
@@ -98,7 +81,6 @@ function Deploy-Dll([string]$BuildRoot, [string]$Revision) {
     $backup = Join-Path $backupRoot "local-$runId"
     New-Item -ItemType Directory -Force -Path $backup | Out-Null
     $installed = @()
-    $newNames = @()
     try {
         foreach ($source in $sources) {
             $name = Split-Path -Leaf $source
@@ -109,13 +91,12 @@ function Deploy-Dll([string]$BuildRoot, [string]$Revision) {
             $temporary = "$destination.$runId.tmp"
             Copy-Item -LiteralPath $source -Destination $temporary
             Move-Item -LiteralPath $temporary -Destination $destination -Force
-            if ((Get-FileDigest $source) -ne (Get-FileDigest $destination)) { throw "Installed $name does not match the build output" }
             $installed += $destination
-            $newNames += $name
+            if ((Get-FileDigest $source) -ne (Get-FileDigest $destination)) { throw "Installed $name does not match the build output" }
         }
     } catch {
-        foreach ($name in $newNames) {
-            $destination = Join-Path $plugin $name
+        foreach ($destination in $installed) {
+            $name = Split-Path -Leaf $destination
             $saved = Join-Path $backup $name
             if (Test-Path -LiteralPath $saved -PathType Leaf) {
                 Copy-Item -LiteralPath $saved -Destination $destination -Force
@@ -148,8 +129,12 @@ function Publish-Directory([string]$Candidate, [string]$Target, [string]$Name, [
     [IO.Directory]::CreateDirectory($staging) | Out-Null
     try {
         $files = [ordered]@{}
+        $candidatePrefix = $candidate.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
         foreach ($file in Get-ChildItem -LiteralPath $candidate -File -Recurse -Force) {
-            $files[[IO.Path]::GetRelativePath($candidate, $file.FullName)] = $file.FullName
+            if (-not $file.FullName.StartsWith($candidatePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "$Name candidate file escaped build directory: $($file.FullName)"
+            }
+            $files[$file.FullName.Substring($candidatePrefix.Length)] = $file.FullName
         }
         foreach ($relative in $PreserveFiles) {
             $old = Join-Path $target $relative
@@ -208,7 +193,7 @@ function Build-Blender {
     $oldPythonPath = $env:PYTHONPATH
     try {
         $env:PYTHONPATH = @($source, (Join-Path $repoRoot 'tools')) -join [IO.Path]::PathSeparator
-        Invoke-Checked 'python' @('-m', 'unittest', 'test_author_format3', 'test_eiem_bone_animation', 'test_eiem_native_export_core', 'test_eiem_native_publish', 'test_eiem_release', 'test_eiem_shape_animation_package', 'test_eiem_material_features', 'test_eiem_effect_clipboard', 'test_eiem_effect_export', 'test_eiem_effect_simulation', 'test_eiem_effect_native_preview', 'test_eiem_effect_preview_parity', 'test_eiem_effect_scope', 'test_eiem_effect_resources', 'test_eiem_effect_game_resources', 'test_eiem_shared_resources', 'test_eiem_update') 'Blender author/update regression suite' $source
+        Invoke-Checked 'python' @('-m', 'unittest', 'test_author_format3', 'test_eiem_bone_animation', 'test_eiem_vmd_face', 'test_eiem_native_export_core', 'test_eiem_native_publish', 'test_eiem_release', 'test_eiem_shape_animation_package', 'test_eiem_material_features', 'test_eiem_effect_clipboard', 'test_eiem_effect_export', 'test_eiem_effect_simulation', 'test_eiem_effect_native_preview', 'test_eiem_effect_preview_parity', 'test_eiem_effect_scope', 'test_eiem_effect_resources', 'test_eiem_effect_game_resources', 'test_eiem_shared_resources', 'test_eiem_update') 'Blender author/update regression suite' $source
     } finally {
         $env:PYTHONPATH = $oldPythonPath
     }
@@ -235,6 +220,7 @@ function Build-AnimeStudio {
     }
 
     if (-not $SkipAnimeStudioTests) {
+        Invoke-Checked 'dotnet' @('run', '--project', 'AnimeStudio.FormatTests/AnimeStudio.FormatTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'AnimeStudio format regression suite' $source
         Invoke-Checked 'dotnet' @('run', '--project', 'AnimeStudio.IndexTests/AnimeStudio.IndexTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'AnimeStudio index regression suite' $source
         Invoke-Checked 'dotnet' @('run', '--project', 'AnimeStudio.UpdateTests/AnimeStudio.UpdateTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'AnimeStudio transactional source-update suite' $source
         Invoke-Checked 'dotnet' @('run', '--project', 'AnimeStudio.EffectsTests/AnimeStudio.EffectsTests.csproj', '-c', 'Release', '-p:TargetFrameworks=net9.0-windows') 'AnimeStudio native effect/reference suite' $source

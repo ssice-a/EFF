@@ -21,30 +21,33 @@ Manager 0.2.6 在武器 Mod 和武器挂载特效的详情中为每个绑定提�
 人物 Mod 的详情另设“目标角色（仅查看）”：从 INI 的 Replace / AttachEffect 关系识别当前角色，显示游戏中英文名称，并可展开查看具体 Mesh、Prefab 和 LOD 的逻辑路径。借用的材质、贴图等来源不会被当成替换目标。名称直接读取游戏 `CharacterTable` 与 `I18nTextTable_CN/EN`，不为查看人物再次扫描资产索引。人物涉及骨骼、蒙皮、物理和动画绑定，此处不提供一键更换角色，也不改写人物 INI。
 
 ```ini
+[Mod]
+format=3
+id=ExampleWeapon
+assembly_version=1
+
 [MeshBlade]
 path=meshes/Blade.effres
 
 [MaterialBlade]
 path=materials/Blade.effres
-source.path=assets/example/author_material.mat
-source.asset=AuthorMaterial
 
 [PartBlade]
 mesh=MeshBlade
 material=MaterialBlade
-visible=1
 
 [ReplaceWeapon]
 target.path=assets/example/other_weapon.fbx
 target.asset=OtherWeapon_LOD0
 parts=PartBlade
-lod.1.path=assets/example/other_weapon.fbx
+lod.path=assets/example/other_weapon.fbx
 lod.1.asset=OtherWeapon_LOD1
+lod.2.asset=OtherWeapon_LOD2
 ```
 
-上例路径和资产名是示意，须使用实际游戏身份。命中条件是规范化逻辑路径 **加 Mesh 资产名**，不是作者文件名、Replace 段名或整个武器 Prefab 的名字。更换武器时修改 `target.path`、`target.asset`，并更新或删除旧武器的 `lod.N.path/asset`。删除 LOD 声明表示不再命中该 LOD，不表示自动找到新武器的其余 LOD。
+上例路径和资产名是示意，须使用实际游戏身份。命中条件是规范化逻辑路径加 Mesh 资产名。更换武器时修改 `target.path`、`target.asset` 和 `lod.path`，并更新各级 `lod.N.asset` 和显式路径覆盖 `lod.N.path`。只有已声明的 LOD 会命中。
 
-不需要修改 `Mesh.path`、`Part.mesh`、材质和贴图的 `source.*`。材质的 `source.*` 是作者材质的游戏模板来源，不能随新武器目标一起改。保留 `Part.material` 就继续使用作者声明的材质；省略它则通过 `material_slot` 使用当前命中 Renderer 的原版材质。
+`Part.mesh` 和 `Part.material` 继续引用同一组作者资源。材质资源保存自己的游戏模板来源。省略 `Part.material` 时，`material_slot` 决定从命中 Renderer 取哪个原版材质槽，默认取槽 0。
 
 一个 Part 可被多个 Replace 规则引用。如果希望同一套控制同时控制多个目标，可在一个 Mod 里复用 Part；如果希望各自独立控制，可复制整个 Mod 目录，各改自己的 Replace。两个副本不要求修改 `[Mod] id`，也不必改作者资源里的名称。
 
@@ -62,26 +65,23 @@ DLL 首先通过游戏当前 Manifest 查询逻辑路径和资产名。`target.b
 
 原生 Mesh 和 Renderer 的运行标记由 **当前安装实例、Part 和当前目标** 生成，不继续使用导出时旧目标的标记。Part 显隐、形态键、材质动画与常态挂载特效因此仍能找到当前 owner。
 
-`attach_mesh` 特效声明了 `part=PartBlade` 时，原有挂载流程本来就跟随这个 Part，无需另建目标映射格式。只有独立指定游戏 Prefab 的特效挂载、`replace_game_prefab` 模式等明确目标仍按其自身声明命中，不随武器 Replace 被隐式改写。
+`attach_mesh` 特效只声明 `part=PartBlade`（不含 `target.prefab`）时，原有挂载流程本来就跟随这个 Part，无需改写；若 `AttachEffect` 同时声明了武器 `target.prefab`，管理器会同步更新其 Prefab、Renderer 与 LOD 挂点并保留 `part=` 字段。`replace_game_prefab` 模式等 `ReplaceEffect` 声明仍按其自身目标命中，不随武器 Replace 被隐式改写。
 
 作者骨架和作者动画可复用，但本功能不负责自动重定向游戏骨骼名称、修复不兼容的蒙皮调色盘，或适配新武器的握持点、尺寸和游戏动作。更换目标后的这些表现仍须实机检查。
 
 ## 物理的来源绑定
 
-新导出器为物理资源自动生成来源与 Replace 的关系，例如：
+新导出器为物理资源生成与 Replace 的绑定。
 
 ```ini
 [ResourcePhysicsRibbon]
 type=physics
 path=physics/Ribbon.effres
-targets=ReplaceWeapon
 bind.0.rule=ReplaceWeapon
 bind.0.lod=0
-bind.0.source.path=assets/example/original_weapon.fbx
-bind.0.source.asset=OriginalWeapon_LOD0
 ```
 
-`bind.N.source.*` 描述不可变物理资源中的原始身份，`rule/lod` 指向可编辑的当前目标。更换武器只改 Replace，不改这些来源字段。DLL 先验证资源本身的完整性和原始组归属，再绑定当前目标；不同物理组不会因为共享一个资源文件而串到其他规则。
+物理资源中的来源默认与当前 `rule/lod` 相同。第一次更换武器前，Manager 会将原目标的路径和 Mesh 资产名保存到 `bind.N.source.path` 和 `bind.N.source.asset`。手工修改 INI 时先补齐这两个值，再更改 Replace。后续更换继续使用同一份已保存的来源。DLL 通过该身份辨别资源内各物理组，再按 `rule/lod` 装配到当前目标。
 
 旧包没有这些字段时，目标未变可继续使用；只有一条 Replace 规则时可无歧义跟随该规则。旧物理资源涉及多条规则且目标已改时，不能猜测各组归属，会报告需要显式绑定或重新导出。Blender 新导出自动生成，无需作者手写。
 

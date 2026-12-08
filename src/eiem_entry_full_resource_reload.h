@@ -106,7 +106,8 @@ struct Api {
  void *handleUntrackedField=nullptr,*handleUntrackedClass=nullptr,*untrackedAssetGet=nullptr;
  void *rawAssetUnloaded=nullptr,*rawAssetRefCount=nullptr;
 } api;
-const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName) {
+const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName,
+    uint64_t* materialScope,void** outgoingRenderer) {
  if(!mesh||!api.goTransform||!api.childCount||!api.getChild)return nullptr;
  using RuntimeShapes::Call;
  using RuntimeShapes::Scalar;
@@ -115,21 +116,41 @@ const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const st
  const auto count=Scalar<int>(api.childCount,transform.Get());
  const auto prefix=EiemDirectory::RendererPartTag("", "");
  const RuntimeControls::Spec* result=nullptr;
+ std::string matchMarker;
+ std::map<std::string,Ref> outgoing;
+ uint64_t scope=0;
  for(int i=0;i<count;++i){
   void* args[]={&i};
   auto child=Call(api.getChild,transform.Get(),args);
   if(!RuntimeShapes::Alive(child))continue;
   const auto name=String(Call(RuntimeShapes::api.name,child));
   if(name.compare(0,prefix.size(),prefix)!=0)continue;
-  auto part=RuntimeControls::specs.find(name.substr(prefix.size()));
-  if(part==RuntimeControls::specs.end()||part->second.additive||part->second.animationAnchor||
-     part->second.target.asset!=meshName)continue;
+  const auto marker=name.substr(prefix.size());
+  if(EiemMaterialSwitch::OutgoingMarker(marker)){
+   if(outgoingRenderer)outgoing.emplace(marker.substr(0,marker.size()-EiemMaterialSwitch::outgoingSuffix.size()),Ref::Make(child,false));
+   continue;
+  }
+  auto part=RuntimeControls::FindPartSpec(marker);
+  if(!part||part->additive||part->animationAnchor||part->target.asset!=meshName)continue;
   // Visibility-only Parts can leave geometry metadata unloaded. The exact
   // anchor identifies the Part, so validate the vertex count when it is known.
-  if(part->second.vertices&&(!RuntimeShapes::api.vertexCount||
-     int(part->second.vertices)!=Scalar<int>(RuntimeShapes::api.vertexCount,mesh)))continue;
+  if(part->vertices&&(!RuntimeShapes::api.vertexCount||
+     int(part->vertices)!=Scalar<int>(RuntimeShapes::api.vertexCount,mesh)))continue;
   if(result)return nullptr;
-  result=&part->second;
+  result=part;
+  if(outgoingRenderer&&part->materialSwitch)matchMarker=marker;
+  size_t baseSize=0;
+  scope=EiemMaterialSwitch::MarkerScope(marker,baseSize);
+ }
+ if(materialScope)*materialScope=scope;
+ if(outgoingRenderer&&!matchMarker.empty()){
+  auto candidate=outgoing.find(matchMarker);
+  if(candidate!=outgoing.end()){
+   auto& shapes=RuntimeShapes::api;
+   void* args[]={shapes.rendererType};
+   auto extra=Call(shapes.getComponent,candidate->second.Get(),args);
+   if(RuntimeShapes::Alive(extra)&&RuntimeShapes::SourceMesh(extra)==mesh)*outgoingRenderer=extra;
+  }
  }
  return result;
 }
@@ -297,7 +318,7 @@ std::string MaterialClonePath(void* source){
   if(!proxyContext||(source!=proxySource&&source!=proxyOriginalSource))return {};
   if(!RuntimeShapes::enabled||!RuntimeShapes::Main()||
       (RuntimeControls::renderRules.surfaces.empty()&&RuntimeControls::materialOverrides.empty()&&
-       RuntimeControls::globalCloths.empty()))return {};
+       RuntimeControls::globalCloths.empty()&&RuntimeControls::globalFaceRules.empty()))return {};
   const auto path=NormalizeAssetPath(proxyLogicalPath);
   if(path.empty())return {};
   // Character paths and explicit scene paths establish the material owner.

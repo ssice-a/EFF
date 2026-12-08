@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,15 @@ import zipfile
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/Blender'))
 import eiem_shared_resources as shared
+
+
+def _eff_version():
+    text = (REPO / 'src/eiem_version.h').read_text(encoding='utf-8')
+    parts = [re.search(rf'#define\s+EIEM_VERSION_{name}\s+(\d+)', text)
+             for name in ('MAJOR', 'MINOR', 'PATCH')]
+    if not all(parts):
+        raise ValueError('Unable to read EFF version from src/eiem_version.h')
+    return '.'.join(match.group(1) for match in parts)
 
 
 def digest(path):
@@ -47,6 +57,7 @@ def deploy(author, output):
             # Pass actual source as a separate argument, avoiding shell quoting.
             check = ('import sys; sys.path.insert(0, sys.argv[1]); '
                      'from nativepack import control_program as p; '
+                     'assert p.script_version(sys.argv[2]) == 2; '
                      'assert p.describe(sys.argv[3], sys.argv[2])["defaults"]["$probe"] == 2')
             subprocess.run([sys.executable, '-c', check, str(REPO / 'tools'), str(target),
                             '[ParameterProbe]\nvariable=$probe\ndefault=2\n'], check=True)
@@ -70,7 +81,7 @@ def deploy(author, output):
             if (tools / 'current.json').read_bytes() != before:
                 raise ValueError('Shared tool selection changed during local deployment')
             current = dict(format=shared.TOOLS_INSTALL_FORMAT, sha256=identity,
-                           release='local-ini-controls-20261112')
+                           release='local-v' + _eff_version())
             pending = Path(temporary) / 'current.json'
             pending.write_text(json.dumps(current, indent=2) + '\n', encoding='utf-8')
             os.replace(pending, tools / 'current.json')

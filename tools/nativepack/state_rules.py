@@ -48,9 +48,16 @@ class Condition:
         return tree
 
     def parse_compare(self):
-        left = self.parse_add()
-        operator = self.take("==", "!=", "<", "<=", ">", ">=")
-        return (operator, left, self.parse_add()) if operator else left
+        tree = self.parse_relational()
+        while (operator := self.take("==", "!=")):
+            tree = (operator, tree, self.parse_relational())
+        return tree
+
+    def parse_relational(self):
+        tree = self.parse_add()
+        while (operator := self.take("<", "<=", ">", ">=")):
+            tree = (operator, tree, self.parse_add())
+        return tree
 
     def parse_add(self):
         tree = self.parse_multiply()

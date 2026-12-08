@@ -1,4 +1,5 @@
 #include "../../src/eiem_author_controls_ini.h"
+#include "../../src/eiem_shape_animation_player.h"
 #include <iostream>
 using namespace EiemDirectory;
 namespace P=EiemControlProgram;
@@ -129,8 +130,233 @@ action=ActionToggle
  Reject("[ActionBad]\ncode=if true\n    $missing = 1\n");
  Reject("[ParameterX]\nvariable=$x\nvalue=1\n[ActionBad]\ncode=$x=2\n");
  Reject("[UIX]\ntype=group\norder=0.5\n");
- const std::string scriptHeader="[Mod]\nformat=3\nid=Script\ncontrols=ini\nscript_version=1\n";
- const std::string script=scriptHeader+R"ini([ParameterStyle]
+ const std::string scriptV1Header="[Mod]\nformat=3\nid=ScriptV1\ncontrols=ini\nscript_version=1\n";
+ const std::string scriptHeader="[Mod]\nformat=3\nid=Script\ncontrols=ini\nscript_version=2\n";
+ const auto formulas=scriptHeader+R"ini([ParameterGain]
+variable=$gain
+default=0.75
+[ParameterResult]
+variable=$result
+default=0
+[ParameterMix]
+variable=$mix
+value=clamp(lerp(-1, 2, $gain), min(0, 1), max(1, 0))
+[ActionHelper]
+code=
+    let _gain = 0.25
+    $result = $result + _gain
+[ActionFormula]
+code=
+    let gain = $gain
+    if gain > 0.5 && $mix == 1
+        let sample = clamp(gain * 2, 0, 1)
+        $result = sample
+        call ActionHelper
+    else
+        let sample = max(gain, 0)
+        $result = sample
+    endif
+    $result = $result + gain
+[MaterialCoat]
+path=coat.effres
+[PartCoat]
+mesh=MeshCoat
+material=MaterialCoat
+[RuleCoatOpacity]
+target=PartCoat.material_slots[0]
+do=
+    let strength = clamp($gain, 0, 1)
+    if strength > 0.5
+        target.color._BaseColor.a = lerp(0.5, 1, strength)
+    else
+        target.color._BaseColor.a = strength * 0.5
+    endif
+[RuleCoatVisible]
+target=PartCoat
+when=$gain >= 0
+do=
+    let strength = max($gain, 0)
+    target.visible = strength > 0.5
+)ini";
+ EiemVariables formulaValues;
+ const auto formulaProgram=Build(formulas,formulaValues);
+ const auto evaluated=P::Evaluate(*formulaProgram,formulaValues);
+ Require(evaluated.at("$mix")==1&&evaluated.at("$binding_RuleCoatOpacity")==0.875&&
+         evaluated.at("$binding_RuleCoatVisible")==1,"binding or nested expression lost indexed inputs");
+ const auto result=P::Execute(*formulaProgram,"ActionFormula",formulaValues,0);
+ Require(result.updates.size()==1&&result.updates.at("$result")==2,"callee changed caller local or branch output");
+ auto materialRules=EiemAuthorControlsIni::Read(Ini(formulas),
+   [](const auto&){return EiemAuthorControlsIni::Samples{};},
+   [](const auto&){return EiemAuthorResourceMetadata::Effect{};});
+ Require(materialRules.materialTracks.at("$binding_RuleCoatOpacity").property=="_BaseColor"&&
+         materialRules.materialTracks.at("$binding_RuleCoatOpacity").component==3&&
+         materialRules.parts.at("PartCoat").visible->Evaluate(materialRules.defaults)==1,
+         "script binding did not reach the material or visibility adapter");
+ formulaValues.at("$gain")=0.25;
+ Require(P::Evaluate(*formulaProgram,formulaValues).at("$binding_RuleCoatOpacity")==0.125&&
+         P::Execute(*formulaProgram,"ActionFormula",formulaValues,0).updates.at("$result")==0.5,
+         "alternate formulas differ");
+ const auto shortCircuit=P::Expression("max(false && (1 / 0), true || (1 / 0))",{},"test",true);
+ shortCircuit->CompileSlots([](const EiemExpression&){return 0u;});
+ Require(shortCircuit->EvaluateSlots({})==1,"indexed logical operators must short circuit");
+ std::string deep="1";
+ for(int i=0;i<24;++i)deep="1 + ("+deep+")";
+ auto indexedDeep=P::Expression(deep,{},"test");
+ indexedDeep->CompileSlots([](const EiemExpression&){return 0u;});
+ Require(indexedDeep->EvaluateSlots({})==25,"deep expression lost stack operands");
+ Reject(formulas+"[ActionLeak]\ncode=\n    if true\n        let inner = 1\n    endif\n    $result = inner\n");
+ Reject(formulas+"[ActionShadow]\ncode=\n    let gain = 1\n    if true\n        let gain = 2\n    endif\n");
+ Reject(formulas+"[RuleIncomplete]\ntarget=PartCoat.material_slots[0]\ndo=\n    if $gain > 0\n        target.float._Strength = $gain\n    endif\n");
+ Reject(formulas+"[RuleTwoOutputs]\ntarget=PartCoat.material_slots[0]\ndo=\n    target.float._Strength = 1\n    target.float._Other = 2\n");
+ for(const auto* invalid:{"min(1)","max(1,2,3)","clamp(0, 1, -1)","min(1,)","max((1,2),3)","unknown(1)"})
+   Reject(scriptHeader+"[ParameterBad]\nvariable=$bad\nvalue="+invalid+"\n");
+ const std::string poseAliases=scriptHeader+R"ini([SkeletonHumanoid]
+type=skeleton
+path=skeletons/humanoid.effres
+[BoneThigh]
+skeleton=SkeletonHumanoid
+path=Root/Pelvis/Thigh
+axis=2,0,0
+[BoneGuide]
+skeleton=SkeletonHumanoid
+path=Root/Pelvis/Guide
+axis=0,0,-1
+[ParameterStrength]
+variable=$strength
+default=0.9
+)ini";
+ const std::string poseRule=R"ini([RuleLift]
+source=BoneThigh
+target=BoneGuide
+when=source.angle >= 0
+do=target.rotation_offset = (source.angle - 5) * $strength
+limits=0,50
+)ini";
+ EiemVariables poseValues;
+ auto pose=Build(poseAliases+poseRule,poseValues);
+ Require(pose->bonePoses.size()==1&&pose->bindings.empty()&&pose->rawSections.count("BoneGuide"),
+         "bone rule lost its declarations or created a material/Part binding");
+ const auto& lift=pose->bonePoses.front();
+ const auto withLocal=R"ini([RuleLift]
+source=BoneThigh
+target=BoneGuide
+limits=0,50
+do=
+    let lift = max(0, source.angle)
+    target.rotation_offset = clamp(lift * $strength, 0, 50)
+)ini";
+ EiemVariables localPoseValues;
+ const auto localPose=Build(poseAliases+withLocal,localPoseValues);
+ Require(localPose->bonePoses.front().Offset({-20,0.9})==0&&
+         localPose->bonePoses.front().Offset({20,0.9})==18&&
+         localPose->bonePoses.front().Offset({80,0.9})==50,
+         "bone locals failed to preserve signed input and output limits");
+ using namespace EiemAuthorBoneAnimation;
+ const auto rest=ParentRotationOffset({0,0,0,1},{0,1,0},25);
+ for(const auto& [angle,expected]:std::vector<std::pair<double,double>>{{-25,0},{0,0},{5,0},{20,13.5},{95,50}}){
+   const auto current=ParentRotationOffset(rest,lift.sourceAxis,angle);
+   for(const auto& q:{current,Rotation{-current[0],-current[1],-current[2],-current[3]}}){
+     const double actual=SignedTwistDegrees(q,rest,lift.sourceAxis);
+     std::vector<double> inputs{actual,poseValues.at(lift.parameters.at(0))};
+     const auto degrees=lift.Offset(inputs);
+     Require(std::abs(actual-angle)<.0001&&std::abs(degrees-expected)<.0001,"signed and clamped bone angle");
+     const auto driven=ParentRotationOffset(rest,lift.targetAxis,degrees);
+     Require(std::abs(SignedTwistDegrees(driven,rest,lift.targetAxis)-expected)<.0001,
+             "bone rotation must use the original bind pose");
+   }
+ }
+ const std::string poseScript=R"ini([RuleLift]
+source=BoneThigh
+target=BoneGuide
+limits=0,50
+do=
+    if source.angle > 5
+        if $strength > 0
+            target.rotation_offset = (source.angle - 5) * $strength
+        endif
+    elseif source.angle == 0
+        target.rotation_offset = 2
+    else
+        target.rotation_offset = 0
+    endif
+)ini";
+ EiemVariables scriptPoseValues;
+ auto scriptedPose=Build(poseAliases+poseScript,scriptPoseValues);
+ const auto& drive=scriptedPose->bonePoses.front();
+ Require(drive.parameters==std::vector<std::string>{"$strength"}&&
+         drive.Offset({-20,0.9})==0&&drive.Offset({0,0.9})==2&&
+         drive.Offset({20,0})==0&&drive.Offset({20,0.9})==13.5&&
+         drive.Offset({95,0.9})==50,"branching bone pose lost inputs, zero fallback or limits");
+ Reject(poseAliases+poseScript+"    $strength = 1\n");
+ Reject(poseAliases+poseScript+"    play Entry\n");
+ Reject(poseAliases+poseScript+"    if source.angle > 0\n");
+ Reject(poseAliases+poseRule+"\n[RuleOther]\nsource=BoneThigh\ntarget=BoneGuide\nlimits=0,90\ndo=target.rotation_offset = 40\n");
+ Reject(poseAliases+poseRule+"\nscope=global\n");
+ Reject(poseAliases+poseRule+"\non=key.press(F7)\n");
+ Reject(poseAliases+"\n[RuleBad]\nsource=BoneGuide\ntarget=BoneGuide\nlimits=0,40\ndo=target.rotation_offset = 40\n");
+ Reject(poseAliases+"\n[BoneZero]\nskeleton=SkeletonHumanoid\npath=Root/Pelvis/Guide\naxis=0,0,0\n");
+ Reject(poseAliases+"\n[ActionNoPose]\ncode=$strength = source.angle\n");
+ EiemVariables transformInputs;
+ auto transform=Build(poseAliases+R"ini([RuleTransform]
+source=BoneThigh
+target=BoneGuide
+limits.position=-0.2,0.2
+limits.scale=0.5,1.5
+when=source.scale.z > 0
+do=
+    target.position_offset.z = source.position.y * $strength
+    target.scale_multiplier.x = source.scale.z
+)ini",transformInputs);
+ const auto& write=transform->bonePoses.front();
+ Require(write.InputCount()==2&&write.Evaluate({.4,2,.9})==
+         EiemControlProgram::BonePoseRule::Values{0,0,0,.2,1.5,1,1}&&
+         write.Evaluate({.4,0,.9})==EiemControlProgram::BonePoseRule::Rest,
+         "bone Transform fields lost their slot order, limits or neutral pose");
+ Reject(poseAliases+"\n[RuleNoLimits]\nsource=BoneThigh\ntarget=BoneGuide\ndo=target.position_offset.x = source.position.x\n");
+ const auto planeRule=R"ini([RuleFloor]
+source=BoneThigh
+target=BoneGuide
+plane.direction=0,0,-1
+plane.point=0,0,-0.33
+plane.offset=-0.1
+plane.influence=clamp(source.angle / 10, 0, 1)
+plane.rotation_limits=0,77,-8,8,-8,8
+do=track plane
+)ini";
+ EiemVariables floorValues;
+ const auto floorProgram=Build(poseAliases+planeRule,floorValues);
+ const auto& floor=floorProgram->bonePoses.front();
+ const Rotation neutral{0,0,0,1};
+ const Axis pivot{0,0.12f,0};
+ const auto applyFloor=[&](double angle){
+   const auto source=ParentRotationOffset(neutral,{1,0,0},angle);
+   return floor.planeTrack->Apply(source,{},neutral,pivot,floor.influence->EvaluateSlots({angle}));
+ };
+ Require(floor.planeTrack&&floor.ReadsRotation()&&floor.ReadsPosition()&&floor.InputCount()==1&&
+         applyFloor(-45)==neutral&&applyFloor(0)==neutral&&
+         SignedTwistDegrees(applyFloor(45),neutral,{1,0,0})>5&&
+         SignedTwistDegrees(applyFloor(90),neutral,{1,0,0})<=77.001,
+         "one-way plane constraint must track, limit, and reset");
+ using EiemAuthorBoneAnimation::PlaneTrack;
+ const PlaneTrack hinge{{0,0,1},{-1,0,0},{0,0,-.3292071f},.092f,{{{0,89},{0,0},{0,0}}}};
+ const Rotation thighBind{.0010514192f,.9999978f,.0018385395f,.000002253655f};
+ const Rotation guideBind{-.0027014201f,-.6714042f,-.0024472002f,.7410824f};
+ const Axis thighPosition{0,0,-.0758f},guidePosition{.072927684f,.118842036f,-.17f},localHinge{1,0,0};
+ const auto forwardLift=[&](double angle){
+   const auto thigh=ParentRotationOffset(thighBind,hinge.axis,angle);
+   const auto guide=hinge.Apply(thigh,thighPosition,guideBind,guidePosition,std::clamp(angle/10,0.,1.));
+   const auto local=Multiply(Conjugate(guideBind),guide);
+   return SignedTwistDegrees(local,neutral,localHinge);
+ };
+ Require(std::abs(forwardLift(-20))<.001&&forwardLift(20)>15&&forwardLift(20)<30,
+         "plane hinge must retain one-way lift and clearance at ordinary leg angles");
+ for(int angle=74;angle<=112;++angle)
+   Require(std::abs(forwardLift(angle)-89)<.01,"plane hinge lost forward clearance across a sprint pose");
+ Reject(poseAliases+planeRule+"limits=0,50\n");
+ auto differentParent=poseAliases;
+ differentParent.replace(differentParent.find("Root/Pelvis/Guide"),17,"Root/Other/Guide");
+ Reject(differentParent+planeRule);
+ const std::string script=scriptV1Header+R"ini([ParameterStyle]
 variable=$style
 type=int
 default=0
@@ -170,9 +396,28 @@ do=
  v1Result=P::Execute(*v1,"RuleOnStyle",scriptValues,0,nullptr,&changed);
  Require(v1Result.updates.at("$glow")==0&&v1Result.commands.front().first==P::Instruction::Stop,
          "last else branch did not run");
- Reject("[Mod]\ncontrols=ini\nscript_version=2\n");
- Reject(scriptHeader+"[RuleBad]\non=key.press(F7)\nwhen=event.new == 2\ndo=play Spin\n");
- Reject(scriptHeader+"[ActionBad]\ncode=if event.old == 1\n    play Spin\n    endif\n");
+ Reject("[Mod]\ncontrols=ini\nscript_version=3\n");
+ Reject(scriptV1Header+"[RuleBad]\non=key.press(F7)\nwhen=event.new == 2\ndo=play Spin\n");
+ Reject(scriptV1Header+"[ActionBad]\ncode=if event.old == 1\n    play Spin\n    endif\n");
+ // script_version=1 stays compatible with v2.0.25 and rejects v2-only syntax.
+ Reject(scriptV1Header+"[ParameterA]\nvariable=$a\nvalue=clamp(1, 0, 2)\n");
+ Reject(scriptV1Header+"[ParameterA]\nvariable=$a\ndefault=0\n[ActionBad]\ncode=\n    let x = 1\n    $a = x\n");
+ Reject(scriptV1Header+"[SkeletonRig]\ntype=skeleton\npath=rig.effres\n[BoneA]\nskeleton=SkeletonRig\npath=Root/A\n");
+ Reject(scriptV1Header+"[TimelineBad]\nclips=Spin,Spin\n");
+ Reject(scriptV1Header+"[ParameterA]\nvariable=$a\ndefault=0\n[RuleBad]\non=parameter.changed($a)\nwhen=event.source == \"panel\"\ndo=$a = 1\n");
+ // Guard condition and body cannot interfere via unmatched else/endif; keywords cannot be let names.
+ Reject(scriptHeader+"[ParameterA]\nvariable=$a\ndefault=0\n[RuleHijack]\non=key.press(F7)\nwhen=$a == 1\ndo=\n    else\n    $a = 2\n");
+ Reject(scriptHeader+"[ParameterA]\nvariable=$a\ndefault=0\n[RuleHijackEnd]\non=key.press(F7)\nwhen=$a == 1\ndo=\n    endif\n    $a = 2\n    if $a == 0\n");
+ Reject(scriptHeader+"[ParameterA]\nvariable=$a\ndefault=0\n[ActionBadLocal]\ncode=\n    let if = 1\n    $a = 1\n");
+ Reject(scriptHeader+"[ParameterA]\nvariable=$a\ndefault=0\n[RuleEv]\non=parameter.changed($a)\ndo=$a = event.new\n[EventBad]\nkey=F7\naction=RuleEv\n");
+ // Tab whitespace after statement keywords and builtin math in UI/Part visible under v2.
+ {
+   EiemVariables tabValues;
+   auto tabProg=Build(scriptHeader+"[ParameterA]\nvariable=$a\ndefault=0\nmin=0\nmax=2\npublic=true\n"
+     "[ActionTab]\ncode=\n\tlet\tx = clamp($a, 0, 1)\n\tif\tx == 0\n\t\t$a = 1\n\tendif\n"
+     "[UIA]\ntype=slider\nvariable=$a\nvisible=min($a, 1) >= 0\n",tabValues);
+   Require(P::Execute(*tabProg,"ActionTab",tabValues,0).updates.at("$a")==1,"Tab-separated v2 script failed");
+ }
   RejectAuthor("[ParameterX]\nvariable=$x\nvalue=1\n[KeyLegacy]\nkey=F7\ntype=press\n$x=2\n");
   RejectAuthor("[ParameterX]\nvariable=$x\ntype=bool\n[KeyLegacy]\nkey=F7\ntype=press\n$x=2\n");
   RejectAuthor("[ParameterX]\nvariable=$x\ntype=int\n[KeyLegacy]\nkey=F7\ntype=hold\n$x=1\n");
@@ -201,6 +446,77 @@ do=target.color._BaseColor.a = 0.5
  Require(scopedState.materialTracks.at("$binding_RuleCoat").part=="PartCoat"&&
          scopedState.materialTracks.at("$binding_RuleSleeve").part=="PartSleeve","Rule material scope was lost on a shared Material");
  RejectAuthor(scoped+"[BindingConflict]\ntarget=material.color\nmaterial=MaterialExample\nproperty=_BaseColor\nchannel=a\nvalue=1\n");
+ const std::string sampledMaterial=R"ini([Mod]
+controls=ini
+script_version=2
+[MaterialCoat]
+path=materials/coat.effres
+[ParameterPulse]
+variable=$pulse
+default=0
+min=0
+max=1
+[Constants]
+persist $speed=1
+[AnimationPulse]
+duration=1
+speed_variable=$speed
+speed=1
+loop=false
+autoplay=false
+clock=clip
+samples=ResourceSamples
+track.0=$pulse
+[RulePulse]
+target=MaterialCoat
+when=animation.sampled($pulse)
+do=target.float._Emission = $pulse
+[RuleTint]
+target=MaterialCoat
+do=target.color._Tint.r = 0.75
+[RulePlay]
+on=key.press(F7)
+do=play Pulse
+)ini";
+ const auto readSampled=[](const std::string& text){return EiemAuthorControlsIni::Read(Ini(text),[](const auto&){
+   EiemAuthorControlsIni::Samples samples;samples.scalar={{0,1}};return samples;
+ },[](const auto&){return EiemAuthorResourceMetadata::Effect{};});};
+ auto sampled=readSampled(sampledMaterial);
+ Require(sampled.materialTracks.at("$binding_RulePulse").sampleVariable=="$pulse"&&sampled.materialAnimations.count("Pulse")&&
+         sampled.materialTracks.at("$binding_RuleTint").sampleVariable.empty()&&
+         !P::MaterialBinding(sampled.program.get(),"RulePulse"),"sampled and persistent Material Rules must stay distinct");
+ auto fanOut=readSampled(sampledMaterial+
+   "[MaterialTrim]\npath=materials/trim.effres\n"
+   "[RuleTrim]\ntarget=MaterialTrim\nwhen=animation.sampled($pulse)\n"
+   "do=target.float._Emission = $pulse\n");
+ Require(fanOut.materialTracks.size()==3&&fanOut.materialAnimations.count("Pulse"),
+         "one animation channel must drive all of its declared material targets");
+ const std::string overflow=R"ini([Mod]
+controls=ini
+script_version=2
+[ParameterFold]
+variable=$fold
+min=-1
+max=1
+[PartCoat]
+mesh=MeshCoat
+[RuleFold]
+target=PartCoat
+do=target.shape.Fold = $fold * 1e37
+)ini";
+ auto shapes=readSampled(overflow);
+ auto shapeValues=shapes.defaults;
+ shapeValues["$fold"]=-1;
+ bool shapeRejected=false;
+ try{P::Evaluate(*shapes.program,shapeValues);}catch(const std::exception& e){
+   shapeRejected=std::string(e.what()).find("RuleFold")!=std::string::npos;
+ }
+ Require(shapeRejected,"shape Rule may overflow Unity's percent weight");
+ auto noSamples=sampledMaterial;
+ noSamples.erase(noSamples.find("[AnimationPulse]"),noSamples.find("[RulePulse]")-noSamples.find("[AnimationPulse]"));
+ noSamples.erase(noSamples.find("[RulePlay]"));
+ bool unsampled=false;try{readSampled(noSamples);}catch(const std::exception& e){unsampled=std::string(e.what()).find("no Animation samples")!=std::string::npos;}
+ Require(unsampled,"a sampled material Rule without matching animation must fail validation");
  const auto example=Read(std::filesystem::path("examples/EFF-Functions/mod.ini"));
  EiemVariables globalValues;
  const auto exampleText=std::string(example.begin(),example.end());
@@ -313,6 +629,91 @@ do=target.color._BaseColor.a = 0.5
  Reject(exampleText+"\n[ClothProfileBad]\npreview_max_distance=5.1\n");
  Reject(exampleText+"\n[ClothProfileBad]\ndamping=$missing\n");
  Reject(exampleText+"\n[ClothProfileBad]\nfrequency=3\n");
+ {
+   EiemVariables faceValues;
+   const std::string faceLogicIni=
+     "[Mod]\nformat=3\nid=FaceLogic\ntype=logic\ncontrols=ini\nscript_version=2\n\n"
+     "[ParameterSmile]\nvariable=$smile\ntype=float\ndefault=0.8\nmin=0\nmax=1\npublic=true\n\n"
+     "[ParameterPreset]\nvariable=$use_preset\ntype=bool\ndefault=true\npublic=true\n\n"
+     "[RuleEyeSmile]\nscope=global\ntarget=game.character.face\nmatch=endminf, chr_0005_chen\nmode=override\npriority=10\n"
+     "when=$smile > 0\ndo=\n    let s = clamp($smile, 0, 1)\n    target.face.eye_happy_m_ctrl = s\n\n"
+     "[RulePresetHappy]\nscope=global\ntarget=game.character.face\nmatch=*\nmode=replace\npriority=20\n"
+     "when=$use_preset\ndo=expression emotion_happy_01 0.75\n\n"
+     "[RuleAdditiveMouth]\nscope=global\ntarget=game.character.face\nmode=additive\npriority=5\n"
+     "do=target.face.mouth_a_normal_ctrl = 0.4\n";
+   const auto faceProg=Build(faceLogicIni,faceValues);
+   Require(faceProg->faceRules.size()==3,"global face rules failed to compile");
+   const auto findRule=[&](const std::string& id)->const P::FaceRule&{
+     for(const auto& r:faceProg->faceRules)if(r.id==id)return r;
+     throw std::runtime_error("missing face rule: "+id);
+   };
+   const auto& eyeRule=findRule("RuleEyeSmile");
+   Require(eyeRule.global&&eyeRule.kind==P::FaceRule::Kind::Control&&eyeRule.mode==P::FaceRule::Mode::Override&&
+           eyeRule.control=="eye_happy_m_ctrl"&&eyeRule.priority==10&&
+           eyeRule.MatchesCharacter("endminf")&&eyeRule.MatchesCharacter("chr_0003_endminf")&&
+           eyeRule.MatchesCharacter("chen")&&!eyeRule.MatchesCharacter("mifu")&&
+           std::abs(eyeRule.value.Evaluate(faceValues)-0.8)<1e-6,"global control face rule mismatch");
+   const auto& presetRule=findRule("RulePresetHappy");
+   Require(presetRule.global&&presetRule.kind==P::FaceRule::Kind::Expression&&presetRule.mode==P::FaceRule::Mode::Replace&&
+           presetRule.expression=="emotion_happy_01"&&presetRule.priority==20&&
+           presetRule.MatchesCharacter("anychar")&&std::abs(presetRule.value.Evaluate(faceValues)-0.75)<1e-6,
+           "global expression face rule mismatch");
+   const auto& addRule=findRule("RuleAdditiveMouth");
+   Require(addRule.mode==P::FaceRule::Mode::Additive&&addRule.control=="mouth_a_normal_ctrl"&&
+           std::abs(addRule.value.Evaluate(faceValues)-0.4)<1e-6,"additive face rule mismatch");
+   EiemVariables modFaceValues;
+   const std::string modFaceIni=
+     "[Mod]\nformat=3\nid=FaceMod\ncontrols=ini\nscript_version=2\n\n"
+     "[ParameterHappy]\nvariable=$happy\ntype=float\ndefault=0.5\nmin=0\nmax=1\n\n"
+     "[RuleModFace]\ntarget=game.character.face\nmode=override\ndo=target.face.mouth_happy_m_ctrl = $happy\n\n"
+     "[RuleModPreset]\ntarget=game.character.face\ndo=expression assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphanim/pose/pose_smile.asset\n";
+   const auto modFace=Build(modFaceIni,modFaceValues);
+   Require(modFace->faceRules.size()==2&&!modFace->faceRules[0].global&&!modFace->faceRules[1].global,
+           "mod-scoped face rules failed to compile");
+   // Reject invalid face rule forms
+   Reject("[Mod]\nformat=3\nid=BadFaceV1\ntype=logic\ncontrols=ini\nscript_version=1\n\n"
+          "[RuleF]\nscope=global\ntarget=game.character.face\ndo=target.face.eye_happy_m_ctrl = 1\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceScope\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\nscope=global\ntarget=game.character.face\ndo=target.face.eye_happy_m_ctrl = 1\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceModMatch\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\ntarget=game.character.face\nmatch=endminf\ndo=target.face.eye_happy_m_ctrl = 1\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceCtrl\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\ntarget=game.character.face\ndo=target.face.invalid_ctrl = 1\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceMode\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\ntarget=game.character.face\nmode=multiply\ndo=target.face.eye_happy_m_ctrl = 1\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceExpr\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\ntarget=game.character.face\ndo=expression ../escape\n");
+   Reject("[Mod]\nformat=3\nid=BadFaceEvent\ncontrols=ini\nscript_version=2\n\n"
+          "[RuleF]\non=key.press(F7)\ntarget=game.character.face\ndo=target.face.eye_happy_m_ctrl = 1\n");
+   // Verify [Timeline] allows pairing 1 DrivesGameRig body clip + 1 faceTracks-only clip
+   EiemDirectory::Package timelinePkg;
+   timelinePkg.id="TimelineFacePair";
+   auto tlProg=std::make_shared<P::Program>();
+   tlProg->scriptVersion=2;
+   auto makeClip=[](const std::string& id,bool body,bool face){
+     EiemDirectory::ShapeAnimation c;
+     c.id=id;c.duration=1.0;c.speed=1.0;c.speedVariable="$sp_"+id;c.loop=false;
+     if(body){c.clipClock=true;c.boneTracks.push_back({"Skel","Root/Head",{{0,0,0,0,0,0,1,1,1,1},{0,0,0,0,0,0,1,1,1,1}},0});}
+     if(face){c.faceTracks.push_back({"Skel","eye_happy_m_L_ctrl",{0.f,1.f},0});}
+     return c;
+   };
+   timelinePkg.shapeAnimations.emplace("Body",makeClip("Body",true,false));
+   timelinePkg.shapeAnimations.emplace("Face",makeClip("Face",false,true));
+   timelinePkg.shapeAnimations.emplace("Face2",makeClip("Face2",false,true));
+   tlProg->timelines.emplace("TimelinePair",P::Program::Timeline{{"Body","Face"},false});
+   timelinePkg.program=tlProg;
+   EiemShapeAnimation::Player player;
+   player.Prepare(timelinePkg);
+   player.PlayTimeline(timelinePkg,"TimelinePair");
+   Require(player.clips.at("Body").playing&&player.clips.at("Face").playing&&
+           player.gameClip=="Body"&&player.faceClip=="Face","Timeline failed to pair body and face clips");
+   auto tlProgBad=std::make_shared<P::Program>(*tlProg);
+   tlProgBad->timelines.emplace("TimelineTwoFaces",P::Program::Timeline{{"Face","Face2"},false});
+   timelinePkg.program=tlProgBad;
+   bool rejectedTwoFaces=false;
+   try{EiemShapeAnimation::Player badPlayer;badPlayer.Prepare(timelinePkg);}catch(const std::exception&){rejectedTwoFaces=true;}
+   Require(rejectedTwoFaces,"Timeline accepted two competing faceTracks clips");
+ }
  bool failed=false;try{auto bad=P::Expression("1 / 0",{},"test");bad->Evaluate({});}catch(const std::exception&){failed=true;}Require(failed,"division zero accepted");
- std::cout<<"PASS control program: ordered actions, arithmetic, typed parameters, UI, cycles, material binding, source preservation\n";return 0;
+ std::cout<<"PASS control program: ordered actions, arithmetic, typed parameters, UI, cycles, material binding, face rules, timeline pairing, source preservation\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

@@ -46,6 +46,13 @@ std::unordered_map<void*,Output> outputs;
 std::unordered_map<void*,Ref> candidates;
 Patch overlay;
 
+void CopyPerDraw(void* source,void* target) {
+  if(!read||!originalWrite)return;
+  PerDraw value{};
+  read(source,slot,&value);
+  originalWrite(target,slot,&value);
+}
+
 void Set(void* renderer,int index,const PerDraw* value){
   if(index==slot&&value&&GetCurrentThreadId()==mainThread.load(std::memory_order_relaxed)&&overlay.mask){
     auto found=outputs.find(renderer);

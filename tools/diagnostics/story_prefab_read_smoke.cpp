@@ -98,6 +98,7 @@ std::pair<size_t,size_t> VerifyRetargetBindings(const Bytes& bytes,const std::st
             ancestor=pointer(ancestor,"m_Father");
           const auto& base=skeleton->nodes.at(mapping->second.ancestor).path;
           const auto& relative=mapping->second.sourceRelativePath;
+          const bool poseRule=skeleton->poseTargets.count(size_t(i))!=0;
           auto poseNode=ancestor;
           std::string posePath=base;
           size_t restMatches=1;
@@ -107,14 +108,18 @@ std::pair<size_t,size_t> VerifyRetargetBindings(const Bytes& bytes,const std::st
             const auto& rest=skeleton->nodes.at(nodes.at(posePath));
             const auto& schema=type(poseNode);
             const auto& children=ConstArray(schema,Child(schema,value(poseNode),"m_Children")).children;
-            int64_t poseMatch=0;
+            int64_t poseMatch=0,namedMatch=0;
+            size_t namedMatches=0;
             restMatches=0;
             for(const auto& link:children){
               const auto candidate=local(schema,link);
-              if(!candidate||!SameBindPose(rest,type(candidate),value(candidate)))continue;
+              if(!candidate)continue;
+              if(poseRule&&name(candidate)==segment){++namedMatches;namedMatch=candidate;}
+              if(!SameBindPose(rest,type(candidate),value(candidate)))continue;
               ++restMatches;
               poseMatch=candidate;
             }
+            if(namedMatches==1){poseNode=namedMatch;restMatches=1;continue;}
             if(restMatches!=1)break;
             poseNode=poseMatch;
           }
@@ -249,11 +254,14 @@ int wmain(int argc,wchar_t** argv){try{
       EiemNativeEditTransaction::Member transaction(reader,size_t(&member-reader.directory.members.data()),layout);
       auto matches=N::MatchConsumers(transaction,author,targets);
       N::EnsureStagedMeshMetadata(author,parts,matches);
-      auto prepared=N::StageConsumer(transaction,author,targets,parts,nullptr,nullptr,&matches);
+      std::map<std::string,double> costs;
+      auto prepared=N::StageConsumer(transaction,author,targets,parts,nullptr,nullptr,&matches,nullptr,0,
+        [&](const char* stage,double ms){costs[stage]+=ms;});
       prepared.plan=transaction.Commit();
       const auto prepareMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
       Require(prepared.result.matches,"installed Mod consumer assembly did not hit this story");
       auto output=EiemNativeSpliceView::BuildRanges(reader,{prepared.plan.rewrite},32*1024*1024);
+      for(const auto& [stage,ms]:costs)std::cout<<"STAGE name="<<stage<<" ms="<<ms<<'\n';
       std::pair<size_t,size_t> retargets{};
       if(std::any_of(prepared.result.parts.begin(),prepared.result.parts.end(),[&](const auto& part){
            return !author.package.meshes.at(author.package.parts.at(part.part).mesh).skeleton.empty();

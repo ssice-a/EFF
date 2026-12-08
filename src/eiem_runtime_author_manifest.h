@@ -96,10 +96,8 @@ inline unsigned PartMaterialSlot(const std::map<std::string, std::string>& value
   return unsigned(parsed);
 }
 
-inline void ReadPartMaterialScope(const Section& section, Part& part) {
-  const auto scope = section.values.find("material_scope");
+inline auto ReadMaterialBindings(const Section& section, const std::string& prefix) {
   std::map<unsigned, Settings> bindings;
-  const std::string prefix = "material_binding.";
   for (const auto& [key, value] : section.values) {
     if (!Begins(key, prefix.c_str())) continue;
     const auto dot = key.find('.', prefix.size());
@@ -110,17 +108,7 @@ inline void ReadPartMaterialScope(const Section& section, Part& part) {
     Require(index == std::to_string(ordinal), "noncanonical Part material binding index: " + section.id);
     bindings[ordinal].emplace(key.substr(dot + 1), value);
   }
-  if (scope == section.values.end()) {
-    Require(bindings.empty(), "Part material bindings require material_scope: " + section.id);
-    return;
-  }
-  Require(!part.material.empty(), "Part material_scope requires material: " + section.id);
-  if (scope->second == "visible") part.materialScope = MaterialScope::Visible;
-  else if (scope->second == "shadows") part.materialScope = MaterialScope::Shadows;
-  else if (scope->second == "all") part.materialScope = MaterialScope::All;
-  else Require(false, "invalid Part material_scope: " + section.id);
-  Require(part.materialScope != MaterialScope::All || bindings.empty(),
-          "Part material_scope=all cannot restrict Material bindings: " + section.id);
+  decltype(Part::materialBindings) result;
   unsigned expected = 0;
   for (const auto& [index, fields] : bindings) {
     Require(index == expected++ && fields.size() == 4 &&
@@ -130,8 +118,45 @@ inline void ReadPartMaterialScope(const Section& section, Part& part) {
     auto mesh = Source(fields, "mesh.");
     auto material = Source(fields, "material.");
     Require(!mesh.asset.empty() && !material.asset.empty() &&
-            part.materialBindings[mesh].insert(std::move(material)).second,
+            result[mesh].insert(std::move(material)).second,
             "empty or duplicate Part material binding: " + section.id);
+  }
+  return result;
+}
+
+inline MaterialScope ReadMaterialScope(const std::string& scope, const std::string& id) {
+  if (scope == "visible") return MaterialScope::Visible;
+  if (scope == "shadows") return MaterialScope::Shadows;
+  if (scope == "all") return MaterialScope::All;
+  throw std::runtime_error("invalid material scope: " + id + " (" + scope + ")");
+}
+
+struct SourceSlots {
+  MaterialScope scope;
+  decltype(Part::materialBindings) bindings;
+};
+
+inline void ReadPartMaterialScope(const Section& section, Part& part,
+                                  const std::map<std::string, SourceSlots>& sourceSlots,
+                                  bool visibleByDefault) {
+  part.materialBindings = ReadMaterialBindings(section, "material_binding.");
+  const auto scope = section.values.find("material_scope");
+  if (scope == section.values.end()) {
+    Require(part.materialBindings.empty(), "Part material bindings require material_scope: " + section.id);
+    if(visibleByDefault&&!part.material.empty()&&!part.additive)part.materialScope=MaterialScope::Visible;
+    return;
+  }
+  Require(!part.material.empty(), "Part material_scope requires material: " + section.id);
+  if (Begins(scope->second, "SourceSlots")) {
+    const auto slots = sourceSlots.find(scope->second);
+    Require(slots != sourceSlots.end(), "Part SourceSlots reference is unresolved: " + section.id + "/" + scope->second);
+    Require(part.materialBindings.empty(), "Part cannot mix SourceSlots and inline material bindings: " + section.id);
+    part.materialScope = slots->second.scope;
+    part.materialBindings = slots->second.bindings;
+  } else {
+    part.materialScope = scope->second=="legacy"?MaterialScope::Legacy:ReadMaterialScope(scope->second, section.id);
+    Require((part.materialScope==MaterialScope::Visible||part.materialScope==MaterialScope::Shadows)||
+            part.materialBindings.empty(),"Part material scope cannot restrict Material bindings: "+section.id);
   }
 }
 
@@ -172,8 +197,12 @@ inline Manifest Read(const std::filesystem::path& root,
 
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
-  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version"});
+  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version", "assembly_version"});
   EiemControlProgram::ReadScriptVersion(mod->second->values);
+  const auto assemblyField=mod->second->values.find("assembly_version");
+  const bool compactAssembly=assemblyField!=mod->second->values.end()&&assemblyField->second=="1";
+  Require(assemblyField==mod->second->values.end()||assemblyField->second=="0"||assemblyField->second=="1",
+          "unsupported Format 3 assembly version");
   for(const auto* legacy:{"lua_script","lua_enabled","lua_scope","lua_priority"})
     Require(!mod->second->values.count(legacy),"Lua logic has been replaced by INI controls: "+std::string(legacy));
   Require(mod->second->values.at("format") == "3", "runtime accepts format 3 Mods only");
@@ -186,7 +215,23 @@ inline Manifest Read(const std::filesystem::path& root,
   result.standalone=modType!=mod->second->values.end()&&(modType->second=="effect"||modType->second=="logic");
   result.functional=modType!=mod->second->values.end()&&modType->second=="logic";
 
+  std::map<std::string, SourceSlots> sourceSlots;
+  for (const auto& section : sections) {
+    if (!Begins(section.id, "SourceSlots")) continue;
+    Require(!result.standalone, "SourceSlots requires a model replacement Mod: " + section.id);
+    Require(section.id.size() > sizeof("SourceSlots") - 1 && Identifier(section.id) && section.values.count("scope"),
+            "SourceSlots requires an id and scope: " + section.id);
+    for (const auto& field : section.values)
+      Require(field.first == "scope" || Begins(field.first, "binding."),
+              "unknown SourceSlots field: " + section.id + "/" + field.first);
+    const auto scope = ReadMaterialScope(section.values.at("scope"), section.id);
+    auto bindings = ReadMaterialBindings(section, "binding.");
+    Require(scope != MaterialScope::All && !bindings.empty(),
+            "SourceSlots requires visible or shadows scope and at least one binding: " + section.id);
+    sourceSlots.emplace(section.id, SourceSlots{scope, std::move(bindings)});
+  }
   std::string controlsPath;
+  std::map<std::string,std::vector<std::pair<std::string,unsigned>>> derivedPhysicsSources;
   for (const auto& section : sections) {
     const auto& values = section.values;
     Require(!Begins(section.id,"LuaScript")&&!Begins(section.id,"LuaKey"),
@@ -239,10 +284,12 @@ inline Manifest Read(const std::filesystem::path& root,
       if(values.count("author"))resource.author=values.at("author");
       isResource = true;
     } else if (Begins(section.id, "Material")) {
-      Keys(section, {"path", "source.path", "source.asset"}, {}, {"texture."});
+      Keys(section, {"path"}, {"source.path", "source.asset", "source.prefab"}, {"texture."});
       resource.kind = 2;
       resource.path = values.at("path");
-      resource.source = Source(values, "source.");
+      Require(values.count("source.path") == values.count("source.asset"),
+              "Material source identity is incomplete: " + section.id);
+      if(values.count("source.path"))resource.source = Source(values, "source.");
       if(values.count("source.prefab")){resource.sourcePrefab=values.at("source.prefab");
         Require(resource.sourcePrefab.rfind("assets/",0)==0&&resource.sourcePrefab.size()>7&&
           resource.sourcePrefab.compare(resource.sourcePrefab.size()-7,7,".prefab")==0,"Material source Prefab logical path differs");}
@@ -297,15 +344,37 @@ inline Manifest Read(const std::filesystem::path& root,
         resource.skeleton=skeleton->second;
       }
       std::set<std::string> bindings;
-      for(const auto& field:values)if(Begins(field.first,"bind.")){auto end=field.first.find('.',5);Require(end!=field.first.npos,"Physics binding field is incomplete");bindings.insert(field.first.substr(0,end+1));}
+      for(const auto& field:values)if(Begins(field.first,"bind.")){
+        auto end=field.first.find('.',5);
+        Require(end!=field.first.npos&&end>5,"Physics binding field is incomplete");
+        const auto suffix=field.first.substr(end+1);
+        Require(suffix=="rule"||suffix=="lod"||suffix=="source.path"||suffix=="source.asset",
+                "unknown Physics binding field: "+field.first);
+        bindings.insert(field.first.substr(0,end+1));
+      }
+      std::set<std::string> boundRules;
       for(const auto& prefix:bindings){Require(type=="physics","target bindings require Physics");
-        for(const auto* field:{"rule","lod","source.path","source.asset"})Require(values.count(prefix+field),"Physics target binding is incomplete");
-        const auto& rule=values.at(prefix+"rule");auto lod=Integer(values.at(prefix+"lod"));Require(lod<=UINT_MAX&&std::find(resource.targetRules.begin(),resource.targetRules.end(),rule)!=resource.targetRules.end(),"Physics target binding rule/LOD differs");
-        Require(resource.targetBindings.emplace(Source(values,prefix+"source."),std::make_pair(rule,unsigned(lod))).second,"Physics source binding is duplicated");
+        Require(values.count(prefix+"rule")&&values.count(prefix+"lod")&&
+                values.count(prefix+"source.path")==values.count(prefix+"source.asset"),
+                "Physics target binding is incomplete");
+        const auto& rule=values.at(prefix+"rule");auto lod=Integer(values.at(prefix+"lod"));
+        Require(lod<=UINT_MAX,"Physics target binding LOD differs");
+        boundRules.insert(rule);
+        const auto route=std::make_pair(rule,unsigned(lod));
+        if(values.count(prefix+"source.path"))
+          Require(resource.targetBindings.emplace(Source(values,prefix+"source."),route).second,"Physics source binding is duplicated");
+        else derivedPhysicsSources[section.id].push_back(route);
+      }
+      if(!boundRules.empty()){
+        if(values.count("targets"))
+          Require(std::all_of(boundRules.begin(),boundRules.end(),[&](const auto& rule){
+            return std::find(resource.targetRules.begin(),resource.targetRules.end(),rule)!=resource.targetRules.end();
+          }),"Physics target binding rule differs");
+        else resource.targetRules.assign(boundRules.begin(),boundRules.end());
       }
       isResource = true;
     } else if (Begins(section.id, "Part")) {
-      Keys(section, {"visible"}, {"mesh", "material", "material_slot", "material_scope", "afterimage", "additive", "game_skeleton"}, {"shape.", "source_shape.", "material_binding."});
+      Keys(section, {}, {"visible", "mesh", "material", "material_slot", "material_scope", "afterimage", "additive", "game_skeleton"}, {"shape.", "source_shape.", "material_binding."});
       auto material = values.find("material");
       auto afterimage = values.find("afterimage");
       bool participates = true;
@@ -320,11 +389,12 @@ inline Manifest Read(const std::filesystem::path& root,
           PartMaterialSlot(values), participates,
           values.count("additive") && KeySwitchEnabled(values.at("additive")),
           values.count("game_skeleton") ? values.at("game_skeleton") : std::string{}, {}}).first->second;
-      ReadPartMaterialScope(section, part);
+      ReadPartMaterialScope(section, part, sourceSlots, compactAssembly);
       if(values.count("game_skeleton"))
         Require(Identifier(values.at("game_skeleton")), "invalid Part game_skeleton: " + section.id);
       if(!values.count("mesh")){
-        Require(result.inlineControls&&part.additive&&!part.gameSkeleton.empty()&&values.at("visible")=="1",
+        Require(part.additive&&!part.gameSkeleton.empty()&&
+                (!values.count("visible")||values.at("visible")=="1"),
                 "animation-only Part requires an additive game Skeleton and visible=1: "+section.id);
         for(const auto& field:values)Require(field.first=="visible"||field.first=="additive"||
           field.first=="game_skeleton"||Begins(field.first,"source_shape."),"invalid animation-only Part field: "+field.first);
@@ -363,7 +433,7 @@ inline Manifest Read(const std::filesystem::path& root,
       const auto& prior = inserted.first->second;
       const auto& a = prior.textureSettings;
       const auto& b = resource.textureSettings;
-      Require(prior.dds == resource.dds && a.linear == b.linear && a.filter == b.filter &&
+      Require(prior.dds == resource.dds && a.hasLinear == b.hasLinear && a.linear == b.linear && a.filter == b.filter &&
                   a.wrap == b.wrap && a.aniso == b.aniso && a.mipBias == b.mipBias,
               "shared Texture resource path has conflicting DDS or sampling semantics: " + resource.path);
     }
@@ -417,8 +487,21 @@ inline Manifest Read(const std::filesystem::path& root,
   auto meshSections=sections;meshSections.erase(std::remove_if(meshSections.begin(),meshSections.end(),[](const auto& section){
     return (Begins(section.id,"AttachEffect")||Begins(section.id,"ReplaceEffect"))&&section.values.count("effect");}),meshSections.end());
   result.targets = EiemMeshTargetDirectory::Read(result.root, meshSections);
+  std::map<std::pair<std::string,unsigned>,Identity> targetSources;
+  for(const auto& target:result.targets)targetSources.emplace(std::make_pair(target.rule,target.lod),target.source);
+  for(const auto& [id,routes]:derivedPhysicsSources){
+    auto& bindings=result.resources.at(id).targetBindings;
+    for(const auto& route:routes){
+      const auto source=targetSources.find(route);
+      Require(source!=targetSources.end(),"Physics target binding rule/LOD is unresolved: "+id);
+      Require(bindings.emplace(source->second,route).second,"Physics source binding is duplicated: "+id);
+    }
+  }
+  for(const auto& [id,resource]:result.resources)
+    for(const auto& binding:resource.targetBindings)
+      Require(targetSources.count(binding.second),"Physics target binding rule/LOD is unresolved: "+id);
   if(modType!=mod->second->values.end()&&modType->second=="logic"){
-    Require(result.inlineControls&&result.parts.empty()&&result.targets.empty()&&result.resources.empty(),
+    Require(result.inlineControls&&result.parts.empty()&&result.targets.empty()&&result.resources.empty()&&sourceSlots.empty(),
       "logic Mod requires inline controls and cannot declare replacement resources");
   }
   std::set<std::string> rules;

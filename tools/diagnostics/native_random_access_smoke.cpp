@@ -216,6 +216,32 @@ void TextureOnlyBundleMeshDiscovery(){
    [](const auto&,const auto&,auto&)->bool{throw std::runtime_error("terminal input followed a Mesh source");});
  Require(missing.empty()&&inspection.MeshSources(reader).empty(),"texture-only Bundle became a Mesh source");
  std::cout<<"PASS texture-only extended Bundle classified by metadata without reading an unsupported asset block\n";
+
+ Fixture mesh;
+ auto mixed=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),
+   {{"CAB-terminal-texture",4,raw},{mesh.cab,4,mesh.BytesOf()}});
+ R::Limits limits;limits.cacheBytes=0;
+ R::Reader mixedReader(mixed.size(),[&](size_t at,unsigned char* out,size_t n){memcpy(out,mixed.data()+at,n);},limits);
+ EiemDemandTargetLookup::Inspection mixedInspection;
+ Require(mixedInspection.MayContainMeshRoutes(mixedReader),"mixed Bundle lost its Mesh member");
+ const auto inspectedBytes=mixedReader.stats.encodedBytes;
+ const auto noMatch=[](const std::string&){return false;};
+ Require(mixedInspection.NeedsRootMeshDiscovery(mixedReader,noMatch)&&
+         mixedReader.stats.encodedBytes==inspectedBytes,
+   "root preflight reread the terminal member of a mixed Bundle");
+ auto findMesh=[&]{return mixedInspection.Find(mixedReader,{"assets/static.mesh","Static"},
+   [](const auto&,const auto&,auto&){return false;});};
+ const auto result=findMesh();
+ Require(result.size()==1&&result.front().pathId==100,"mixed Bundle did not resolve the exact Mesh");
+ const auto resolvedBytes=mixedReader.stats.encodedBytes;
+ Require(findMesh().size()==1&&mixedInspection.MeshSources(mixedReader).empty()&&
+         mixedReader.stats.encodedBytes==resolvedBytes,
+   "repeated Mesh discovery reread a mixed Bundle member");
+ const auto& terminal=mixedReader.directory.members.front();
+ const auto& terminalLayout=mixedInspection.Layout(mixedReader,terminal);
+ Require(terminalLayout.types.at(terminalLayout.objects.at(200).type).classId==28,
+   "explicit layout request could not inspect a terminal member");
+ std::cout<<"PASS mixed Mesh/Texture Bundle: terminal metadata classified once per request; exact Mesh and explicit layout still resolve\n";
 }
 void EmbeddedMaterialClosure() {
   Fixture fixture;fixture.types[6]=Schema(21,{{"string","m_Name",{}},Ref("m_Shader"),
@@ -741,6 +767,203 @@ void NativeCatalogAssembly() {
         Require(part.mesh==100&&RendererPartMarker(Text(name.data(),name.size()))==RuntimePartName(aliases.package,"PartAlias",targetIdentity),
           "the shared Mesh Renderer lost its independent Part provenance");
       }
+      auto variants=ini.str();
+      variants.replace(variants.find("[Constants]\n"),12,"[Constants]\npersist $outfit=0\n");
+      for(size_t i=0;i<3;++i){
+        const auto suffix=std::to_string(i);
+        const auto section=variants.find("[PartP"+suffix+"]");
+        const auto end=variants.find("\n\n",section);
+        variants.replace(section,end-section,"[PartP"+suffix+"]\nmesh=MeshP0\nmaterial=MaterialP"+suffix+"\nvisible=$outfit == "+suffix);
+        variants+="\n[MaterialP"+suffix+"]\npath=materials/unique"+suffix+".effres\nsource.path=assets/game/material.mat\nsource.asset=GameMaterial\n";
+        const auto variable=std::string("$outfit");
+        auto visible=EiemExpression::Make();visible->op=EiemExpression::Equal;
+        visible->left=EiemExpression::Make();visible->left->op=EiemExpression::Variable;visible->left->variable=variable;
+        visible->right=EiemExpression::Make();visible->right->number=double(i);
+        controls.defaults[variable]=0;controls.parts["PartP"+suffix]={std::move(visible),{}};
+      }
+      EiemResourceReloadPlan::Save(folder/"controls.effres",F::Encode(6,M::EncodeControls(controls),{}));
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<variants;}
+      N::Author options(std::make_shared<EiemDemandAuthorResources::Catalog>(folder));
+      EiemNativeEditTransaction::Member merged(current,0,layout);
+      auto mergedCarrier=N::StageCarrier(merged,current,0,options,targets);
+      auto owners=N::MatchConsumers(merged,options,targets);
+      auto switches=N::MaterialSwitchConsumers(merged,options,owners);
+      Require(options.materialSwitches.size()==1,"material Parts could not be planned");
+      Require(switches.size()==2,"material Parts could not merge every source Renderer: "+std::to_string(switches.size()));
+      Require(mergedCarrier.addedObjects==0,"material Parts kept extra Meshes");
+      Require(EiemDemandMaterialAssembly::CollectUses(options,owners,&merged,{},&switches).empty(),
+        "material Parts entered Prefab material requests");
+      const RendererMaterialReferences authored;
+      auto output=N::StageConsumer(merged,options,targets,mergedCarrier.parts,&authored,nullptr,&owners,&switches,42);
+      Require(output.result.parts.size()==2&&!options.catalog->OpenMaterials()&&!options.catalog->OpenTextures(),
+        "merged Renderer assembly opened an unselected author resource or lost a native owner");
+      for(const auto& part:output.result.parts)
+        Require(part.sourceRenderer==part.renderer&&part.material==(part.sourceRenderer==13?200:201),
+          "merged Renderer lost its source slot or created a copy");
+      auto invalid=options.package;
+      invalid.parts.at("PartP1").visible=invalid.parts.at("PartP0").visible;
+      Require(!EiemMaterialSwitch::Plan(invalid,invalid.rules.at("ReplaceStatic"),targetIdentity),
+        "overlapping options lost their independent Renderers");
+      size_t base=0;
+      auto marker=EiemMaterialSwitch::Marker(RuntimePartName(options.package,"PartP0",targetIdentity));
+      auto scoped=EiemMaterialSwitch::ScopedMarker(marker,42);
+      Require(EiemMaterialSwitch::MarkerScope(scoped,base)==42&&scoped.substr(0,base)==marker,
+        "merged Renderer anchor lost its owning manifest");
+      EiemNativeEditTransaction::Member fading(current,0,layout);
+      auto fadingCarrier=N::StageCarrier(fading,current,0,options,targets);
+      auto fadingOwners=N::MatchConsumers(fading,options,targets);
+      auto fadingSwitches=N::MaterialSwitchConsumers(fading,options,fadingOwners,{},
+        [](const N::Author&,const EiemMaterialSwitch::Assembly&){return true;});
+      Require(EiemDemandMaterialAssembly::CollectUses(options,fadingOwners,&fading,{},&fadingSwitches).empty(),
+        "adding a dissolve draw restored eager material requests");
+      auto fadingOutput=N::StageConsumer(fading,options,targets,fadingCarrier.parts,&authored,nullptr,
+        &fadingOwners,&fadingSwitches,42);
+      const auto& fadingLayout=fading.Layout();
+      auto typeOf=[&](int64_t id)->const Type&{return fadingLayout.types.at(fadingLayout.objects.at(id).type);};
+      Require(fadingOutput.result.parts.size()==2&&fadingOutput.result.switchOutgoing.size()==2,
+        "dissolve changed the number of authored Renderer bindings");
+      for(const auto& [primary,outgoing]:fadingOutput.result.switchOutgoing){
+        const auto value=fading.Object(outgoing);
+        const auto& type=typeOf(outgoing);
+        const auto owner=NullableReference(type,Child(type,value,"m_GameObject"),fadingLayout,fixture.cab).second;
+        const auto object=fading.Object(owner);
+        const auto& goType=typeOf(owner);
+        const auto& name=Child(goType,object,"m_Name").raw;
+        Require(!Integer(Child(type,value,"m_Enabled"))&&!Integer(Child(goType,object,"m_IsActive"))&&
+          RendererPartMarker(Text(name.data(),name.size()))==scoped+std::string(EiemMaterialSwitch::outgoingSuffix),
+          "outgoing Renderer is active in the Prefab or is missing exact switch identity");
+        const auto& slots=ConstArray(type,Child(type,value,"m_Materials"));
+        Require(slots.count==1&&NullableReference(type,slots.children.front(),fadingLayout,fixture.cab).second==(primary==13?200:201),
+          "outgoing draw added an authored material to the Prefab");
+      }
+      const auto helper=fading.Object(15),lod=fading.Object(14);
+      const auto& scripted=ConstArray(typeOf(15),Child(typeOf(15),helper,"customRenderers"));
+      Require(scripted.count==1&&NullableReference(typeOf(15),scripted.children.front(),fadingLayout,fixture.cab).second==13,
+        "outgoing Renderer entered the game's scripted part list");
+      const auto& levels=ConstArray(typeOf(14),Child(typeOf(14),lod,"m_LODs"));
+      const auto& lodRenderers=ConstArray(typeOf(14),Child(typeOf(14),levels.children.front(),"renderers"));
+      Require(lodRenderers.count==2&&
+        NullableReference(typeOf(14),Child(typeOf(14),lodRenderers.children.back(),"renderer"),fadingLayout,fixture.cab).second==
+          fadingOutput.result.switchOutgoing.at(13),"outgoing Renderer lost primary LOD membership");
+
+      auto mixedIni=variants;
+      const std::string originalParts="parts=PartP0,PartP1,PartP2";
+      mixedIni.replace(mixedIni.find(originalParts),originalParts.size(),"parts=PartPTrim,PartP0,PartP1,PartPPanel,PartP2");
+      mixedIni+="\n[PartPTrim]\nmesh=MeshP1\nmaterial=MaterialBody\nadditive=1\nvisible=1\n"
+        "\n[PartPPanel]\nmesh=MeshP1\nmaterial=MaterialBody\nvisible=1\n";
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<mixedIni;}
+      auto installed=std::make_shared<N::Author>(std::make_shared<EiemDemandAuthorResources::Catalog>(folder));
+      auto mixed=N::Author::Compose({installed});
+      EiemNativeEditTransaction::Member mixedTransaction(current,0,layout);
+      const auto mixedCarrier=N::StageCarrier(mixedTransaction,current,0,*mixed,targets);
+      const auto mixedOwners=N::MatchConsumers(mixedTransaction,*mixed,targets);
+      const auto mixedSwitches=N::MaterialSwitchConsumers(mixedTransaction,*mixed,mixedOwners,{},
+        [](const N::Author&,const EiemMaterialSwitch::Assembly&){return true;});
+      const auto mixedUses=EiemDemandMaterialAssembly::CollectUses(*mixed,mixedOwners,&mixedTransaction,{},&mixedSwitches);
+      const auto partPrefix=EiemComposedPackage::Prefix(installed->package.id);
+      Require(mixedSwitches.size()==2&&mixedUses.size()==4&&mixedCarrier.addedObjects==1,
+        "independent Parts disabled material switching, duplicated a Mesh, or loaded the inactive option's Materials");
+      RendererMaterialReferences mixedMaterials;
+      for(const auto& use:mixedUses){
+        Require(use.key.second==partPrefix+"PartPTrim"||use.key.second==partPrefix+"PartPPanel",
+          "mixed Prefab preloaded a material switch variant");
+        mixedMaterials.emplace(use.key,NativeReference{fixture.cab,201});
+      }
+      const auto mixedOutput=N::StageConsumer(mixedTransaction,*mixed,targets,mixedCarrier.parts,
+        &mixedMaterials,nullptr,&mixedOwners,&mixedSwitches,42);
+      Require(mixedOutput.result.parts.size()==6&&mixedOutput.result.switchOutgoing.size()==2&&
+        !mixed->catalog->OpenMaterials()&&!mixed->catalog->OpenTextures(),
+        "mixed Prefab lost independent Parts or expanded one Renderer per variant");
+      for(const auto& part:mixedOutput.result.parts){
+        const bool primary=part.part==partPrefix+"PartP0";
+        Require((part.renderer==part.sourceRenderer)==primary&&
+          part.material==(primary&&part.sourceRenderer==13?200:201),
+          "mixed Prefab changed native Renderer ownership or a separate Part's material");
+      }
+      const auto& mixedLayout=mixedTransaction.Layout();
+      const auto& mixedHelperType=mixedLayout.types.at(mixedLayout.objects.at(15).type);
+      const auto mixedHelper=mixedTransaction.Object(15);
+      const auto& mixedScripted=ConstArray(mixedHelperType,Child(mixedHelperType,mixedHelper,"customRenderers"));
+      std::vector<int64_t> expectedScripted;
+      for(const auto& part:mixedOutput.result.parts)if(part.sourceRenderer==13)expectedScripted.push_back(part.renderer);
+      Require(mixedScripted.count==expectedScripted.size(),"mixed native helper lost independent renders");
+      for(size_t i=0;i<expectedScripted.size();++i)
+        Require(NullableReference(mixedHelperType,mixedScripted.children.at(i),mixedLayout,fixture.cab).second==expectedScripted[i],
+          "material switching reordered the surviving scripted Renderers");
+      Require(EiemMaterialSwitch::Topology(installed->package)!=EiemMaterialSwitch::Topology(invalid),
+        "F10 could keep a Prefab after the switch topology changed");
+      std::cout<<"PASS mixed Parts: original Renderer shared, two independent Parts retained per owner, only independent Materials collected\n";
+
+      auto scopedIni=variants;
+      const std::set<Identity> allowed{{"assets/game/material.mat","GameMaterial"}};
+      for(size_t i=0;i<3;++i){
+        const auto suffix=std::to_string(i);
+        const auto section=scopedIni.find("[PartP"+suffix+"]");
+        const auto end=scopedIni.find("\n\n",section);
+        scopedIni.insert(end,"\nmaterial_scope=visible\nmaterial_binding.0.mesh.path=assets/static.mesh"
+          "\nmaterial_binding.0.mesh.asset=Static\nmaterial_binding.0.material.path=assets/game/material.mat"
+          "\nmaterial_binding.0.material.asset=GameMaterial");
+      }
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<scopedIni;}
+      auto scopedAuthor=std::make_shared<N::Author>(std::make_shared<EiemDemandAuthorResources::Catalog>(folder));
+      auto eligible=N::Author::Compose({scopedAuthor});
+      EiemNativeEditTransaction::Member scopedTransaction(current,0,layout);
+      const auto scopedCarrier=N::StageCarrier(scopedTransaction,current,0,*eligible,targets);
+      const auto scopedOwners=N::MatchConsumers(scopedTransaction,*eligible,targets);
+      const auto matchSlot=[&](const NativeReference& material,const std::set<Identity>& identities){
+        Require(EiemMaterialSwitch::SameTargets(identities,allowed),"merged selection changed the source Material identity");
+        return material==NativeReference{fixture.cab,200};
+      };
+      const auto eligibleSwitches=N::MaterialSwitchConsumers(scopedTransaction,*eligible,scopedOwners,{},{},matchSlot);
+      Require(eligibleSwitches.size()==1&&eligibleSwitches.count(13),
+        "only the Renderer with the required source Material should share its variants");
+      Require(EiemDemandMaterialAssembly::CollectUses(*eligible,scopedOwners,&scopedTransaction,matchSlot,&eligibleSwitches).empty(),
+        "merged or unmatched source Material variants entered the Prefab's eager dependencies");
+      const auto scopedOutput=N::StageConsumer(scopedTransaction,*eligible,targets,scopedCarrier.parts,
+        &authored,nullptr,&scopedOwners,&eligibleSwitches,42);
+      Require(scopedOutput.result.parts.size()==4&&
+        std::all_of(scopedOutput.result.parts.begin(),scopedOutput.result.parts.end(),[&](const auto& part){
+          return part.material==(part.sourceRenderer==13?200:201);
+        }),"scoped merge lost the original slot or visibility Parts of the unmatched Renderer");
+      auto differentFilter=scopedAuthor->package;
+      differentFilter.parts.at("PartP1").materialBindings[targetIdentity]={{"assets/game/other.mat","OtherMaterial"}};
+      differentFilter.parts.at("PartP2").materialBindings.clear();
+      Require(!EiemMaterialSwitch::Plan(differentFilter,differentFilter.rules.at("ReplaceStatic"),targetIdentity),
+        "variants with different source Material filters shared a Renderer");
+      std::cout<<"PASS source Material filters preserve matching, unmatched Parts and native slots\n";
+
+      controls={};
+      EiemResourceReloadPlan::Save(folder/"controls.effres",F::Encode(6,M::EncodeControls(controls),{}));
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<ini.str();}
+      std::cout<<"PASS material switch assembly: three variants, two native owners, inactive LOD dissolve draws, zero authored Material/Texture prefab preloads\n";
+
+      constexpr size_t heavyOptions=901;
+      std::ostringstream heavy;
+      heavy<<"[Mod]\nformat=3\nid=heavy-switch\ncontrols=ini\n\n[Constants]\npersist $outfit=0\n"
+        <<"\n[MeshP0]\npath=meshes/PartP0.effres\n"
+        <<"\n[ReplaceStatic]\ntarget.path=assets/static.mesh\ntarget.asset=Static\nparts=";
+      for(size_t i=0;i<heavyOptions;++i)heavy<<(i?",":"")<<"PartStyle"<<i;
+      for(size_t i=0;i<heavyOptions;++i)
+        heavy<<"\n\n[PartStyle"<<i<<"]\nmesh=MeshP0\nmaterial=MaterialStyle"<<i<<"\nvisible=$outfit == "<<i
+          <<"\n\n[MaterialStyle"<<i<<"]\npath=materials/style"<<i<<".effres\n"
+          <<"source.path=assets/game/material.mat\nsource.asset=GameMaterial";
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<heavy.str()<<'\n';}
+      N::Author heavyAuthor(std::make_shared<EiemDemandAuthorResources::Catalog>(folder));
+      EiemNativeEditTransaction::Member heavyTransaction(current,0,layout);
+      const auto heavyCarrier=N::StageCarrier(heavyTransaction,current,0,heavyAuthor,targets);
+      const auto heavyOwners=N::MatchConsumers(heavyTransaction,heavyAuthor,targets);
+      const auto heavySwitches=N::MaterialSwitchConsumers(heavyTransaction,heavyAuthor,heavyOwners);
+      const auto eagerUses=EiemDemandMaterialAssembly::CollectUses(heavyAuthor,heavyOwners,&heavyTransaction);
+      const auto lazyUses=EiemDemandMaterialAssembly::CollectUses(heavyAuthor,heavyOwners,&heavyTransaction,{},&heavySwitches);
+      const auto heavyOutput=N::StageConsumer(heavyTransaction,heavyAuthor,targets,heavyCarrier.parts,
+        &authored,nullptr,&heavyOwners,&heavySwitches,42);
+      Require(heavyOwners.consumers.size()==2&&heavySwitches.size()==2&&heavyOutput.result.parts.size()==2&&
+        eagerUses.size()==heavyOptions*2&&lazyUses.empty()&&heavyCarrier.addedObjects==0&&
+        !heavyAuthor.catalog->OpenMaterials()&&!heavyAuthor.catalog->OpenTextures(),
+        "high-count material switch expanded renderers, Meshes or authored preload dependencies");
+      std::cout<<"PASS 901 choices: sourceRenderers="<<heavyOwners.consumers.size()<<" eagerMaterialUses="<<eagerUses.size()
+        <<" lazyMaterialUses="<<lazyUses.size()<<" assembledRenderers="<<heavyOutput.result.parts.size()<<"\n";
+      {std::ofstream out(folder/"mod.ini",std::ios::binary|std::ios::trunc);out<<ini.str();}
     }
     // Reopen the carrier VIEW, without serializing a temporary complete input.
     auto viewRead=[view](size_t at,unsigned char* out,size_t n){Require(view->ReadAt(at,out,n)==n,"carrier view read truncated");};R::Reader consumer(view->Size(),viewRead);auto updated=consumer.Layout(consumer.directory.members[0]);
@@ -892,14 +1115,30 @@ void RetainedSourceLease() {
     R::File another(path,0);
     Require(another.LeaseSnapshot(fileOffset+rangeOffset,rangeBytes)==shared,
       "an active unchanged author range was copied again");
-    const auto lastWrite=std::filesystem::last_write_time(path);
+    auto fileTimes=[&](FILE_BASIC_INFO* restore=nullptr){
+      struct Handle {HANDLE value;~Handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};
+      Handle handle{CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES|(restore?FILE_WRITE_ATTRIBUTES:0),
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
+      Require(handle.value!=INVALID_HANDLE_VALUE,"cannot open snapshot fixture attributes");
+      if(restore)Require(SetFileInformationByHandle(handle.value,FileBasicInfo,restore,sizeof(*restore)),
+        "cannot restore snapshot fixture timestamps");
+      FILE_BASIC_INFO info{};
+      Require(GetFileInformationByHandleEx(handle.value,FileBasicInfo,&info,sizeof(info)),
+        "cannot read snapshot fixture timestamps");
+      return info;
+    };
+    auto originalTimes=fileTimes();
     {
       std::fstream edit(path,std::ios::binary|std::ios::in|std::ios::out);
       edit.seekp(fileOffset+rangeOffset);
       edit.put(char(input[fileOffset+rangeOffset]^255));
       Require(bool(edit),"cannot modify snapshot reuse fixture");
     }
-    std::filesystem::last_write_time(path,lastWrite);
+    fileTimes(&originalTimes);
+    const auto revisedTimes=fileTimes();
+    Require(originalTimes.ChangeTime.QuadPart==revisedTimes.ChangeTime.QuadPart&&
+      originalTimes.LastWriteTime.QuadPart==revisedTimes.LastWriteTime.QuadPart,
+      "snapshot fixture did not retain the same cache timestamps");
     R::File revised(path,0);
     changed=revised.LeaseSnapshot(fileOffset+rangeOffset,rangeBytes);
     Bytes previous(1),current(1);
@@ -907,6 +1146,9 @@ void RetainedSourceLease() {
     changed->ReadAt(0,current.data(),1);
     Require(changed!=shared&&previous[0]==input[fileOffset+rangeOffset]&&current[0]==(previous[0]^255),
       "in-place overwrite reused an old snapshot or changed the bytes held by the old input");
+    R::File unchangedRevision(path,0);
+    Require(unchangedRevision.LeaseSnapshot(fileOffset+rangeOffset,rangeBytes)==changed,
+      "the verified replacement snapshot was not reused");
     {
       std::fstream edit(path,std::ios::binary|std::ios::in|std::ios::out);
       edit.seekp(fileOffset+rangeOffset);

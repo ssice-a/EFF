@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_material_switch_plan.h"
 #include "eiem_mesh_input_builder.h"
 #include "eiem_texture_input_builder.h"
 #include "eiem_mesh_binding_metadata.h"
@@ -375,7 +376,11 @@ struct RendererPartWrite {
 struct RendererInputBuild {
   Bytes bytes;
   size_t matches = 0, skipped = 0, changedObjects = 0, addedObjects = 0, lodGroups = 0, preloadReferences = 0;
+#ifdef EIEM_LOAD_PERF
+  size_t addedRenderers = 0, addedSkinnedRenderers = 0;
+#endif
   std::vector<RendererPartWrite> parts;
+  std::map<int64_t,int64_t> switchOutgoing;
   std::vector<std::pair<std::string,MeshConsumer>> consumers;
 };
 using MaterialPreloadIndex = std::map<NativeReference, std::set<NativeReference>>;
@@ -452,7 +457,8 @@ struct RendererBoundsCache {
 inline int64_t RendererObjectId(const std::string& cab,const Package& package,const char* kind,
     int64_t renderer,const std::string& part) {
   auto label=cab+":"+package.id+":"+kind+":"+std::to_string(renderer)+":"+part;
-  auto hash=Sha((const unsigned char*)label.data(),label.size());return (int64_t)Le(Bytes(hash.begin(),hash.end()),0,8);
+  auto hash=Sha(reinterpret_cast<const unsigned char*>(label.data()),label.size());
+  int64_t id=0;std::memcpy(&id,hash.data(),sizeof(id));return id;
 }
 class RendererMemberBuilder {
   const Bytes& source;
@@ -487,6 +493,8 @@ class RendererMemberBuilder {
   const AuthorRigRoots* authorRigRoots = nullptr;
   const std::map<std::string,std::string>* authorMarkers = nullptr;
   const RendererMaterialReferences* materialReferences = nullptr;
+  const EiemMaterialSwitch::Consumers* materialSwitches = nullptr;
+  uint64_t materialSwitchScope = 0;
   const MaterialPreloadIndex* materialClosures = nullptr;
   std::map<int64_t, std::map<uint32_t,int64_t>> skeletonBindings;
   std::set<int64_t> changed, allocated;
@@ -512,9 +520,13 @@ class RendererMemberBuilder {
   }
   const Value& InspectHierarchy(int64_t id) {
     auto edited=values.find(id);if(edited!=values.end())return edited->second;
-    auto found=hierarchyValues.find(id);if(found==hierarchyValues.end())
-      found=hierarchyValues.emplace(id,FieldsOf(id,{"m_GameObject","m_Name","m_Children","m_Father",
-          "m_LocalPosition","m_LocalRotation","m_LocalScale"})).first;
+    auto found=hierarchyValues.find(id);
+    if(found==hierarchyValues.end()){
+      static const std::set<std::string> names{"m_Name"};
+      static const std::set<std::string> transformFields{"m_GameObject","m_Children","m_Father",
+        "m_LocalPosition","m_LocalRotation","m_LocalScale"};
+      found=hierarchyValues.emplace(id,FieldsOf(id,Schema(id).classId==1?names:transformFields)).first;
+    }
     return found->second;
   }
   int64_t Local(const Type& type, const Value& pointer, int expected) {
@@ -555,6 +567,18 @@ class RendererMemberBuilder {
       auto selected=authorBoneSlots->find({renderer,part});
       if(selected!=authorBoneSlots->end())
         for(const auto& slot:selected->second)original[slot.first]=slot.second;
+    }
+    if(!original.empty()&&original.size()==mesh.bones.size()){
+      // A full palette produces the same result at every common ancestor.
+      const auto ownerRoot=roots.at(ownerTransform);
+      Require(roots.at(rootBone)==ownerRoot,"native Renderer root belongs to another hierarchy");
+      std::vector<int64_t> bones;
+      bones.reserve(mesh.bones.size());
+      for(const auto& [slot,bone]:original){
+        Require(slot==bones.size()&&roots.at(bone)==ownerRoot,"native Renderer bone palette differs");
+        bones.push_back(bone);
+      }
+      return bones;
     }
     std::set<int64_t> ownerAncestors;
     for (auto id = ownerTransform; id; id = parents.at(id)) ownerAncestors.insert(id);
@@ -602,11 +626,13 @@ class RendererMemberBuilder {
     for(auto id:layout.order)if(IsTransformClass(Schema(id).classId))ordered.push_back(id);
     sourceOrder(ordered);
     std::vector<int64_t> namedOwners;
+    std::map<int64_t,int64_t> owners;
     for (auto id : ordered) {
       const auto& type = Schema(id);
       const auto& tree = InspectHierarchy(id);
       auto owner = Local(type, Child(type, tree, "m_GameObject"), 1);
       Require(transforms.emplace(owner, id).second, "GameObject has multiple Transforms");
+      owners.emplace(id,owner);
       auto parent = NullableReference(type, Child(type, tree, "m_Father"), layout, cab);
       Require(parent.first == cab && (!parent.second || IsTransformClass(Schema(parent.second).classId)), "nonlocal/invalid Transform parent");
       parents[id] = parent.second;
@@ -621,7 +647,7 @@ class RendererMemberBuilder {
       auto parent = parents.at(id);
       if (parent) {
         visit(parent);
-        auto owner = Local(Schema(id), Child(Schema(id), InspectHierarchy(id), "m_GameObject"), 1);
+        auto owner = owners.at(id);
         const auto& name = Child(Schema(owner), InspectHierarchy(owner), "m_Name");
         auto text = Text(name.raw.data(), name.raw.size());
         // Preserve raw names here. Flattened paths are marked ambiguous below
@@ -636,20 +662,17 @@ class RendererMemberBuilder {
       visiting.erase(id);
     };
     for (const auto& parent : parents) visit(parent.first);
+    std::set<int64_t> listedChildren;
     for (const auto& row : parents) {
       const auto& type = Schema(row.first);
       for (const auto& child : ConstArray(type, Child(type, InspectHierarchy(row.first), "m_Children")).children) {
         auto id = Local(type, child, 4);
         Require(parents.at(id) == row.first, "Transform child/father reference mismatch");
-      }
-      if (row.second) {
-        size_t count = 0;
-        auto& parentType = Schema(row.second);
-        for (const auto& child : ConstArray(parentType, Child(parentType, InspectHierarchy(row.second), "m_Children")).children)
-          if (Local(parentType, child, 4) == row.first) ++count;
-        Require(count == 1, "Transform absent/duplicate in parent children");
+        Require(listedChildren.insert(id).second,"Transform duplicate in parent children");
       }
     }
+    for(const auto& [id,parent]:parents)
+      Require(!parent||listedChildren.count(id),"Transform absent in parent children");
   }
   bool Preloads(const Type& type, Value& bundle) {
     const auto& preloads = ConstArray(type, Child(type, bundle, "m_PreloadTable"));
@@ -724,11 +747,24 @@ public:
     start=std::chrono::steady_clock::now();
     Hierarchy();
     Cost("renderer-hierarchy",start);start=std::chrono::steady_clock::now();
+    struct TargetMeshes {
+      const BuiltMeshPart* first = nullptr;
+      std::map<std::string_view,const BuiltMeshPart*> byPart;
+    };
+    std::map<Identity,TargetMeshes> targetMeshes;
+    for(const auto& match:matches)
+      targetMeshes.try_emplace(selected.at(CanonicalSerializedAssetReference(match.mesh)));
+    for(const auto& mesh:meshes){
+      auto target=targetMeshes.find(mesh.target);
+      if(target==targetMeshes.end())continue;
+      if(!target->second.first)target->second.first=&mesh;
+      target->second.byPart.try_emplace(mesh.part,&mesh);
+    }
     for(const auto& matched:matches) {
       if(matched.filter)continue;
       const auto& target=selected.at(CanonicalSerializedAssetReference(matched.mesh));
-      auto part=std::find_if(meshes.begin(),meshes.end(),[&](const BuiltMeshPart& p){return !(p.target<target)&&!(target<p.target);});
-      if(part==meshes.end()||part->sourceBoneHashes.empty())continue;
+      const auto* part=targetMeshes.at(target).first;
+      if(!part||part->sourceBoneHashes.empty())continue;
       const auto& type=Schema(matched.renderer);const auto& renderer=Tree(matched.renderer);
       auto root=Local(type,Child(type,renderer,"m_RootBone"),4);
       const auto& bones=ConstArray(type,Child(type,renderer,"m_Bones"));
@@ -747,6 +783,7 @@ public:
     for (const auto& matched : matches) {
       auto rid = matched.renderer;
       const auto& target = selected.at(CanonicalSerializedAssetReference(matched.mesh));
+      const auto& meshesByPart = targetMeshes.at(target).byPart;
       const bool skinned=matched.filter==0;
       const auto& ruleId = package.targetIndex.at(target);
       const auto& rule = package.rules.at(ruleId);
@@ -787,7 +824,14 @@ public:
       Require(rendererComponents == 1 && transformComponents == 1, "Renderer/GameObject component reference mismatch");
       std::set<NativeReference> dependencies;
       bool replaced = false;
-      for (const auto& pid : rule.parts) {
+      const auto* merge=materialSwitches&&materialSwitches->count(rid)?&materialSwitches->at(rid):nullptr;
+      std::vector<std::pair<std::string,bool>> drawings;
+      for(const auto& pid:rule.parts){
+        if(merge&&merge->Replaces(pid))continue;
+        drawings.emplace_back(pid,false);
+        if(merge&&merge->outgoing&&pid==merge->group->primary)drawings.emplace_back(pid,true);
+      }
+      for (const auto& [pid,outgoing] : drawings) {
         const auto& part = package.parts.at(pid);
         if(part.mesh.empty()){
           if(!skinned)continue;
@@ -798,17 +842,18 @@ public:
         Require(skinned||part.gameSkeleton.empty(),"Part game_skeleton requires a native skinned Renderer: "+pid);
         const bool appended = part.additive || replaced;
         replaced |= !appended;
+        const bool merged=merge&&pid==merge->group->primary;
         const auto rendererMarker=authorMarkers?authorMarkers->at(pid):RuntimePartName(package,pid,target);
+        const auto switchMarker=merged?EiemMaterialSwitch::ScopedMarker(EiemMaterialSwitch::Marker(rendererMarker),materialSwitchScope):std::string{};
         const auto& mesh = package.meshes.at(part.mesh);
         if(authorMetadata&&validatedMetadata.insert(mesh.resource).second){
           auto binding=authorMetadata->find(mesh.resource);
           Require(binding!=authorMetadata->end(),"Renderer author Mesh metadata is absent: "+mesh.resource);
           EiemMeshBindingMetadata::Validate(binding->second,mesh.bones.size());
         }
-        auto nativeMesh = std::find_if(meshes.begin(), meshes.end(), [&](const BuiltMeshPart& item) {
-          return item.part == pid && !(item.target < target) && !(target < item.target);
-        });
-        Require(nativeMesh != meshes.end(), "Renderer Mesh dependency not rebuilt");
+        const auto meshEntry=meshesByPart.find(pid);
+        Require(meshEntry!=meshesByPart.end(), "Renderer Mesh dependency not rebuilt");
+        const auto* nativeMesh=meshEntry->second;
         auto sourceMesh = assets.find(target);
         Require(sourceMesh != assets.end() && (authorMetadata || sourceMesh->second.type == package.resources.at(mesh.resource)->type),
                 "Renderer author Mesh schema differs from current target");
@@ -819,7 +864,7 @@ public:
           retainedMaterials=RendererMaterials(type,original,layout,cab);if(!retainedMaterials.empty())materialReference=retainedMaterials.front();
         }else if(usesVariant){
           materialReference=variant->second;
-        }else if(part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
+        }else if(merged||part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
           const auto slots=RendererMaterialSlots(type,original,layout,cab);
           materialReference=SourceRendererMaterial(slots,part.materialSlot);
           if(!materialReference.second&&materialReferences&&!part.material.empty()&&
@@ -839,6 +884,7 @@ public:
         auto bones = skinned?ResolveBones(tid, rootBone, mesh,nativeMesh->sourceBoneHashes,nativeBones,rid,pid):std::vector<int64_t>{};
         auto partRoot = rootBone;
         auto renderer = original;
+        if(outgoing)SetInteger(type,Child(type,renderer,"m_Enabled"),0);
         if(authorRigRoots){
           const auto isolated=authorRigRoots->find({rid,pid});
           if(isolated!=authorRigRoots->end()){
@@ -856,7 +902,10 @@ public:
           newRid = Allocate("renderer", rid, pid); gid = Allocate("go", rid, pid); newTid = Allocate("transform", rid, pid);
           if(!skinned)newFilter=Allocate("filter",rid,pid);
           auto go = Tree(owner);
-          SetString(goType, Child(goType, go, "m_Name"),RendererPartTag(originalOwnerName,rendererMarker));
+          SetString(goType, Child(goType, go, "m_Name"),outgoing?
+            RendererPartTag("",switchMarker+std::string(EiemMaterialSwitch::outgoingSuffix)):
+            RendererPartTag(originalOwnerName,rendererMarker));
+          if(outgoing)SetInteger(goType,Child(goType,go,"m_IsActive"),0);
           auto& components = ArrayValue(goType, Child(goType, go, "m_Component"));
           components.children.clear();
           std::vector<int64_t> componentIds{newTid};if(!skinned)componentIds.push_back(newFilter);componentIds.push_back(newRid);
@@ -889,7 +938,8 @@ public:
         } else if(authorMetadata) {
           // Keep both names and the native Renderer component intact for game
           // lookups. This child carries only the exact matched Part identity.
-          AddPartAnchor(rid,owner,tid,pid,RendererPartTag("",rendererMarker),dependencies);
+          const auto& marker=merged?switchMarker:rendererMarker;
+          AddPartAnchor(rid,owner,tid,pid,RendererPartTag("",marker),dependencies);
         }
         SetReference(type, Child(type, renderer, "m_GameObject"), {cab, gid}, layout, cab);
         if(skinned)SetReference(type, Child(type, renderer, "m_Mesh"), {nativeMesh->cab, nativeMesh->id}, layout, cab);
@@ -946,8 +996,19 @@ public:
         SetVector(type, Child(type, aabb, "m_Extent"), bounds.second);
         if(trackOrigins)BindBoundsOrigins(type,aabb,BoundsOriginName(rootSlot,boneToRoot,mesh.resource,sourceBounds));
         }
-        if (appended) Add(newRid, rid, renderer);
+        if (appended) {
+          Add(newRid, rid, renderer);
+#ifdef EIEM_LOAD_PERF
+          ++result.addedRenderers;
+          result.addedSkinnedRenderers+=skinned;
+#endif
+        }
         else { Tree(rid) = std::move(renderer); changed.insert(rid); }
+        if(outgoing){
+          // Only the native LOD lists include this temporary draw.
+          result.switchOutgoing.emplace(rid,newRid);
+          continue;
+        }
         rendererExpansion[rid].push_back(newRid);
         dependencies.insert({nativeMesh->cab, nativeMesh->id});
         if(retainSourceMaterials)dependencies.insert(retainedMaterials.begin(),retainedMaterials.end());
@@ -995,6 +1056,11 @@ public:
             for (auto renderer : expansion->second) {
               auto entry = item; SetReference(type, Child(type, entry, "renderer"), {cab, renderer}, layout, cab);
               output.push_back(std::move(entry));
+              if(auto extra=result.switchOutgoing.find(renderer);extra!=result.switchOutgoing.end()){
+                auto outgoing=item;SetReference(type,Child(type,outgoing,"renderer"),{cab,extra->second},layout,cab);
+                output.push_back(std::move(outgoing));
+                modified=true;
+              }
             }
             modified |= expansion->second != std::vector<int64_t>{reference.second};
           }
@@ -1067,6 +1133,7 @@ public:
   void SetAuthorRigRoots(const AuthorRigRoots& rigRoots) {authorRigRoots=&rigRoots;}
   void SetAuthorMarkers(const std::map<std::string,std::string>& markers) {authorMarkers=&markers;}
   void SetMaterialReferences(const RendererMaterialReferences& references) {materialReferences=&references;}
+  void SetMaterialSwitches(const EiemMaterialSwitch::Consumers& switches,uint64_t scope) {materialSwitches=&switches;materialSwitchScope=scope;}
   void SetMaterialClosures(const MaterialPreloadIndex& closures) {materialClosures=&closures;}
   void SetCost(const std::function<void(const char*,double)>& callback) {cost=callback;}
   void SetMaterialPreloads(const MaterialPreloadIndex& preloads) { materialPreloads = &preloads; }
@@ -1201,6 +1268,10 @@ inline RendererInputBuild BuildRendererInput(EndfieldInput::Bundle& bundle, cons
     if(materialPreloads)builder.SetMaterialPreloads(*materialPreloads);
     auto rebuilt = builder.Build(&member.origins,&member.origins);
     result.matches += rebuilt.matches; result.skipped += rebuilt.skipped;
+#ifdef EIEM_LOAD_PERF
+    result.addedRenderers += rebuilt.addedRenderers;
+    result.addedSkinnedRenderers += rebuilt.addedSkinnedRenderers;
+#endif
     result.changedObjects += rebuilt.changedObjects; result.addedObjects += rebuilt.addedObjects;
     result.lodGroups += rebuilt.lodGroups; result.preloadReferences += rebuilt.preloadReferences;
     result.parts.insert(result.parts.end(), rebuilt.parts.begin(), rebuilt.parts.end());

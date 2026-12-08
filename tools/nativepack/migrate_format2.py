@@ -70,9 +70,10 @@ def _effect_author_files(effects, source_root, eiem_format):
     return files
 
 
-def _verify_effect_resource_payload(path, relative, native_data):
+def _verify_effect_resource_payload(path, relative, native_data, resource_id=None, expect_layout=False):
     """Ensure Format 3 wraps the legacy game Bundle without changing its bytes."""
-    resource_id = "ResourceEffect_" + hashlib.sha256(relative.encode("utf-8")).digest()[:8].hex().upper()
+    if resource_id is None:
+        resource_id = "ResourceEffect_" + hashlib.sha256(relative.encode("utf-8")).digest()[:8].hex().upper()
     with Path(path).open("rb") as stream:
         header = stream.read(author_format3.HEADER.size)
         require(len(header) == author_format3.HEADER.size,
@@ -88,7 +89,11 @@ def _verify_effect_resource_payload(path, relative, native_data):
                 "migrated Effect resource metadata structure differs: " + relative)
         actual_id, actual_file, native_hash = (reader.string() for _ in range(3))
         actual_bytes = reader.integer()
-        reader.end()
+        if reader.offset < len(metadata):
+            require(reader.string() == "EFF_EFFECT_LAYOUT/1",
+                    "migrated Effect resource trailing metadata differs: " + relative)
+        else:
+            require(not expect_layout, "migrated root Effect resource lacks layout metadata: " + relative)
         require(actual_id == resource_id and actual_file == relative and
                 native_hash == hashlib.sha256(native_data).hexdigest().upper() and
                 actual_bytes == len(native_data),
@@ -268,9 +273,12 @@ def _visibility_expression(tree):
         return ("variable", 0.0, tree[1], None, None)
     if tree[0] == "!":
         return ("not", 0.0, "", _visibility_expression(tree[1]), None)
+    if tree[0] == "negative":
+        return ("negative", 0.0, "", _visibility_expression(tree[1]), None)
     operators = {"==": "equal", "!=": "not_equal", "<": "less",
                  "<=": "less_equal", ">": "greater", ">=": "greater_equal",
-                 "&&": "and", "||": "or"}
+                 "&&": "and", "||": "or",
+                 "+": "add", "-": "subtract", "*": "multiply", "/": "divide", "%": "modulo"}
     require(tree[0] in operators, "legacy visibility operator is unsupported")
     return (operators[tree[0]], 0.0, "", _visibility_expression(tree[1]),
             _visibility_expression(tree[2]))
@@ -494,6 +502,8 @@ def migrate_package(source_dir, destination, *, workspace, source_root=None,
     native_meshes, native_textures = eiem_native_export.format3_native_records(
         author_format3, _SourceCollection(sources), parts, textures,
         package["rules"])
+    mesh_ids, mesh_writes, _, _ = eiem_native_export.plan_mesh_resources(
+        parts, native_meshes, None, destination, {})
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(tempfile.mkdtemp(prefix=".eff-format3-migrate-",
@@ -509,28 +519,45 @@ def migrate_package(source_dir, destination, *, workspace, source_root=None,
             persistent_states=package["persistentStates"],
             key_bindings=package["keyBindings"],
             key_switch_enabled=package["keySwitchEnabled"],
+            part_mesh_ids=mesh_ids,
             texture_template=next((t for t in templates if t['kind'] == 'Texture2D'), None))
+        native_meshes = [
+            dict(row, path=authored['_resourceLocations'][mesh_id]['path'],
+                 partId=authored['_partIds'][row['partId']])
+            for mesh_id, row in mesh_writes]
         eiem_native_export.write_format3_native_assets(
             author_assets, package["modId"], templates, native_meshes,
             native_textures, candidate)
         result = read_format3_directory(candidate)
-        for effect in effects:
+        effect_sections = [
+            (section, row) for section, row in authored['_ini'].items()
+            if section.startswith(('AttachEffect', 'ReplaceEffect')) and row.get('effect')
+        ]
+        require(len(effect_sections) == len(effects), "migrated Format 3 Effect declarations count differs")
+        for effect, (_section, attachment) in zip(effects, effect_sections):
+            root_id = attachment['effect']
+            root_resource = authored['_ini'][root_id]
+            bundle_ids = [item.strip() for item in root_resource.get('bundles', root_id).split(',') if item.strip()]
+            require(len(bundle_ids) == len(effect["native"]["bundles"]),
+                    "migrated Effect bundle count differs: " + effect["id"])
             for index, bundle in enumerate(effect["native"]["bundles"]):
-                attachment = authored['_ini']['EffectAttachment' + author_format3.identifier(effect['id'])]
-                bundle_id = attachment['bundles'].split(',')[index]
+                bundle_id = bundle_ids[index]
                 relative = authored['_ini'][bundle_id]['path']
-                _verify_effect_resource_payload(candidate / relative, relative, bundle["data"])
+                _verify_effect_resource_payload(
+                    candidate / relative, relative, bundle["data"],
+                    resource_id=bundle_id, expect_layout=(index == effect["native"]["root"]))
+        authored_animations = [s for s in authored['_ini'] if s.startswith('Animation')]
+        require(len(authored_animations) == len(package["shapeAnimations"]),
+                "migrated Format 3 Animation declarations count differs")
         expected_sections = {
-            *(author_format3.part_resource_id(part["partId"]) for part in parts),
-            *(author_format3.identifier(identity) for identity in materials),
-            *(author_format3.identifier(texture["id"]) for texture in textures),
+            *(authored["_partIds"][author_format3.part_resource_id(part["partId"])] for part in parts),
+            *(authored["_resourceLocations"][identity]["id"] for identity in materials),
+            *(authored["_resourceLocations"][texture["id"]]["id"] for texture in textures),
             *(author_format3.identifier("Replace" + min(
                 rule["targets"], key=lambda target: target["level"])["sourceAsset"])
               for rule in package["rules"]),
-            *("Animation" + author_format3.identifier(clip["id"])
-              for clip in package["shapeAnimations"]),
-            *("EffectAttachment" + author_format3.identifier(effect["id"])
-              for effect in effects),
+            *authored_animations,
+            *(section for section, _ in effect_sections),
         }
         expected_files = {
             *(row["path"] for row in native_meshes),

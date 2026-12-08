@@ -15,7 +15,7 @@
 
 规则默认属于本 Mod 的安装实例。独立功能 Mod 使用 `type=logic`，可声明 `scope=global`。全局规则用 `priority` 指定优先级，高值优先，同值按安装次序与规则 ID 决定。
 
-在 `parameter.changed` 或 `part.visibility.changed` 的 `when` 开头可用 `event.source == "keyboard"` 筛触发来源。换装过渡使用 `target.shader == "HGRP/CharacterNPR"` 筛当前材质。部件来自现有逻辑 Mesh 命中和 PFB 装配，过渡用到的原生贴图仍按当前版本的游戏逻辑路径准备。
+在 `parameter.changed` 或 `part.visibility.changed` 的 `when` 开头可用 `event.source == "keyboard"`、`"panel"` 或 `"external"` 筛触发来源。显隐规则另支持 `"animation"`，当前由全局材质过渡消费。换装过渡使用 `target.shader == "HGRP/CharacterNPR"` 筛当前材质。部件来自现有逻辑 Mesh 命中和 PFB 装配，过渡用到的原生贴图仍按当前版本的游戏逻辑路径准备。来源与版本语义见 [INI 脚本语言](ini-script-language.md#首版事件)。
 
 省略 `on` 的规则建立一个数据绑定。部件显隐和角色雨雪可用 `when` 设定覆盖条件，材质与形态键接受数值表达式。播放动画和改写变量使用显式事件，`do` 复用 `[Action…]` 的赋值、`if / else / endif`、`call` 与播放命令。现有特效挂载可通过它原先的启用变量控制。
 
@@ -40,6 +40,27 @@ target=PartCoat.material_slots[0]
 do=target.color._BaseColor.a = $coat_alpha
 ```
 
+## 材质与动画使用同一套规则
+
+使用 `script_version=2` 时，`target=MaterialCoat` 将规则应用到使用该作者材质的部件。需要单独控制某个部件时，使用 `PartCoat.material_slots[0]`。材质沿用当前装配所绑定的逻辑来源，一个规则只需引用材质或部件 ID。
+
+下例假定 `[AnimationEntry]` 的一个采样轨道写入已声明的 `$emission`。材质只在播放器有该通道的当前样本时覆盖 `_EmissionBrightness`。暂停会保留当前样本，停播或播放结束清除样本时撤回覆盖。骨骼、形态键和材质轨道可由同一个片段时钟驱动。
+
+```ini
+[RulePlayEntry]
+on=key.press(F7)
+do=play Entry
+
+[RuleEntryEmission]
+target=MaterialCoat
+when=animation.sampled($emission)
+do=target.float._EmissionBrightness = $emission
+```
+
+`animation.sampled($变量)` 当前用于材质资源规则，右侧直接读取同一个动画采样通道。规则在加载时解析到已有的采样和材质写入路径。Blender v2 导出用此写法表达材质关键帧；公开到 Ins 的材质参数也使用材质规则，省略采样条件。动画文件及轨道、Skeleton 和逻辑目标继续用各自的资源声明。骨骼驱动使用下节的 `source`、`target` 与 `do`，并在原生物理前写回。
+
+### 部件显隐
+
 给围巾增加显隐条件。款式为 2 时保留原有的 `visible=` 结果，其余款式隐藏围巾。
 
 ```ini
@@ -47,6 +68,73 @@ do=target.color._BaseColor.a = $coat_alpha
 target=PartScarf
 do=target.visible = $style == 2
 ```
+
+## 骨骼姿势绑定
+
+用同一个 Skeleton 的游戏骨骼驱动 Mod 的辅助骨。下面的脚本在大腿前抬超过 5° 时驱动前摆的固定根。大腿回到中立或向后摆时，辅助骨目标偏移回到 0°。
+
+```ini
+[BoneRightThigh]
+skeleton=SkeletonRig
+path=Root/Pelvis/RightThigh
+axis=0,1,0
+
+[BoneFrontSkirtGuide]
+skeleton=SkeletonRig
+path=Root/Pelvis/FrontSkirtGuide
+axis=0,1,0
+
+[RuleFrontSkirtLift]
+source=BoneRightThigh
+target=BoneFrontSkirtGuide
+limits=0,50
+do=
+    if source.angle > 5
+        target.rotation_offset = (source.angle - 5) * 0.9
+    endif
+```
+
+- `skeleton` 填本 Mod 中的 Skeleton 节名，`path` 填导出的完整骨骼路径。源必须是同实例原生蒙皮引用的游戏骨骼，目标必须是该 Mod 新增且被网格骨骼层级引用的骨骼。每根目标骨由一条规则独占。动画、骨骼重定向与原生物理活动节点也不能同时写这根目标骨。
+- 读取 `source.angle` 或写入 `target.rotation_offset` 时，在对应的 Bone 节指定 `axis`。它是该骨骼**父骨局部坐标系**中的旋转轴，使用导出的 Unity 坐标，符号决定方向，轴会自动归一化。`source.angle` 是相对 Skeleton 绑定姿势的有符号扭转角，单位为度，范围约为 ±180°。
+- `do` 支持单行赋值和嵌套 `if / elseif / else / endif`。`script_version=2` 可用 `let` 复用中间结果，例如 `let lift = max(0, source.angle)`。表达式可以读取源骨与本 Mod 的参数，包括当前动画输出到参数的数值。`when` 为假时恢复绑定姿势。同一个输出以最后实际执行的赋值为准。每帧都以绑定姿势为基准计算。
+- 播放动画和修改参数使用事件动作。骨骼规则在原生 BeyondDynamicBone 更新前执行，普通帧出口为未进入该求解入口的实例补算。同一帧只执行一次。输入来自原生动画骨架。F10 可更新参数、轴或公式，路径变更会重新装配骨骼路由。F11 隐藏或实例解绑时恢复辅助骨。
+
+| 输入或输出 | 含义 |
+| --- | --- |
+| `source.position.x/y/z` | 源骨在父骨局部空间中的位置分量，使用游戏单位。 |
+| `source.scale.x/y/z` | 源骨在父骨局部空间中的缩放分量。 |
+| `target.rotation_offset` | 绑定旋转的角度偏移。用 `limits=最小,最大` 指定包含 0 的范围，上下限在 ±180° 内。 |
+| `target.position_offset.x/y/z` | 加到绑定位置的偏移，用 `limits.position=最小,最大` 设置包含 0 的范围。 |
+| `target.scale_multiplier.x/y/z` | 乘到绑定缩放的系数，用 `limits.scale=最小,最大` 设置包含 1 的正数范围。 |
+
+只需声明实际写入的通道所用的限幅。同一组位置或缩放分量共用对应的限幅。每条规则绑定同一个已命中 Skeleton 实例内的一根原生源骨和一根作者目标骨。跨骨架、多源约束、读作者动画显示骨架与按时间缓动是后续扩展。
+
+### 平面避让
+
+`do=track plane` 将一个探测点沿单向平面推出，再让辅助骨转向这个点。源骨与辅助骨必须同父级。可以让前、后摆各列共用一根大腿，每列声明自己的辅助骨及探测点。辅助骨旋转由规则输出，活动子骨继续走原生物理。
+
+```ini
+[RuleFrontSkirtClearance]
+source=BoneRightThigh
+target=BoneFrontSkirtGuide
+plane.direction=-1,0,0
+plane.point=0,0,-0.33
+plane.offset=0.12
+plane.influence=clamp(source.angle / 10, 0, 1)
+plane.rotation_limits=0,77,-8,8,-8,8
+do=track plane
+```
+
+`plane.direction` 是源骨局部的参考方向。游戏每帧转换到父空间，与源骨别名中的 `axis` 叉乘得到平面法线。`plane.offset` 是沿法线相对源骨原点的有符号距离，`plane.point` 是从目标骨根到探测点的目标骨局部向量。上述坐标使用导出的 Unity 空间。`plane.influence` 默认为 1，可用脚本表达式从 0 到 1 渐进启用。`plane.rotation_limits` 可选，依次填写 Blender 局部 XYZ 的最小和最大角度，单位为度。
+
+把两个轴的上下限都设为 `0`，例如 `plane.rotation_limits=0,89,0,0,0,0`，可约束辅助骨只沿 Blender 局部 X 轴旋转。游戏沿允许的角度求出能够让探测点达到避让距离的最小旋转。旋转范围不够时，使用范围内能达到最大避让距离的角度。
+
+### 在 Blender 制作零权重辅助骨
+
+1. 在骨架编辑模式把 `FrontGuide` 父级设成骨盆，关闭「连接」，把骨头放在前摆的固定点。辅助骨没有任何顶点权重。把现有前摆活动骨挂到它下面，保持编辑姿势和子骨原有权重。物理组将 `FrontGuide` 作为固定根或固定根的父骨，由活动子骨带动前摆。
+2. 在姿态模式给辅助骨负责前摆的旋转通道添加 Driver。变量选大腿骨的 Transform Channel，空间选 Local Space，旋转模式选对应轴的 Twist。把中立姿势校成零，检查前抬为正。若方向相反，变更变量或输出轴的符号。Blender Driver 的旋转单位是弧度，可先用 `min(0.872665, max(0, (lift - 0.087266) * 0.9))` 预览带 5° 死区、50° 上限的动作。
+3. 大腿向后时，Driver 输出会立即回到零或沿角度曲线回零。想让固定根随时间慢慢回落，需要烘焙带回落的动画，或使用能保存上一帧状态的运行时约束。Blender 的普通 Driver 和上面的 INI 姿势绑定都逐次求值。游戏中的活动子骨仍可由物理解算产生滞后。
+4. 游戏里使用 INI 驱动时，填导出的完整骨骼路径和父空间轴，并核对零权重辅助骨随带权重子骨或物理固定根进入已装配层级。先在中立、前抬和后摆三种姿势核对辅助骨方向，再看活动子骨的摆动。
 
 ## 换装消融
 
@@ -184,6 +272,72 @@ preview_max_distance=0.012
 - `simulate` 的最后一个参数是可选的原生混合权重表达式，默认 1。权重为 0 或条件为假时撤下物理组件。
 
 每条链以目标骨骼的父级为固定点，仅模拟目标骨骼。相同实例的多个 Renderer 共用一条链。歧义选择器会跳过，多条规则命中同一骨骼时取已启用且混合权重大于零的最高优先级。由游戏或作者的布料链驱动的骨骼保留原组。全局规则应用于当前已加载的逻辑角色 PFB。停用及模型释放时由 Unity 注销对应原生组。复杂曲线、分支、碰撞和作者骨骼继续使用 Blender 导出的 Physics 资源。[Physics 作者资源](physics-authoring-v5.md)
+
+## 角色原生表情控制
+
+使用 `script_version=2` 时，`target=game.character.face` 可在普通 Mod（`scope=mod`，默认作用于本 Mod 角色）或独立逻辑 Mod（`type=logic` + `scope=global`，可按 `match=` 指定角色）中直接驱动游戏的原生 `SkeletalMorph` 表情通道或调用游戏原生表情资源。表情覆盖在大世界、剧情/演出和角色预览页面均生效；在剧情中只覆盖最终视觉姿势，不中断原生 `SkeletalMorphCore.Update`、Timeline 与剧情状态机，因此剧情逻辑照常推进、且不会回退为剧情表情。
+
+```ini
+[Mod]
+format=3
+id=FaceExample
+type=logic
+controls=ini
+script_version=2
+
+[ParameterSmile]
+variable=$smile
+type=float
+default=0
+min=0
+max=1
+public=true
+label=微笑强度
+
+[ParameterHappyPreset]
+variable=$happy_preset
+type=bool
+default=false
+public=true
+label=原生开心表情
+
+[RuleFaceSmile]
+scope=global
+target=game.character.face
+match=endminf, chen
+mode=override
+priority=10
+when=$smile > 0
+do=
+    let s = clamp($smile, 0, 1)
+    target.face.eye_happy_m_ctrl = s
+
+[RuleFaceMouth]
+scope=global
+target=game.character.face
+match=*
+mode=override
+priority=10
+when=$smile > 0
+do=target.face.mouth_happy_m_ctrl = $smile
+
+[RuleNativeEmotion]
+scope=global
+target=game.character.face
+match=endminf
+mode=replace
+priority=20
+when=$happy_preset
+do=expression emotion_happy_01 1.0
+```
+
+- **单通道写入**：`do=target.face.<控制名> = <表达式>`（或缩进多行 `let` / `if` / `else` 块，所有分支写入同一控制名）。控制名使用游戏原生 `SkeletalMorphAvatarData` 名称（以 `eye_`、`brow_`、`mouth_` 开头），权重自动钳制到 `0`–`1`。省略 `_L_ctrl` / `_R_ctrl` 侧边后缀的 `eye_*_ctrl` / `brow_*_ctrl`（如 `eye_happy_m_ctrl`）会在角色 Avatar 中自动展开到左右两侧通道。
+- **原生表情预设/动画**：`do=expression <预设名或逻辑路径> [权重表达式]`，省略权重时默认 `1`。简短名称会依次在游戏原生 `assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphanim/` 的 `emotion/`、`pose/`、`morphanimation/` 下查找 `.asset`（支持 `SkeletalMorphEmotionSO`、`SkeletalMorphPoseSO` 与循环采样的 `SkeletalMorphAnimSO`）；也可直接填写完整逻辑路径（如 `assets/.../xxx.asset`）。
+- **混合模式（`mode`）**：
+  - `override`（默认）：覆盖本次规则涉及的表情分区（眉/眼/嘴），未涉及的分区保留底层姿势（例如可保留剧情口型或眨眼）。
+  - `replace`：将角色整个面部从 Avatar 中立基准姿势重置后再叠加当前规则输出，完全接管表情。
+  - `additive`：在当前面部姿势上叠加通道偏移。
+- **角色筛选与优先级**：`scope=global` 支持 `match=`（逗号分隔角色代号如 `endminf, chen`，或省略/`*` 匹配全部角色）与 `priority`（高值覆盖低值）。普通 Mod 内省略 `scope` 时默认 `scope=mod`，自动限定为本 Mod 所属角色；本 Mod 的 `.effanim` 表情轨道（`faceTracks`）可与身体动画及 INI 表情规则同帧叠加（同一通道按「身体动画 < 独立表情动画 < Mod INI < 全局 INI（高优先级）」覆盖）。
 
 ## 执行与性能验证
 

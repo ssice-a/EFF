@@ -144,12 +144,64 @@ struct DeclaredControls {
  EiemVariables values;std::set<std::string> persistent;
  std::shared_ptr<EiemControlProgram::Program> program;
 };
-inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section>& sections){
- using namespace EiemDirectory;namespace P=EiemControlProgram;DeclaredControls result;std::set<std::string> clips;
- for(const auto& s:sections){if(s.id=="Constants")for(const auto& row:s.values){bool saved=Begins(row.first,"persist ");auto name=saved?row.first.substr(8):row.first;
+inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section>& sections,bool fullManifest=false){
+ using namespace EiemDirectory;namespace P=EiemControlProgram;DeclaredControls result;std::set<std::string> clips,gameClockClips;
+ std::map<std::string,const Section*> index;
+ std::set<std::string> controlledVariables;
+ for(const auto& s:sections){
+  index.emplace(s.id,&s);
+  if(s.id=="Constants")for(const auto& row:s.values){bool saved=Begins(row.first,"persist ");auto name=saved?row.first.substr(8):row.first;
    Require(EiemVariableName(name),"invalid constant");Require(result.values.emplace(name,P::Number(row.second)).second,"duplicate constant");if(saved)result.persistent.insert(name);}
-  if(Begins(s.id,"Animation"))clips.insert(s.id.substr(strlen("Animation")));}
- result.program=P::Declare(sections,result.values,result.persistent);P::Compile(*result.program,sections,result.values,clips);return result;
+  if(Begins(s.id,"Control")||Begins(s.id,"ShapeControl")){auto var=s.values.find("variable");if(var!=s.values.end())controlledVariables.insert(var->second);}
+  if(Begins(s.id,"Animation")){
+   const auto clipId=s.id.substr(strlen("Animation"));
+   clips.insert(clipId);
+   auto clock=s.values.find("clock");
+   if(clock!=s.values.end()&&clock->second=="game")gameClockClips.insert(clipId);
+  }
+ }
+ result.program=P::Declare(sections,result.values,result.persistent);P::Compile(*result.program,sections,result.values,clips);
+ for(const auto& row:result.program->parameters)if(!row.second.id.empty())controlledVariables.insert(row.first);
+ for(const auto& [id,timeline]:result.program->timelines)
+  for(const auto& clip:timeline.clips)
+   Require(!gameClockClips.count(clip),"["+id+"] Timeline cannot include clock=game Animation: "+clip);
+ struct DriverKey {std::string material,property,kind,part;unsigned component=0;};
+ std::vector<DriverKey> materialDrivers;
+ for(const auto& b:result.program->bindings){
+  if(b.sampled){
+   Require(controlledVariables.count(b.variable),b.id+": sampled channel requires a control range");
+   auto param=result.program->parameters.find(b.variable);
+   if(param!=result.program->parameters.end())
+    Require(!param->second.computed&&param->second.type==P::Type::Float,b.id+": sampled channel requires a writable float parameter");
+  }
+  if(Begins(b.target,"material.")){
+   const std::string kind=b.target=="material.float"?"FLOAT":b.target=="material.color"?"COLOR":"VECTOR";
+   for(const auto& existing:materialDrivers){
+    if(existing.material==b.material&&existing.property==b.property&&
+       (existing.part.empty()||b.part.empty()||existing.part==b.part))
+     Require(existing.kind==kind&&existing.component!=b.component,b.id+": material channel already has a driver or uses a different type");
+   }
+   materialDrivers.push_back({b.material,b.property,kind,b.part,b.component});
+  }
+ }
+ if(fullManifest){
+  // Validate bone-mounted AttachEffect LOD bones consistency without opening payloads.
+  for(const auto& s:sections){
+   if(!Begins(s.id,"AttachEffect")&&!Begins(s.id,"EffectAttachment"))continue;
+   auto bone=s.values.find("bone");
+   if(bone==s.values.end()||bone->second.empty())continue;
+   std::set<std::string> lodPrefixes;
+   for(const auto& row:s.values)if(Begins(row.first,"lod.")){
+    auto dot=row.first.find('.',4);
+    if(dot!=row.first.npos&&dot>4)lodPrefixes.insert(row.first.substr(0,dot+1));
+   }
+   for(const auto& prefix:lodPrefixes){
+    auto bones=s.values.find(prefix+"bones");
+    Require(bones!=s.values.end()&&!bones->second.empty(),s.id+": effect LOD target/source bones differ ("+prefix+"bones missing)");
+   }
+  }
+ }
+ return result;
 }
 }
 
@@ -193,7 +245,14 @@ extern "C" __declspec(dllexport) int __cdecl EFF_ControlProgram_Describe(
  try{using namespace EiemDirectory;Require(input&&size,"control source absent");auto sections=ParseIni(Bytes(input,input+size));auto declarations=AuthorAssets::CompileControls(sections);auto& values=declarations.values;auto& program=declarations.program;
   auto quote=[](const std::string& text){std::string out="\"";const char* hex="0123456789abcdef";for(unsigned char c:text){if(c=='"'||c=='\\'){out+='\\';out+=char(c);}else if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=char(c);}return out+'"';};
   std::ostringstream out;out.precision(17);out<<"{\"parameters\":[";bool first=true;for(const auto& row:program->parameters){const auto& d=row.second;if(d.id.empty())continue;if(!first)out<<',';first=false;out<<"{\"variable\":"<<quote(row.first)<<",\"label\":"<<quote(d.label)<<",\"default\":"<<d.initial<<",\"min\":"<<d.minimum<<",\"max\":"<<d.maximum<<",\"public\":"<<(d.exposed?"true":"false")<<",\"persist\":"<<(d.persistent?"true":"false")<<",\"computed\":"<<(d.computed?"true":"false")<<'}';}
-  out<<"],\"bindings\":[";first=true;for(const auto& b:program->bindings){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(b.id)<<",\"target\":"<<quote(b.target)<<",\"variable\":"<<quote(b.variable)<<",\"material\":"<<quote(b.material)<<",\"property\":"<<quote(b.property)<<",\"part\":"<<quote(b.part)<<",\"channel\":"<<quote(b.channel)<<",\"value\":"<<quote(b.source)<<'}';}
+  out<<"],\"bindings\":[";first=true;for(const auto& b:program->bindings){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(b.id)<<",\"target\":"<<quote(b.target)<<",\"variable\":"<<quote(b.variable)<<",\"material\":"<<quote(b.material)<<",\"property\":"<<quote(b.property)<<",\"part\":"<<quote(b.part)<<",\"channel\":"<<quote(b.channel)<<",\"value\":"<<quote(b.source);
+    if(b.sampled)out<<",\"sampled\":true";
+    out<<'}';}
+  out<<"],\"face_rules\":[";first=true;for(const auto& r:program->faceRules){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(r.id)<<",\"kind\":"<<quote(r.kind==EiemControlProgram::FaceRule::Kind::Expression?"expression":"control")<<",\"mode\":"<<quote(r.mode==EiemControlProgram::FaceRule::Mode::Replace?"replace":r.mode==EiemControlProgram::FaceRule::Mode::Additive?"additive":"override")<<",\"global\":"<<(r.global?"true":"false")<<",\"priority\":"<<r.priority;
+    if(r.kind==EiemControlProgram::FaceRule::Kind::Expression)out<<",\"expression\":"<<quote(r.expression);
+    else out<<",\"control\":"<<quote(r.control);
+    out<<",\"characters\":[";bool firstChar=true;for(const auto& ch:r.characters){if(!firstChar)out<<',';firstChar=false;out<<quote(ch);}
+    out<<"]}";}
   out<<"],\"defaults\":{";first=true;for(const auto& row:values){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<row.second;}out<<"},\"source\":{";first=true;for(const auto& row:program->rawSections){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<quote(row.second);}out<<"}}";return copy(out.str(),0);
  }catch(const std::exception& e){return copy(std::string("FAIL ")+e.what(),1);}
 }
@@ -205,9 +264,17 @@ extern "C" __declspec(dllexport) int __cdecl EFF_AuthorAssets_ValidateManifestW(
  auto copy=[&](const std::string& value,int status){if(!response||!capacity)return 2;auto n=std::min(value.size(),capacity-1);if(n)memcpy(response,value.data(),n);response[n]=0;return n==value.size()?status:2;};
  try{using namespace EiemDirectory;Require(root&&input&&size&&size<=16*1024*1024,"manifest validation input is absent or exceeds 16 MiB");
   auto canonicalRoot=std::filesystem::canonical(std::filesystem::path(root));auto sections=ParseIni(Bytes(input,input+size));auto manifest=EiemRuntimeAuthorManifest::Read(canonicalRoot,sections);
-  if(manifest.inlineControls){auto controls=AuthorAssets::CompileControls(sections);
-   for(const auto& row:manifest.parts){auto section=std::find_if(sections.begin(),sections.end(),[&](const Section& s){return s.id==row.first;});std::string error;auto expression=EiemExpressionParser(section->values.at("visible"),error).Parse();
-    Require(expression&&expression->Validate(controls.values,error),"invalid Part visibility: "+row.first+": "+error);}}
+  if(manifest.inlineControls){
+   auto controls=AuthorAssets::CompileControls(sections,true);
+   const bool allowFunctions=controls.program&&controls.program->scriptVersion>=2;
+   for(const auto& section:sections){
+    const auto visible=section.values.find("visible");
+    if(visible==section.values.end()||!manifest.parts.count(section.id))continue;
+    std::string error;
+    auto expression=EiemExpressionParser(visible->second,error,&controls.values,allowFunctions).Parse();
+    Require(expression&&expression->Validate(controls.values,error),"invalid Part visibility: "+section.id+": "+error);
+   }
+  }
   std::set<std::string> checked;
   auto check=[&](const std::string& relative){if(relative.empty()||!checked.insert(relative).second)return;auto file=canonicalRoot/std::filesystem::u8path(relative);
    std::error_code error;auto resolved=std::filesystem::canonical(file,error);Require(!error,"declared resource is missing or inaccessible: "+relative);

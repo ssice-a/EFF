@@ -71,7 +71,7 @@ def analyze(text, pid=None, markers=()):
         if not sessions:
             raise ValueError('No DLL build/session record in the log')
         pid=sessions[-1]
-    stage_windows=[];frames=[];memory=[];lifetime=[];events=[];windows=[];operations=[];workloads=[];unity_frames=[];demand=[];window={}
+    stage_windows=[];frames=[];memory=[];lifetime=[];events=[];windows=[];operations=[];workloads=[];unity_frames=[];demand=[];assemblies=[];window={}
     for stamp,process,thread,message in rows:
         if process!=pid:
             continue
@@ -90,6 +90,8 @@ def analyze(text, pid=None, markers=()):
             # flushes, so they do not belong to the preceding window.
             if fields.get('demandBreakdown'):
                 demand.append(fields);continue
+            if fields.get('prefabAssembly'):
+                assemblies.append(fields);continue
             fields.update(window)
             if 'stage' in fields:
                 stage_windows.append(fields)
@@ -109,7 +111,7 @@ def analyze(text, pid=None, markers=()):
     if markers and not windows:warnings.append('Legacy log has no uptime windows; scenario attribution is unavailable.')
     if any(s.get('sampleAgeMs',0)>10000 for s in workloads):warnings.append('Some runtime workload samples are older than 10 seconds; model hooks may have paused.')
     return dict(pid=pid,stages=aggregate_stages(stage_windows),stageWindows=stage_windows,measurementWindows=windows,
-                frameWindows=frames,unityDeltaWindows=unity_frames,operationWindows=operations,runtimeWorkloadSamples=workloads,demandBreakdowns=demand,
+                frameWindows=frames,unityDeltaWindows=unity_frames,operationWindows=operations,runtimeWorkloadSamples=workloads,demandBreakdowns=demand,prefabAssemblies=assemblies,
                 scenarios=scenario_reports(markers,pid,windows,stage_windows,operations,frames,workloads,memory),warnings=warnings,
                 slowFrameWindows=sorted(frames,key=lambda s:s.get('maxMs',0),reverse=True)[:12],processSamples=memory,nativeLifetimeSamples=lifetime,events=events,
                 scope='DLL measured wall time; inclusive/nested stages must not be added; async Unity work and GPU work are not measured; process memory is the whole game')
@@ -132,6 +134,15 @@ def markdown(result):
             '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'])
         for row in sorted(result['demandBreakdowns'],key=lambda r:r.get('wallMs',0),reverse=True)[:20]:
             lines.append(f"| {row['scope']}:{row['bundle']} | {row['outcome']} | {row['wallMs']:.3f} | {row.get('sharedWaitMs',0)+row.get('scopeWaitMs',0):.3f} | {row.get('discoveryMs',0):.3f} | {row.get('readMs',0):.3f} | {row.get('decodeMs',0):.3f} | {row.get('metadataMs',0):.3f} | {row.get('materialsMs',0):.3f} | {row.get('consumerMs',0):.3f} | {row.get('isolateMs',0)+row.get('publishMs',0):.3f} |")
+        lines.append('')
+    if result.get('prefabAssemblies'):
+        lines.extend(['## Prefab 装配', '', '以下是每次序列化装配的组件与资源输入数量。游戏实例数和 GPU draw 需要实机采样。', '',
+            '| Bundle | 命中 Renderer | 新增 Renderer | 其中蒙皮 Renderer | 共用目标 | 消融出场 Renderer | 材质输入 | DDS 输入 |',
+            '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'])
+        keys = ('bundle', 'matchedSourceRenderers', 'addedRenderers', 'addedSkinnedRenderers',
+                'mergedSourceRenderers', 'outgoingRenderers', 'authoredMaterialInputs', 'authoredTextureInputs')
+        for row in sorted(result['prefabAssemblies'], key=lambda r: r['addedRenderers'], reverse=True)[:20]:
+            lines.append('| ' + ' | '.join(str(row[key]) for key in keys) + ' |')
         lines.append('')
     for case in result['scenarios']:
         name=str(case['name'] or case['caseId']).replace('\n',' ')

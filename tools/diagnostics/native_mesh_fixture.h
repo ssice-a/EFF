@@ -35,7 +35,7 @@ struct Fixture {
   Bytes b(48);b.insert(b.end(),m.begin(),m.end());while(b.size()%16)b.push_back(0);Be(b,20,m.size(),4);Be(b,32,b.size(),8);b.insert(b.end(),data.begin(),data.end());Be(b,24,b.size(),8);ParseSerialized(b);return b;
  }
  Fixture(){auto info=FieldSpec{"AssetInfo","second",{{"int","preloadIndex",{}},{"int","preloadSize",{}},Ref("asset")}};
-  types={Schema(1,{{"string","m_Name",{}},Arr("m_Component",{"ComponentPair","data",{Ref("component")}})}),
+  types={Schema(1,{{"string","m_Name",{}},{"bool","m_IsActive",{}},Arr("m_Component",{"ComponentPair","data",{Ref("component")}})}),
    Schema(4,{Ref("m_GameObject"),Ref("m_Father"),Arr("m_Children",Ref("data")),Vec("m_LocalPosition"),Vec("m_LocalScale"),Vec("m_LocalRotation",true)}),
    Schema(33,{Ref("m_GameObject"),Ref("m_Mesh")}),Schema(23,{Ref("m_GameObject"),{"bool","m_Enabled",{}},Arr("m_Materials",Ref("data")),Ref("m_ProbeAnchor"),Ref("m_PerRendererLightingAnchor"),{"StaticBatchInfo","m_StaticBatchInfo",{{"UInt16","firstSubMesh",{}},{"UInt16","subMeshCount",{}}}},Ref("m_StaticBatchRoot"),Ref("m_AdditionalVertexStreams")}),
    Schema(142,{{"string","m_Name",{}},{"string","m_AssetBundleName",{}},Arr("m_Dependencies",{"string","data",{}}),Arr("m_PreloadTable",Ref("data")),Arr("m_Container",{"pair","data",{{"string","first",{}},info}}),Arr("m_HashContainer",{"pair","data",{{"int","first",{}},info}}),{"AssetInfo","m_MainAsset",info.children}}),

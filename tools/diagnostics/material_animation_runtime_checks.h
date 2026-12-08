@@ -6,6 +6,7 @@ std::map<void*,std::map<int,std::array<float,4>>> vectors,slotVectors;
 std::map<void*,void*> assignedMaterials;std::map<void*,std::map<int,std::array<float,4>>> materialVectors;
 std::map<void*,std::vector<void*>> extraMaterials;
 void* nativeOverlay=reinterpret_cast<void*>(0xBD10);
+MInfo getTagMethod{reinterpret_cast<void*>(1)};
 std::set<void*> materialClones;unsigned nextMaterial=0;
 std::map<void*,bool> rendererVisibility;
 std::map<void*,std::set<std::string>> keywords;
@@ -19,6 +20,12 @@ std::set<void*> renderedObjects;
 int shadowMode=1;
 unsigned writes=0,materialReads=0,failMaskReads=0;int propertyId=42;unsigned char empty=0;
 void* Invoke(void* method,void* self,void** args,void** error){
+ if(method==&getTagMethod){
+  *error=nullptr;
+  Require(String(args[0])==EiemDemandMaterialAssembly::scopedMaterialTag&&!*static_cast<bool*>(args[1]),
+          "material ownership tag searched shader fallbacks or used the wrong tag");
+  return il2cpp_string_new(self==Test::material?"1":"");
+ }
  auto m=uintptr_t(method);if(m<1000)return EffectTest::Invoke(method,self,args,error);*error=nullptr;
  Require(GetCurrentThreadId()==EffectTest::unityThread,"material worker called Unity");
  if(m==1000){
@@ -58,7 +65,26 @@ void* Invoke(void* method,void* self,void** args,void** error){
  if(m==1032)return forcedOffDissolveRenderers.count(self)?&Test::yes:&Test::no;
  if(m==1033){if(failMaskReads){--failMaskReads;throw std::runtime_error("mask read failed");}return Test::resourceSource;}
  if(m==1034)return renderedObjects.count(self)?&Test::yes:&Test::no;
+ if(m==1035)return vectors[self][*(int*)args[0]].data();
+ if(m==1036)return materialVectors[self][*(int*)args[0]].data();
  throw std::runtime_error("unexpected material fixture method");
+}
+void BindGameTagMethod(){
+ const auto previous=std::make_tuple(il2cpp_class_get_methods,il2cpp_method_get_name,il2cpp_method_get_param_count,
+   il2cpp_method_get_flags,il2cpp_method_get_return_type,il2cpp_method_get_param,il2cpp_type_get_name);
+ il2cpp_class_get_methods=[](void*,void** it)->void*{
+  if(*it)return nullptr;
+  return *it=&getTagMethod;
+ };
+ il2cpp_method_get_name=[](void*){return "GetTag";};
+ il2cpp_method_get_param_count=[](void*)->uint32_t{return 2;};
+ il2cpp_method_get_flags=[](void*,uint32_t*)->uint32_t{return 0x86;};
+ il2cpp_method_get_return_type=[](void*)->void*{return const_cast<char*>("System.String");};
+ il2cpp_method_get_param=[](void*,uint32_t index)->void*{return const_cast<char*>(index?"System.Boolean":"System.String");};
+ il2cpp_type_get_name=[](void* type){return static_cast<const char*>(type);};
+ M::BindScopedMaterialTag((void*)0xBD21);
+ std::tie(il2cpp_class_get_methods,il2cpp_method_get_name,il2cpp_method_get_param_count,
+   il2cpp_method_get_flags,il2cpp_method_get_return_type,il2cpp_method_get_param,il2cpp_type_get_name)=previous;
 }
 void Checks(){
  il2cpp_runtime_invoke=Invoke;M::api.blockClass=(void*)0xB001;M::api.materials=(void*)1000;M::api.has=(void*)1001;M::api.propertyId=(void*)1002;M::api.ctor=(void*)1003;
@@ -81,9 +107,17 @@ void Checks(){
  RuntimeControls::animations[a.id].output["$a"]=.25;RuntimeControls::animations[b.id].output["$b"]=.75;RuntimeControls::Changed(a.id);RuntimeControls::Changed(b.id);
  globals[Test::oldRenderer]={{42,8},{99,12}};globals[Test::newRenderer]={{42,9},{99,15}};
  RuntimeControls::Spec sa;sa.package=a.id;sa.material="MaterialBody";sa.part="PartA";sa.marker="A";auto sb=sa;sb.package=b.id;sb.marker="B";
+ auto scoped=sa;scoped.scopedMaterial=true;
+ BindGameTagMethod();
+ assignedMaterials[Test::unrelatedRenderer]=nativeOverlay;
+ M::Register(Test::unrelatedRenderer,Test::oldMesh,scoped);
+ Require(!M::bound.count(Test::unrelatedRenderer),"scope-mismatched renderer animated its retained game material");
+ assignedMaterials.erase(Test::unrelatedRenderer);
  auto overlay=nativeOverlay;
  extraMaterials[Test::oldRenderer]={overlay};
- M::Register(Test::oldRenderer,Test::oldMesh,sa);M::Register(Test::newRenderer,Test::newMesh,sb);M::revision=RuntimeControls::revision;M::Frame();
+ M::Register(Test::oldRenderer,Test::oldMesh,scoped);
+ Require(M::bound.count(Test::oldRenderer),"scoped animation skipped its installed material when the game exposes GetTag with two arguments");
+ M::Register(Test::newRenderer,Test::newMesh,sb);M::revision=RuntimeControls::revision;M::Frame();
  Require(M::bound.count(Test::oldRenderer)&&extraMaterials.at(Test::oldRenderer)==std::vector<void*>{overlay},
          "native extra material slot suppressed slot-zero controls or was replaced");
  Require(assignedMaterials.at(Test::oldRenderer)!=assignedMaterials.at(Test::newRenderer),"independent model/mod animations shared one mutable Material instance");
@@ -244,6 +278,7 @@ void Checks(){
  RuntimeControls::panel.open=false;
  const auto oldShader=FullResourceReload::api.shader;
  const auto oldName=RuntimeShapes::api.name;
+ const auto oldDissolveProfiles=RuntimeControls::renderRules.activeDissolves;
  FullResourceReload::api.shader=(void*)1017;RuntimeShapes::api.name=(void*)1018;
  M::api.keywordOn=(void*)1019;M::api.keywordOff=(void*)1020;M::api.keywordEnabled=(void*)1021;
  M::api.shadowMode=(void*)1022;M::api.keywordIndex=(void*)1023;M::api.keywordCount=(void*)1024;
@@ -254,7 +289,8 @@ void Checks(){
  auto unsupported=makeProfile("UNDECLARED","_Progress"),firstProfile=makeProfile("FIRST","_Progress"),secondProfile=makeProfile("SECOND","_OtherProgress");
  auto change=[&](bool visible,RuntimeControls::DissolveProfiles profiles,bool nativeRefresh=false){
    RuntimeControls::variables.at(a.id).at("$shown")=visible;RuntimeControls::Changed(a.id);
-   RuntimeControls::partTransitions[{a.id,bar.part}]={visible,std::make_shared<const RuntimeControls::DissolveProfiles>(std::move(profiles))};
+   RuntimeControls::renderRules.activeDissolves=std::make_shared<const RuntimeControls::DissolveProfiles>(std::move(profiles));
+   RuntimeControls::partTransitions[{a.id,bar.part}]={visible,RuntimeControls::renderRules.activeDissolves};
    if(nativeRefresh){
     RuntimeShapes::SetEnabled(Test::newRenderer,true);
     Require(rendererVisibility.at(Test::newRenderer),
@@ -480,6 +516,7 @@ void Checks(){
  RuntimeShapes::api.activeInHierarchy=savedActiveHierarchy;
  RuntimeShapes::api.forceRenderingOff=savedForceOff;
  RuntimeControls::partTransitions.clear();
+ RuntimeControls::renderRules.activeDissolves=oldDissolveProfiles;
  FullResourceReload::api.shader=oldShader;RuntimeShapes::api.name=oldName;
  std::cout<<"PASS dissolve: shader compatibility, cold and warm masks, directional sweep and reversal, animation restoration, native material changes, F10 and F11\n";
  RuntimeControls::animations[a.id].output["$a"]=.25;RuntimeControls::Changed(a.id);M::Frame();
@@ -519,14 +556,28 @@ void Checks(){
  unsigned reads=0;samples->read=[&](){++reads;EiemAnimationSamples::Data data;data.scalar={{1,-1,1},{0,0,0},{0,0,0},{1,-1,1}};return data;};
  ShapeAnimation clip;clip.id="Rotate";clip.duration=2;clip.speedVariable="$speed";clip.loop=clip.autoplay=true;clip.sampleSource=samples;uv.defaults["$speed"]=1;
  for(unsigned i=0;i<4;++i){auto variable="$uv"+std::to_string(i);uv.defaults[variable]=i==0||i==3?1:0;uv.materialTracks[variable]={"MaterialBody","_MainTexUVRotateMat","VECTOR",i};clip.tracks[variable]={};clip.scalarChannels[variable]=i;}
+ uv.materialTracks["$binding_RuleTrim"]={"MaterialTrim","_MainTexUVRotateMat","VECTOR",0,{},"$uv0"};
  uv.shapeAnimations.emplace(clip.id,clip);
  auto uvState=RuntimeControls::Prepare(std::make_shared<const std::vector<Package>>(std::vector<Package>{uv}),EiemGlobalConfig{});RuntimeControls::Swap(uvState);
  Require(reads==0,"unmatched material autoplay eagerly read samples");
- M::api.setVector=(void*)1009;auto uvSpec=sa;uvSpec.package=uv.id;
+ M::api.setVector=(void*)1009;M::api.getVector=(void*)1035;M::api.getMaterialVector=(void*)1036;
+ materialVectors[Test::material][42]={1,2,3,4};
+ auto uvSpec=sa;uvSpec.package=uv.id;
  M::Register(Test::oldRenderer,Test::oldMesh,uvSpec);M::revision=RuntimeControls::revision;
  RuntimeControls::AdvanceAnimations(1);M::Frame();
  Require(reads==1&&slotVectors[Test::oldRenderer].count(42)&&slotVectors[Test::oldRenderer].at(42)[0]==-1,"live material renderer did not activate and apply sampled UV matrix");
  Require(assignedMaterials.count(Test::oldRenderer)&&materialClones.count(assignedMaterials.at(Test::oldRenderer))&&materialVectors[assignedMaterials.at(Test::oldRenderer)].at(42)[0]==-1,"material-buffer rendering still saw a static shared Material while the property block advanced");
+ auto trimSpec=uvSpec;trimSpec.material="MaterialTrim";
+ M::Register(Test::newRenderer,Test::newMesh,trimSpec);M::Frame();
+ Require(slotVectors[Test::newRenderer].at(42)==std::array<float,4>{-1,2,3,4}&&reads==1,
+         "an additional Material Rule did not reuse the running sample or preserve the other vector components");
+ auto& uvPlayer=RuntimeControls::animations.at(uv.id);
+ uvPlayer.Stop(clip);M::Frame();
+ Require(!M::bound.at(Test::oldRenderer).installed&&!M::bound.at(Test::newRenderer).installed,
+         "stopping a clip left an override active on a material or inherited its default");
+ uvPlayer.Play(clip);RuntimeControls::Changed(uv.id);
+ RuntimeControls::AdvanceAnimations(1);M::Frame();
+ M::Forget(Test::newRenderer);
  // A control-only publication can happen while the game has borrowed the
  // slot. It must keep the established material and its owner alive.
  struct ShapeBindings {decltype(RuntimeShapes::bound) saved;ShapeBindings(){saved.swap(RuntimeShapes::bound);}~ShapeBindings(){RuntimeShapes::bound.clear();saved.swap(RuntimeShapes::bound);}} shapeBindings;

@@ -1,6 +1,14 @@
 #pragma once
 // Included in EiemDirectory, after Package and the resource block helpers.
-struct MaterialTrack {std::string material,property,kind;unsigned component=0;std::string part;};
+struct MaterialTrack {
+ std::string material,property,kind;
+ unsigned component=0;
+ std::string part,sampleVariable;
+ std::set<std::string> dependencies;
+ const std::string& Input(const std::string& driver) const {
+  return sampleVariable.empty()?driver:sampleVariable;
+ }
+};
 struct AuthorTransformNode {std::string path,label;std::array<float,3> position{0,0,0},scale{1,1,1};std::array<float,4> rotation{0,0,0,1};};
 struct AuthorTransformHierarchy {std::string id;std::vector<AuthorTransformNode> nodes;};
 struct EffectLodTarget {std::string renderer,path,asset;std::vector<std::string> bones;};
