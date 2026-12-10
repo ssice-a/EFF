@@ -98,8 +98,10 @@ share this compiler; controls do not require a parallel persisted program.
    animation channels remain in independently addressable sample resources.
    Current INI clips register channel bindings without reading samples at
    startup/F10. Real matched game owners activate a shared immutable payload;
-   clips referencing the same sample file share its decoded channels. Final
-   owner retirement releases the player's sample lease, including paused clips.
+   clips referencing the same sample file share its decoded channels. During
+   F10, an unchanged file can reuse channels still held by a player, but the
+   new INI bindings are validated separately. Final owner retirement releases
+   the player's sample lease, including paused clips.
    Control-only reloads retain existing owner activity; changed resource
    generations await their new owners. Native effect bundles remain independent resources. New packages declare
    `controls=ini` and do not emit `controls.effres`. Existing packages that

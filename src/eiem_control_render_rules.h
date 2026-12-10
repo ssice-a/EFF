@@ -36,12 +36,6 @@ struct DissolveRule {
   unsigned sources=SourceBit(EventSource::Keyboard);
   std::string id;
 };
-struct MaterialOverride {
-  enum Kind { Float, Color, Vector };
-  std::string shader,mesh,path,property;
-  Kind kind=Float;
-  std::array<float,4> values{};
-};
 struct CharacterSurface {
   enum Channel { Wetness, Snow } channel=Wetness;
   std::shared_ptr<EiemExpression> enabled,value;
@@ -56,7 +50,10 @@ inline bool IsSection(const std::string& id) {
 }
 inline bool IsRuleSection(const std::string& id) {
   return id.rfind("Rule",0)==0||id.rfind("Transition",0)==0||id.rfind("ClothProfile",0)==0||
-         id.rfind("Bone",0)==0||id.rfind("Timeline",0)==0;
+         id.rfind("Bone",0)==0||id.rfind("Timeline",0)==0||
+         id.rfind("RigProfile",0)==0||id.rfind("Variant",0)==0||
+         id.rfind("Stage",0)==0||id.rfind("ActorSlot",0)==0||
+         id.rfind("ActorPrefab",0)==0||id.rfind("Contact",0)==0;
 }
 inline int Priority(const std::string& input) {
   double number=0;

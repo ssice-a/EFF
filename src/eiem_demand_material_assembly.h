@@ -17,20 +17,22 @@ inline bool SameInput(const EiemNativeStandaloneInput::Input& left,const EiemNat
 struct Use {
   RendererMaterialKey key;
   std::string material;
-  // Only legacy ShadowsOnly uses may need a queue variant. The original
-  // slot is the compatibility context, not a persisted resource identity.
+  // Only ShadowsOnly uses may need a directional-shadow queue variant (<= 2500).
+  // The original slot is the compatibility context, not a persisted identity.
   NativeReference legacyShadowSlot;
   bool scoped=false;
 };
 inline constexpr const char* scopedMaterialTag="EFFScopedMaterial";
 inline constexpr int32_t geometryLastQueue=2500;
 using N::MatchMaterial;
-// Unity's opaque render-queue range ends at GeometryLast. Keep a native
-// opaque/cutout queue when available, or use AlphaTest for the shadow variant.
+// Unity's directional shadow pass (4096x4096) only renders RenderQueue <= GeometryLast (2500),
+// whereas Character/UI shadows (4096x1024) also draw Transparent queues (>= 3000).
+// Keep the authored material (including _ALPHABLEND_ON IGN-dithered ShadowCaster and custom alpha
+// textures), clamping only the ShadowsOnly variant's queue into <= 2500 so it enters directional shadows.
 inline std::optional<int32_t> LegacyShadowQueue(int32_t editedQueue,int32_t sourceQueue,int32_t slotQueue) {
   constexpr int32_t alphaTest=2450;
   const auto effective=editedQueue<0?sourceQueue:editedQueue;
-  if(effective<=geometryLastQueue||(editedQueue<0&&slotQueue>geometryLastQueue))return {};
+  if(effective<=geometryLastQueue)return {};
   return slotQueue>=0&&slotQueue<=geometryLastQueue?slotQueue:alphaTest;
 }
 inline std::vector<Use> CollectUses(const N::Author& author,const RendererTargetMatches& matches,
@@ -64,7 +66,7 @@ inline std::vector<Use> CollectUses(const N::Author& author,const RendererTarget
       const auto& declaration=partEntry->second;
       if(declaration.material.empty())continue;
       const auto scope=declaration.materialScope;
-      if(transaction&&scope!=MaterialScope::All&&!shadowsOnly.has_value()){
+      if(transaction&&!shadowsOnly.has_value()){
         const auto& layout=transaction->Layout();
         const auto& type=layout.types.at(layout.objects.at(consumer.renderer).type);
         const auto renderer=transaction->Project(consumer.renderer,{"m_CastShadows"});
@@ -81,8 +83,10 @@ inline std::vector<Use> CollectUses(const N::Author& author,const RendererTarget
           if(!slot.second||!matchMaterial||!matchMaterial(slot,binding->second))continue;
         }
       }
+      const bool needsShadowQueue=shadowsOnly.value_or(false)&&
+        (scope==MaterialScope::Legacy||scope==MaterialScope::All);
       result.push_back({{consumer.renderer,part},declaration.material,
-                        shadowsOnly.value_or(false)&&scope==MaterialScope::Legacy?sourceSlot(declaration.materialSlot):NativeReference{},
+                        needsShadowQueue?sourceSlot(declaration.materialSlot):NativeReference{},
                         scope==MaterialScope::Visible||scope==MaterialScope::Shadows});
     }
   }return result;

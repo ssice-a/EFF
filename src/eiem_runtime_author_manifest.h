@@ -138,12 +138,11 @@ struct SourceSlots {
 
 inline void ReadPartMaterialScope(const Section& section, Part& part,
                                   const std::map<std::string, SourceSlots>& sourceSlots,
-                                  bool visibleByDefault) {
+                                  bool /*visibleByDefault*/) {
   part.materialBindings = ReadMaterialBindings(section, "material_binding.");
   const auto scope = section.values.find("material_scope");
   if (scope == section.values.end()) {
     Require(part.materialBindings.empty(), "Part material bindings require material_scope: " + section.id);
-    if(visibleByDefault&&!part.material.empty()&&!part.additive)part.materialScope=MaterialScope::Visible;
     return;
   }
   Require(!part.material.empty(), "Part material_scope requires material: " + section.id);
@@ -198,7 +197,7 @@ inline Manifest Read(const std::filesystem::path& root,
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
   Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version", "assembly_version"});
-  EiemControlProgram::ReadScriptVersion(mod->second->values);
+  const unsigned scriptVersion = EiemControlProgram::ReadScriptVersion(mod->second->values);
   const auto assemblyField=mod->second->values.find("assembly_version");
   const bool compactAssembly=assemblyField!=mod->second->values.end()&&assemblyField->second=="1";
   Require(assemblyField==mod->second->values.end()||assemblyField->second=="0"||assemblyField->second=="1",
@@ -328,9 +327,9 @@ inline Manifest Read(const std::filesystem::path& root,
     } else if (Begins(section.id, "Resource")) {
       Keys(section, {"type", "path"}, {"targets", "skeleton"});
       const auto& type = values.at("type");
-      Require(type == "physics" || type == "effect" || type == "controls" || type == "effect-author" || type == "animation-samples" || type == "animation-clip",
+      Require(type == "physics" || type == "effect" || type == "controls" || type == "effect-author" || type == "animation-samples" || type == "animation-clip" || (scriptVersion >= 3 && (type == "audio" || type == "actor-prefab")),
               "unknown format 3 resource type");
-      resource.kind = type == "physics" ? 4 : type == "effect" ? 5 : type == "effect-author" ? 7 : type == "animation-samples" ? 9 : type == "animation-clip" ? 10 : 6;
+      resource.kind = type == "physics" ? 4 : type == "effect" ? 5 : type == "effect-author" ? 7 : type == "animation-samples" ? 9 : type == "animation-clip" ? 10 : type == "audio" ? 11 : type == "actor-prefab" ? 12 : 6;
       resource.type = type;
       resource.path = values.at("path");
       if (type == "controls") {
@@ -501,7 +500,25 @@ inline Manifest Read(const std::filesystem::path& root,
     for(const auto& binding:resource.targetBindings)
       Require(targetSources.count(binding.second),"Physics target binding rule/LOD is unresolved: "+id);
   if(modType!=mod->second->values.end()&&modType->second=="logic"){
-    Require(result.inlineControls&&result.parts.empty()&&result.targets.empty()&&result.resources.empty()&&sourceSlots.empty(),
+    std::set<std::string> prefabParts;
+    bool hasActorPrefabs=false;
+    for(const auto& section:sections)if(Begins(section.id,"ActorPrefab")){
+      hasActorPrefabs=true;
+      if(auto partsIt=section.values.find("parts");partsIt!=section.values.end()){
+        for(const auto& pid:Split(partsIt->second))prefabParts.insert(pid);
+      }
+    }
+    const bool partsOwnedByActorPrefabs = scriptVersion >= 3 && hasActorPrefabs &&
+      std::all_of(result.parts.begin(), result.parts.end(), [&](const auto& row){ return prefabParts.count(row.first) != 0; });
+    const bool onlyLogicResources = scriptVersion >= 3 && std::all_of(
+      result.resources.begin(), result.resources.end(), [&](const auto& row) {
+        if (row.second.type == "audio" || row.second.type == "animation-samples" ||
+            row.second.type == "actor-prefab" || row.second.type == "skeleton") return true;
+        if (hasActorPrefabs && (row.second.kind == 1 || row.second.kind == 2 || row.second.kind == 3)) return true;
+        return false;
+      });
+    Require(result.inlineControls&&(result.parts.empty()||partsOwnedByActorPrefabs)&&result.targets.empty()&&
+            (result.resources.empty()||onlyLogicResources)&&sourceSlots.empty(),
       "logic Mod requires inline controls and cannot declare replacement resources");
   }
   std::set<std::string> rules;

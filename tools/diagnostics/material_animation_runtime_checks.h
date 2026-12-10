@@ -170,59 +170,6 @@ void Checks(){
  M::Frame();Require(writes==frozenWrites&&materialReads==frozenReads,"paused/constant material animation repeated native material reads or block writes");RuntimeControls::animations[b.id].output.clear();RuntimeControls::Changed(b.id);M::Frame();
  auto before=writes;M::Frame();Require(writes==before,"idle material player kept rewriting native blocks");
  M::Forget(Test::oldRenderer);M::Forget(Test::newRenderer);
- // An original renderer with no RuntimeMaterials binding can still consume a
- // global rule. A mapped renderer keeps its author block under that rule.
- namespace O=RuntimeMaterialOverrides;
- FullResourceReload::api.shader=(void*)1017;
- auto nameMethod=RuntimeShapes::api.name;RuntimeShapes::api.name=(void*)1018;
- const auto componentsMethod=FullResourceReload::api.components;
- FullResourceReload::api.components=(void*)5;
- EiemControlRenderRules::MaterialOverride globalRule;
- globalRule.shader="Fixture/Character";globalRule.property="_Threshold";globalRule.values[0]=.8f;
- globalRule.path="assets/original.prefab";
- auto originalRenderer=Test::unrelatedRenderer;
- globals[originalRenderer]={{42,3},{99,21}};
- auto& originalPart=FullResourceReload::liveParts[Test::unrelatedPart];
- originalPart.part=RuntimeShapes::Ref::Make(Test::unrelatedPart,true);
- originalPart.root=RuntimeShapes::Ref::Make(Test::unrelatedRoot,true);
- originalPart.path="Assets/Original.prefab";
- RuntimeControls::materialOverrides={globalRule};++RuntimeControls::materialOverrideRevision;
- O::Frame();
- Require(slots[originalRenderer].at(42)==.8f&&slots[originalRenderer].at(99)==21&&!M::bound.count(originalRenderer),
-         "global material override depended on a character Mod or lost the native global block");
- blocks[gameBlock]={{42,5},{99,27}};
- M::SetSlot(originalRenderer,gameBlock,0);
- M::GetSlot(originalRenderer,readback,0);
- Require(slots[originalRenderer].at(42)==.8f&&slots[originalRenderer].at(99)==27&&blocks[readback].at(42)==5,
-         "global overlay overwrote the game's slot baseline");
- M::SetSlot(originalRenderer,nullptr,0);
- blocks[gameBlock]={{42,6},{99,32}};
- M::SetGlobal(originalRenderer,gameBlock);
- Require(slots[originalRenderer].at(42)==.8f&&slots[originalRenderer].at(99)==32,
-         "global override did not track a native clear and subsequent global update");
- auto initialWrites=writes;
- O::Frame();Require(writes==initialWrites,"unchanged global overrides rewrote slot blocks");
- RuntimeControls::materialOverrides.front().values[0]=.9f;++RuntimeControls::materialOverrideRevision;
- O::Frame();Require(slots[originalRenderer].at(42)==.9f&&writes==initialWrites+1,
-                   "global slider reinstalled unrelated slot baselines");
- auto beforeOwnerChange=writes;
- auto originalBaseline=O::renderers.at(originalRenderer).slots.at(0).baseline.Get();
- FullResourceReload::liveMaterialClones[Test::restoredRoot]={
-   RuntimeShapes::Ref::Make(Test::restoredRoot,true),"assets/unrelated.prefab"};
- ++FullResourceReload::materialCloneRevision;
- O::Frame();
- Require(writes==beforeOwnerChange&&O::renderers.at(originalRenderer).slots.at(0).baseline.Get()==originalBaseline,
-         "an unrelated model load rebuilt a live renderer's global override");
- FullResourceReload::liveMaterialClones.erase(Test::restoredRoot);++FullResourceReload::materialCloneRevision;
- O::Frame();
- Require(writes==beforeOwnerChange,"an unrelated model release rewrote a live renderer's global override");
- FullResourceReload::liveParts.erase(Test::unrelatedPart);++FullResourceReload::ownerRevision;
- O::Frame();
- Require(slots[originalRenderer].empty()&&globals[originalRenderer].at(42)==6,
-         "global material override failed to restore the native global block");
- RuntimeControls::materialOverrides.clear();++RuntimeControls::materialOverrideRevision;O::Frame();
- FullResourceReload::api.components=componentsMethod;
- RuntimeShapes::api.name=nameMethod;
  // The world pool can return all LOD children even when one material slot
  // is unavailable. The remaining children must still join the control set.
  auto savedSpecs=RuntimeShapes::specs;
@@ -240,6 +187,7 @@ void Checks(){
  RuntimeShapes::specs={{bar.marker,bar}};
  Test::controlRenderers[Test::oldRoot]={Test::oldRenderer,Test::newRenderer};
  Test::currentRoot=Test::oldRoot;
+ M::knownSourceMaterials.erase(Test::oldRenderer);
  assignedMaterials[Test::oldRenderer]=nullptr;
  FullResourceReload::RecordPartFinished(Test::mainPart);
  Require(RuntimeShapes::bound.count(Test::newRenderer)&&RuntimeShapes::bound.at(Test::newRenderer).modelReady,
@@ -600,7 +548,7 @@ void Checks(){
  RuntimeControls::AdvanceAnimations(.5);M::Frame();Require(activity->owners!=0&&slotVectors[Test::newRenderer].at(42)[0]==0,"one renderer retirement stopped another material instance");
  M::Forget(Test::newRenderer);RuntimeControls::AdvanceAnimations(.1);Require(activity->owners==0&&RuntimeControls::animations.at(uv.id).output.empty(),"final material renderer retirement retained sample ownership");
  for(auto clone:materialClones)Require(EffectTest::destroyed.count(clone),"stopped/released material animation leaked its native clone");
- M::api={};M::enabled=false;M::originalSetMaterial=nullptr;M::originalSetMaterialArray=nullptr;
+ M::knownSourceMaterials.clear();M::api={};M::enabled=false;M::originalSetMaterial=nullptr;M::originalSetMaterialArray=nullptr;
  RuntimeControls::animations.clear();RuntimeControls::variables.clear();RuntimeControls::effectiveValues.clear();RuntimeControls::continuousChannels.clear();RuntimeControls::controlGraph.reset();il2cpp_runtime_invoke=EffectTest::Invoke;
  std::cout<<"PASS material runtime: extra slots, native swaps and restoration, control-only F10, private copy reuse and pool retirement, independent Mods/LODs and Ins controls, unchanged idle material\n";
 }

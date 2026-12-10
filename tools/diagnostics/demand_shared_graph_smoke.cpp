@@ -124,16 +124,27 @@ int main(){try{
   Graph lifetime;Input sharedTexture{701,1,"eff/shared-texture.ab","CAB-lifetime-texture",view,{}},
       sharedMaterial{702,1,"eff/shared-material.ab","CAB-lifetime-material",view,{701}},
       privateTexture{703,1,"eff/private-texture.ab","CAB-lifetime-private",view,{}};
+  sharedTexture.memberNames={{"CAB-lifetime-texture","CAB-scoped-texture"}};
+  sharedMaterial.memberNames={{"CAB-lifetime-material","CAB-scoped-material"}};
+  privateTexture.memberNames={{"CAB-lifetime-private","CAB-scoped-private"}};
+  privateTexture.carrierOnly=true;
   lifetime.Commit({sharedTexture,sharedMaterial,privateTexture},{{801,{702,703}},{802,{702}}},{});
+  auto promoted=privateTexture;promoted.carrierOnly=false;
+  lifetime.Commit({promoted},{},{});
+  Require(lifetime.Find(703,output)&&!output.carrierOnly,"direct consumer commit did not promote a carrierOnly input");
   auto firstRetire=lifetime.RetireUnreachable({802});
   Require(firstRetire.inputs==1&&firstRetire.viewBytes==view->Size()&&lifetime.Size()==2&&
       lifetime.Find(701,output)&&lifetime.Find(702,output)&&!lifetime.Find(703,output)&&
-      lifetime.Edges(801).empty()&&lifetime.Reverse(701)==std::vector<uint64_t>({702,802}),
-    "retiring one consumer did not evict only its unshared authored inputs");
+      lifetime.Edges(801).empty()&&lifetime.Reverse(701)==std::vector<uint64_t>({702,802})&&
+      firstRetire.liveGenerationNames.size()==2&&
+      firstRetire.liveGenerationNames.count("CAB-lifetime-texture")==1&&
+      firstRetire.liveGenerationNames.count("CAB-lifetime-material")==1&&
+      firstRetire.liveGenerationNames.count("CAB-lifetime-private")==0,
+    "retiring one consumer did not evict only its unshared authored inputs and generation member names");
   auto lastRetire=lifetime.RetireUnreachable({});
   Require(lastRetire.inputs==2&&lifetime.Size()==0&&!lifetime.FindName("eff/shared-material.ab",output)&&
-      lifetime.Edges(802).empty()&&lifetime.Reverse(701).empty(),
-    "retiring the last consumer retained shared input views or dependency routes");
+      lifetime.Edges(802).empty()&&lifetime.Reverse(701).empty()&&lastRetire.liveGenerationNames.empty(),
+    "retiring the last consumer retained shared input views, dependency routes, or generation member names");
   Graph crossBatch;Input crossMaterial{201,1,"eff/cross-batch-material.ab","CAB-cross-batch-material",view,{301}};
   crossBatch.Commit({crossMaterial},{},{{301,{401}}});std::vector<uint64_t> cachedNative;
   Require(crossBatch.Native(301,cachedNative)&&cachedNative==std::vector<uint64_t>{401},"committed native dependencies were not retained");

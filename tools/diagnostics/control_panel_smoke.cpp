@@ -38,6 +38,10 @@ void Queue(Action action,const std::string& mod,const std::string& name={},doubl
   Require(panel.Submit({view->revision,view->scope,action,mod,name,value}),"panel queue full");
 }
 void Frame(bool focus=true,double delta=.25) {PanelCommands(focus,Sample);PollControls(focus,delta,Sample);}
+EiemControlPanel::Snapshot::Playback PanelRow(const std::string& id) {
+  const auto view=panel.Read();
+  return EiemControlPanel::PlaybackFor(*view,panel.ReadPlayback(view).get(),id);
+}
 void DeviceShortcutChecks(){
   auto p=Make("DeviceInput");
   const std::string ini=R"ini([RuleMouse]
@@ -98,7 +102,7 @@ void AnimationChecks(){
  Queue(Action::AnimationSeek,"Anim","wing",.25);
  Queue(Action::AnimationSeek,"Anim","wing",.75);
  Frame(true,0);AdvanceAnimations(.5);
- const auto seek=panel.Read()->animations.at(p.id).at(clip.id);
+ const auto seek=PanelRow(p.id).clips.at(clip.id);
  Require(seek.playing&&seek.paused&&seek.time==.75&&ShapeValue(p.id,"$shape")==.75,
          "timeline did not preview the last queued pose and hold it");
  Queue(Action::AnimationPlay,"Anim","wing");Frame(true,0);AdvanceAnimations(.125);
@@ -107,7 +111,7 @@ void AnimationChecks(){
  p.persistent.insert("$speed");auto fixtureRoot=std::filesystem::current_path()/"bin"/("eff-animation-speed-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));std::filesystem::create_directories(fixtureRoot);auto speedPackage=p;speedPackage.root=fixtureRoot;
  EiemVariables saved=p.defaults;saved["$speed"]=1.75;EiemEntryPreferences::Write(fixtureRoot/"state.ini",{{"$speed",1.75}},p.id);EiemEntryPreferences fresh;Require(fresh.Preview(speedPackage).at("$speed")==1.75,"animation speed restart persistence");std::filesystem::remove(fixtureRoot/"state.ini");std::filesystem::remove(fixtureRoot);
  auto stale=panel.Read();Install({p},true);Queue(Action::AnimationPlay,"Anim","wing",0,stale);Frame(true,0);Require(!animations.at("Anim").clips.at("wing").playing,"stale animation command survived reload");
- Require(!immutable->animations.at("Anim").at("wing").paused,"animation snapshot mutated");
+ Require(!immutable->playback.at("Anim").clips.at("wing").paused,"animation snapshot mutated");
  panel.open=false;physical=0;Frame(true,0);physical=VK_F6;Frame(true,0);Require(animations.at("Anim").clips.at("wing").playing,"animation restart");physical=VK_UP;Frame(true,.1);Require(!animations.at("Anim").clips.at("wing").playing,"manual key handoff");
  p.shapeAnimations.at("wing").loop=false;physical=0;LoadControls(Graph({p}));animations.at("Anim").Play(p.shapeAnimations.at("wing"));AdvanceAnimations(1.5);Require(!animations.at("Anim").clips.at("wing").playing,"once clip did not stop");
  Install({},true);panel.open=false;physical=0;
@@ -118,7 +122,7 @@ void CompiledAnimationChecks(){
  animated.shapeAnimations.emplace(clip.id,clip);animated.defaults["$speed"]=1;
  auto graph=Graph({plain,animated});auto candidate=FullResourceReload::CompiledControls(graph,EiemResourceReloadPlan::Plan{},EiemGlobalConfig{});
  Require(candidate.animations.count(plain.id)&&candidate.animations.count(animated.id),"compiled reload omitted per-package animation players");
- Require(candidate.animations.at(animated.id).clips.count(clip.id)&&candidate.panelSnapshot->animations.at(animated.id).count(clip.id),"compiled reload omitted animation clips/UI snapshot");
+ Require(candidate.animations.at(animated.id).clips.count(clip.id)&&candidate.panelSnapshot->playback.at(animated.id).clips.count(clip.id),"compiled reload omitted animation clips/UI snapshot");
  physical=VK_F6;panel.open=false;MergeLive(candidate,Sample);Swap(candidate);AdvanceAnimations(.25);
  Require(ShapeValue(plain.id,"$shape")==0&&!animations.at(animated.id).clips.at(clip.id).playing,"compiled reload lost manual shapes or triggered a held animation key");
  physical=0;Frame(true,0);physical=VK_F6;Frame(true,0);AdvanceAnimations(.25);
@@ -211,7 +215,7 @@ void SharedChannelAnimationChecks(){
  Require(animations.at(p.id).clips.at("open").playing&&animations.at(p.id).clips.at("other").playing,"disjoint shape channels cannot play concurrently");
  panel.open=true;Queue(Action::AnimationPause,p.id,"open");Frame(true,0);Queue(Action::AnimationPlay,p.id,"close");Frame(true,0);
  auto& player=animations.at(p.id);Require(!player.clips.at("open").playing&&player.clips.at("close").playing&&player.clips.at("other").playing,"new animation failed to replace only its shared-channel conflicts");
- auto snapshot=panel.Read();Require(!snapshot->animations.at(p.id).at("open").playing&&snapshot->animations.at(p.id).at("close").playing,"replaced group UI state is stale");
+ const auto row=PanelRow(p.id);Require(!row.clips.at("open").playing&&row.clips.at("close").playing,"replaced group UI state is stale");
  Require(ShapeValue(p.id,"$shape")==1,"replacement did not publish the new initial pose");
  Queue(Action::AnimationStop,p.id,"open");Frame(true,0);Require(ShapeValue(p.id,"$shape")==1,"stopping inactive group erased another group's output");
  AdvanceAnimations(.25);Require(std::abs(ShapeValue(p.id,"$shape")-.75)<1e-6,"shared-channel replacement sampling failed");
@@ -456,9 +460,10 @@ variable=$mode
  physical=VK_F7;Frame(true,0);Require(variables.at(p.id).at("$mode")==0,"program key action");Frame(true,0);Require(variables.at(p.id).at("$mode")==0,"program press repeated");
  physical=0;Frame(true,0);panel.open=true;Queue(Action::InvokeAction,p.id,"ActionToggle");Frame(true,0);Require(variables.at(p.id).at("$mode")==1,"program UI action differs from key");
  Queue(Action::Value,p.id,"$actual",1);Queue(Action::Value,p.id,"$private",10);Frame(true,0);Require(variables.at(p.id).at("$actual")==0&&variables.at(p.id).at("$private")==0,"private/computed writes accepted");
- Queue(Action::InvokeAction,p.id,"ActionFail");Frame(true,0);Require(variables.at(p.id).at("$mode")==1&&variables.at(p.id).at("$value")==.2&&panel.Read()->errors.count(p.id),"failed action partially committed");
- Queue(Action::AnimationPlay,p.id,"Pulse");Frame(true,0);AdvanceAnimations(.5);
- Require(variables.at(p.id).at("$value")==.2&&ShapeValue(p.id,"$value")==.5&&panel.Read()->effective.at(p.id).at("$actual")==1,"set/effective values not distinct");
+ Queue(Action::InvokeAction,p.id,"ActionFail");Frame(true,0);Require(variables.at(p.id).at("$mode")==1&&variables.at(p.id).at("$value")==.2&&!PanelRow(p.id).error.empty(),"failed action partially committed");
+ Queue(Action::AnimationPlay,p.id,"Pulse");Frame(true,0);
+ lastPanelPlayback=GetTickCount64()-50;AdvanceAnimations(.5);
+ Require(variables.at(p.id).at("$value")==.2&&ShapeValue(p.id,"$value")==.5&&PanelRow(p.id).effective.at("$actual")==1,"set/effective values not distinct");
  auto oldView=panel.Read();Install({p},true);Require(animations.at(p.id).clips.at("Pulse").time==.5&&ShapeValue(p.id,"$value")==.5,"control-only reload restarted compatible timeline");
  Queue(Action::InvokeAction,p.id,"ActionToggle",0,oldView);Frame(true,0);Require(variables.at(p.id).at("$mode")==1,"stale program UI action crossed F10");
  Queue(Action::InvokeAction,p.id,"ActionSample");Frame(true,0);Require(std::abs(variables.at(p.id).at("$value")-.6)<1e-6&&!animations.at(p.id).clips.at("Pulse").playing,"action did not read animation sample or hand off ownership");
@@ -471,8 +476,8 @@ variable=$mode
  physical=0;Frame(false,0);physical=VK_F7;Frame(false,0);Frame(true,0);Require(variables.at(p.id).at("$mode")==0,"focus synthesized program key edge");
  auto reserved=p;auto bad=std::make_shared<EiemControlProgram::Program>(*p.program);bad->events.front().key={VK_F10,0};reserved.program=bad;bool rejected=false;try{Prepare(Graph({reserved}),EiemGlobalConfig{});}catch(const std::exception&){rejected=true;}Require(rejected,"program event overlaps F10");
  auto recovering=p;auto formula=std::make_shared<EiemControlProgram::Program>(*p.program);formula->parameters.at("$actual").computed=EiemControlProgram::Expression("(1 - $value) / (1 - $value)",p.defaults,"recovering");recovering.program=formula;
- Install({recovering});panel.open=true;Queue(Action::Value,p.id,"$value",1);Frame(true,0);Require(panel.Read()->errors.count(p.id)&&ShapeValue(p.id,"$actual")==1,"failed expression did not retain last effective state");
- Queue(Action::Value,p.id,"$value",.4);Frame(true,0);Require(!panel.Read()->errors.count(p.id)&&ShapeValue(p.id,"$actual")==1,"corrected expression retained stale error");
+ Install({recovering});panel.open=true;Queue(Action::Value,p.id,"$value",1);Frame(true,0);Require(!PanelRow(p.id).error.empty()&&ShapeValue(p.id,"$actual")==1,"failed expression did not retain last effective state");
+ Queue(Action::Value,p.id,"$value",.4);Frame(true,0);Require(PanelRow(p.id).error.empty()&&ShapeValue(p.id,"$actual")==1,"corrected expression retained stale error");
  auto& alpha=p.materialTracks.at("$binding_BindingAlpha");
  Require(alpha.kind=="COLOR"&&alpha.component==3&&RuntimeMaterials::Channel(p.id,"$binding_BindingAlpha",property)&&property==.4,
          "panel command did not update the alpha channel in the same frame");
@@ -570,10 +575,57 @@ void AnimationFailureIsolationChecks(){
  EiemAnimationSamples::Owner owner(source->activity);bool escaped=false;
  try{AdvanceAnimations(.25);}catch(const std::exception&){escaped=true;}
  Require(!escaped&&ShapeValue(good.id,"$shape")==.25,"one Mod sample failure blocked another Mod animation");
- Require(panel.Read()->errors.count(bad.id)&&!panel.Read()->errors.count(good.id),"sample error did not remain local to its Mod");
+ Require(!PanelRow(bad.id).error.empty()&&PanelRow(good.id).error.empty(),"sample error did not remain local to its Mod");
  AdvanceAnimations(.25);Require(ShapeValue(good.id,"$shape")==.5&&reads==1,"bad samples retried I/O or stopped the following Mod on the next frame");
  Install({});panel.open=false;
  std::cout<<"PASS lazy sample failures remain local to one Mod, publish diagnostics and do not retry I/O or interrupt other timelines\n";
+}
+void PlaybackPublicationChecks(){
+ auto animated=Make("PanelPlayback"),plain=Make("PanelIdle");
+ ShapeAnimation clip;clip.id="Once";clip.duration=1;clip.loop=false;clip.autoplay=true;
+ clip.speedVariable="$speed";clip.tracks["$shape"]={0,1};
+ animated.defaults["$speed"]=1;animated.shapeAnimations.emplace(clip.id,clip);
+ panel.open=true;Install({animated,plain});
+ const auto base=panel.Read();
+ lastPanelPlayback=GetTickCount64()-50;
+ AdvanceAnimations(.25);
+ const auto update=panel.ReadPlayback(base);
+ Require(panel.Read()==base&&update&&update->rows.size()==1&&update->rows.count(animated.id),
+         "animation sampling rebuilt the base snapshot or copied an idle Mod");
+ Require(PanelRow(animated.id).effective.at("$shape")==.25&&PanelRow(animated.id).clips.at(clip.id).time==.25,
+         "playback row omitted scalar output or playhead");
+ lastPanelPlayback=GetTickCount64();
+ AdvanceAnimations(.125);
+ Require(panel.ReadPlayback(base)==update&&ShapeValue(animated.id,"$shape")==.375,
+         "panel throttle changed game sampling or republished continuous playback");
+ AdvanceAnimations(1);
+ Require(!PanelRow(animated.id).clips.at(clip.id).playing&&panel.Read()==base,
+         "natural stop did not publish immediately");
+ Install({plain});
+ Require(!panel.ReadPlayback(panel.Read())&&!panel.ReadPlayback(base),
+         "old playback update survived graph publication");
+ panel.open=false;
+}
+void AudioClockPublicationChecks(){
+ auto mod=Make("PanelAudioClock");
+ ShapeAnimation clip;clip.id="Once";clip.duration=1;clip.tracks["$shape"]={0,1};
+ mod.shapeAnimations.emplace(clip.id,clip);
+ auto program=std::make_shared<EiemControlProgram::Program>();
+ program->timelines["TimelineAudioClock"].clips.push_back(clip.id);
+ mod.program=program;
+ panel.open=true;Install({mod});
+ animations.at(mod.id).PlayTimeline(mod,"TimelineAudioClock");
+ PublishPanel();
+ auto base=panel.Read();
+ Require(PanelRow(mod.id).clips.at(clip.id).playing,"audio clock test did not publish playback");
+ lastPanelPlayback=GetTickCount64();
+ const bool ended=SyncAudioTimeline(animationPackages.front(),"TimelineAudioClock",1.0);
+ Require(ended&&animations.at(mod.id).IsIdle(),"terminal audio clock did not end the last timeline");
+ PublishPanelPlayback(ended);
+ AdvanceAnimations(.01);
+ Require(panel.Read()==base&&!PanelRow(mod.id).clips.at(clip.id).playing,
+         "terminal audio clock left an idle player marked as playing in Ins");
+ Install({});panel.open=false;
 }
 void ParameterReloadIdentityChecks(){
  const std::string source="[ParameterOriginal]\nvariable=$x\ndefault=0.2\nmin=0\nmax=1\npublic=true\n";
@@ -607,6 +659,8 @@ void Checks() {
   ExternalControlChecks();
   EffectiveCacheChecks();
   AnimationFailureIsolationChecks();
+  PlaybackPublicationChecks();
+  AudioClockPublicationChecks();
   ParameterReloadIdentityChecks();
   EiemControlPanel::Shortcut shortcut;
   EiemKeyChord insert{VK_INSERT,0};
@@ -739,6 +793,17 @@ void SavedPreferencesChecks() {
   auto changed=p;changed.controls.at("$shape").maximum=.5;
   auto invalid=Prepare(Graph({changed}),EiemGlobalConfig{});MergeLive(invalid,Sample);
   Require(invalid.variables.at(p.id).at("$shape")==0&&preferences.Preview(p).at("$shape")==.9,"rejected/new-domain candidate changed live preference cache or retained invalid value");
+  Require(invalid.variables.at(p.id).at("$switch")==2,"obsolete shape value discarded another valid saved setting");
+  auto stagePackage=changed;stagePackage.root=folder/"StagePrefs";
+  std::filesystem::create_directory(stagePackage.root);
+  auto stageProgram=std::make_shared<EiemControlProgram::Program>();
+  stageProgram->stages.try_emplace("StageSaved");
+  stagePackage.program=stageProgram;
+  EiemEntryPreferences::StageState stage;stage.mode="free";stage.audioVolume=.65;stage.slots["ActorSlotLead"]="squad:1";
+  EiemEntryPreferences::WriteFull(stagePackage.root/"state.ini",{{"$shape",.9},{"$switch",2}},stage,p.id);
+  EiemEntryPreferences stageStore;const auto stageSaved=stageStore.PreviewFull(stagePackage);
+  Require(stageSaved.values.at("$shape")==0&&stageSaved.values.at("$switch")==2&&stageSaved.stage==stage,
+          "previous value domain discarded valid sibling values or Stage preferences");
   Install({},true);Install({p},true);
   Require(variables.at(p.id).at("$shape")==.9,"delete/readd lost queued preferences");preferences.Flush(Log,true);
   EiemEntryPreferences local;Require(local.Load(p).at("$shape")==.9,"saved runtime values not readable");
@@ -758,6 +823,154 @@ void SavedPreferencesChecks() {
   Require(!std::filesystem::exists(p.root),"saving deleted Mod recreated its directory");
   Install({},true);
   std::cout<<"PASS hot addition/readdition saved values, legacy state, compiled controls/UI values, rejected candidate cache isolation, changed domains, reused directory ownership, deleted Mod save refusal\n";
+}
+void StageMultiGroupAudioAndDraftChecks() {
+  auto parent=std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+  auto folder=parent/("eff-stage-multi-smoke-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+  Require(std::filesystem::create_directory(folder),"stage multi fixture already exists");
+  struct Cleanup {std::filesystem::path folder,parent;~Cleanup(){if(folder.parent_path()==parent)std::filesystem::remove_all(folder);}} cleanup{folder,parent};
+
+  auto p=Make("StageMulti");
+  p.root=folder/"StageMulti";
+  std::filesystem::create_directory(p.root);
+  const std::string modIni="[Mod]\nformat=3\nid=StageMulti\ncontrols=ini\nscript_version=3\n";
+  EiemResourceReloadPlan::Save(p.root/"mod.ini",Bytes(modIni.begin(),modIni.end()));
+  p.defaults={{"$switch",0},{"$shape",0},{"$speed_a",1},{"$speed_b",1}};
+  p.controls["$switch"]={u8"开关",0,2};
+  p.persistent={"$switch","$shape","$speed_a","$speed_b"};
+  ShapeAnimation clipA;clipA.id="DanceA";clipA.label="DanceA";clipA.duration=4.0;clipA.speedVariable="$speed_a";clipA.tracks["$shape"]={0,1};
+  ShapeAnimation clipB;clipB.id="DanceB";clipB.label="DanceB";clipB.duration=4.0;clipB.speedVariable="$speed_b";clipB.tracks["$shape"]={1,0};
+  p.shapeAnimations.emplace(clipA.id,clipA);
+  p.shapeAnimations.emplace(clipB.id,clipB);
+  auto prog=std::make_shared<EiemControlProgram::Program>();
+  prog->scriptVersion=3;
+  EiemControlProgram::Program::ActorSlot lead;lead.id="ActorSlotCenter";lead.defaultSource="squad:0";lead.allowSquad=true;lead.allowGame=true;
+  EiemControlProgram::Program::ActorSlot comp;comp.id="ActorSlotLeft";comp.defaultSource="game:chr_0005_chen";comp.allowSquad=true;comp.allowGame=true;
+  prog->actorSlots.emplace(lead.id,lead);
+  prog->actorSlots.emplace(comp.id,comp);
+  EiemControlProgram::Program::Stage stage;
+  stage.id="StageMain";stage.mode=EiemControlProgram::Program::Stage::Mode::Free;
+  stage.maxGroups=12;stage.slots={"ActorSlotCenter","ActorSlotLeft"};
+  prog->stages.emplace(stage.id,stage);
+  EiemControlProgram::Program::Timeline tlA;tlA.stage="StageMain";tlA.clips={"DanceA"};tlA.loop=true;
+  EiemControlProgram::Program::Timeline tlB;tlB.stage="StageMain";tlB.clips={"DanceB"};tlB.loop=true;
+  prog->timelines.emplace("TimelineA",tlA);
+  prog->timelines.emplace("TimelineB",tlB);
+  p.program=prog;
+
+  Install({p},false);
+  panel.open=true;
+  // 1. Pre-select Group 0 cast before creating, then create Group 0 -> immediately persisted to state.ini!
+  Queue(Action::StageSlotAssign,p.id,"ActorSlotCenter|game:chr_0017_yvonne");
+  Queue(Action::StageSlotAssign,p.id,"ActorSlotLeft|game:chr_0026_lastrite");
+  Frame();
+  Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineA");
+  Frame();
+  preferences.Flush(Log,true);
+  {
+    EiemEntryPreferences diskCheck;
+    const auto saved=diskCheck.PreviewFull(p);
+    Require(saved.stage.slots.at("ActorSlotCenter")=="game:chr_0017_yvonne"&&
+            saved.stage.slots.at("ActorSlotLeft")=="game:chr_0026_lastrite",
+            "Group 0 pre-selected initial cast was not persisted on creation");
+  }
+  // 2. Editing a numeric persistent variable via RuntimeControls::Capture MUST NOT wipe [Stage]!
+  Queue(Action::Value,p.id,"$switch",1.0);
+  Frame();
+  preferences.Flush(Log,true);
+  {
+    EiemEntryPreferences diskCheck;
+    const auto saved=diskCheck.PreviewFull(p);
+    Require(std::fabs(saved.values.at("$switch")-1.0)<1e-6&&
+            saved.stage.slots.at("ActorSlotCenter")=="game:chr_0017_yvonne",
+            "saving numeric persistent variable wiped [Stage] preferences");
+  }
+  // 3. Pre-select draft cast for Group #2 (same timeline A) BEFORE creating: no live mutation until create!
+  Queue(Action::StageDraftSlotAssign,p.id,"StageMain|ActorSlotCenter|game:chr_0013_aglina");
+  Queue(Action::StageDraftSlotAssign,p.id,"StageMain|ActorSlotLeft|game:chr_0005_chen");
+  Frame();
+  Require(stageExtraGroups.find({p.id,"StageMain"})==stageExtraGroups.end(),
+          "pre-selecting draft cast spawned an extra group prematurely");
+  Require(stageSlotSelection.at({p.id,"ActorSlotCenter"})=="game:chr_0017_yvonne",
+          "pre-selecting draft cast mutated Group 0");
+  Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineA");
+  Frame();
+  Require(stageExtraGroups.at({p.id,"StageMain"}).size()==1,"extra group #1 was not created");
+  Require(stageSlotSelection.at({p.id,"ActorSlotCenter#g1"})=="game:chr_0013_aglina"&&
+          stageSlotSelection.at({p.id,"ActorSlotLeft#g1"})=="game:chr_0005_chen",
+          "extra group #1 did not consume pre-selected draft cast verbatim");
+  Require(stageDraftSlotSelection.find({p.id,"StageMain|ActorSlotCenter"})==stageDraftSlotSelection.end(),
+          "consumed draft cast was not cleared for next group");
+  // Same-timeline extra group #1 defaults muted to prevent echo, while Group 0 stays enabled.
+  Require(StageGroupAudioEnabled(p.id,"StageMain")&&!StageGroupAudioEnabled(p.id,"StageMain#g1"),
+          "same-timeline extra group did not default to muted while Group 0 stayed audible");
+  // 4. Create Group #3 with DIFFERENT timeline B -> defaults unmuted!
+  Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineB");
+  Frame();
+  Require(StageGroupAudioEnabled(p.id,"StageMain#g2"),
+          "different-timeline extra group did not default to audible");
+  // Toggle per-group audio & volume independently on #g1 and verify snapshot carries both!
+  Queue(Action::StageGroupAudioToggle,p.id,"StageMain#g1",1.0);
+  Queue(Action::StageGroupAudioVolume,p.id,"StageMain#g1",0.45);
+  Queue(Action::StageGroupAudioVolume,p.id,"StageMain",1.35);
+  Frame();
+  const auto snap=panel.Read();
+  Require(StageGroupAudioEnabled(p.id,"StageMain#g1")&&
+          std::fabs(StageGroupAudioVolume(p.id,"StageMain#g1")-0.45)<1e-4&&
+          std::fabs(StageGroupAudioVolume(p.id,"StageMain")-1.35)<1e-4&&
+          snap->stageGroupAudioEnabled.at({p.id,"StageMain#g1"})&&
+          std::fabs(snap->stageGroupAudioVolume.at({p.id,"StageMain#g1"})-0.45)<1e-4,
+          "per-group independent audio toggle/volume mismatch");
+  // 5. Create up to 12 concurrent groups (Group 0 + 11 extra groups), verify 13th is capped by INI max_groups=12!
+  for(int i=0;i<11;++i){
+    Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineB");
+    Frame();
+  }
+  Require(stageExtraGroups.at({p.id,"StageMain"}).size()==11,
+          "max_groups=12 did not allow 12 concurrent groups (1 primary + 11 extra) or failed to cap at 12");
+  // Verify extra groups were NOT persisted to state.ini (Group 0 ONLY!).
+  preferences.Flush(Log,true);
+  {
+    EiemEntryPreferences diskCheck;
+    const auto saved=diskCheck.PreviewFull(p);
+    Require(saved.stage.slots.size()==2&&saved.stage.slots.count("ActorSlotCenter")==1&&
+            saved.stage.slots.count("ActorSlotCenter#g1")==0,
+            "extra group slots leaked into Group-0-only persistence");
+  }
+  // 6. Verify max_groups=0 (unlimited in DLL) allows > 12 groups (e.g., 15 concurrent groups)!
+  prog->stages.at("StageMain").maxGroups=0;
+  Install({p},true);
+  for(int i=0;i<3;++i){
+    Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineB");
+    Frame();
+  }
+  Require(stageExtraGroups.at({p.id,"StageMain"}).size()==14,
+          "max_groups=0 unlimited stage failed to create 15 concurrent groups");
+  // 7. Verify UTF-8 BOM state.ini reads cleanly and AnimationStop cleans extra groups without zombies!
+  {
+    const auto stateFile=p.root/"state.ini";
+    const auto orig=EiemDirectory::Read(stateFile);
+    std::string withBom("\xEF\xBB\xBF",3);
+    withBom.append(orig.begin(),orig.end());
+    EiemResourceReloadPlan::Save(stateFile,Bytes(withBom.begin(),withBom.end()));
+    const auto parsed=EiemEntryPreferences::ReadFull(stateFile,p.id,true);
+    Require(parsed.stage.slots.count("ActorSlotCenter")==1&&parsed.stage.mode==std::string("free"),
+            "UTF-8 BOM state.ini failed to parse cleanly");
+  }
+  Queue(Action::AnimationStop,p.id,"TimelineB");
+  Frame();
+  Require(stageExtraGroups.count({p.id,"StageMain"})==1&&stageExtraGroups.at({p.id,"StageMain"}).size()==1&&
+          stageGroupTimeline.size()==1&&stageGroupTimeline.at({p.id,"StageMain#g1"})=="TimelineA",
+          "AnimationStop on TimelineB left zombie TimelineB groups or disturbed unrelated TimelineA group");
+  // Add a TimelineB extra group alongside TimelineA, then stop StageMain and ensure ALL extra groups clear.
+  Queue(Action::StagePlaybackGroupCreate,p.id,"StageMain|TimelineB");Frame();
+  Require(stageExtraGroups.at({p.id,"StageMain"}).size()==2,"setup extra groups for stage stop");
+  Queue(Action::AnimationStop,p.id,"StageMain");Frame();
+  Require(stageExtraGroups.count({p.id,"StageMain"})==0&&stageGroupTimeline.empty(),
+          "AnimationStop on StageMain left zombie stageExtraGroups entries");
+  panel.open=false;
+  Install({},true);
+  std::cout<<"PASS multi-group stage: Group-0-only persistence without wipe, pre-create draft cast, per-group independent audio, 12-group INI cap, unlimited DLL mode, UTF-8 BOM state.ini & clean AnimationStop\n";
 }
 void KeySettingsChecks(){
   auto folder=std::filesystem::current_path()/"bin"/("control-key-settings-smoke-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
@@ -782,9 +995,15 @@ void KeySettingsChecks(){
 }
 void IniRenderRulesChecks(){
   namespace R=EiemControlRenderRules;
-  auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions");
-  auto functions=EiemDemandNativeAssembly::Author(std::move(catalog)).package;
+  auto dissolveCatalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions/Outfit-Dissolve");
+  auto dissolvePack=EiemDemandNativeAssembly::Author(std::move(dissolveCatalog)).package;
+  dissolvePack.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/dissolvePack.id;
+  auto weatherCatalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions/Character-Weather");
+  auto functions=EiemDemandNativeAssembly::Author(std::move(weatherCatalog)).package;
   functions.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/functions.id;
+  auto physicsCatalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions/Secondary-Physics");
+  auto physicsPack=EiemDemandNativeAssembly::Author(std::move(physicsCatalog)).package;
+  physicsPack.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/physicsPack.id;
   auto model=Make("IniRenderTarget");
   std::string error;
   model.parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
@@ -821,7 +1040,7 @@ do=
   auto globalShortcut=Make("GlobalShortcut");
   globalShortcut.targetIndex.clear();
   panel.modsHidden=false;panel.open=false;physical=0;
-  Install({model,offscreen,globalShortcut,functions});
+  Install({model,offscreen,globalShortcut,dissolvePack,functions,physicsPack});
   shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
   physical=VK_NUMPAD1;Frame(true,0);
   Require(variables.at(offscreen.id).at("$switch")==0&&variables.at(globalShortcut.id).at("$switch")==1,
@@ -847,7 +1066,7 @@ do=
   Require(variables.at(model.id).at("$shape")==.25,"Ins input did not dispatch a parameter Rule");
   panel.open=false;physical=VK_F7;Frame(true,0);
   Require(animations.at(model.id).clips.at("Entry").playing,"conditional key Rule did not start the existing animation");
-  Install({model,functions},true);
+  Install({model,dissolvePack,functions,physicsPack},true);
   Require(variables.at(model.id).at("$shape")==0,"F10 dispatched an input event during state migration");
   panel.open=true;physical=0;
   RefreshCharacterSurface();
@@ -865,17 +1084,17 @@ do=
   Require(characterSurface==EnvironmentBits({{},.5f}),"F11 restore lost the surface override");
   RefreshDissolveRules();
   const auto originalProfile=DissolvesFor(EventSource::Keyboard)->front();
-  Queue(Action::Value,functions.id,"$dissolve_enabled",0);Frame();RefreshDissolveRules();RefreshCharacterSurface();
+  Queue(Action::Value,dissolvePack.id,"$dissolve_enabled",0);Frame();RefreshDissolveRules();RefreshCharacterSurface();
   Require(!DissolveProfileActive(originalProfile)&&!DissolvesFor(EventSource::Keyboard)&&
           characterSurface==EnvironmentBits({{},.5f})&&
-          functions.program->globalCloths.front().enabled->Evaluate(EffectiveValues(functions.id)),
+          physicsPack.program->globalCloths.front().enabled->Evaluate(EffectiveValues(physicsPack.id)),
           "turning off dissolve affected another feature or left its transition active");
-  Install({model,functions},true);
-  Require(EffectiveValues(functions.id).at("$dissolve_enabled")==0,"F10 restored the default dissolve switch");
+  Install({model,dissolvePack,functions,physicsPack},true);
+  Require(EffectiveValues(dissolvePack.id).at("$dissolve_enabled")==0,"F10 restored the default dissolve switch");
   physical=VK_NUMPAD1;panel.open=false;Frame(true,0);
   Require(partTransitions.empty()&&variables.at(model.id).at("$switch")==1,
           "turning off dissolve suppressed the ordinary outfit shortcut");
-  physical=0;panel.open=true;Queue(Action::Value,functions.id,"$dissolve_enabled",1);Frame(true,0);
+  physical=0;panel.open=true;Queue(Action::Value,dissolvePack.id,"$dissolve_enabled",1);Frame(true,0);
   physical=VK_NUMPAD1;panel.open=false;Frame(true,0);
   Require(variables.at(model.id).at("$switch")==2&&!partTransitions.at({model.id,"PartOutfit"}).visible,
           "reenabling dissolve did not restore the outfit transition");
@@ -904,7 +1123,7 @@ do=$switch = 1
   auto program=EiemControlProgram::Declare(sections,model.defaults,model.persistent);
   EiemControlProgram::Compile(*program,sections,model.defaults,{clip.id});
   model.program=std::move(program);
-  auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions");
+  auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions/Outfit-Dissolve");
   auto functions=EiemDemandNativeAssembly::Author(std::move(catalog)).package;
   const auto transition=functions.program->rawSections.at("TransitionOutfit");
   const auto makeRules=[&](const std::string& source){
@@ -1729,6 +1948,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");EiemOfflinePackage::Writer writer;EiemOfflinePackage::WriteAuthor(writer,p);EiemOfflinePackage::Reader reader{writer.b};auto roundtrip=EiemOfflinePackage::ReadAuthor(reader,p.root.parent_path());Require(reader.p==writer.b.size()&&roundtrip.shapeAnimations.size()==1&&roundtrip.shapeAnimations.begin()->second.tracks==clip.tracks,"compiled author animation roundtrip");std::cout<<"PASS Python/C++ animation package and offline author roundtrip\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::StageMultiGroupAudioAndDraftChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

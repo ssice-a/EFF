@@ -291,7 +291,8 @@ def _decode_bone_animation_payload(payload, label):
 def _controls_resource(mod_id, parts, switches, material_clips, effects,
                        state_defaults=None, persistent_states=None,
                        key_bindings=None, bone_animations=(), return_state=False,
-                       preserved_controls=None, preserved_bindings=None, effect_bundle_paths=None):
+                       preserved_controls=None, preserved_bindings=None, effect_bundle_paths=None,
+                       camera_animations=(), audio_tracks=()):
     preserve_state = state_defaults is not None
     defaults = {key: float(value) for key, value in (state_defaults or {}).items()}
     persistent = set(persistent_states or ()) if preserve_state else set()
@@ -558,6 +559,69 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                     not (clip['tracks'].keys() & material_tracks.keys()),
                     'game rig Animation supports sampled bone, facial, and Part shape tracks: ' + clip['id'])
 
+    for source in camera_animations:
+        identity = _identifier(source['id'])
+        transforms = source['transforms']
+        fovs = source['fovs']
+        nears = source.get('nears')
+        space = source.get('space', 'stage')
+        height_ref = float(source.get('height_ref', 0.0))
+        cuts = [int(c) for c in source.get('cuts', ())]
+        require((space in ('stage', 'actor') or (isinstance(space, str) and space.startswith('ActorSlot') and len(space) > 9)) and
+                math.isfinite(height_ref) and (height_ref == 0.0 or 0.0 < height_ref < 10.0),
+                'Camera animation space/height_ref invalid: ' + identity)
+        require(len(transforms) >= 2 and len(fovs) == len(transforms) and
+                (nears is None or len(nears) == len(transforms)),
+                'Camera animation sample counts differ: ' + identity)
+        for sample in transforms:
+            require(len(sample) == 10 and all(math.isfinite(v) for v in sample) and
+                    abs(sum(v * v for v in sample[3:7]) - 1.0) <= 0.001,
+                    'Camera animation transform sample invalid: ' + identity)
+        require(all(math.isfinite(v) and 1.0 <= v <= 179.0 for v in fovs),
+                'Camera animation FOV outside [1, 179]: ' + identity)
+        if nears is not None:
+            require(all(math.isfinite(v) and v > 0.0 for v in nears),
+                    'Camera animation near clip must be positive: ' + identity)
+        for i, cut in enumerate(cuts):
+            require(0 <= cut < len(transforms) - 1 and (i == 0 or cut > cuts[i - 1]),
+                    'Camera animation cut frames must be strictly increasing within segment count: ' + identity)
+        animation = merge_animation(
+            identity, source.get('label', identity), source.get('key', ''),
+            float(source['duration']), float(source.get('speed', 1.0)),
+            bool(source.get('loop', True)), bool(source.get('autoplay', False)),
+            len(transforms),
+            source.get('speedVariable') if identity not in animations else None,
+            source.get('sample_rate'), source.get('_groupIdentity'))
+        require('camera' not in animation, 'duplicate Camera track on Animation: ' + identity)
+        animation['camera'] = dict(transforms=transforms, fovs=fovs, nears=nears,
+                                   space=space, height_ref=height_ref, cuts=cuts)
+
+    audio_entries = {}
+    for source in audio_tracks:
+        raw_id = _identifier(source['id'])
+        section_id = raw_id if raw_id.startswith('Audio') else 'Audio' + raw_id
+        require(len(section_id) > 5 and section_id not in audio_entries,
+                'Audio section ID invalid or duplicated: ' + section_id)
+        src_path = Path(source['sourcePath'])
+        require(src_path.is_file(), 'Audio source file missing: ' + str(src_path))
+        size = src_path.stat().st_size
+        require(0 < size <= 256 * 1024 * 1024, 'Audio file empty or exceeds 256 MiB: ' + str(src_path))
+        duration = float(source['duration'])
+        volume = float(source.get('volume', 1.0))
+        offset = float(source.get('offset', 0.0))
+        require(math.isfinite(duration) and duration > 0.0 and
+                math.isfinite(volume) and 0.0 <= volume <= 2.0 and
+                math.isfinite(offset) and abs(offset) <= 3600.0, 'Audio timing/volume invalid: ' + section_id)
+        key_text = source.get('key', '')
+        if key_text:
+            _key_chord(key_text)
+        audio_entries[section_id] = dict(
+            id=section_id, sourcePath=str(src_path), label=source.get('label') or section_id,
+            duration=duration, volume=volume, offset=offset,
+            loop=bool(source.get('loop', False)), autoplay=bool(source.get('autoplay', False)),
+            mute_game_bgm=bool(source.get('mute_game_bgm', False)), key=key_text,
+            bind_clip=source.get('bind_clip', ''), master=bool(source.get('master', True)))
+
     effect_state = {}
     effect_bundle_labels = {}
     for effect in effects:
@@ -649,10 +713,12 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                     bindings=bindings, parts=runtime_parts, animations=animations,
                     animation_groups=animation_groups, switch_values=switch_values,
                     material_ids=material_ids, material_tracks=material_tracks,
-                    effects=effect_state, authored_defaults=authored_defaults,
+                    effects=effect_state, audio=audio_entries, authored_defaults=authored_defaults,
                     authored_controls=authored_controls)
 
-    require(not any(c.get('nativeOutputs') or c.get('faceTracks') for c in animations.values()) and not any(e.get('authorHierarchy') for e in effect_state.values()), 'author Transform/native animations require controls=ini')
+    require(not any(c.get('nativeOutputs') or c.get('faceTracks') or c.get('camera') for c in animations.values()) and
+            not audio_entries and not any(e.get('authorHierarchy') for e in effect_state.values()),
+            'author Transform/native/camera/audio animations require controls=ini')
     writer = _ControlWriter()
     writer.string(CONTROLS_METADATA_STRUCTURE)
     writer.integer(6)
@@ -843,7 +909,7 @@ def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, res
             continue
         base = re.sub(r'(?:_?[0-9a-fA-F]{12,})+', '', section).rstrip('_.-') or 'Resource'
         bare_prefixes = {
-            'Animation', 'SourceSlots', 'Timeline', 'AttachEffect', 'ReplaceEffect',
+            'Animation', 'Audio', 'SourceSlots', 'Timeline', 'AttachEffect', 'ReplaceEffect',
             'Bone', 'Rule', 'Transition', 'ClothProfile', 'Material', 'Texture',
             'Mesh', 'Part', 'Replace', 'Resource', 'ResourceEffect', 'ResourceEffectAuthor',
         }
@@ -865,11 +931,25 @@ def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, res
         aliases[variable] = candidate;used.add(candidate)
     def variables_in(value):
         return re.sub(r'\$[A-Za-z_][A-Za-z0-9_]*', lambda m: aliases.get(m[0], m[0]), value)
-    def reference(value):
+    def clip_token(tok):
+        if tok in aliases:return aliases[tok]
+        anim = 'Animation' + tok
+        if anim in aliases:return aliases[anim][len('Animation'):]
+        return tok
+    def key_ref(section, key):
+        if section.startswith('Timeline') and key.startswith('slot.'):
+            slot = key[5:]
+            return 'slot.' + aliases.get(slot, slot)
+        return variables_in(key)
+    def reference(section, key, value):
         # Exact scalar/list references only; never rewrite file paths or labels.
+        if section.startswith('Timeline') and (key == 'clips' or key == 'master' or key.startswith('slot.')):
+            return ','.join(clip_token(v.strip()) for v in value.split(','))
+        if section.startswith('Variant') and (key == 'default' or key.startswith('profile.')):
+            return clip_token(value.strip())
         if value in aliases:return aliases[value]
         return ','.join(aliases.get(v, v) for v in value.split(',')) if ',' in value else variables_in(value)
-    rows = [(aliases.get(section, section), {variables_in(k): reference(v) for k, v in ini[section].items()})
+    rows = [(aliases.get(section, section), {key_ref(section, k): reference(section, k, v) for k, v in ini[section].items()})
             for section in ini.sections()]
     for old, new in list(aliases.items()):
         if old not in ini or not old.startswith('Material') or old.startswith(('MaterialTrack', 'MaterialAnimation')):continue
@@ -1024,9 +1104,7 @@ def _part_material_scope(values, section, source_slots, visible_by_default=False
     bindings = _material_bindings(values, section, "material_binding.")
     if scope is None:
         require(not bindings, "Part Material bindings require a scope: " + section)
-        visible = (visible_by_default and values.get("material") and
-                   values.get("additive", "false") not in ("true", "1"))
-        return "visible" if visible else None, bindings
+        return None, bindings
     require(values.get("material"), "Part material_scope requires material: " + section)
     if scope.startswith('SourceSlots'):
         require(scope in source_slots, "Part SourceSlots reference is unresolved: " + section + "/" + scope)
@@ -1151,10 +1229,11 @@ def read_controls_ini(root, ini, native_library=None):
         require(str(value).lower() in ('0', '1', 'false', 'true'), 'INI boolean differs')
         return str(value).lower() in ('1', 'true')
     defaults, persistent, controls, bindings = {}, set(), {}, []
-    animations, material_tracks, effects, parts = {}, {}, {}, {}
+    animations, material_tracks, effects, parts, audio_tracks = {}, {}, {}, {}, {}
     skeleton_paths = {}
     hierarchies=read_hierarchies(ini)
     script_version = ini.get('Mod', 'script_version', fallback='')
+    script_version_int = int(script_version or '0')
     program = None
     for name, value in ini['Constants'].items() if 'Constants' in ini else ():
         persist = name.startswith('persist ')
@@ -1165,7 +1244,9 @@ def read_controls_ini(root, ini, native_library=None):
         if persist:
             persistent.add(variable)
     if script_version or any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
-                         'Dissolve', 'CharacterSurface', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline')) for s in ini.sections()):
+                         'Dissolve', 'CharacterSurface', 'Rule', 'Transition', 'ClothProfile',
+                         'Bone', 'Timeline', 'Audio', 'RigProfile', 'Variant',
+                         'Stage', 'ActorSlot', 'ActorPrefab', 'Contact')) for s in ini.sections()):
         from .control_program import describe
         source = (root / 'mod.ini').read_text(encoding='utf-8-sig')
         program = describe(source, native_library)
@@ -1249,8 +1330,52 @@ def read_controls_ini(root, ini, native_library=None):
                     defaults[variable] == speed, 'INI animation timing/control differs')
             if row.get('key'):
                 _key_chord(row['key'])
+            camera_keys = {k for k in row if k.startswith('camera.')}
+            camera_data = None
+            camera_scalar_indices = set()
+            camera_bone_indices = set()
+            if camera_keys:
+                require(script_version_int >= 3, 'Camera animation requires script_version=3')
+                allowed_cam = {'camera.transform', 'camera.fov', 'camera.near', 'camera.space', 'camera.height_ref', 'camera.cuts'}
+                require(camera_keys <= allowed_cam and 'camera.transform' in row and 'camera.fov' in row,
+                        'INI camera fields invalid or incomplete: ' + section)
+                cam_tr = int(row['camera.transform'])
+                cam_fov = int(row['camera.fov'])
+                cam_near = int(row['camera.near']) if 'camera.near' in row else None
+                require(0 <= cam_tr < len(bone) and 0 <= cam_fov < len(scalar) and
+                        (cam_near is None or (0 <= cam_near < len(scalar) and cam_near != cam_fov)),
+                        'INI camera channel index out of range: ' + section)
+                camera_bone_indices.add(cam_tr)
+                camera_scalar_indices.add(cam_fov)
+                if cam_near is not None:
+                    camera_scalar_indices.add(cam_near)
+                cam_space = row.get('camera.space', 'stage')
+                cam_height_ref = number(row['camera.height_ref']) if 'camera.height_ref' in row else 0.0
+                require((cam_space in ('stage', 'actor') or (cam_space.startswith('ActorSlot') and len(cam_space) > 9)) and
+                        (('camera.height_ref' not in row) or (0.0 < cam_height_ref < 10.0)),
+                        'INI camera space or height_ref invalid: ' + section)
+                cam_cuts = []
+                if row.get('camera.cuts'):
+                    for token in row['camera.cuts'].split(','):
+                        token = token.strip()
+                        require(token.isdecimal(), 'INI camera.cuts invalid: ' + section)
+                        cam_cuts.append(int(token))
+                tr_vals = bone[cam_tr]
+                fov_vals = scalar[cam_fov]
+                near_vals = scalar[cam_near] if cam_near is not None else None
+                require(all(abs(sum(v * v for v in s[3:7]) - 1) <= .001 for s in tr_vals),
+                        'INI camera transform rotation differs: ' + section)
+                require(all(1.0 <= v <= 179.0 for v in fov_vals), 'INI camera FOV outside [1, 179]: ' + section)
+                if near_vals is not None:
+                    require(all(v > 0.0 for v in near_vals), 'INI camera near clip must be positive: ' + section)
+                for idx, cut in enumerate(cam_cuts):
+                    require(0 <= cut < len(tr_vals) - 1 and (idx == 0 or cut > cam_cuts[idx - 1]),
+                            'INI camera cut frame invalid: ' + section)
+                camera_data = dict(transforms=tr_vals, fovs=fov_vals, nears=near_vals,
+                                   space=cam_space, height_ref=cam_height_ref, cuts=cam_cuts)
             face_indices = {int(k.split('.')[1]) for k in row if k.startswith('face.')}
-            require(len(face_indices) <= 128 and face_indices <= set(range(len(scalar))) and
+            require(not (face_indices & camera_scalar_indices) and
+                    len(face_indices) <= 128 and face_indices <= set(range(len(scalar))) and
                     {k for k in row if k.startswith('face.')} ==
                     {'face.' + str(i) + '.' + f for i in face_indices for f in ('skeleton','control')},
                     'INI facial channel indices differ')
@@ -1264,7 +1389,7 @@ def read_controls_ini(root, ini, native_library=None):
                         'INI facial channel target or weight differs')
                 seen_faces.add((skeleton, control))
                 faces.append(dict(skeleton=skeleton, control=control, samples=scalar[i]))
-            other_indices = set(range(len(scalar))) - face_indices
+            other_indices = set(range(len(scalar))) - face_indices - camera_scalar_indices
             tracks = {row['track.' + str(i)]: scalar[i] for i in sorted(other_indices)}
             require({k for k in row if k.startswith('track.')} ==
                     {'track.' + str(i) for i in other_indices}, 'INI animation scalar index is absent')
@@ -1279,7 +1404,9 @@ def read_controls_ini(root, ini, native_library=None):
             bone_indices = {int(k.split('.')[1]) for k in row if k.startswith('bone.')} | set(resource_bindings)
             transform_indices = {int(k.split('.')[1]) for k in row if k.startswith('transform.')}
             require(not (bone_indices & transform_indices) and
-                    bone_indices | transform_indices == set(range(len(bone))),
+                    not (bone_indices & camera_bone_indices) and
+                    not (transform_indices & camera_bone_indices) and
+                    bone_indices | transform_indices | camera_bone_indices == set(range(len(bone))),
                     'INI animation transform channel indices differ')
             require({k for k in row if k.startswith('bone.')} ==
                     {'bone.' + str(i) + '.' + field for i in bone_indices - set(resource_bindings) for field in ('skeleton', 'path')},
@@ -1288,6 +1415,8 @@ def read_controls_ini(root, ini, native_library=None):
                     {'transform.' + str(i) + '.' + field for i in transform_indices for field in ('hierarchy', 'path')},
                     'INI animation Transform binding fields differ')
             for i, values in enumerate(bone):
+                if i in camera_bone_indices:
+                    continue
                 if i in bone_indices:
                     prefix = 'bone.' + str(i) + '.'
                     if i in resource_bindings:
@@ -1340,8 +1469,31 @@ def read_controls_ini(root, ini, native_library=None):
                 nativeOutputs=outputs)
             if faces:
                 animations[identity]['faceTracks'] = faces
+            if camera_data is not None:
+                animations[identity]['camera'] = camera_data
             if clock != 'eff':
                 animations[identity]['clock'] = clock
+        elif section.startswith('Audio'):
+            require(script_version_int >= 3 and len(section) > 5,
+                    'Audio requires script_version=3 and a named section: ' + section)
+            allowed_audio = {'resource', 'duration', 'label', 'volume', 'offset', 'loop', 'autoplay', 'mute_game_bgm', 'key'}
+            require(set(row) <= allowed_audio and 'resource' in row and 'duration' in row,
+                    'INI Audio fields invalid or incomplete: ' + section)
+            res = row['resource']
+            require(res in ini and ini[res].get('type') == 'audio', 'INI Audio resource unresolved: ' + res)
+            audio_file = file(ini[res]['path'])
+            require(0 < audio_file.stat().st_size <= 256 * 1024 * 1024, 'INI Audio file empty or exceeds 256 MiB: ' + section)
+            duration = number(row['duration'])
+            volume = number(row.get('volume', '1'))
+            offset = number(row.get('offset', '0'))
+            require(duration > 0.0 and 0.0 <= volume <= 2.0 and abs(offset) <= 3600.0, 'INI Audio timing/volume invalid: ' + section)
+            if row.get('key'):
+                _key_chord(row['key'])
+            audio_tracks[section] = dict(
+                id=section, resource=res, path=ini[res]['path'],
+                label=row.get('label', section), duration=duration, volume=volume, offset=offset,
+                loop=boolean(row.get('loop', '0')), autoplay=boolean(row.get('autoplay', '0')),
+                mute_game_bgm=boolean(row.get('mute_game_bgm', '0')), key=row.get('key', ''))
         elif section.startswith('EffectAttachment') and not row.get('path'):
             variable = row['variable']
             require(variable in controls and controls[variable]['minimum'] == 0 and
@@ -1483,7 +1635,7 @@ def read_controls_ini(root, ini, native_library=None):
     speeds = [clip['speedVariable'] for clip in animations.values()]
     require(len(set(speeds)) == len(speeds), 'INI animation speed variables alias another group')
     return dict(defaults=defaults, persistent=persistent, controls=controls, bindings=bindings,
-                parts=parts, animations=animations, material_tracks=material_tracks, effects=effects,hierarchies=hierarchies,
+                parts=parts, animations=animations, audio=audio_tracks, material_tracks=material_tracks, effects=effects,hierarchies=hierarchies,
                 program_source=program['source'] if program else {},
                 material_sample_rules={b['id']: b['variable'] for b in program['bindings'] if b.get('sampled')}
                 if program else {},
@@ -1594,7 +1746,9 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
         writer = _ControlWriter()
         writer.string('EFF_ANIMATION_SAMPLES/1')
         faces = clip.get('faceTracks', ())
-        writer.integer(len(clip['tracks']) + len(faces))
+        cam = clip.get('camera')
+        cam_scalars = (1 + (1 if cam.get('nears') is not None else 0)) if cam else 0
+        writer.integer(len(clip['tracks']) + len(faces) + cam_scalars)
         values = dict(label=clip['label'] or identity, duration=_number(clip['duration']),
                       speed_variable=clip['speedVariable'], speed=_number(clip['speed']),
                       loop=str(int(clip['loop'])), autoplay=str(int(clip['autoplay'])),
@@ -1614,7 +1768,17 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             values[prefix+'control'] = track['control']
             writer.integer(len(track['samples']))
             writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
-        writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())))
+        if cam:
+            fov_channel = len(clip['tracks']) + len(faces)
+            values['camera.fov'] = str(fov_channel)
+            writer.integer(len(cam['fovs']))
+            writer.data.extend(struct.pack(f"<{len(cam['fovs'])}d", *cam['fovs']))
+            if cam.get('nears') is not None:
+                near_channel = fov_channel + 1
+                values['camera.near'] = str(near_channel)
+                writer.integer(len(cam['nears']))
+                writer.data.extend(struct.pack(f"<{len(cam['nears'])}d", *cam['nears']))
+        writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())) + (1 if cam else 0))
         for index, track in enumerate(clip['boneTracks']):
             writer.integer(len(track['samples']))
             for sample in track['samples']:
@@ -1627,6 +1791,17 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             writer.integer(len(track['samples']))
             for sample in track['samples']:
                 writer.data.extend(struct.pack('<10d', *sample))
+        if cam:
+            cam_channel = transform_offset + len(clip.get('transformTracks', ()))
+            values['camera.transform'] = str(cam_channel)
+            values['camera.space'] = cam['space']
+            if cam.get('height_ref', 0.0) > 0.0:
+                values['camera.height_ref'] = _number(cam['height_ref'])
+            if cam.get('cuts'):
+                values['camera.cuts'] = ','.join(str(int(c)) for c in cam['cuts'])
+            writer.integer(len(cam['transforms']))
+            for sample in cam['transforms']:
+                writer.data.extend(struct.pack('<10d', *sample))
         for index, output in enumerate(clip.get('nativeOutputs', ())):
             prefix='native.'+str(index)+'.'
             resource='ResourceNativeAnimation_'+_identifier(identity)+'_'+_identifier(output['hierarchy'])
@@ -1634,7 +1809,7 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             target=Path(root)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(output['data'])
             ini[resource]={'type':'animation-clip','path':relative}
             values.update({prefix+'hierarchy':output['hierarchy'],prefix+'resource':resource,prefix+'asset':output['asset']})
-        if not clip['tracks'] and not clip['boneTracks'] and not clip.get('transformTracks') and not faces:
+        if not clip['tracks'] and not clip['boneTracks'] and not clip.get('transformTracks') and not faces and not cam:
             ini['Animation'+_identifier(identity)]=values
             continue
         relative = paths[identity]
@@ -1674,6 +1849,41 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
         ini[sample_id] = {'type': 'animation-samples', 'path': relative}
         values['samples'] = sample_id
         ini['Animation' + _identifier(identity)] = values
+    audio_map = state.get('audio', {})
+    if audio_map:
+        used_audio = set()
+        for section_id, entry in sorted(audio_map.items()):
+            src = Path(entry['sourcePath'])
+            ext = src.suffix.lower() or '.wav'
+            stem = _resource_stem(entry['label'], section_id)
+            candidate, suffix = stem, 2
+            while ('audio/' + candidate + ext).casefold() in used_audio:
+                candidate = f'{stem}_{suffix}'; suffix += 1
+            relative = 'audio/' + candidate + ext
+            used_audio.add(relative.casefold())
+            dest = Path(root) / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+            res_id = 'Resource' + section_id
+            ini[res_id] = {'type': 'audio', 'path': relative}
+            values = dict(resource=res_id, label=entry['label'], duration=_number(entry['duration']),
+                          volume=_number(entry['volume']), loop=str(int(entry['loop'])),
+                          autoplay=str(int(entry['autoplay'])),
+                          mute_game_bgm=str(int(entry['mute_game_bgm'])))
+            if entry['offset'] != 0.0:
+                values['offset'] = _number(entry['offset'])
+            if entry['key']:
+                values['key'] = entry['key']
+            ini[section_id] = values
+            bind_clip = entry.get('bind_clip', '')
+            if bind_clip and bind_clip in state['animations']:
+                tl_id = 'Timeline_' + _identifier(bind_clip)
+                if tl_id not in ini:
+                    tl_values = {'clips': f'{_identifier(bind_clip)},{section_id}',
+                                 'loop': str(int(state['animations'][bind_clip]['loop']))}
+                    if entry.get('master', True):
+                        tl_values['master'] = section_id
+                    ini[tl_id] = tl_values
     for identity, effect in sorted(state['effects'].items()):
         public_id = (effect_ids or {}).get(identity, _identifier(identity))
         section = ('ReplaceEffect' if not effect['targetPath'] else 'AttachEffect') + public_id
@@ -1813,7 +2023,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
                             control_program_source=None, extra_resources=None, animation_library=None,
                             shortcut_actions=(), script_version=0, existing_paths=None,
                             published_ids=None, reserved_ids=(), existing_effects=None,
-                            part_mesh_ids=None):
+                            part_mesh_ids=None, camera_animations=(), audio_tracks=()):
     """Write one final Format 3 author directory from typed Blender records."""
     import hashlib
     import os
@@ -1838,12 +2048,14 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     ini.optionxform = str
     ini["Mod"] = {"format": "3", "id": mod_id, "controls": "ini", "assembly_version": "1",
                    "key_switch_enabled": "1" if key_switch_enabled else "0"}
+    if (camera_animations or audio_tracks) and script_version < 3:
+        script_version = 3
     if script_version:
         from .control_program import script_version as supported_script_version
-        require(script_version in (1, 2) and supported_script_version(animation_library) >= script_version,
+        require(script_version in (1, 2, 3) and supported_script_version(animation_library) >= script_version,
                 f'INI v{script_version} requires the current EFF shared author tools')
         ini['Mod']['script_version'] = str(script_version)
-    require(mod_type in ("", "effect"), "Format 3 Mod type is invalid")
+    require(mod_type in ("", "effect", "logic"), "Format 3 Mod type is invalid")
     if mod_type:
         ini["Mod"]["type"] = mod_type
     ini["Constants"] = {}
@@ -2000,7 +2212,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             values["material"] = material_id
         material_bindings = part.get("materialBindings", ())
         scope = part.get("materialScope")
-        if scope and (scope != "visible" or additive or material_bindings):
+        if scope and (scope != "legacy" or material_bindings):
             values["material_scope"] = scope
         for index, identities in enumerate(material_bindings):
             for field, identity in zip(("mesh.path", "mesh.asset", "material.path", "material.asset"), identities):
@@ -2120,9 +2332,10 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             repr(sorted(referenced_skeletons - skeleton_ids)))
     require(retargets_by_skeleton.keys() <= referenced_skeletons,
             "Format 3 retarget Skeleton is not used by any Mesh")
-    require({_identifier(animation["skeleton"]) for animation in bone_animations}
-            <= referenced_skeletons | game_skeletons,
-            "Format 3 Animation Skeleton is not used by any Mesh or Part")
+    if mod_type != "logic" and script_version < 3:
+        require({_identifier(animation["skeleton"]) for animation in bone_animations}
+                <= referenced_skeletons | game_skeletons,
+                "Format 3 Animation Skeleton is not used by any Mesh or Part")
 
     animation_ids = set()
     for animation in bone_animations:
@@ -2232,7 +2445,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         state_defaults=state_defaults, persistent_states=persistent_states,
         key_bindings=key_bindings, bone_animations=bone_animations, return_state=True,
         preserved_controls=preserved_controls, preserved_bindings=preserved_bindings,
-        effect_bundle_paths=effect_bundle_paths)
+        effect_bundle_paths=effect_bundle_paths,
+        camera_animations=camera_animations, audio_tracks=audio_tracks)
     if shortcut_actions:
         owned_animations = {row[3] for row in shortcut_actions
                             if len(row) >= 6 and row[2] in ('play', 'pause', 'stop')}
@@ -2274,9 +2488,10 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         extra = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         extra.optionxform = str
         extra.read_string(text)
-        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline'))
+        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline', 'Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'Contact'))
+                    or (s.startswith('Resource') and extra[s].get('type') == 'actor-prefab')
                     for s in extra.sections()),
-                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile/Bone/Timeline sections')
+                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile/Bone/Timeline/Audio/RigProfile/Variant/Stage/ActorSlot/ActorPrefab/Contact or actor-prefab Resource sections')
         require(not set(extra.sections()) & set(ini.sections()), 'Control program section ID collision')
         occupied.update(extra.sections())
         text = _widget_control_program_source(text, extra, state)
@@ -3040,6 +3255,11 @@ def read_format3_directory(root, native_library=None):
         if section.startswith(('Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline')):
             require(ini['Mod'].get('controls', 'ini') == 'ini', 'Rules require controls=ini: ' + section)
             continue
+        if section.startswith(('Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'Contact')):
+            require(ini['Mod'].get('controls', 'ini') == 'ini' and
+                    int(ini.get('Mod', 'script_version', fallback='0') or '0') >= 3,
+                    'v3 section requires controls=ini and script_version=3: ' + section)
+            continue
         if section in ("Mod", "Constants") or section.startswith(("Part", "Replace", "AttachEffect", "Key", "Control", "ShapeControl", "Animation", "MaterialTrack", "Parameter", "Action", "Event", "Binding", "UI", "Hierarchy")):
             continue
         expected_kind = None
@@ -3058,7 +3278,11 @@ def read_format3_directory(root, native_library=None):
         elif section.startswith("Resource"):
             resource_type = ini[section].get("type", "")
             expected_kind = {"physics": 4, "effect": 5, "controls": 6,
-                             "effect-author": 7, "skeleton": 8, "animation-samples": 9,"animation-clip": 10}.get(resource_type)
+                             "effect-author": 7, "skeleton": 8, "animation-samples": 9,
+                             "animation-clip": 10, "audio": 11, "actor-prefab": 12}.get(resource_type)
+            if resource_type in ("audio", "actor-prefab"):
+                require(int(ini.get('Mod', 'script_version', fallback='0') or '0') >= 3,
+                        'Audio/actor-prefab resource requires script_version=3: ' + section)
             require(expected_kind is not None, "format-3 Resource type is invalid: " + section)
         require(expected_kind is not None, "unknown format-3 resource section: " + section)
         path = ini[section].get("path")
@@ -3096,6 +3320,14 @@ def read_format3_directory(root, native_library=None):
             require((root/relative).stat().st_size>=48, "native Animation resource truncated")
             continue
         if kind == 9:
+            continue
+        if kind == 11:
+            size = (root / relative).stat().st_size
+            require(0 < size <= 256 * 1024 * 1024, "format-3 Audio file empty or exceeds 256 MiB: " + relative)
+            continue
+        if kind == 12:
+            size = (root / relative).stat().st_size
+            require(48 <= size <= 256 * 1024 * 1024, "format-3 ActorPrefab bundle invalid size: " + relative)
             continue
         metadata, payload_bytes = _validate_effres(root / relative, kind)
         resource_metadata[relative] = (metadata, payload_bytes)
@@ -3173,8 +3405,23 @@ def read_format3_directory(root, native_library=None):
     require(control_mode in ('ini', 'resource') and (control_mode == 'ini' or 'ResourceControls' in ini),
             'format-3 controls mode or ResourceControls is invalid')
     if mod_type == 'logic':
-        require(control_mode == 'ini' and not resources and not any(
-                section.startswith(('Part', 'Replace', 'EffectAttachment', 'AttachEffect', 'Texture')) for section in ini.sections()),
+        script_v = int(ini.get('Mod', 'script_version', fallback='0') or '0')
+        prefab_parts = set()
+        has_actor_prefabs = False
+        for s in ini.sections():
+            if s.startswith('ActorPrefab'):
+                has_actor_prefabs = True
+                if ini[s].get('parts'):
+                    prefab_parts.update(p.strip() for p in ini[s]['parts'].split(',') if p.strip())
+        allowed_kinds = {8, 9, 11, 12} | ({1, 2, 3} if has_actor_prefabs else set())
+        only_logic_resources = script_v >= 3 and all(kind in allowed_kinds for kind in resources.values())
+        non_prefab_parts = [s for s in ini.sections() if s.startswith('Part') and s not in prefab_parts]
+        disallowed_sections = any(
+            section.startswith(('Replace', 'EffectAttachment', 'AttachEffect')) or
+            (section.startswith('Texture') and not has_actor_prefabs)
+            for section in ini.sections())
+        require(control_mode == 'ini' and (not resources or only_logic_resources) and
+                not non_prefab_parts and not disallowed_sections,
                 'logic Mod requires inline controls and cannot declare replacement resources')
     if control_mode == 'ini':
         controls = read_controls_ini(root, ini, native_library)
@@ -3190,7 +3437,7 @@ def read_format3_directory(root, native_library=None):
         forbidden.extend(section for section in ini.sections()
                          if section.startswith("Resource") and
                          ini[section].get("type", "") not in
-                          {"controls", "effect", "effect-author", "animation-samples", "animation-clip"})
+                          {"controls", "effect", "effect-author", "animation-samples", "animation-clip", "audio"})
         require(effect_sections and not forbidden,
                 "standalone Format 3 Effect Mod contains character resources or no effects")
     return dict(format=3, modId=ini["Mod"]["id"], modType=mod_type, _files=files)

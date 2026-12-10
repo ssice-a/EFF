@@ -58,6 +58,20 @@ struct Methods {
   void *parent = nullptr, *position = nullptr, *rotation = nullptr, *scale = nullptr;
   void *getRotation = nullptr;
   void *getPosition = nullptr, *getScale = nullptr;
+  // Optional zero-boxing direct UnityEngine.Transform icalls (gracefully fall back to Call/Scalar if absent).
+  void (*setLocalPosIcall)(void*, const float*) = nullptr;
+  void (*setLocalRotIcall)(void*, const float*) = nullptr;
+  void (*setLocalScaleIcall)(void*, const float*) = nullptr;
+  void (*setLocalPosRotIcall)(void*, const float*, const float*) = nullptr;
+  void (*getLocalPosIcall)(void*, float*) = nullptr;
+  void (*getLocalRotIcall)(void*, float*) = nullptr;
+  void (*getLocalScaleIcall)(void*, float*) = nullptr;
+  void (*getWorldPosIcall)(void*, float*) = nullptr;
+  void (*setWorldPosIcall)(void*, const float*) = nullptr;
+  void (*getWorldRotIcall)(void*, float*) = nullptr;
+  void (*setWorldRotIcall)(void*, const float*) = nullptr;
+  void (*setWorldPosRotIcall)(void*, const float*, const float*) = nullptr;
+  void* (*getParentIcall)(void*) = nullptr;
 };
 Methods methods;
 void BindMethods() {
@@ -69,20 +83,173 @@ void BindMethods() {
   next.rotation=Exact(klass,"set_localRotation",{"UnityEngine.Quaternion"},"System.Void",false);
   next.scale=Exact(klass,"set_localScale",{"UnityEngine.Vector3"},"System.Void",false);
   Require(next.parent&&next.position&&next.rotation&&next.scale,"author bone Transform API absent");
+  if(il2cpp_resolve_icall){
+    next.setLocalPosIcall=(void(*)(void*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::set_localPosition_Injected(UnityEngine.Vector3&)");
+    next.setLocalRotIcall=(void(*)(void*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::set_localRotation_Injected(UnityEngine.Quaternion&)");
+    next.setLocalScaleIcall=(void(*)(void*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::set_localScale_Injected(UnityEngine.Vector3&)");
+    next.setLocalPosRotIcall=(void(*)(void*,const float*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::SetLocalPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    next.getLocalPosIcall=(void(*)(void*,float*))il2cpp_resolve_icall("UnityEngine.Transform::get_localPosition_Injected(UnityEngine.Vector3&)");
+    next.getLocalRotIcall=(void(*)(void*,float*))il2cpp_resolve_icall("UnityEngine.Transform::get_localRotation_Injected(UnityEngine.Quaternion&)");
+    next.getLocalScaleIcall=(void(*)(void*,float*))il2cpp_resolve_icall("UnityEngine.Transform::get_localScale_Injected(UnityEngine.Vector3&)");
+    next.getWorldPosIcall=(void(*)(void*,float*))il2cpp_resolve_icall("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)");
+    next.setWorldPosIcall=(void(*)(void*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::set_position_Injected(UnityEngine.Vector3&)");
+    next.getWorldRotIcall=(void(*)(void*,float*))il2cpp_resolve_icall("UnityEngine.Transform::get_rotation_Injected(UnityEngine.Quaternion&)");
+    next.setWorldRotIcall=(void(*)(void*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::set_rotation_Injected(UnityEngine.Quaternion&)");
+    next.setWorldPosRotIcall=(void(*)(void*,const float*,const float*))il2cpp_resolve_icall("UnityEngine.Transform::SetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    next.getParentIcall=(void*(*)(void*))il2cpp_resolve_icall("UnityEngine.Transform::GetParent()");
+    Log("[BONE-TRANSFORM-FAST] setLPR=%d setLP=%d setLR=%d setLS=%d getLP=%d getLR=%d getLS=%d getWP=%d setWP=%d getWR=%d setWR=%d setWPR=%d parent=%d",
+        int(next.setLocalPosRotIcall!=nullptr),int(next.setLocalPosIcall!=nullptr),int(next.setLocalRotIcall!=nullptr),
+        int(next.setLocalScaleIcall!=nullptr),int(next.getLocalPosIcall!=nullptr),int(next.getLocalRotIcall!=nullptr),
+        int(next.getLocalScaleIcall!=nullptr),int(next.getWorldPosIcall!=nullptr),int(next.setWorldPosIcall!=nullptr),
+        int(next.getWorldRotIcall!=nullptr),int(next.setWorldRotIcall!=nullptr),int(next.setWorldPosRotIcall!=nullptr),
+        int(next.getParentIcall!=nullptr));
+  }
   methods=next;
 }
 
-void Write(void* transform,const TransformSample& sample) {
-  auto values=sample;
-  void* args[]={values.data()};
+inline void WriteLocalPosRot(void* transform,const float* pos,const float* rot) {
+  if(methods.setLocalPosRotIcall){
+    methods.setLocalPosRotIcall(transform,pos,rot);
+    return;
+  }
+  if(methods.setLocalPosIcall&&methods.setLocalRotIcall){
+    methods.setLocalPosIcall(transform,pos);
+    methods.setLocalRotIcall(transform,rot);
+    return;
+  }
+  float pBuf[3]={pos[0],pos[1],pos[2]};
+  float rBuf[4]={rot[0],rot[1],rot[2],rot[3]};
+  void* args[]={pBuf};
   Call(methods.position,transform,args);
-  args[0]=values.data()+3;Call(methods.rotation,transform,args);
-  args[0]=values.data()+7;Call(methods.scale,transform,args);
+  args[0]=rBuf;Call(methods.rotation,transform,args);
 }
 
-void WriteRotation(void* transform, Rotation rotation) {
+inline void WriteLocalPosRot(void* transform,const TransformSample& sample) {
+  WriteLocalPosRot(transform,sample.data(),sample.data()+3);
+}
+
+inline void WriteLocalPosition(void* transform,const float* pos) {
+  if(methods.setLocalPosIcall){methods.setLocalPosIcall(transform,pos);return;}
+  float pBuf[3]={pos[0],pos[1],pos[2]};
+  void* args[]={pBuf};
+  Call(methods.position,transform,args);
+}
+
+inline void WriteLocalScale(void* transform,const float* scale) {
+  if(methods.setLocalScaleIcall){methods.setLocalScaleIcall(transform,scale);return;}
+  float sBuf[3]={scale[0],scale[1],scale[2]};
+  void* args[]={sBuf};
+  Call(methods.scale,transform,args);
+}
+
+inline void Write(void* transform,const TransformSample& sample) {
+  WriteLocalPosRot(transform,sample.data(),sample.data()+3);
+  if(methods.getLocalScaleIcall&&methods.setLocalScaleIcall){
+    float cur[3];
+    methods.getLocalScaleIcall(transform,cur);
+    if(std::abs(cur[0]-sample[7])>1e-5f||std::abs(cur[1]-sample[8])>1e-5f||std::abs(cur[2]-sample[9])>1e-5f)
+      methods.setLocalScaleIcall(transform,sample.data()+7);
+    return;
+  }
+  WriteLocalScale(transform,sample.data()+7);
+}
+
+inline void WriteRotation(void* transform, Rotation rotation) {
+  if(methods.setLocalRotIcall){methods.setLocalRotIcall(transform,rotation.data());return;}
   void* args[] = {rotation.data()};
   Call(methods.rotation, transform, args);
+}
+
+inline std::array<float,3> ReadLocalPos(void* transform,void* fallbackMethod=nullptr) {
+  if(methods.getLocalPosIcall){
+    std::array<float,3> out{};
+    methods.getLocalPosIcall(transform,out.data());
+    return out;
+  }
+  return RuntimeShapes::Scalar<std::array<float,3>>(fallbackMethod?fallbackMethod:methods.getPosition,transform);
+}
+
+inline Rotation ReadLocalRot(void* transform,void* fallbackMethod=nullptr) {
+  if(methods.getLocalRotIcall){
+    Rotation out{};
+    methods.getLocalRotIcall(transform,out.data());
+    return out;
+  }
+  return RuntimeShapes::Scalar<Rotation>(fallbackMethod?fallbackMethod:methods.getRotation,transform);
+}
+
+inline std::array<float,3> ReadLocalScale(void* transform,void* fallbackMethod=nullptr) {
+  if(methods.getLocalScaleIcall){
+    std::array<float,3> out{};
+    methods.getLocalScaleIcall(transform,out.data());
+    return out;
+  }
+  return RuntimeShapes::Scalar<std::array<float,3>>(fallbackMethod?fallbackMethod:methods.getScale,transform);
+}
+
+inline TransformSample ReadLocalPose(void* transform,void* fbPos,void* fbRot,void* fbScale) {
+  TransformSample pose{};
+  if(methods.getLocalPosIcall&&methods.getLocalRotIcall&&methods.getLocalScaleIcall){
+    methods.getLocalPosIcall(transform,pose.data());
+    methods.getLocalRotIcall(transform,pose.data()+3);
+    methods.getLocalScaleIcall(transform,pose.data()+7);
+    return pose;
+  }
+  const auto p=ReadLocalPos(transform,fbPos);
+  const auto r=ReadLocalRot(transform,fbRot);
+  const auto s=ReadLocalScale(transform,fbScale);
+  std::copy(p.begin(),p.end(),pose.begin());
+  std::copy(r.begin(),r.end(),pose.begin()+3);
+  std::copy(s.begin(),s.end(),pose.begin()+7);
+  return pose;
+}
+
+inline TransformSample Read(void* transform) {
+  return ReadLocalPose(transform,methods.getPosition,methods.getRotation,methods.getScale);
+}
+
+inline std::array<float,3> ReadWorldPos(void* transform,void* fallbackMethod) {
+  if(methods.getWorldPosIcall){
+    std::array<float,3> out{};
+    methods.getWorldPosIcall(transform,out.data());
+    return out;
+  }
+  return RuntimeShapes::Scalar<std::array<float,3>>(fallbackMethod,transform);
+}
+
+inline Rotation ReadWorldRot(void* transform,void* fallbackMethod) {
+  if(methods.getWorldRotIcall){
+    Rotation out{};
+    methods.getWorldRotIcall(transform,out.data());
+    return out;
+  }
+  return RuntimeShapes::Scalar<Rotation>(fallbackMethod,transform);
+}
+
+inline void WriteWorldPosRot(void* transform,const std::array<float,3>& pos,const Rotation& rot,
+                             void* fbPos,void* fbRot) {
+  if(methods.setWorldPosRotIcall){
+    methods.setWorldPosRotIcall(transform,pos.data(),rot.data());
+    return;
+  }
+  if(methods.setWorldPosIcall&&methods.setWorldRotIcall){
+    methods.setWorldPosIcall(transform,pos.data());
+    methods.setWorldRotIcall(transform,rot.data());
+    return;
+  }
+  auto p=pos;auto r=rot;
+  void* args[]={p.data()};Call(fbPos,transform,args);
+  args[0]=r.data();Call(fbRot,transform,args);
+}
+
+inline void WriteWorldRot(void* transform,const Rotation& rot,void* fbRot) {
+  if(methods.setWorldRotIcall){methods.setWorldRotIcall(transform,rot.data());return;}
+  auto r=rot;void* args[]={r.data()};Call(fbRot,transform,args);
+}
+
+inline void* ReadParent(void* transform,void* fallbackMethod=nullptr) {
+  if(methods.getParentIcall)return methods.getParentIcall(transform);
+  return Call(fallbackMethod?fallbackMethod:methods.parent,transform);
 }
 void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule::Values& values,
                const Rotation* tracked=nullptr);
@@ -365,7 +532,7 @@ void ApplyLiveRotation(Bone& bone) {
     bone.failed = true;
     return;
   }
-  const auto current = RuntimeShapes::Scalar<Rotation>(methods.getRotation, source);
+  const auto current = ReadLocalRot(source);
   const auto rotation = EiemAuthorBoneAnimation::RetargetRotation(live.mapping, current);
   if (SameRotation(rotation, live.applied.value_or(RestRotation(bone)))) return;
   auto transform = bone.transform.Get();
@@ -404,14 +571,13 @@ void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule
   const auto previous=live.poseApplied.value_or(bone.rest);
   if(previous==next)return;
   live.poseApplied=next;
-  const auto write=[&](size_t start,size_t count,void* method){
-    if(std::equal(next.begin()+start,next.begin()+start+count,previous.begin()+start))return;
-    void* args[]={next.data()+start};
-    Call(method,transform,args);
-  };
-  write(0,3,methods.position);
-  write(3,4,methods.rotation);
-  write(7,3,methods.scale);
+  const bool posChanged=!std::equal(next.begin(),next.begin()+3,previous.begin());
+  const bool rotChanged=!std::equal(next.begin()+3,next.begin()+7,previous.begin()+3);
+  const bool scaleChanged=!std::equal(next.begin()+7,next.end(),previous.begin()+7);
+  if(posChanged&&rotChanged)WriteLocalPosRot(transform,next.data(),next.data()+3);
+  else if(posChanged)WriteLocalPosition(transform,next.data());
+  else if(rotChanged)WriteRotation(transform,{next[3],next[4],next[5],next[6]});
+  if(scaleChanged)WriteLocalScale(transform,next.data()+7);
   if(next==bone.rest)live.poseApplied.reset();
   else if(!live.reported){
     live.reported=true;
@@ -444,24 +610,25 @@ void ApplyBonePoses(int frame) noexcept {
         continue;
       }
       const auto& rule=*live.pose;
-      if(!rule.parameters.empty()&&live.checkedRevision!=RuntimeControls::valueRevision){
+      const uint64_t pkgRev=RuntimeControls::StateRevision(bone->package);
+      if(!rule.parameters.empty()&&live.checkedRevision!=pkgRev){
         const auto& values=RuntimeControls::EffectiveValues(bone->package);
         const auto offset=rule.InputCount();
         for(size_t i=0;i<rule.parameters.size();++i)live.inputs[offset+i]=values.at(rule.parameters[i]);
-        live.checkedRevision=RuntimeControls::valueRevision;
+        live.checkedRevision=pkgRev;
       }
       size_t index=0;
       if(rule.ReadsRotation()){
         if(!(sample.sampled&1)){
-          sample.rotation=RuntimeShapes::Scalar<Rotation>(methods.getRotation,sample.source);
+          sample.rotation=ReadLocalRot(sample.source);
           sample.sampled|=1;
         }
         if(rule.reads&1)live.inputs[index++]=EiemAuthorBoneAnimation::SignedTwistDegrees(
           sample.rotation,live.sourceRest,rule.sourceAxis);
       }
-      const auto read=[&](size_t first,void* method,std::array<float,3>& value){
+      const auto read=[&](size_t first,bool isPos,std::array<float,3>& value){
         if(!(sample.sampled&(1u<<first))){
-          value=RuntimeShapes::Scalar<std::array<float,3>>(method,sample.source);
+          value=isPos?ReadLocalPos(sample.source):ReadLocalScale(sample.source);
           for(auto component:value)Require(std::isfinite(component),"bone pose source is nonfinite");
           sample.sampled|=1u<<first;
         }
@@ -469,8 +636,8 @@ void ApplyBonePoses(int frame) noexcept {
           live.inputs[index++]=value[axis];
         }
       };
-      if(rule.ReadsPosition())read(1,methods.getPosition,sample.position);
-      if(rule.reads&0x70)read(4,methods.getScale,sample.scale);
+      if(rule.ReadsPosition())read(1,true,sample.position);
+      if(rule.reads&0x70)read(4,false,sample.scale);
       if(rule.planeTrack){
         const auto rest=RestRotation(*bone);
         const auto rotation=rule.condition->EvaluateSlots(live.inputs)?rule.planeTrack->Apply(
@@ -484,6 +651,105 @@ void ApplyBonePoses(int frame) noexcept {
       Log("[BONE-POSE-WRITE-GAP] package=%s rule=%s reason=%s",
           bone->package.c_str(),live.pose->id.c_str(),error.what());
     }
+  }
+}
+
+void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
+                        std::set<void*>& keyedSources) noexcept {
+  if ((bones.empty() && poseBones.empty()) || !RuntimeShapes::managedAlive) return;
+  try { BindMethods(); } catch (...) { return; }
+  if (methods.getRotation && methods.rotation) {
+    for (const auto& [sourceTarget, bone] : bones) {
+      if (!bone.live || bone.live->pose || bone.failed) continue;
+      auto dispTarget = resolveTarget(sourceTarget);
+      if (!RuntimeShapes::Alive(dispTarget)) continue;
+      auto srcSource = bone.live->source.Get();
+      auto dispSource = RuntimeShapes::Alive(srcSource) ? resolveTarget(srcSource) : nullptr;
+      if (!RuntimeShapes::Alive(dispSource)) continue;
+      try {
+        const auto current = ReadLocalRot(dispSource);
+        WriteRotation(dispTarget, EiemAuthorBoneAnimation::RetargetRotation(bone.live->mapping, current));
+        keyedSources.insert(sourceTarget);
+      } catch (...) {}
+    }
+  }
+  static thread_local std::vector<double> dispPoseInputs;
+  for (const auto& [sourceTarget, bonePtr] : poseBones) {
+    if (!bonePtr || bonePtr->failed || !bonePtr->live || !bonePtr->live->pose) continue;
+    auto dispTarget = resolveTarget(sourceTarget);
+    if (!RuntimeShapes::Alive(dispTarget)) continue;
+    auto srcSource = bonePtr->live->source.Get();
+    auto dispSource = RuntimeShapes::Alive(srcSource) ? resolveTarget(srcSource) : nullptr;
+    if (!RuntimeShapes::Alive(dispSource)) continue;
+    try {
+      const auto& rule = *bonePtr->live->pose;
+      auto& inputs = dispPoseInputs;
+      inputs.assign(rule.InputCount() + rule.parameters.size(), 0.0);
+      if (!rule.parameters.empty()) {
+        const auto& values = RuntimeControls::EffectiveValues(bonePtr->package);
+        const auto offset = rule.InputCount();
+        for (size_t i = 0; i < rule.parameters.size(); ++i) {
+          if (auto vIt = values.find(rule.parameters[i]); vIt != values.end())
+            inputs[offset + i] = vIt->second;
+        }
+      }
+      size_t idx = 0;
+      Rotation srcRot{};
+      std::array<float, 3> srcPos{}, srcScale{};
+      if (rule.ReadsRotation()) {
+        if (!methods.getRotation && !methods.getLocalRotIcall) continue;
+        srcRot = ReadLocalRot(dispSource);
+        if (rule.reads & 1) {
+          inputs[idx++] = EiemAuthorBoneAnimation::SignedTwistDegrees(
+              srcRot, bonePtr->live->sourceRest, rule.sourceAxis);
+        }
+      }
+      if (rule.ReadsPosition()) {
+        if (!methods.getPosition && !methods.getLocalPosIcall) continue;
+        srcPos = ReadLocalPos(dispSource);
+        for (size_t a = 0; a < 3; ++a)
+          if (rule.reads & (1u << (1 + a))) inputs[idx++] = srcPos[a];
+      }
+      if (rule.reads & 0x70) {
+        if (!methods.getScale && !methods.getLocalScaleIcall) continue;
+        srcScale = ReadLocalScale(dispSource);
+        for (size_t a = 0; a < 3; ++a)
+          if (rule.reads & (1u << (4 + a))) inputs[idx++] = srcScale[a];
+      }
+      auto outPose = bonePtr->rest;
+      if (rule.planeTrack) {
+        const auto restRot = RestRotation(*bonePtr);
+        const auto tracked = rule.condition->EvaluateSlots(inputs)
+                                 ? rule.planeTrack->Apply(
+                                       srcRot, srcPos, restRot,
+                                       {bonePtr->rest[0], bonePtr->rest[1], bonePtr->rest[2]},
+                                       rule.influence->EvaluateSlots(inputs))
+                                 : restRot;
+        std::copy(tracked.begin(), tracked.end(), outPose.begin() + 3);
+      } else {
+        const auto vals = rule.Evaluate(inputs);
+        if (vals[0] != 0.0) {
+          const auto rot = EiemAuthorBoneAnimation::ParentRotationOffset(
+              RestRotation(*bonePtr), rule.targetAxis, vals[0]);
+          std::copy(rot.begin(), rot.end(), outPose.begin() + 3);
+        }
+        bool valid = true;
+        for (size_t a = 0; a < 3; ++a) {
+          const double p = double(outPose[a]) + vals[a + 1];
+          const double s = double(outPose[a + 7]) * vals[a + 4];
+          if (!std::isfinite(p) || !std::isfinite(s) ||
+              std::abs(p) > FLT_MAX || s == 0.0 || std::abs(s) > FLT_MAX) {
+            valid = false;
+            break;
+          }
+          outPose[a] = float(p);
+          outPose[a + 7] = float(s);
+        }
+        if (!valid) continue;
+      }
+      Write(dispTarget, outPose);
+      keyedSources.insert(sourceTarget);
+    } catch (...) {}
   }
 }
 
@@ -506,6 +772,16 @@ void FrameRetargets() {
 }
 
 void Frame() {
+  if(bones.empty())return;
+  static bool anyAppliedLastFrame=true;
+  if(!anyAppliedLastFrame){
+    bool anyBoneOutput=false;
+    for(const auto& [pkg,player]:RuntimeControls::animations){
+      if(!player.boneOutput.empty()){anyBoneOutput=true;break;}
+    }
+    if(!anyBoneOutput)return;
+  }
+  bool anyAppliedNow=false;
   for(auto& row:bones){
     auto& bone=row.second;
     if(bone.failed||bone.live)continue;
@@ -515,7 +791,7 @@ void Frame() {
       auto output=player->second.boneOutput.find(bone.target);
       if(output!=player->second.boneOutput.end())sample=&output->second;
     }
-    if(sample&&bone.applied&&*sample==*bone.applied)continue;
+    if(sample&&bone.applied&&*sample==*bone.applied){anyAppliedNow=true;continue;}
     if(!sample&&!bone.applied)continue;
     try{
       auto transform=bone.transform.Get();
@@ -523,6 +799,7 @@ void Frame() {
       if(sample){
         bone.applied=*sample;
         Write(transform,*sample);
+        anyAppliedNow=true;
       }else{
         Write(transform,bone.rest);
         bone.applied.reset();
@@ -533,5 +810,6 @@ void Frame() {
           bone.package.c_str(),bone.target.second.c_str(),error.what());
     }
   }
+  anyAppliedLastFrame=anyAppliedNow;
 }
 } // namespace RuntimeBones

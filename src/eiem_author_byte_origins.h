@@ -19,7 +19,8 @@ struct Span {
  std::shared_ptr<const Bytes> owned;
 };
 using Spans=std::vector<Span>;
-inline void Require(bool valid,const char* message){if(!valid)throw std::runtime_error(message);}
+[[noreturn]] __declspec(noinline) inline void FailRequire(const char* message){throw std::runtime_error(message);}
+inline void Require(bool valid,const char* message){if(!valid)FailRequire(message);}
 inline size_t End(size_t begin,size_t size){Require(size<=std::numeric_limits<size_t>::max()-begin,"author origin extent overflow");return begin+size;}
 inline void ValidateOrder(const Spans& spans){
  size_t end=0;for(const auto& span:spans){

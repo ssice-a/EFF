@@ -53,6 +53,7 @@ inline Samples DecodeSamples(const Bytes& bytes){
 using ReadSamples=std::function<Samples(const std::string&)>;
 using DeferSamples=std::function<std::shared_ptr<const EiemAnimationSamples::Source>(const std::string&)>;
 using ReadEffect=std::function<EiemAuthorResourceMetadata::Effect(const std::string&)>;
+using ResolveAudio=std::function<std::pair<std::filesystem::path,std::string>(const std::string&)>;
 inline bool EffectRelationship(const Section& s){return s.values.count("effect")&&(Begins(s.id,"AttachEffect")||Begins(s.id,"ReplaceEffect"));}
 inline std::vector<Section> ExpandEffects(const std::vector<Section>& source,const ReadEffect& readEffect){
   std::map<std::string,const Section*> index;for(const auto& s:source)Require(index.emplace(s.id,&s).second,"duplicate INI section");
@@ -79,7 +80,7 @@ inline std::vector<Section> ExpandEffects(const std::vector<Section>& source,con
   }
   return result;
 }
-inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples& readSamples,const ReadEffect& readEffect,const DeferSamples& deferSamples={}){
+inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples& readSamples,const ReadEffect& readEffect,const DeferSamples& deferSamples={},const ResolveAudio& resolveAudio={}){
   const auto sections=ExpandEffects(inputSections,readEffect);
   C::State state;std::map<std::string,const Section*> index;
   for(const auto& section:sections)Require(index.emplace(section.id,&section).second,"duplicate control section");
@@ -147,6 +148,44 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
                 index.count("Skeleton"+fields.at("skeleton")),"facial channel Skeleton or control absent");
         clip.faceTracks.push_back({fields.at("skeleton"),fields.at("control"),{},channel});
       }
+      bool hasCamera=false;
+      for(const auto& row:v)if(Begins(row.first,"camera.")){
+        Require(row.first=="camera.transform"||row.first=="camera.fov"||row.first=="camera.near"||
+                row.first=="camera.space"||row.first=="camera.height_ref"||row.first=="camera.cuts",
+                "unknown Animation camera field: "+row.first);
+        hasCamera=true;
+      }
+      if(hasCamera){
+        Require(program->scriptVersion>=3,"Animation camera fields require script_version=3");
+        Require(v.count("samples")&&v.count("camera.transform")&&v.count("camera.fov"),
+                "Animation camera requires samples, camera.transform, and camera.fov");
+        EiemCameraAnimation::Track cam;
+        cam.transformChannel=Integer(v.at("camera.transform"));
+        cam.fovChannel=Integer(v.at("camera.fov"));
+        if(v.count("camera.near"))cam.nearChannel=Integer(v.at("camera.near"));
+        cam.space=optional(v,"camera.space","stage");
+        Require(cam.space=="stage"||cam.space=="actor"||
+                (Begins(cam.space,"ActorSlot")&&cam.space.size()>9&&Identifier(cam.space)),
+                "invalid camera.space (expected stage, actor, or ActorSlot*)");
+        if(Begins(cam.space,"ActorSlot")&&!index.count(cam.space))
+          program->externalActorSlots.insert(cam.space);
+        if(v.count("camera.height_ref")){
+          const double ref=Number(v.at("camera.height_ref"));
+          Require(ref>0&&ref<10,"camera.height_ref must be positive");
+          cam.heightRef=float(ref);
+        }
+        if(v.count("camera.cuts")&&!v.at("camera.cuts").empty()){
+          for(const auto& token:Split(v.at("camera.cuts"))){
+            const auto frame=Integer(token);
+            Require(frame<=1000000u,"camera.cuts frame index exceeds range");
+            Require(cam.cutFrames.empty()||uint32_t(frame)>cam.cutFrames.back(),"camera.cuts must be strictly increasing");
+            cam.cutFrames.push_back(uint32_t(frame));
+          }
+        }
+        Require(!faces.count(cam.fovChannel)&&(!cam.HasNear()||(cam.nearChannel!=cam.fovChannel&&!faces.count(cam.nearChannel))),
+                "camera scalar channel overlaps facial or duplicate camera channel");
+        clip.camera=std::move(cam);
+      }
       if(v.count("samples")&&deferSamples){
         clip.sampleSource=deferSamples(v.at("samples"));Require(bool(clip.sampleSource),"animation sample source absent");
         std::map<size_t,std::map<std::string,std::string>> bone,transformTracks;
@@ -156,6 +195,8 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
         }
         for(const auto& field:v){
           if(Begins(field.first,"track.")){auto channel=Integer(field.first.substr(6));
+            Require(!clip.camera||(channel!=clip.camera->fovChannel&&(!clip.camera->HasNear()||channel!=clip.camera->nearChannel)),
+                    "animation scalar channel overlaps camera channel");
             Require(clip.scalarChannels.emplace(field.second,channel).second&&clip.tracks.emplace(field.second,std::vector<float>{}).second,"animation scalar binding duplicated");
           }else if(Begins(field.first,"bone.")){auto end=field.first.find('.',5);Require(end!=field.first.npos,"animation Bone binding field differs");
             auto name=field.first.substr(end+1);Require(name=="skeleton"||name=="path","animation Bone binding property differs");
@@ -166,9 +207,11 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
           }
         }
         for(const auto& row:bone){const auto& fields=row.second;Require(fields.count("skeleton")&&fields.count("path")&&index.count("Skeleton"+fields.at("skeleton"))&&!fields.at("path").empty(),"animation bone Skeleton/path is unresolved");
+          Require(!clip.camera||row.first!=clip.camera->transformChannel,"animation bone channel overlaps camera.transform");
           Require(std::none_of(clip.boneTracks.begin(),clip.boneTracks.end(),[&](const auto& track){return track.channel==row.first;}),"animation bone binding declared twice");
           ShapeAnimation::BoneTrack track;track.skeleton=fields.at("skeleton");track.path=fields.at("path");track.channel=row.first;clip.boneTracks.push_back(std::move(track));}
         for(const auto& row:transformTracks){const auto& fields=row.second;Require(fields.count("hierarchy")&&fields.count("path")&&hierarchies.count(fields.at("hierarchy")),"animation author Transform hierarchy/path is unresolved");
+          Require(!clip.camera||row.first!=clip.camera->transformChannel,"animation Transform channel overlaps camera.transform");
           const auto& graph=*hierarchies.at(fields.at("hierarchy"));Require(std::any_of(graph.nodes.begin(),graph.nodes.end(),[&](const auto& node){return node.path==fields.at("path");}),"animation author Transform path is unresolved");
           clip.transformTracks.push_back({fields.at("hierarchy"),fields.at("path"),{},row.first});}
       }else if(v.count("samples")){
@@ -176,9 +219,20 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
       std::map<size_t,EiemAnimationSamples::BoneBinding> resourceBones;
       for(const auto& binding:samples.bindings)Require(resourceBones.emplace(binding.channel,binding).second,"duplicate animation bone binding");
       for(auto& face:clip.faceTracks){Require(face.channel<samples.scalar.size()&&!v.count("track."+std::to_string(face.channel)),"facial sample index differs");face.samples=std::move(samples.scalar[face.channel]);}
-      for(size_t i=0;i<samples.scalar.size();++i){if(faces.count(i))continue;auto key="track."+std::to_string(i);Require(v.count(key),"animation scalar binding absent: "+key);
+      if(clip.camera){
+        Require(clip.camera->transformChannel<samples.bone.size()&&clip.camera->fovChannel<samples.scalar.size(),"camera sample index exceeds payload");
+        Require(!clip.camera->HasNear()||clip.camera->nearChannel<samples.scalar.size(),"camera near-clip index exceeds payload");
+        clip.camera->transforms=std::move(samples.bone[clip.camera->transformChannel]);
+        clip.camera->fovs=std::move(samples.scalar[clip.camera->fovChannel]);
+        if(clip.camera->HasNear())clip.camera->nears=std::move(samples.scalar[clip.camera->nearChannel]);
+      }
+      for(size_t i=0;i<samples.scalar.size();++i){
+        if(faces.count(i)||(clip.camera&&(i==clip.camera->fovChannel||(clip.camera->HasNear()&&i==clip.camera->nearChannel))))continue;
+        auto key="track."+std::to_string(i);Require(v.count(key),"animation scalar binding absent: "+key);
         Require(clip.tracks.emplace(v.at(key),std::move(samples.scalar[i])).second,"animation scalar binding duplicated");}
-      for(size_t i=0;i<samples.bone.size();++i){auto prefix="bone."+std::to_string(i)+".";
+      for(size_t i=0;i<samples.bone.size();++i){
+        if(clip.camera&&i==clip.camera->transformChannel)continue;
+        auto prefix="bone."+std::to_string(i)+".";
         auto transformPrefix="transform."+std::to_string(i)+".";
         if(resourceBones.count(i)){
           const auto& binding=resourceBones.at(i);Require(!v.count(prefix+"skeleton")&&!v.count(prefix+"path")&&!v.count(transformPrefix+"hierarchy")&&!v.count(transformPrefix+"path")&&index.count("Skeleton"+binding.skeleton),"animation bone binding differs");
@@ -204,6 +258,34 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
                 "game rig Animation requires sampled bone, facial, or shape tracks");
       }
       Require(state.animations.emplace(clip.id,std::move(clip)).second,"duplicate INI animation");
+  }
+  for(const auto& section:sections)if(Begins(section.id,"Audio")){const auto& v=section.values;
+    Require(program->scriptVersion>=3,"Audio requires script_version=3");
+    Keys(section,{"resource","duration"},{"label","volume","offset","loop","autoplay","mute_game_bgm","key"});
+    ShapeAnimation clip;clip.id=section.id;Require(clip.id.size()>5&&Identifier(clip.id),"invalid INI audio id");
+    clip.label=optional(v,"label",clip.id);
+    clip.duration=Number(v.at("duration"));Require(clip.duration>0,"Audio duration must be positive");
+    clip.speed=1.0;
+    clip.loop=boolean(v,"loop",false);
+    clip.autoplay=boolean(v,"autoplay",false);
+    if(v.count("key"))Require(EiemParseKeyChord(v.at("key"),&clip.key),"invalid INI audio key");
+    ShapeAnimation::AudioTrack audio;
+    audio.resource=v.at("resource");
+    const auto resIt=index.find(audio.resource);
+    Require(resIt!=index.end()&&optional(resIt->second->values,"type")=="audio","Audio resource is unresolved: "+audio.resource);
+    const double vol=v.count("volume")?Number(v.at("volume")):1.0;
+    Require(vol>=0.0&&vol<=2.0,"Audio volume must be within 0..2");
+    audio.volume=float(vol);
+    audio.offset=v.count("offset")?Number(v.at("offset")):0.0;
+    Require(std::abs(audio.offset)<=3600.0,"Audio offset out of range");
+    audio.muteGameBgm=boolean(v,"mute_game_bgm",false);
+    if(resolveAudio){
+      auto resolved=resolveAudio(audio.resource);
+      audio.filePath=std::move(resolved.first);
+      audio.fingerprint=std::move(resolved.second);
+    }
+    clip.audio=std::move(audio);
+    Require(state.animations.emplace(clip.id,std::move(clip)).second,"duplicate INI audio/animation id: "+section.id);
   }
   for(const auto& section:sections)if(Begins(section.id,"EffectAttachment")){const auto& v=section.values;
     Keys(section,{"mode","variable","target.prefab","prefab","root_name","bundles","root","particles"});
@@ -372,7 +454,8 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
   }
   for(const auto& binding:program->bindings)if(binding.sampled)
     Require(sampledChannels.count(binding.variable),binding.id+": no Animation samples "+binding.variable);
-  if(!program->rawSections.empty())state.program=std::move(program);
+  if(!program->rawSections.empty()||!program->externalActorSlots.empty()||!program->externalStages.empty())
+    state.program=std::move(program);
   C::Validate(state);return state;
 }
 } // namespace EiemAuthorControlsIni

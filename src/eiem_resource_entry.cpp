@@ -24,7 +24,6 @@
 #include "eiem_offline_resource_package.h"
 #include "eiem_compiled_mod_set.h"
 #include "eiem_prefab_resource_rules.h"
-#include "eiem_loading_input_substitution.h"
 #include "eiem_resource_directory.h"
 #if defined(EIEM_MESH_TARGET_PROBE) || defined(EIEM_DEMAND_LOADING_PROBE)
 #include "eiem_mesh_target_directory.h"
@@ -63,10 +62,12 @@
 #include "eiem_entry_settings.h"
 #include "eiem_shortcut_input.h"
 #include "eiem_camera_fade_core.h"
+#include "eiem_audio_engine.h"
 #include "eiem_package_protocol.h"
 #include "eiem_version.h"
 #include "eiem_control_panel_win32.h"
 #include "eiem_effect_relocation.h"
+#include "eiem_native_generation_identity.h"
 #if defined(EIEM_EFFECTS_DEBUG)
 #include "eiem_effect_debug_packet.h"
 #endif
@@ -196,6 +197,7 @@ std::atomic<bool> runtimeLogging{false};
 std::mutex logQueueMutex;
 std::string logQueue, logBatch, logBuildLine;
 size_t logDropped = 0;
+std::atomic<bool> logQueueDirty{false};
 std::atomic<bool> diagnosticLogDirty{false};
 constexpr size_t logQueueLimit = 256 * 1024;
 constexpr int64_t logFileLimit = 8 * 1024 * 1024;
@@ -255,6 +257,7 @@ bool ImmediateLog(std::string_view line) {
   return false;
 }
 void WriteLogBatch(std::string_view critical = {}, bool force = false, bool build = false) {
+  if (!force && critical.empty() && !logQueueDirty.load(std::memory_order_acquire)) return;
   std::lock_guard<std::mutex> writer(logMutex);
   const auto now = GetTickCount64();
   if (!force && now - logFlushClock < logFlushIntervalMs) return;
@@ -264,6 +267,7 @@ void WriteLogBatch(std::string_view critical = {}, bool force = false, bool buil
     std::lock_guard<std::mutex> queue(logQueueMutex);
     logBatch.swap(logQueue);
     dropped = std::exchange(logDropped, 0);
+    logQueueDirty.store(false, std::memory_order_release);
   }
   if (build) logBuildLine.assign(critical);
   if (logFile && (!logBatch.empty() || !critical.empty() || dropped)) {
@@ -304,7 +308,7 @@ std::atomic<uint64_t> reloadClock{0};
 std::atomic<unsigned> generation{0};
 EiemEntrySettings settings;
 void CommitPendingReload();
-namespace DemandGenerationReload {void Prepare();void Frame();}
+namespace DemandGenerationReload {void Prepare(bool,bool);void Frame();}
 namespace ReloadObservation {
 uint64_t Clock();
 void Asset(void*,void*,void*,uint64_t);
@@ -1221,6 +1225,7 @@ void* __fastcall RequestBundle(void* self, void* info) {
 #if defined(EIEM_DIAGNOSTICS)
     if(LoadingObservation::Active()){LoadingObservation::Completed(self,result,"managed.get_assetBundle");return;}
 #endif
+    if (submittedInputs.load(std::memory_order_relaxed) == 0) return;
     std::lock_guard<std::mutex> lock(submissionMutex);
     auto found = submittedRequests.find(self);
     if (found == submittedRequests.end()) return;
@@ -1243,6 +1248,7 @@ void* __fastcall LoadAsset(void* self, void* name, void* type, void* info) {
 #if defined(EIEM_DIAGNOSTICS)
     if(LoadingObservation::Active()){if(!LoadingObservation::NativeStringObserved())LoadingObservation::Asset(self,result,"managed.LoadAsset.String",name,0,type,probeStart);return;}
 #endif
+    if (submittedInputs.load(std::memory_order_relaxed) == 0) return;
     std::string input;
     {
       std::lock_guard<std::mutex> lock(submissionMutex);
@@ -1344,7 +1350,6 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #endif
 #include "eiem_effect_debug.h"
 #include "eiem_entry_material_animation.h"
-#include "eiem_entry_material_overrides.h"
 #include "eiem_standalone_effect_mods.h"
 #include "eiem_entry_author_transforms.h"
 #include "eiem_entry_effect_attachments.h"
@@ -1352,7 +1357,12 @@ void CompleteRuleInput(void* request,void* bundle){NativeBundle::CompleteMemory(
 #include "eiem_entry_game_animation_cloth.h"
 #include "eiem_entry_game_face_animation.h"
 #include "eiem_entry_game_bone_animation.h"
+#include "eiem_entry_stage_gizmo.h"
+#include "eiem_entry_stage.h"
+#include "eiem_entry_camera_animation.h"
+#include "eiem_entry_audio.h"
 #include "eiem_entry_global_cloth.h"
+#include "eiem_entry_global_bone_pose.h"
 #include "eiem_entry_story.h"
 #include "eiem_entry_character_surface.h"
 #include "eiem_entry_animation_frame.h"
@@ -1582,7 +1592,12 @@ void InstallHooks(void **assemblies, size_t count) {
   RuntimeStory::Install(assemblies,count);
   RuntimeCharacterSurface::Install(assemblies,count);
   RuntimeGameBones::Install(assemblies,count);
+  RuntimeStageGizmo::Install(assemblies,count);
+  RuntimeStage::InstallOptional(assemblies,count);
+  RuntimeCamera::InstallOptional(assemblies,count);
+  RuntimeAudio::InstallOptional(assemblies,count);
   RuntimeGlobalCloth::Bind(assemblies,count);
+  RuntimeGlobalBonePoses::Bind(assemblies,count);
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::Install(assemblies,count);
 #endif
@@ -1635,6 +1650,7 @@ DWORD WINAPI ProcessJobs(void *) {
   for (;;) {
     WaitForSingleObject(queueEvent, 1000);
     ProcessReloadRequests();
+    RuntimeStage::ProcessAuthorBundleInput();
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     DemandLoadingProbe::ProcessMaterialSwitchJobs();
 #endif
@@ -1819,6 +1835,25 @@ DWORD StartImpl() {
   Observe([] { LoadSnapshotSelection(); });
 #endif
   InstallHooks(assemblies, count);
+  RuntimeControls::collectLiveCharacters=[]()->std::set<std::string>{
+    std::set<std::string> live;
+    auto addPath=[&](const std::string& raw){
+      if(raw.empty())return;
+      auto code=EiemCharacterMods::Character(FullResourceReload::NormalizeAssetPath(raw));
+      if(!code.empty())live.insert(std::move(code));
+    };
+    for(const auto& [k,part]:FullResourceReload::liveParts)
+      if(RuntimeShapes::Alive(part.root.Get()))addPath(part.path);
+    for(const auto& [k,ui]:FullResourceReload::liveUIModels)
+      if(RuntimeShapes::Alive(ui.root.Get()))addPath(ui.path);
+    for(const auto& [k,clone]:FullResourceReload::liveControlledClones)
+      if(RuntimeShapes::Alive(clone.root.Get()))addPath(clone.path);
+    for(const auto& sq:RuntimeStage::cachedSquad){
+      if(RuntimeShapes::Alive(sq.root.Get())&&!sq.code.empty())
+        live.insert(EiemCharacterMods::ShortCharacterCode(sq.code));
+    }
+    return live;
+  };
   managed.Detach();
   if(!RuntimeControls::panel.Read()) RuntimeControls::PublishPanel();
   RuntimeControls::panel.guiSettingsPath=gameDirectory/"plugin"/"eff_ui.ini";
@@ -1956,6 +1991,7 @@ void Log(const char *format, ...) {
       Entry::logQueue.append(record, size);
     else
       ++Entry::logDropped;
+    Entry::logQueueDirty.store(true, std::memory_order_release);
     return;
   }
   std::lock_guard<std::mutex> lock(Entry::logMutex);
@@ -2021,7 +2057,11 @@ extern "C" __declspec(dllexport) bool EFF_SetModControlValue(const char* mod,con
   catch(...){return false;}
 }
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
-  if (reason == DLL_PROCESS_DETACH) {Entry::RuntimeShapes::managedAlive=false;Entry::RuntimeControls::panel.stopping=true;}
+  if (reason == DLL_PROCESS_DETACH) {
+    EiemAudioEngine::processDetaching.store(true, std::memory_order_release);
+    Entry::RuntimeShapes::managedAlive = false;
+    Entry::RuntimeControls::panel.stopping = true;
+  }
   if (reason == DLL_PROCESS_ATTACH) {
 #if defined(_DLL)
     DisableThreadLibraryCalls(module);

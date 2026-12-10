@@ -139,7 +139,7 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
   for(const auto& row:targetSelection.claimants){
     const auto& key=row.first;const auto& claims=targetRules.at(key);
     const Identity target{key.first,key.second};
-    const auto choice=appearance.empty()?appearance.end():appearance.find(EiemCharacterMods::Character(target.path));
+    const auto choice=appearance.empty()?appearance.end():appearance.find(EiemCharacterMods::AppearanceTarget(target.path));
     if(choice==appearance.end()&&row.second.size()==1){const auto& claim=claims.at(row.second.front());result.targetIndex.emplace(target,claim.first);continue;}
     Rule combined;
     if(choice==appearance.end()){

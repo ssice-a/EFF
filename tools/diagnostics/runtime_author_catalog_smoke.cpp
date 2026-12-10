@@ -54,6 +54,9 @@ static uint64_t NativeReadBytes(){
   const auto& counters=EiemLoadPerformance::counters[EiemLoadPerformance::NativeRead];
   return counters[0].bytes.load(std::memory_order_relaxed)+counters[1].bytes.load(std::memory_order_relaxed);
 }
+static uint64_t SnapshotBytes(){
+  return EiemLoadPerformance::counters[EiemLoadPerformance::AuthorSnapshot][1].bytes.load(std::memory_order_relaxed);
+}
 #endif
 static void CheckCatalogLeavesLargeUnmatchedPayloadUnread(const std::filesystem::path& root){
   auto ddsPath=root/"artist/albedo-final.dds";
@@ -487,7 +490,7 @@ int main(int argc,char** argv){
     };
     replace("source.path=assets/edited/body.mat\nsource.asset=EditedMaterial\n","");
     replace("id=CatalogSmoke\n","id=CatalogSmoke\nassembly_version=1\n");
-    replace("material_scope=visible\nvisible=1\n","");
+    replace("visible=1\n","");
     replace("lod.1.path=assets/unhit/lods.fbx\n","lod.path=assets/unhit/lods.fbx\n");
     replace("lod.2.path=assets/unhit/lods.fbx\n","");
     replace("targets=ReplaceUnhit\n","");
@@ -557,7 +560,9 @@ int main(int argc,char** argv){
       Bytes wrapped{'E','F','F','A','N','M','2',0};PutU32(wrapped,unsigned(bindings.b.size()));
       wrapped.insert(wrapped.end(),bindings.b.begin(),bindings.b.end());wrapped.insert(wrapped.end(),samples.b.begin(),samples.b.end());
       Save(root/"animations/shared.effanim",wrapped);SaveText(root/"mod.ini",bindingIni);
+      const auto scanSnapshotBytes=SnapshotBytes();
       A::Catalog indexed(root);const auto& clip=indexed.Directory().runtime.animations.at("shared");
+      Require(SnapshotBytes()==scanSnapshotBytes,"binding scan copied the sampled animation payload to a temporary snapshot");
       Require(clip.boneTracks.size()==1&&clip.boneTracks.front().node==1&&indexed.OpenAnimationSamples()==0,
         "animation resource bindings were not read independently of samples");
       Require(indexed.GetSkeleton("WeaponRig")->paths.count("FxAnchor"),"animation Skeleton binding did not resolve");

@@ -42,6 +42,7 @@ struct PathReload {
   std::string lastError;
 };
 std::mutex mutex;
+std::atomic<bool> hasPendingCandidate{false};
 std::shared_ptr<Prepared> pending;
 bool modsHidden=false;
 struct Committing {
@@ -53,7 +54,25 @@ struct AppearanceRequest {std::string character,mod;bool automatic=false;};
 std::optional<AppearanceRequest> appearanceRequest;
 bool settlingAppearance=false;
 std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> appearanceToSave;
-struct HiddenControls {std::filesystem::path root;EiemVariables values;};
+struct HiddenControls {
+  std::filesystem::path root;
+  EiemVariables values;
+  int stageMode=0;
+  bool cameraEnabled=true;
+  bool followMainActor=false;
+  bool audioEnabled=true;
+  double audioVolume=1.0;
+  std::string timelineSelection;
+  std::map<std::string,std::string> stageSlotSelection;
+  std::map<std::string,std::string> stageDraftSlotSelection;
+  std::map<std::string,std::vector<int>> stageExtraGroups;
+  std::map<std::string,std::string> stageGroupTimeline;
+  std::map<std::string,bool> stageGroupAudioEnabled;
+  std::map<std::string,double> stageGroupAudioVolume;
+  std::map<std::string,uint64_t> stageGroupActivation;
+  std::map<std::string,EiemControlPanel::StageGroupTransform> stageGroupTransforms;
+  std::map<std::string,std::string> stageExtraSlotProfiles;
+};
 std::map<std::string,HiddenControls> hiddenControls;
 std::vector<PathReload> reloads;
 struct PendingUIModel {std::string path;ULONGLONG started;};
@@ -61,6 +80,7 @@ std::map<FullResourceReload::UIRequestKey,PendingUIModel> pendingUIRequests;
 size_t cursor=0;
 size_t uncoveredHelpers=0;
 bool active=false;
+bool hasDeferredRetries=false;
 bool staggerVisibilityRelease=false;
 uint64_t committedGeneration=0;
 
@@ -349,6 +369,7 @@ void Prepare(bool toggle=false,bool readConfig=true) {
       else if(committing)previous=committing->generation;
       if(toggle&&!candidate->reloadConfig&&!candidate->saveAppearance&&candidate->modsHidden==current){
         pending.reset();
+        hasPendingCandidate.store(false,std::memory_order_release);
         return;
       }
     }
@@ -392,7 +413,7 @@ void Prepare(bool toggle=false,bool readConfig=true) {
       "requested appearance is no longer installed");
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
       "Format 3 Mod files changed while F10 declarations were validated");
-    {std::lock_guard<std::mutex> lock(mutex);pending=candidate;}
+    {std::lock_guard<std::mutex> lock(mutex);pending=candidate;hasPendingCandidate.store(bool(pending),std::memory_order_release);}
     const auto& delta=candidate->generation->delta;
     Log("[DEMAND-F10-PREPARED] generation=%llu changed=%d mods=%zu added=%zu removed=%zu modified=%zu affectedTargets=%zu resourcePayloadBytesRead=0 compiledBinRead=0",
       (unsigned long long)candidate->generation->serial,int(delta.changed),candidate->generation->packages->size(),
@@ -410,7 +431,7 @@ bool HasAppearanceRequest() {
 
 void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate) {
   auto previous=std::move(reloads);
-  reloads.clear();pendingUIRequests.clear();cursor=0;uncoveredHelpers=0;
+  reloads.clear();pendingUIRequests.clear();cursor=0;uncoveredHelpers=0;hasDeferredRetries=false;
   if(!candidate.delta.changed&&std::none_of(previous.begin(),previous.end(),[](const auto& path){return path.failed;}))return;
   SelectionContext selection(candidate);
   std::vector<OwnerReload> foundOwners;std::set<std::string> affectedPaths;
@@ -448,6 +469,34 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
     Log("[DEMAND-F10-CACHED-PREFAB] path=%s rootId=%d activeOwnerCaptured=0 invalidateBeforeNextLoad=1",
       path.c_str(),FullResourceReload::Id(root));
     ++it;
+  }
+  // Stage stand-ins own native Prefab handles even without a live world/UI owner.
+  // A pending stand-in has no Renderers to inspect, so require a manifest route.
+  const auto stageHash=[](const RuntimeStage::SpawnedGamePrefab& spawn){
+    uint64_t hash=0;
+    if(spawn.lease.pathHash.Get()&&FullResourceReload::api.pathHashField)
+      il2cpp_field_get_value(spawn.lease.pathHash.Get(),FullResourceReload::api.pathHashField,&hash);
+    return hash;
+  };
+  for(const auto& [key,slot]:RuntimeStage::slots)if(slot.gameSpawn){
+    const auto& spawn=*slot.gameSpawn;
+    const auto hash=stageHash(spawn);
+    if(!hash||spawn.logicalPath.empty()||!candidate.delta.changed)continue;
+    bool affected=false;
+    if(RuntimeShapes::Alive(spawn.instance.Get()))
+      affected=Affected(spawn.instance.Get(),selection,spawn.logicalPath,hash);
+    else for(const auto& mesh:selection.targetsByMesh){
+      for(const auto& [target,hints]:mesh.second){
+        auto [found,inserted]=selection.logicalOwners.try_emplace({spawn.logicalPath,target},false);
+        if(inserted)found->second=LogicalOwnerContains(spawn.logicalPath,target,hints,hash);
+        if(found->second){affected=true;break;}
+      }
+      if(affected)break;
+    }
+    if(affected){
+      AddPath(spawn.logicalPath,hash);
+      affectedPaths.insert(FullResourceReload::NormalizeAssetPath(spawn.logicalPath));
+    }
   }
   for(auto it=FullResourceReload::liveParts.begin();it!=FullResourceReload::liveParts.end();) {
     auto part=it->second.part.Get();if(!part){it=FullResourceReload::liveParts.erase(it);continue;}
@@ -539,6 +588,13 @@ void AddAffectedOwners(const DemandLoadingProbe::InstalledGeneration& candidate)
       covered=covered||(RuntimeShapes::Alive(root)&&FullResourceReload::RootContains(root,helperRoot));}
     if(!covered){++uncoveredHelpers;Log("[DEMAND-F10-HELPER-GAP] rootId=%d reason=affected-helper-has-no-reloadable-model-owner otherOwnersContinue=1",FullResourceReload::Id(helperRoot));}
   }
+  RuntimeStage::ReleaseSpawnedForReload(candidate,[&](const auto& spawn){
+    const auto hash=stageHash(spawn);
+    return std::any_of(reloads.begin(),reloads.end(),[&](const auto& batch){
+      return (hash&&hash==batch.hash)||(!spawn.logicalPath.empty()&&
+        FullResourceReload::SameAssetPath(spawn.logicalPath,batch.path));
+    });
+  });
 }
 
 void Commit(std::shared_ptr<Prepared> candidate) {
@@ -555,8 +611,31 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   RuntimeControls::MergeLive(controls);
   std::map<std::string,HiddenControls> capture;
   if(candidate->modsHidden&&!modsHidden&&RuntimeControls::controlGraph)
-    for(const auto& package:*RuntimeControls::controlGraph)
-      capture.emplace(package.id,HiddenControls{package.root,RuntimeControls::variables.at(package.id)});
+    for(const auto& package:*RuntimeControls::controlGraph){
+      HiddenControls saved;
+      saved.root=package.root;
+      saved.values=RuntimeControls::variables.at(package.id);
+      saved.stageMode=RuntimeControls::StageMode(package.id);
+      saved.cameraEnabled=RuntimeControls::CameraEnabled(package.id);
+      if(auto fIt=RuntimeControls::followMainActor.find(package.id);fIt!=RuntimeControls::followMainActor.end())
+        saved.followMainActor=fIt->second;
+      else
+        saved.followMainActor=(saved.stageMode==0);
+      saved.audioEnabled=RuntimeControls::AudioEnabled(package.id);
+      saved.audioVolume=RuntimeControls::AudioVolume(package.id);
+      if(auto it=RuntimeControls::timelineSelection.find(package.id);it!=RuntimeControls::timelineSelection.end())
+        saved.timelineSelection=it->second;
+      for(const auto& [k,v]:RuntimeControls::stageSlotSelection)if(k.first==package.id)saved.stageSlotSelection[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageDraftSlotSelection)if(k.first==package.id)saved.stageDraftSlotSelection[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageExtraGroups)if(k.first==package.id)saved.stageExtraGroups[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageGroupTimeline)if(k.first==package.id)saved.stageGroupTimeline[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageGroupAudioEnabled)if(k.first==package.id)saved.stageGroupAudioEnabled[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageGroupAudioVolume)if(k.first==package.id)saved.stageGroupAudioVolume[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageGroupActivation)if(k.first==package.id)saved.stageGroupActivation[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageGroupTransforms)if(k.first==package.id)saved.stageGroupTransforms[k.second]=v;
+      for(const auto& [k,v]:RuntimeControls::stageExtraSlotProfiles)if(k.first==package.id)saved.stageExtraSlotProfiles[k.second]=v;
+      capture.emplace(package.id,std::move(saved));
+    }
   if(!candidate->modsHidden&&modsHidden){
     for(const auto& package:*controls.graph){
       const auto saved=hiddenControls.find(package.id);
@@ -567,6 +646,70 @@ void Commit(std::shared_ptr<Prepared> candidate) {
           if(parameter!=package.program->parameters.end()&&parameter->second.computed)continue;}
         try{EiemEntryPreferences::Validate(package,{{value.first,value.second}});controls.variables.at(package.id).at(value.first)=value.second;}
         catch(const std::exception&){}
+      }
+      controls.stageMode[package.id]=saved->second.stageMode==1?1:0;
+      controls.cameraEnabled[package.id]=saved->second.cameraEnabled;
+      controls.followMainActor[package.id]=saved->second.followMainActor;
+      controls.audioEnabled[package.id]=saved->second.audioEnabled;
+      controls.audioVolume[package.id]=std::clamp(saved->second.audioVolume,0.0,2.0);
+      if(package.program){
+        if(!saved->second.timelineSelection.empty()&&package.program->timelines.count(saved->second.timelineSelection))
+          controls.timelineSelection[package.id]=saved->second.timelineSelection;
+        for(const auto& [stageId,groups]:saved->second.stageExtraGroups)
+          if(package.program->stages.count(stageId)&&!groups.empty())
+            controls.stageExtraGroups[{package.id,stageId}]=groups;
+        for(const auto& [vStageKey,tlId]:saved->second.stageGroupTimeline){
+          const auto hp=vStageKey.find('#');
+          const auto baseStage=hp==std::string::npos?vStageKey:vStageKey.substr(0,hp);
+          if(package.program->stages.count(baseStage)&&(tlId.empty()||package.program->timelines.count(tlId)))
+            controls.stageGroupTimeline[{package.id,vStageKey}]=tlId;
+        }
+        for(const auto& [vStageKey,on]:saved->second.stageGroupAudioEnabled){
+          const auto hp=vStageKey.find('#');
+          const auto baseStage=hp==std::string::npos?vStageKey:vStageKey.substr(0,hp);
+          if(package.program->stages.count(baseStage))
+            controls.stageGroupAudioEnabled[{package.id,vStageKey}]=on;
+        }
+        for(const auto& [vStageKey,vol]:saved->second.stageGroupAudioVolume){
+          const auto hp=vStageKey.find('#');
+          const auto baseStage=hp==std::string::npos?vStageKey:vStageKey.substr(0,hp);
+          if(package.program->stages.count(baseStage))
+            controls.stageGroupAudioVolume[{package.id,vStageKey}]=std::clamp(vol,0.0,2.0);
+        }
+        for(const auto& [vStageKey,act]:saved->second.stageGroupActivation){
+          const auto hp=vStageKey.find('#');
+          const auto baseStage=hp==std::string::npos?vStageKey:vStageKey.substr(0,hp);
+          if(package.program->stages.count(baseStage))
+            controls.stageGroupActivation[{package.id,vStageKey}]=act;
+        }
+        for(const auto& [vStageKey,tf]:saved->second.stageGroupTransforms){
+          const auto hp=vStageKey.find('#');
+          const auto baseStage=hp==std::string::npos?vStageKey:vStageKey.substr(0,hp);
+          if(package.program->stages.count(baseStage))
+            controls.stageGroupTransforms[{package.id,vStageKey}]=tf;
+        }
+        for(const auto& [vSlotId,src]:saved->second.stageSlotSelection){
+          const auto hp=vSlotId.find('#');
+          const auto baseSlot=hp==std::string::npos?vSlotId:vSlotId.substr(0,hp);
+          auto sIt=package.program->actorSlots.find(baseSlot);
+          if(sIt==package.program->actorSlots.end())continue;
+          std::string normalized;
+          if(RuntimeControls::IsValidStageSlotSource(sIt->second,src,normalized))
+            controls.stageSlotSelection[{package.id,vSlotId}]=std::move(normalized);
+        }
+        for(const auto& [draftKey,src]:saved->second.stageDraftSlotSelection){
+          const auto sep=draftKey.find('|');
+          if(sep==std::string::npos)continue;
+          const auto stId=draftKey.substr(0,sep);
+          const auto slId=draftKey.substr(sep+1);
+          auto sIt=package.program->actorSlots.find(slId);
+          if(!package.program->stages.count(stId)||sIt==package.program->actorSlots.end())continue;
+          std::string normalized;
+          if(RuntimeControls::IsValidStageSlotSource(sIt->second,src,normalized))
+            controls.stageDraftSlotSelection[{package.id,draftKey}]=std::move(normalized);
+        }
+        for(const auto& [vSlotId,prof]:saved->second.stageExtraSlotProfiles)
+          controls.stageExtraSlotProfiles[{package.id,vSlotId}]=prof;
       }
     }
     RuntimeControls::PreparePanel(controls);
@@ -937,7 +1080,9 @@ void PollOwner(OwnerReload& item) {
 }
 
 void ResumeDeferredPrefabRetries() {
+  if(!hasDeferredRetries||reloads.empty())return;
   const auto now=GetTickCount64();
+  bool anyRemaining=false;
   for(auto& batch:reloads){
     if(!batch.failed||!batch.prefabRetryDeferred||!batch.prefabRetryAt)continue;
     bool ready=now>=batch.prefabRetryAt;
@@ -950,12 +1095,13 @@ void ResumeDeferredPrefabRetries() {
           !FullResourceReload::HasUnownedPrefabProxy(batch.hash,{});
       }catch(const std::exception&){}
     }
-    if(!ready)continue;
+    if(!ready){anyRemaining=true;continue;}
     batch.failed=false;batch.started=now;batch.prefabBlockedSince=0;batch.prefabRetryAt=0;
     batch.prefabRetryDeferred=false;batch.lastError.clear();active=true;
     Log("[DEMAND-F10-PATH-AUTO-RETRY] path=%s previousReason=prefab-proxy-retained latestGeneration=%llu",
       batch.path.c_str(),(unsigned long long)committedGeneration);
   }
+  hasDeferredRetries=anyRemaining;
 }
 
 void Frame() {
@@ -963,7 +1109,8 @@ void Frame() {
   // Leave a pending appearance/reload request queued until native story setup
   // and cleanup finish. A transaction that has released an owner must settle.
   const bool story=RuntimeControls::storyOwnsAnimation;
-  if(!active&&!story){std::lock_guard<std::mutex> lock(mutex);candidate.swap(pending);
+  if(!active&&!story&&hasPendingCandidate.load(std::memory_order_acquire)){std::lock_guard<std::mutex> lock(mutex);candidate.swap(pending);
+    hasPendingCandidate.store(false,std::memory_order_release);
     if(candidate)committing=Committing{candidate->generation,candidate->modsHidden};}
   if(candidate){
     try{
@@ -1007,6 +1154,7 @@ void Frame() {
     const auto retryDelay=std::min<ULONGLONG>(30000,kPrefabProxyDeferredRetryMs<<exponent);
     ++batch.prefabDeferredRetries;
     batch.failed=true;batch.prefabRetryDeferred=true;batch.prefabRetryAt=now+retryDelay;batch.prefabHolderPollAt=now;
+    hasDeferredRetries=true;
     Log("[DEMAND-F10-PATH-DEFERRED] path=%s elapsedMs=%llu phase=prefab-proxy-release retry=automatic retryDelayMs=%llu otherPathsContinue=1",
       batch.path.c_str(),(unsigned long long)(now-batch.prefabBlockedSince),(unsigned long long)retryDelay);
   }
@@ -1055,7 +1203,8 @@ void Frame() {
       if(!batch.failed)batch.rawAssets.clear();
     }
     Log("[DEMAND-F10-SETTLED] generation=%llu paths=%zu owners=%zu refreshed=%zu ended=%zu failed=%zu failedPaths=%zu uncoveredHelpers=%zu allModResourcesLoaded=0",
-      (unsigned long long)committedGeneration,reloads.size(),ownerCount,refreshed,ended,failed+failedPaths,failedPaths,uncoveredHelpers);return;
+      (unsigned long long)committedGeneration,reloads.size(),ownerCount,refreshed,ended,failed+failedPaths,failedPaths,uncoveredHelpers);
+    return;
   }
   // Do not expose a retired world Animator to another frame just because a
   // different prefab was selected for loading. Shared weapon and UI paths

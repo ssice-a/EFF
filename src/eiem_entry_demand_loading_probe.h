@@ -967,6 +967,7 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       // Control-only F10 keeps existing game owners. Transfer their activity
       // lease, while resource/target changes wait for the new native owners.
       if(previous){auto old=previous->authors.find(mod);auto stamp=previous->snapshot.find(mod);
+        if(old!=previous->authors.end())author->catalog->ReuseAnimationPayloads(*old->second->catalog);
         if(old!=previous->authors.end()&&stamp!=previous->snapshot.end()&&stamp->second.resourceDeclarations==fingerprint.resourceDeclarations&&stamp->second.targets==fingerprint.targets){
           auto before=stamp->second.files,after=fingerprint.files;before.erase("mod.ini");after.erase("mod.ini");
           if(before==after)author->catalog->ShareAnimationActivity(*old->second->catalog);

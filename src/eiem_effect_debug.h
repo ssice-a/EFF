@@ -8,6 +8,7 @@ namespace EffectDebug {
 using RuntimeShapes::Ref;
 using Manifest=EiemEffectNative::Manifest;
 using FullResourceReload::Call;
+#if defined(EIEM_EFFECTS_DEBUG)
 enum class Op {Owners,Nodes,Prepare,Play,Stop,Clear,ReloadAttachment};
 struct Command {uint64_t id=0,clock=0;Op op=Op::Owners;std::shared_ptr<const Manifest> manifest;int owner=0;std::string path,package;std::shared_ptr<const EffectAttachment> attachment;};
 struct Mailbox {
@@ -21,14 +22,23 @@ struct Mailbox {
  std::string Status(){std::lock_guard<std::mutex> lock(mutex);return status;}
 } mailbox;
 std::string Esc(std::string s){std::string out;for(char c:s){if(c=='\t')out+="\\t";else if(c=='\n'||c=='\r')out+=' ';else out+=c;}return out;}
+#endif
 struct Api {
  void *add=nullptr,*remove=nullptr,*active=nullptr,*activeSelf=nullptr,*activeHierarchy=nullptr,*setParent=nullptr;
  void *play=nullptr,*stop=nullptr,*clear=nullptr,*playOnAwake=nullptr,*allBundles=nullptr;
  void *position=nullptr,*rotation=nullptr,*scale=nullptr,*layer=nullptr,*setLayer=nullptr;
- void *getComponent=nullptr,*renderInUI=nullptr,*setRenderInUI=nullptr;
+ void *getComponent=nullptr,*renderInUI=nullptr;
+ unsigned char (*activeSelfIcall)(void*)=nullptr;
+ int (*layerIcall)(void*)=nullptr;
  Ref particleType,particleRendererType,bundleType;
  std::map<std::string,Ref> gameTypes;
 } api;
+bool ActiveSelf(void* go){
+ return api.activeSelfIcall?api.activeSelfIcall(go)!=0:RuntimeShapes::Scalar<unsigned char>(api.activeSelf,go)!=0;
+}
+int Layer(void* go){
+ return api.layerIcall?api.layerIcall(go):RuntimeShapes::Scalar<int>(api.layer,go);
+}
 std::atomic<bool> enabled{false};
 struct Bundle {Ref request,object;bool done=false,owned=false,unloadCalled=false;int id=0;};
 enum class Phase {Lease,Bundles,Asset,Ready,Rejected};
@@ -50,12 +60,20 @@ struct Instance {
  uint64_t observationClock=0;unsigned observationStep=0;
  bool registrationAttempted=false,removed=false,destroyAttempted=false,quarantined=false;
 };
+#if defined(EIEM_EFFECTS_DEBUG)
 #include "eiem_effect_observation.h"
 std::shared_ptr<Generation> candidate,ready;
 std::shared_ptr<Instance> playing;
+bool firstFramePending=false;uint64_t firstFrameClock=0;
+#else
+namespace Observation {
+inline void Install(void*,void*,void**,size_t) noexcept {}
+inline void Capture(Instance&,const char*) noexcept {}
+inline void Tick(Instance&) noexcept {}
+}
+#endif
 std::vector<std::shared_ptr<Generation>> generations;
 std::vector<std::shared_ptr<Instance>> retiredInstances;
-bool firstFramePending=false;uint64_t firstFrameClock=0;
 bool nativeWork=false;
 std::shared_ptr<const EiemInputSpanView::View> SourceInput(const Manifest& manifest,size_t index){
  const auto& source=manifest.bundles.at(index);std::shared_ptr<const EiemInputSpanView::View> view;
@@ -144,7 +162,7 @@ void PublishReplacements(const std::vector<const Package*>& packages){
   else if(!found->second.manifest||!effect.native||found->second.manifest->key!=effect.native->key||found->second.manifest->prefab!=effect.native->prefab||found->second.manifest->rootName!=effect.native->rootName)conflicts.insert(path);
  }
  for(auto it=loadedReplacements.begin();it!=loadedReplacements.end();){auto desired=next.find(it->first);
-  if(conflicts.count(it->first)||desired==next.end()||!desired->second.manifest||!it->second.manifest||desired->second.manifest->key!=it->second.manifest->key){if(!ReleaseReplacement(it->second))retiredReplacements.push_back(std::move(it->second));it=loadedReplacements.erase(it);}else ++it;
+  if(conflicts.count(it->first)||desired==next.end()||!desired->second.manifest||!it->second.manifest||desired->second.manifest->key!=it->second.manifest->key){if(!ReleaseReplacement(it->second)){retiredReplacements.push_back(std::move(it->second));nativeWork=true;}it=loadedReplacements.erase(it);}else ++it;
  }
  replacementDefinitions=std::move(next);replacementConflicts=std::move(conflicts);
  for(const auto& path:replacementConflicts)Log("[EFFECT-PREFAB-CONFLICT] path=%s mode=replace_game_prefab mods=multiple gameResourcePreserved=1",path.c_str());
@@ -219,11 +237,15 @@ bool IsReplacementPrefab(void* object) noexcept{
  try{for(const auto& row:loadedReplacements)if(row.second.prefab.Get()==object&&RuntimeShapes::Alive(object))return true;}catch(...){}return false;
 }
 
+#if defined(EIEM_EFFECTS_DEBUG)
 void Status(){
  std::ostringstream out;out<<"OK\tphase="<<(candidate?"preparing":playing?"playing":ready?"ready":"idle")
   <<"\tprepared="<<(ready?ready->manifest->key:"")<<"\tplaying="<<(playing?playing->generation->manifest->key:"")
   <<"\towner="<<(playing?playing->ownerId:0)<<"\tretiring="<<retiredInstances.size()<<"\n";mailbox.Publish(out.str());
 }
+#else
+inline void Status() noexcept {}
+#endif
 std::map<int,Ref> Owners(){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectOwners);
  std::map<int,Ref> roots;
@@ -258,7 +280,9 @@ std::map<int,Ref> Owners(){
   if(!covered)roots.emplace(candidate);
  }return roots;
 }
+#if defined(EIEM_EFFECTS_DEBUG)
 Ref Owner(int id){auto owners=Owners();auto it=owners.find(id);Require(it!=owners.end(),"effect target model instance is no longer owned by the game");return it->second;}
+#endif
 std::vector<Ref> Particles(void* root){unsigned char inactive=1;void* args[]={api.particleType.Get(),&inactive};
  auto array=Ref::Make(Call(FullResourceReload::api.components,root,args),false);std::vector<Ref> out;
  for(auto p:FullResourceReload::ReferenceArray(array.Get())){Require(RuntimeShapes::Alive(p),"effect ParticleSystem retired");out.push_back(Ref::Make(p,false));}return out;
@@ -275,6 +299,7 @@ void Retire(const std::shared_ptr<Instance>& instance){
  attempt([&]{if(RuntimeShapes::Alive(instance->object.Get())){auto transform=Ref::Make(Call(FullResourceReload::api.goTransform,instance->object.Get()),false);unsigned char world=0;void* args[]={nullptr,&world};Call(api.setParent,transform.Get(),args);}});
  attempt([&]{if(!instance->quarantined&&!instance->destroyAttempted&&RuntimeShapes::Alive(instance->object.Get())){instance->destroyAttempted=true;void* args[]={instance->object.Get()};Call(RuntimeShapes::api.destroy,nullptr,args);}});
 }
+#if defined(EIEM_EFFECTS_DEBUG)
 void Stop(){auto old=std::move(playing);Retire(old);firstFramePending=false;}
 void OwnerReleasing(void* root) noexcept {
  if(!enabled||!root||!playing)return;
@@ -296,6 +321,9 @@ void Prepare(const Command& command){
  auto g=std::make_shared<Generation>();g->manifest=command.manifest;g->ticket=command.id;g->clock=command.clock;g->bundles.resize(g->manifest->bundles.size());
  generations.push_back(g);candidate=g;Status();
 }
+#else
+void OwnerReleasing(void*) noexcept {}
+#endif
 bool Step(Generation& g){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectLoad);performance.hit=true;
  const auto& native=FullResourceReload::api;
@@ -347,26 +375,27 @@ bool Step(Generation& g){
  }return false;
 }
 void FollowLayer(Instance& instance,void* source){
- Require(RuntimeShapes::Alive(source),"effect render-layer owner retired");int layer=RuntimeShapes::Scalar<int>(api.layer,source);
+ Require(RuntimeShapes::Alive(source),"effect render-layer owner retired");int layer=Layer(source);
  Require(layer>=0&&layer<32,"effect owner render-layer outside Unity domain");if(instance.layer==layer)return;
  for(const auto& object:instance.layerObjects){Require(RuntimeShapes::Alive(object.Get()),"effect render-layer child retired");void* args[]={&layer};Call(api.setLayer,object.Get(),args);}
  instance.layer=layer;
 }
-void EnableUIRenderers(Instance& instance,const char* phase){
- Require(api.getComponent&&api.renderInUI&&api.setRenderInUI&&api.particleRendererType.Get(),"UI ParticleSystemRenderer API unavailable");
- size_t found=0,accepted=0,rejected=0;
- for(const auto& particle:instance.particles){
-  Require(RuntimeShapes::Alive(particle.Get()),"UI ParticleSystem retired before renderer setup");
-  void* lookup[]={api.particleRendererType.Get()};auto renderer=Ref::Make(Call(api.getComponent,particle.Get(),lookup),false);
-  Require(RuntimeShapes::Alive(renderer.Get()),"UI ParticleSystemRenderer missing");
-  ++found;
-  if(RuntimeShapes::Scalar<unsigned char>(api.renderInUI,renderer.Get())){++accepted;continue;}
-  unsigned char enabled=1;void* set[]={&enabled};Call(api.setRenderInUI,renderer.Get(),set);
-  if(RuntimeShapes::Scalar<unsigned char>(api.renderInUI,renderer.Get()))++accepted;
-  else{++rejected;Log("[EFFECT-UI-RENDER-SET-GAP] phase=%s owner=%p renderer=%p setterCalled=1 renderInUI=0 playbackContinues=1",phase,instance.owner.Get(),renderer.Get());}
- }
- Require(found,"UI effect has no ParticleSystemRenderer");
- Log("[EFFECT-UI-RENDER] phase=%s owner=%p renderers=%zu accepted=%zu rejected=%zu requiredForPlayback=0",phase,instance.owner.Get(),found,accepted,rejected);
+// 3D UIModel cameras (e.g. CharUI layer 13) reject RenderNodes tagged with
+// HGUIParticleComponent (set when ParticleSystemRenderer.m_RenderInUI == 1,
+// reserved for 2D UGUI Canvas overlay particles). Preserve the authored flag
+// and follow the live owner GameObject layer instead.
+void ObserveUIRenderers(const Instance& instance) noexcept {
+ if(!api.getComponent||!api.renderInUI||!api.particleRendererType.Get())return;
+ try{
+  size_t enabled=0;
+  for(const auto& particle:instance.particles){
+   void* lookup[]={api.particleRendererType.Get()};
+   auto renderer=Ref::Make(Call(api.getComponent,particle.Get(),lookup),false);
+   if(RuntimeShapes::Alive(renderer.Get())&&RuntimeShapes::Scalar<unsigned char>(api.renderInUI,renderer.Get()))++enabled;
+  }
+  Log("[EFFECT-UI-RENDER] owner=%p particles=%zu renderInUI=%zu layer=%d",
+      instance.owner.Get(),instance.particles.size(),enabled,instance.layer);
+ }catch(const std::exception& error){Log("[EFFECT-UI-RENDER-GAP] reason=%s",error.what());}
 }
 std::shared_ptr<Instance> CreateInstance(const std::shared_ptr<Generation>& generation,void* owner,void* parent,const EffectAttachment* attachment=nullptr,void* layerSource=nullptr,bool uiOwner=false){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectCreate);performance.hit=true;EiemLoadPerformance::Add(EiemLoadPerformance::Operation::EffectCreate);
@@ -383,11 +412,9 @@ std::shared_ptr<Instance> CreateInstance(const std::shared_ptr<Generation>& gene
   FullResourceReload::AssemblyTree tree(instance->object.Get());for(const auto& node:tree.nodes)instance->layerObjects.push_back(Ref::Make(Call(FullResourceReload::api.componentGo,node.second.Get()),false));
   FollowLayer(*instance,layerSource?layerSource:owner);
   instance->particles=Particles(instance->object.Get());Require(instance->particles.size()==generation->manifest->particles,"effect cloned particle hierarchy differs");
-  if(uiOwner)EnableUIRenderers(*instance,"before-activation");
   instance->manager=Ref::Make(FullResourceReload::ReadManager(FullResourceReload::api.effectManager),false);Require(instance->manager.Get(),"effect manager unavailable");
   instance->registrationAttempted=true;void* args[]={instance->object.Get()};Call(api.add,instance->manager.Get(),args);Active(instance->object.Get(),true);
-  // Some game-side renderers reject this property while their cloned owner is inactive.
-  if(uiOwner)EnableUIRenderers(*instance,"after-activation");
+  if(uiOwner)ObserveUIRenderers(*instance);
   // Respect disabled children and sub-emitters whose playOnAwake is false.
   for(const auto& p:instance->particles){auto go=Ref::Make(Call(FullResourceReload::api.componentGo,p.Get()),false);
    if(RuntimeShapes::Scalar<unsigned char>(api.activeHierarchy,go.Get())&&RuntimeShapes::Scalar<unsigned char>(api.playOnAwake,p.Get())){unsigned char children=0;void* play[]={&children};Call(api.play,p.Get(),play);}}
@@ -395,12 +422,14 @@ std::shared_ptr<Instance> CreateInstance(const std::shared_ptr<Generation>& gene
     return instance;
  }catch(...){Retire(instance);instance.reset();throw;}
 }
+#if defined(EIEM_EFFECTS_DEBUG)
 void Play(const Command& c){
  auto owner=Owner(c.owner);FullResourceReload::AssemblyTree tree(owner.Get());auto instance=CreateInstance(ready,owner.Get(),tree.At(c.path),nullptr,nullptr,FullResourceReload::liveUIModels.count(owner.Get())!=0);
  auto old=std::move(playing);playing=instance;Retire(old);firstFrameClock=c.clock;firstFramePending=true;
   Log("[EFFECT-NATIVE-PLAY] key=%s ownerId=%d particles=%zu commandToPlayMs=%.6f coldPrepareExcluded=1 gpuVisibilityVerified=0",ready->manifest->key.c_str(),c.owner,instance->particles.size(),NativeBundle::Ms(c.clock));
   mailbox.Finish(c.id,"OK\tplaying\n");Status();
 }
+#endif
 bool Drain(Generation& g){
  auto& native=FullResourceReload::api;
  if(g.lease.handle.Get()&&!g.lease.done){if(!RuntimeShapes::Scalar<unsigned char>(native.done,FullResourceReload::Self(g.lease.handle,native.handleClass)))return false;g.lease.done=true;}
@@ -419,11 +448,15 @@ void Collect(){
  for(auto it=retiredReplacements.begin();it!=retiredReplacements.end();)if(ReleaseReplacement(*it))it=retiredReplacements.erase(it);else ++it;
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectCollect);performance.hit=!retiredInstances.empty();
  for(auto it=retiredInstances.begin();it!=retiredInstances.end();){auto& i=**it;if(!i.quarantined&&!RuntimeShapes::Alive(i.object.Get()))it=retiredInstances.erase(it);else ++it;}
- for(auto it=generations.begin();it!=generations.end();){auto& g=**it;bool used=g.externalPins||candidate.get()==&g||ready.get()==&g||(playing&&playing->generation.get()==&g);
+ for(auto it=generations.begin();it!=generations.end();){auto& g=**it;bool used=g.externalPins!=0;
+#if defined(EIEM_EFFECTS_DEBUG)
+  used=used||candidate.get()==&g||ready.get()==&g||(playing&&playing->generation.get()==&g);
+#endif
   for(const auto& i:retiredInstances)used=used||i->generation.get()==&g;
   if(used||g.quarantined){++it;continue;}try{if(Drain(g)){it=generations.erase(it);continue;}}catch(const std::exception& e){g.quarantined=true;Log("[EFFECT-NATIVE-QUARANTINE] retire=%s repeatedUnloadRefused=1",e.what());}++it;
  }
 }
+#if defined(EIEM_EFFECTS_DEBUG)
 void Execute(const Command& c){
  switch(c.op){
  case Op::ReloadAttachment:RuntimeAttachments::Reload(c.package,*c.attachment);mailbox.Finish(c.id,"OK\tattachment queued; old instance retained until native ready\n");return;
@@ -435,17 +468,33 @@ void Execute(const Command& c){
  case Op::Nodes:{auto root=Owner(c.owner);FullResourceReload::AssemblyTree tree(root.Get());std::ostringstream out;out<<"OK\tnodes\t"<<c.owner<<'\n';for(const auto& node:tree.nodes)out<<(node.first.empty()?"-":node.first)<<'\t'<<Esc(String(Call(RuntimeShapes::api.name,node.second.Get())))<<'\n';mailbox.Finish(c.id,out.str());return;}
  }
 }
+#endif
 void Frame(){
+#if defined(EIEM_EFFECTS_DEBUG)
  if(!enabled||(!mailbox.waiting.load(std::memory_order_relaxed)&&!nativeWork))return;
+#else
+ if(!enabled||!nativeWork)return;
+#endif
  if(!RuntimeShapes::Main())return;auto clock=NativeBundle::Clock();
+#if defined(EIEM_EFFECTS_DEBUG)
  if(firstFramePending){firstFramePending=false;Log("[EFFECT-NATIVE-FIRST-FRAME] commandToNextUnityFrameMs=%.6f gpuVisibilityVerified=0",NativeBundle::Ms(firstFrameClock));}
  auto commands=mailbox.Drain();for(const auto& c:commands)try{Execute(c);}catch(const std::exception& e){mailbox.Finish(c.id,"ERR\t"+Esc(e.what())+"\n");Log("[EFFECT-NATIVE-REJECT] command=%llu reason=%s previousEffectRetained=%d",c.id,e.what(),int(bool(playing)));}
  if(candidate){try{auto g=candidate;while(NativeBundle::Ms(clock)<1.&&Step(*g))if(g->phase==Phase::Ready){ready=g;candidate.reset();mailbox.Finish(g->ticket,"OK\tready\treused=0\n");Log("[EFFECT-NATIVE-READY-NATIVE] key=%s prepareMs=%.6f bundles=%zu oldEffectRetained=%d",g->manifest->key.c_str(),NativeBundle::Ms(g->clock),g->bundles.size(),int(bool(playing)));Status();break;}}
   catch(const std::exception& e){mailbox.Finish(candidate->ticket,"ERR\t"+Esc(e.what())+"\n");Log("[EFFECT-NATIVE-REJECT] prepare=%s oldEffectRetained=%d",e.what(),int(bool(playing)));candidate->phase=Phase::Rejected;candidate->failure=e.what();candidate.reset();Status();}}
-   if(playing)Observation::Tick(*playing);
-   Collect();nativeWork=bool(candidate)||firstFramePending;
+ if(playing)Observation::Tick(*playing);
+#endif
+ Collect();
+#if defined(EIEM_EFFECTS_DEBUG)
+ nativeWork=bool(candidate)||firstFramePending||!retiredReplacements.empty();
+#else
+ nativeWork=!retiredReplacements.empty();
+#endif
  for(const auto& i:retiredInstances)nativeWork=nativeWork||!i->quarantined;
- for(const auto& g:generations){bool used=g->externalPins||g==ready||(playing&&playing->generation==g);for(const auto& i:retiredInstances)used=used||i->generation==g;nativeWork=nativeWork||(!used&&!g->quarantined);}
+ for(const auto& g:generations){bool used=g->externalPins!=0;
+#if defined(EIEM_EFFECTS_DEBUG)
+  used=used||g==ready||(playing&&playing->generation==g);
+#endif
+  for(const auto& i:retiredInstances)used=used||i->generation==g;nativeWork=nativeWork||(!used&&!g->quarantined);}
  auto ms=NativeBundle::Ms(clock);if(ms>2.)Log("[EFFECT-NATIVE-FRAME] mainMs=%.6f softBudgetMs=1 nativeCallNotPreemptible=1",ms);
 }
 
@@ -493,17 +542,21 @@ void Install(void** assemblies,size_t count){
   api.add=method(manager,"AddUnmanagedEffect",{"UnityEngine.GameObject"},"System.Void",false);api.remove=method(manager,"RemoveUnmanagedEffect",{"UnityEngine.GameObject"},"System.Void",false);
   api.active=method(go,"SetActive",{"System.Boolean"},"System.Void",false);api.activeSelf=method(go,"get_activeSelf",{},"System.Boolean",false);api.activeHierarchy=method(go,"get_activeInHierarchy",{},"System.Boolean",false);
   api.layer=method(go,"get_layer",{},"System.Int32",false);api.setLayer=method(go,"set_layer",{"System.Int32"},"System.Void",false);
+  api.activeSelfIcall=(unsigned char(*)(void*))il2cpp_resolve_icall("UnityEngine.GameObject::get_activeSelf()");
+  api.layerIcall=(int(*)(void*))il2cpp_resolve_icall("UnityEngine.GameObject::get_layer()");
   api.setParent=method(transform,"SetParent",{"UnityEngine.Transform","System.Boolean"},"System.Void",false);
   api.position=method(transform,"set_localPosition",{"UnityEngine.Vector3"},"System.Void",false);api.rotation=method(transform,"set_localRotation",{"UnityEngine.Quaternion"},"System.Void",false);api.scale=method(transform,"set_localScale",{"UnityEngine.Vector3"},"System.Void",false);
   api.play=method(ps,"Play",{"System.Boolean"},"System.Void",false);api.stop=method(ps,"Stop",{"System.Boolean"},"System.Void",false);api.clear=method(ps,"Clear",{"System.Boolean"},"System.Void",false);api.playOnAwake=method(ps,"get_playOnAwake",{},"System.Boolean",false);
   api.getComponent=method(component,"GetComponent",{"System.Type"},"UnityEngine.Component",false);
-  api.renderInUI=Exact(particleRenderer,"get_renderInUI",{},"System.Boolean",false);api.setRenderInUI=Exact(particleRenderer,"set_renderInUI",{"System.Boolean"},"System.Void",false);
-  api.particleRendererType=FullResourceReload::Type(particleRenderer);
+  if(particleRenderer){
+   api.renderInUI=Exact(particleRenderer,"get_renderInUI",{},"System.Boolean",false);
+   api.particleRendererType=FullResourceReload::Type(particleRenderer);
+  }
   api.particleType=FullResourceReload::Type(ps);api.bundleType=FullResourceReload::Type(FindClass("UnityEngine","AssetBundle",assemblies,count));
   for(const char* name:{"Material","Mesh","Texture2D","Texture3D","Texture2DArray","Cubemap","CubemapArray","Sprite","Shader","AnimationClip"}){auto klass=FindClass("UnityEngine",name,assemblies,count);if(klass)api.gameTypes.emplace(name,FullResourceReload::Type(klass));}
   api.allBundles=method(FindClass("UnityEngine","Resources",assemblies,count),"FindObjectsOfTypeAll",{"System.Type"},"UnityEngine.Object[]",true);
     Observation::Install(ps,transform,assemblies,count);
-    enabled=true;Status();Log("[EFFECT-NATIVE-READY] ownerLifecycle=model-part+ui-loader renderLayerFollow=1 uiRendererBinding=%d",int(api.getComponent&&api.renderInUI&&api.setRenderInUI));
+    enabled=true;Status();Log("[EFFECT-NATIVE-READY] ownerLifecycle=model-part+ui-loader renderLayerFollow=1 uiRendererReadback=%d",int(api.getComponent&&api.renderInUI));
 #if defined(EIEM_EFFECTS_DEBUG)
   auto worker=CreateThread(nullptr,0,PipeMain,nullptr,0,nullptr);Require(worker,"effect debug pipe thread creation failed");CloseHandle(worker);
   Log("[EFFECT-DEBUG-READY] pipe=\\\\.\\pipe\\EFF-Effects-%lu productionBuildOptIn=1 workerUnityCalls=0",GetCurrentProcessId());

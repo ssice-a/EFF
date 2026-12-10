@@ -66,7 +66,7 @@ call tools\build_imgui.cmd static
 if errorlevel 1 goto entry_failed
 rc /nologo /fo "%entry_folder%\version.res" src\version.rc
 if errorlevel 1 goto entry_failed
-cl /nologo /utf-8 /O2 /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
+cl /nologo /utf-8 /O2 /Oi /Gy /Gw /GL /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
  /DEIEM_FORMAT3_RUNTIME=1 %entry_capture% %entry_effects% /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include ^
  /DEIEM_ANIMATION_ACL /I deps\acl\includes /I deps\rtm\includes ^
  /Fo"%entry_folder%\eff_resource_entry.obj" ^
@@ -74,7 +74,7 @@ cl /nologo /utf-8 /O2 /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
  src\eiem_resource_entry.cpp "%entry_folder%\version.res" ^
  deps\minhook_lib\lib\libMinHook.x64.lib ^
  /Fe"%entry_folder%\eff.dll" ^
- /link /DLL /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT bcrypt.lib user32.lib ^
+ /link /DLL /DEBUG /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT bcrypt.lib user32.lib ^
  /PDB:"%entry_folder%\eff.pdb"
 if errorlevel 1 goto entry_failed
 python tools\diagnostics\verify_demand_loading_probe.py "%entry_folder%\eff.dll" --format3-runtime

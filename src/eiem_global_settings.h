@@ -12,9 +12,14 @@ struct EiemGlobalConfig {
   EiemKeyChord gui{VK_INSERT, 0};
   EiemKeyChord toggleMods{VK_F11, 0};
   bool disableCameraFade = true;
+  bool allowModCamera = true;
   bool detailedDiagnostics = false;
   unsigned modTextureMaxSize = 0;
   bool legacyLuaPanels = false;
+  float audioVolume = 1.0f;
+  bool audioMuteUnfocused = true;
+  int stageAudioMixMode = 1;       // 0=mix, 1=distance, 2=solo
+  double stageAudioMaxDist = 20.0; // meters (5..60)
 };
 
 static constexpr const char *kEiemGlobalConfigPath = "plugin\\eff.ini";
@@ -28,9 +33,20 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "\n[Graphics]\n"
     "; Disable CameraMono camera fade; Mod mesh/skip state is unchanged.\n"
     "disable_camera_fade=true\n"
+    "; Allow Mod-authored camera animations.\n"
+    "allow_mod_camera=true\n"
     "; Mod DDS longest side. 0 keeps full resolution.\n"
     "; With a cap, use existing lower mips or the declared game texture if no mip fits.\n"
     "mod_texture_max_size=0\n"
+    "\n[Audio]\n"
+    "; Global Mod audio master volume multiplier (0..2).\n"
+    "volume=1.0\n"
+    "; Mute Mod audio when the game window is unfocused.\n"
+    "mute_unfocused=true\n"
+    "; Multi-stage audio strategy: mix | distance | solo.\n"
+    "stage_mix_mode=distance\n"
+    "; Falloff radius in meters for distance mode (5..60).\n"
+    "stage_max_distance=20\n"
     "\n[Compatibility]\n"
     "; Enable scripted author panels from older Mods.\n"
     "legacy_lua_panels=false\n"
@@ -59,6 +75,7 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     if (line.front() == '[' && line.back() == ']') {
       if (!_stricmp(line.c_str(), "[Hotkeys]")) section = "hotkeys";
       else if (!_stricmp(line.c_str(), "[Graphics]")) section = "graphics";
+      else if (!_stricmp(line.c_str(), "[Audio]")) section = "audio";
       else if (!_stricmp(line.c_str(), "[Compatibility]")) section = "compatibility";
       else if (!_stricmp(line.c_str(), "[Diagnostics]")) section = "diagnostics";
       else return fail("Unknown section: " + line);
@@ -85,7 +102,45 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
       else return fail("detailed expects true or false");
       continue;
     }
+    if (section == "audio") {
+      if (key == "volume") {
+        char *end = nullptr;
+        double vol = std::strtod(value.c_str(), &end);
+        if (!end || *end != '\0' || !std::isfinite(vol) || vol < 0.0 || vol > 2.0)
+          return fail("audio volume expects a number in 0..2");
+        next.audioVolume = float(vol);
+        continue;
+      }
+      if (key == "mute_unfocused") {
+        if (!_stricmp(value.c_str(), "true")) next.audioMuteUnfocused = true;
+        else if (!_stricmp(value.c_str(), "false")) next.audioMuteUnfocused = false;
+        else return fail("mute_unfocused expects true or false");
+        continue;
+      }
+      if (key == "stage_mix_mode") {
+        if (!_stricmp(value.c_str(), "mix") || value == "0") next.stageAudioMixMode = 0;
+        else if (!_stricmp(value.c_str(), "distance") || value == "1") next.stageAudioMixMode = 1;
+        else if (!_stricmp(value.c_str(), "solo") || value == "2") next.stageAudioMixMode = 2;
+        else return fail("stage_mix_mode expects mix, distance, or solo");
+        continue;
+      }
+      if (key == "stage_max_distance") {
+        char *end = nullptr;
+        double dist = std::strtod(value.c_str(), &end);
+        if (!end || *end != '\0' || !std::isfinite(dist) || dist < 5.0 || dist > 60.0)
+          return fail("stage_max_distance expects a number in 5..60");
+        next.stageAudioMaxDist = dist;
+        continue;
+      }
+      return fail("Unknown setting: " + key);
+    }
     if (section == "graphics") {
+      if (key == "allow_mod_camera") {
+        if (!_stricmp(value.c_str(), "true")) next.allowModCamera = true;
+        else if (!_stricmp(value.c_str(), "false")) next.allowModCamera = false;
+        else return fail("allow_mod_camera expects true or false");
+        continue;
+      }
       if (key == "mod_texture_max_size") {
         auto parsed = std::from_chars(value.data(), value.data()+value.size(), next.modTextureMaxSize);
         if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || next.modTextureMaxSize>16384)

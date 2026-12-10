@@ -31,7 +31,8 @@ void Tick(){for(unsigned i=0;i<12;++i){for(auto& row:Test::scheduleDone)row.seco
 void Checks(){
  EffectTest::Setup();il2cpp_runtime_invoke=Invoke;
  RuntimeShapes::api.getComponent=(void*)1501;RuntimeShapes::api.filterType=(void*)0x1500;RuntimeShapes::api.filterMesh=(void*)1502;
- RuntimeShapes::api.getEnabled=(void*)1504;RuntimeShapes::originalEnabledGetter=nullptr;D::api.activeHierarchy=(void*)1503;
+ RuntimeShapes::api.getEnabled=(void*)1504;RuntimeShapes::originalEnabledGetter=nullptr;
+ RuntimeShapes::api.activeInHierarchy=D::api.activeHierarchy=(void*)1503;
  il2cpp_object_get_class=[](void* object)->void*{return meshes.count(object)?Test::staticClass:Test::GetClass(object);};
  RuntimeAuthorTransforms::bound=true;RuntimeAuthorTransforms::api.go=(void*)0x1506;RuntimeAuthorTransforms::api.ctor=(void*)1505;RuntimeAuthorTransforms::api.destroy=(void*)908;RuntimeAuthorTransforms::api.add=(void*)1507;RuntimeAuthorTransforms::api.sample=(void*)1508;
  Test::transformParents={{Test::oldRoot,nullptr},{common,Test::oldRoot}};names[common]="Mesh_all";

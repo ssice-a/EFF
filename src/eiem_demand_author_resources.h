@@ -84,6 +84,16 @@ inline std::filesystem::path AssetPath(const std::filesystem::path& root,const s
   auto relative=path.lexically_relative(base);Require(!relative.empty()&&!relative.is_absolute(),"native author asset outside Mod");
   for(const auto& part:relative)Require(part!="..","native author link escapes Mod");return path;
 }
+inline constexpr size_t AnimationSampleLimit=64*1024*1024;
+inline EiemAnimationSamples::Data ReadAnimationSamples(const std::filesystem::path& path,const std::string& stamp={}){
+  auto verify=[&](){Require(stamp.empty()||EiemDemandGenerationDiff::FileFingerprint(path)==stamp,
+    "Animation samples changed before F10; reload the Mod generation");};
+  verify();R::File file(path,0);
+  Require(file.Size()<=AnimationSampleLimit,"Animation sample file exceeds 64 MiB");
+  file.Freeze();verify();
+  Bytes bytes(file.Size());file.ReadAt(0,bytes.data(),bytes.size());file.VerifyStable();
+  return EiemAuthorControlsIni::DecodeSamples(bytes);
+}
 inline EiemAuthorResourceFile::Layout AuthorLayout(const std::shared_ptr<R::File>& file,unsigned kind) {
   auto read=[file](size_t at,unsigned char* output,size_t size){file->ReadAt(at,output,size);};
   auto layout=EiemAuthorResourceFile::Parse(file->Size(),read);
@@ -397,6 +407,10 @@ public:
         Require(declaration.kind==10,"format 3 native Animation kind differs");
       }else if(declaration.type=="animation-samples"){
         Require(declaration.kind==9,"format 3 Animation sample kind differs");
+      }else if(declaration.type=="audio"){
+        Require(declaration.kind==11,"format 3 Audio kind differs");
+      }else if(declaration.type=="actor-prefab"){
+        Require(declaration.kind==12,"format 3 ActorPrefab bundle kind differs");
       }else if(declaration.type=="shape-animation"){
         Require(declaration.kind==6,"format 3 ShapeAnimation kind differs");
         declaredShapeAnimations.insert(row.first.substr(strlen("ShapeAnimation")));
@@ -421,9 +435,7 @@ public:
         [&](const std::string& id){
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="animation-samples",
             "INI Animation sample resource is unresolved: "+id);
-          auto file=std::make_shared<R::File>(AssetPath(root_,declaration->second.path),0,true);
-          Require(file->Size()<=64*1024*1024,"Animation sample file exceeds 64 MiB");
-          Bytes bytes(file->Size());file->ReadAt(0,bytes.data(),bytes.size());file->VerifyStable();return EiemAuthorControlsIni::DecodeSamples(bytes);
+          return ReadAnimationSamples(AssetPath(root_,declaration->second.path));
         },
         [&](const std::string& id){
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="effect",
@@ -435,30 +447,36 @@ public:
         [&](const std::string& id){
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="animation-samples","INI Animation sample resource is unresolved: "+id);
           const auto& relative=declaration->second.path;auto prior=animationSamples_.find(relative);if(prior!=animationSamples_.end())return std::shared_ptr<const EiemAnimationSamples::Source>(prior->second);
-          auto source=std::make_shared<EiemAnimationSamples::Source>();source->activity=animationActivity_;
+          auto source=std::make_shared<EiemAnimationSamples::Source>();if(!manifest_.functional)source->activity=animationActivity_;
           auto path=root_/std::filesystem::u8path(relative);std::string stamp;
           if(std::filesystem::is_regular_file(path))stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+          fileStamps_.emplace(relative,stamp);
           if(!stamp.empty()){
-            auto file=std::make_shared<R::File>(AssetPath(root_,relative),0,true);
-            Require(file->Size()<=64*1024*1024,"Animation sample file exceeds 64 MiB");
-            Bytes prefix(std::min(file->Size(),EiemAuthorControlsIni::AnimationBindingHeader));
-            file->ReadAt(0,prefix.data(),prefix.size());
+            R::File file(AssetPath(root_,relative),0);
+            Require(file.Size()<=AnimationSampleLimit,"Animation sample file exceeds 64 MiB");
+            Bytes prefix(std::min(file.Size(),EiemAuthorControlsIni::AnimationBindingHeader));
+            file.ReadAt(0,prefix.data(),prefix.size());
             if(EiemAuthorControlsIni::HasAnimationBindings(prefix)){
               auto size=EiemAuthorControlsIni::AnimationBindingBytes(prefix);
-              Require(size<file->Size()-prefix.size(),"animation binding extent differs");
+              Require(size<file.Size()-prefix.size(),"animation binding extent differs");
               prefix.resize(EiemAuthorControlsIni::AnimationBindingHeader+size);
-              file->ReadAt(EiemAuthorControlsIni::AnimationBindingHeader,prefix.data()+EiemAuthorControlsIni::AnimationBindingHeader,size);
+              file.ReadAt(EiemAuthorControlsIni::AnimationBindingHeader,prefix.data()+EiemAuthorControlsIni::AnimationBindingHeader,size);
               source->bindings=EiemAuthorControlsIni::DecodeAnimationBindings(prefix);
             }
-            file->VerifyStable();
+            file.VerifyStable();
+            Require(EiemDemandGenerationDiff::FileFingerprint(path)==stamp,"Animation samples changed during binding inspection");
           }
           source->identity=relative+"\n"+stamp;auto root=root_;
-          source->read=[root,relative,stamp,bindings=source->bindings](){auto current=AssetPath(root,relative);
-            Require(stamp.empty()||EiemDemandGenerationDiff::FileFingerprint(current)==stamp,"Animation samples changed before F10; reload the Mod generation");
-            auto file=std::make_shared<R::File>(current,0,true);Require(file->Size()<=64*1024*1024,"Animation sample file exceeds 64 MiB");
-            Bytes bytes(file->Size());file->ReadAt(0,bytes.data(),bytes.size());file->VerifyStable();auto decoded=EiemAuthorControlsIni::DecodeSamples(bytes);
+          source->read=[root,relative,stamp,bindings=source->bindings](){auto decoded=ReadAnimationSamples(AssetPath(root,relative),stamp);
             Require(decoded.bindings==bindings,"animation binding metadata changed before F10");return decoded;};
           animationSamples_.emplace(relative,source);return std::shared_ptr<const EiemAnimationSamples::Source>(source);
+        },
+        [&](const std::string& id){
+          auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="audio","INI Audio resource is unresolved: "+id);
+          auto path=AssetPath(root_,declaration->second.path);
+          Require(std::filesystem::is_regular_file(path)&&std::filesystem::file_size(path)<=256ull*1024*1024,"INI Audio file missing or exceeds 256 MiB: "+id);
+          auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+          return std::make_pair(std::move(path),std::move(stamp));
         });
       for(const auto& row:directory_.runtime.animations){const auto& clip=row.second;
         if(!clip.sampleSource)continue; // Native-only Clip has no numeric sample file.
@@ -546,7 +564,16 @@ public:
     for(size_t i=0;i<directory_.skeletons.size();++i)skeletonIds_.emplace(directory_.skeletons[i].id,i);
   }
   void ShareAnimationActivity(const Catalog& previous){animationActivity_=previous.animationActivity_;
-    for(auto& row:animationSamples_)row.second->activity=animationActivity_;}
+    if(!manifest_.functional)for(auto& row:animationSamples_)row.second->activity=animationActivity_;}
+  void ReuseAnimationPayloads(const Catalog& previous){
+    if(root_!=previous.root_)return;
+    for(auto& row:animationSamples_){
+      const auto stamp=fileStamps_.find(row.first);
+      if(stamp==fileStamps_.end()||stamp->second.empty())continue;
+      auto old=previous.animationSamples_.find(row.first);
+      if(old!=previous.animationSamples_.end())row.second->ReusePayloadFrom(*old->second);
+    }
+  }
   std::shared_ptr<EiemAnimationSamples::Owner> AcquireAnimationOwner()const{return std::make_shared<EiemAnimationSamples::Owner>(animationActivity_);}
   size_t OpenAnimationSamples()const{size_t count=0;for(const auto& row:animationSamples_)count+=row.second->Loaded();return count;}
   const D::Directory& Directory()const{return directory_;}
@@ -566,6 +593,7 @@ public:
     return {std::move(metadata.source),resource.sourcePrefab};
   }
   const std::filesystem::path& Root()const{return root_;}
+  const EiemRuntimeAuthorManifest::Manifest& Manifest()const{return manifest_;}
   const EiemCustomGui::Declaration& CustomGui()const{return manifest_.customGui;}
   bool Functional()const{return manifest_.functional;}
   bool Standalone()const{return manifest_.standalone;}
@@ -574,8 +602,10 @@ public:
     auto add=[&](const std::string& relative){
       if(relative.empty())return;
       auto path=AssetPath(root_,relative);
-      auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);result.emplace(relative,stamp);
-      fileStamps_.emplace(relative,std::move(stamp));
+      auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+      const auto prior=fileStamps_.try_emplace(relative,stamp).first;
+      Require(prior->second==stamp,"author resource changed during declaration inspection: "+relative);
+      result.emplace(relative,std::move(stamp));
     };
     add("mod.ini");
     for(const auto& row:manifest_.resources){
@@ -634,7 +664,7 @@ public:
     std::map<std::string,const Section*> sections;
     for(const auto& section:manifest_.sections)sections.emplace(section.id,&section);
     for(const auto& [id,section]:sections){
-      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"MaterialTrack"))continue;
+      if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"Audio")||Begins(id,"MaterialTrack"))continue;
       if(manifest_.parts.count(id)||Begins(id,"SourceSlots")||targets.count({id,0}))continue;
       const auto resource=manifest_.resources.find(id);
       result+="["+id+"]\n";for(const auto& field:section->values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||field.first=="assembly_version"||EiemCustomGui::Declaration::Field(field.first)))continue;

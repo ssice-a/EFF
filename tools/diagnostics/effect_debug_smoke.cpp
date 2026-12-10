@@ -4,13 +4,13 @@
 #undef main
 #include <thread>
 #include "../../src/eiem_author_mesh_bundle.h"
+#include "native_mesh_fixture.h"
 
 namespace EffectTest {
 using namespace Entry;namespace D=Entry::EffectDebug;
 bool gameLeaseProbe=false,gameLeaseError=false;unsigned gameLeaseLoads=0,gameLeaseDisposes=0;std::string gameLeasePath;
 DWORD unityThread=0;unsigned calls=0,checks=0,adds=0,removes=0,stops=0,clears=0,destroys=0;
 bool badName=false,failRegister=false,deferDestroy=true,foreignBundle=false;
-bool rejectNextUIRenderSet=false;
 std::set<void*> dead;std::map<void*,bool> active;std::map<void*,void*> cloneParents;
 std::map<void*,std::vector<void*>> particles;std::set<void*> destroyed;
 std::map<void*,void*> particleRenderers;std::map<void*,bool> renderInUI;
@@ -50,7 +50,6 @@ void* Invoke(void* method,void* self,void** args,void** error){
  if(m==914)return self; // clone Transform identity
  if(m==923){Check(particleSystems.count(self)!=0,"GetComponent receiver must be the ParticleSystem Component");Check(args&&args[0]==(void*)926,"ParticleSystemRenderer type lookup ABI");return particleRenderers[self];}
  if(m==924)return renderInUI[self]?&Test::yes:&Test::no;
- if(m==925){Check(args&&args[0]&&*(unsigned char*)args[0],"UI render flag must be enabled");if(rejectNextUIRenderSet){rejectNextUIRenderSet=false;return nullptr;}renderInUI[self]=true;return nullptr;}
  if(m>=916&&m<=918){Check(!active[self],"effect transform applied after native activation");return nullptr;}
  if(m==927){auto found=particleGameObjects.find(self);return found==particleGameObjects.end()?self:found->second;}
  if(m==921)return &layers[self];
@@ -79,10 +78,22 @@ void Setup(){Test::Setup();Test::Reset();unityThread=GetCurrentThreadId();il2cpp
  D::api.allBundles=(void*)911;D::api.bundleType=RuntimeShapes::Ref::Make((void*)915,false);D::api.particleType=RuntimeShapes::Ref::Make((void*)910,false);
  D::api.position=(void*)916;D::api.rotation=(void*)917;D::api.scale=(void*)918;
  D::api.layer=(void*)921;D::api.setLayer=(void*)922;
- D::api.getComponent=(void*)923;D::api.renderInUI=(void*)924;D::api.setRenderInUI=(void*)925;D::api.particleRendererType=RuntimeShapes::Ref::Make((void*)926,false);
+ D::api.getComponent=(void*)923;D::api.renderInUI=(void*)924;D::api.particleRendererType=RuntimeShapes::Ref::Make((void*)926,false);
  RuntimeShapes::api.destroy=(void*)908;FullResourceReload::api.components=(void*)909;FullResourceReload::api.goTransform=(void*)914;
  NativeBundle::api.byteClass=Test::byteClass;NativeBundle::api.streamClass=(void*)0xBA11;NativeBundle::api.streamCtor=(void*)88;NativeBundle::api.nativeStreamCtor=nullptr;
- NativeBundle::api.streamAsyncIcall=[](void*,uint32_t,uint32_t)->void*{auto request=(void*)(uintptr_t(0x8000)+ ++Test::opened);Test::scheduleDone[request]=false;Test::scheduleBundles[request]=(void*)(uintptr_t(0x9000)+Test::opened);return request;};
+ NativeBundle::viewCallbacksReady=true;
+ NativeBundle::api.streamAsyncIcall=[](void* stream,uint32_t,uint32_t)->void*{
+  if(auto cursor=NativeBundle::StreamView(stream)){
+   Bytes bytes(size_t(cursor->Length()));Check(cursor->Read(bytes.data(),bytes.size())==bytes.size(),"effect stream truncated");cursor->Seek(0,0);
+   auto archive=EndfieldInput::Decode(bytes);const auto& member=archive.members.at(0);
+   if(member.name!="CAB-static"){
+    auto layout=ParseSerialized(member.bytes);
+    auto fields=ObjectFields(member.bytes,layout,400,{"m_RenderInUI"});
+    Check(Integer(Child(layout.types.at(layout.objects.at(400).type),fields,"m_RenderInUI"))==0,
+      "effect stream unexpectedly mutated authored m_RenderInUI (would trigger 3D CharUI HGUIParticleComponent culling)");
+   }
+  }
+  auto request=(void*)(uintptr_t(0x8000)+ ++Test::opened);Test::scheduleDone[request]=false;Test::scheduleBundles[request]=(void*)(uintptr_t(0x9000)+Test::opened);return request;};
  il2cpp_object_new=[](void*)->void*{auto b=std::make_unique<Bytes>(8);auto p=b->data();Test::storage.push_back(std::move(b));return p;};
  FullResourceReload::originalCloneParent=[](void* prefab,void* parent,bool world)->void*{Check(prefab==Test::candidate&&!world&&!active[prefab],"clone lost inactive prefab or local transform mode");auto p=(void*)(uintptr_t(0xD000)+ ++Test::cloneCalls);active[p]=false;cloneParents[p]=parent;auto particle=(void*)(uintptr_t(p)+0x1000);particles[p]={particle};particleSystems.insert(particle);particleGameObjects[particle]=(void*)(uintptr_t(p)+0x2000);particleRenderers[particle]=(void*)(uintptr_t(p)+0x3000);return p;};
  FullResourceReload::api.componentGo=(void*)927;
@@ -127,7 +138,12 @@ void ObservationChecks(){
  D::Observation::api=saved;RuntimeShapes::api.getEnabled=savedEnabled;Entry::settings.Publish(savedSettings);std::cout<<"PASS read-only native effect observations: zero native reads by default, opt-in renderer/material/camera state, curve ranges, delayed samples, bounded idle, failure isolation\n";
 }
 std::shared_ptr<const D::Manifest> Manifest(char key){auto m=std::make_shared<D::Manifest>();m->key=std::string(64,key);m->prefab="assets/effect.prefab";m->rootName="effect";m->particles=1;
- EiemEffectDebugPacket::Bundle b;b.file="runtime/bundles/test.ab";b.hash=std::string(64,key);b.bytes=std::make_shared<const Bytes>(EiemNativeInput::EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{"CAB-test",4,Bytes{1,2,3,4}}}));m->bundles.push_back(b);return m;}
+ Fixture native;
+ native.types.push_back(Schema(199,{{"bool","m_RenderInUI",{}}}));
+ native.Add(400,native.types.size()-1);
+ EiemEffectDebugPacket::Bundle b;b.file="runtime/bundles/test.ab";b.hash=std::string(64,key);
+ b.bytes=std::make_shared<const Bytes>(EiemNativeInput::EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),{{native.cab,4,native.BytesOf()}}));
+ m->bundles.push_back(b);return m;}
 void Teardown();
 void GameLeaseChecks(){
  Setup();gameLeaseProbe=true;gameLeaseLoads=gameLeaseDisposes=0;

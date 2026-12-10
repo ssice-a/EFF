@@ -1,6 +1,8 @@
 #include "../../src/eiem_author_controls_ini.h"
 #include "../../src/eiem_shape_animation_player.h"
+#include <fstream>
 #include <iostream>
+#include <sstream>
 using namespace EiemDirectory;
 namespace P=EiemControlProgram;
 std::vector<Section> Ini(const std::string& text){return ParseIni(Bytes(text.begin(),text.end()));}
@@ -396,7 +398,7 @@ do=
  v1Result=P::Execute(*v1,"RuleOnStyle",scriptValues,0,nullptr,&changed);
  Require(v1Result.updates.at("$glow")==0&&v1Result.commands.front().first==P::Instruction::Stop,
          "last else branch did not run");
- Reject("[Mod]\ncontrols=ini\nscript_version=3\n");
+ Reject("[Mod]\ncontrols=ini\nscript_version=4\n");
  Reject(scriptV1Header+"[RuleBad]\non=key.press(F7)\nwhen=event.new == 2\ndo=play Spin\n");
  Reject(scriptV1Header+"[ActionBad]\ncode=if event.old == 1\n    play Spin\n    endif\n");
  // script_version=1 stays compatible with v2.0.25 and rejects v2-only syntax.
@@ -517,24 +519,41 @@ do=target.shape.Fold = $fold * 1e37
  noSamples.erase(noSamples.find("[RulePlay]"));
  bool unsampled=false;try{readSampled(noSamples);}catch(const std::exception& e){unsampled=std::string(e.what()).find("no Animation samples")!=std::string::npos;}
  Require(unsampled,"a sampled material Rule without matching animation must fail validation");
- const auto example=Read(std::filesystem::path("examples/EFF-Functions/mod.ini"));
- EiemVariables globalValues;
- const auto exampleText=std::string(example.begin(),example.end());
+ const auto dissolveBytes=Read(std::filesystem::path("examples/EFF-Functions/Outfit-Dissolve/mod.ini"));
+ const auto weatherBytes=Read(std::filesystem::path("examples/EFF-Functions/Character-Weather/mod.ini"));
+ const auto physicsBytes=Read(std::filesystem::path("examples/EFF-Functions/Secondary-Physics/mod.ini"));
+ const auto mmdCoreBytes=Read(std::filesystem::path("examples/EFF-Functions/MMD-Core/mod.ini"));
+ const auto skirtAuxBytes=Read(std::filesystem::path("examples/EFF-Functions/Skirt-Auxiliary/mod.ini"));
+ EiemVariables dissolveValues,weatherValues,globalValues,mmdCoreValues,skirtAuxValues;
+ const auto dissolveText=std::string(dissolveBytes.begin(),dissolveBytes.end());
+ const auto weatherText=std::string(weatherBytes.begin(),weatherBytes.end());
+ const auto exampleText=std::string(physicsBytes.begin(),physicsBytes.end());
+ const auto mmdCoreText=std::string(mmdCoreBytes.begin(),mmdCoreBytes.end());
+ const auto skirtAuxText=std::string(skirtAuxBytes.begin(),skirtAuxBytes.end());
+ const auto dissolveProg=Build(dissolveText,dissolveValues);
+ const auto weatherProg=Build(weatherText,weatherValues);
  const auto global=Build(exampleText,globalValues);
- Require(global->globalCloths.size()==1&&global->dissolves.size()==1&&global->surfaces.size()==2,
-         "combined Mod must compile chest cloth with the material rules");
- const auto& dissolve=global->dissolves.front();
- const auto& dissolveParameter=global->parameters.at("$dissolve_enabled");
- Require(dissolve.enabled&&dissolve.enabled->Evaluate(globalValues)==1&&
-         dissolveParameter.persistent&&dissolveParameter.type==P::Type::Boolean&&
-         global->children.at("UIEffectToggles")==std::vector<std::string>{
-           "UIDissolveEnabled","UIWeatherOverride","UIMotionEnabled"},
-         "combined Mod must expose independent, persistent feature switches");
- auto invalidDissolve=exampleText;
+ const auto mmdCore=Build(mmdCoreText,mmdCoreValues);
+ const auto skirtAux=Build(skirtAuxText,skirtAuxValues);
+ Require(dissolveProg->dissolves.size()==1&&weatherProg->surfaces.size()==2&&global->globalCloths.size()==1,
+         "modular EFF-Functions packs must compile dissolve, weather, and secondary physics independently");
+ Require(mmdCore->rigProfiles.size()==4&&mmdCore->actorSlots.size()==9&&mmdCore->stages.size()==7&&
+         mmdCore->globalBonePoses.empty(),
+         "modular EFF-Functions/MMD-Core pack must compile global rig profiles and 1-7 actor slots/stages cleanly");
+ Require(skirtAux->globalBonePoses.size()==1&&skirtAux->globalBonePoses.front().skirtCapsule.has_value(),
+         "standalone EFF-Functions/Skirt-Auxiliary pack must compile global skirt_capsule solver rule");
+ for(const auto& [sid,st]:mmdCore->stages)
+   Require(st.global&&st.mode==P::Program::Stage::Mode::Replace,"MMD-Core global stages must default to replace mode");
+ const auto& dissolve=dissolveProg->dissolves.front();
+ const auto& dissolveParameter=dissolveProg->parameters.at("$dissolve_enabled");
+ Require(dissolve.enabled&&dissolve.enabled->Evaluate(dissolveValues)==1&&
+         dissolveParameter.persistent&&dissolveParameter.type==P::Type::Boolean,
+         "Outfit-Dissolve pack must expose persistent dissolve switch");
+ auto invalidDissolve=dissolveText;
  const std::string dissolveCondition="enabled=$dissolve_enabled";
  invalidDissolve.replace(invalidDissolve.find(dissolveCondition),dissolveCondition.size(),"enabled=$missing");
  Reject(invalidDissolve);
- auto previousDissolve=exampleText;
+ auto previousDissolve=dissolveText;
  previousDissolve.replace(previousDissolve.find(dissolveCondition),dissolveCondition.size(),"");
  EiemVariables previousDissolveValues;
  Require(!Build(previousDissolve,previousDissolveValues)->dissolves.front().enabled,
@@ -713,6 +732,103 @@ do=target.shape.Fold = $fold * 1e37
    bool rejectedTwoFaces=false;
    try{EiemShapeAnimation::Player badPlayer;badPlayer.Prepare(timelinePkg);}catch(const std::exception&){rejectedTwoFaces=true;}
    Require(rejectedTwoFaces,"Timeline accepted two competing faceTracks clips");
+
+   // Verify runtime.story_active in global bone_pose rules, composable Stage policies, and INI scope=actions host panel.
+   {
+     EiemVariables v3Vals;
+     const std::string v3Ini=
+       "[Mod]\nformat=3\nid=LogicHostTest\ntype=logic\ncontrols=ini\nscript_version=3\n\n"
+       "[ParameterOn]\nvariable=$on\ntype=bool\ndefault=true\npublic=true\n\n"
+       "[ActorSlotLead]\nscope=global\ndefault=squad:0\n\n"
+       "[StagePolicyDefault]\nscope=global\nmode=replace\nslots=ActorSlotLead\n\n"
+       "[StagePolicyCustom]\nscope=global\nmode=replace\nmissing_lead=spawn\nin_story=yield\nallow_transform=true\nmax_groups=3\nslots=ActorSlotLead\n\n"
+       "[RuleSkirtStory]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=Bip001_R_Thigh\nmatch.target=EFF_Skirt_*\n"
+       "when=$on && (!runtime.story_active && runtime.custom_animation)\nlimits=0,90\ndo=\n    target.rotation_offset = max(0, source.angle)\n\n"
+       "[UIHost]\ntype=group\nscope=actions\nlabel=Actions Host\nexpanded=true\norder=0\n\n"
+       "[UIPick]\ntype=action_selector\nparent=UIHost\norder=0\n\n"
+       "[UIMode]\ntype=stage_mode_picker\nparent=UIHost\norder=1\n\n"
+       "[UIGroups]\ntype=stage_groups\nparent=UIHost\nshow_camera=false\nshow_audio=false\nshow_mix=false\nshow_follow=false\norder=2\n\n"
+       "[UICam]\ntype=stage_camera_toggle\nparent=UIHost\norder=3\n\n"
+       "[UIFol]\ntype=stage_follow_toggle\nparent=UIHost\norder=4\n\n"
+       "[UIAud]\ntype=stage_audio_controls\nparent=UIHost\norder=5\n\n"
+       "[UIMix]\ntype=stage_audio_mix\nparent=UIHost\norder=6\n";
+     const auto v3=Build(v3Ini,v3Vals);
+     Require(v3->hasActionsHostUi,"hasActionsHostUi not set for scope=actions host");
+     Require(v3->ui.at("UIHost").scope=="actions","UIHost scope mismatch");
+     const auto& ug=v3->ui.at("UIGroups");
+     Require(!ug.showCamera&&!ug.showAudio&&!ug.showMix&&!ug.showFollow&&ug.showProfile&&ug.showSpeed,
+             "stage_groups display flags mismatch");
+     const auto& stDef=v3->stages.at("StagePolicyDefault");
+     Require(!stDef.explicitMissingLead&&!stDef.explicitInStory&&!stDef.explicitAllowTransform&&stDef.maxGroups==0,
+             "default stage policy flags mismatch");
+     Require(stDef.EffectiveMissingLead(true)==P::Program::Stage::MissingLead::Wait&&
+             stDef.EffectiveMissingLead(false)==P::Program::Stage::MissingLead::Spawn&&
+             stDef.EffectiveInStory(true)==P::Program::Stage::StoryPolicy::KeepLive&&
+             stDef.EffectiveInStory(false)==P::Program::Stage::StoryPolicy::Yield&&
+             !stDef.EffectiveAllowTransform(true)&&stDef.EffectiveAllowTransform(false),
+             "default stage policy resolution mismatch");
+     const auto& stCust=v3->stages.at("StagePolicyCustom");
+     Require(stCust.explicitMissingLead&&stCust.explicitInStory&&stCust.explicitAllowTransform&&stCust.maxGroups==3,
+             "explicit stage policy flags mismatch");
+     Require(stCust.EffectiveMissingLead(true)==P::Program::Stage::MissingLead::Spawn&&
+             stCust.EffectiveInStory(true)==P::Program::Stage::StoryPolicy::Yield&&
+             stCust.EffectiveAllowTransform(true),
+             "explicit stage policy override resolution mismatch");
+     Require(v3->globalBonePoses.size()==1&&v3->globalBonePoses[0].ReadsStoryActive()&&
+             v3->globalBonePoses[0].ReadsCustomAnimation(),
+             "global bone pose rule did not record runtime.story_active");
+     // Reject invalid composable stage policies & invalid scope=actions declarations.
+     Reject("[Mod]\nformat=3\nid=BadSt1\ncontrols=ini\nscript_version=3\n[ActorSlotA]\ndefault=squad:0\n[StageA]\nslots=ActorSlotA\nmissing_lead=bogus\n");
+     Reject("[Mod]\nformat=3\nid=BadSt2\ncontrols=ini\nscript_version=3\n[ActorSlotA]\ndefault=squad:0\n[StageA]\nslots=ActorSlotA\nin_story=bogus\n");
+     // Verify max_groups=0 (unlimited) and large INI values (12, 64) are accepted, while negative / fractional are rejected.
+     {
+       EiemVariables mgVals;
+       const auto mgProg=Build(
+           "[Mod]\nformat=3\nid=MaxGrpOk\ncontrols=ini\nscript_version=3\n"
+           "[ActorSlotA]\ndefault=squad:0\n"
+           "[StageUnlimited]\nslots=ActorSlotA\nmax_groups=0\n"
+           "[StageTwelve]\nslots=ActorSlotA\nmax_groups=12\n"
+           "[StageMany]\nslots=ActorSlotA\nmax_groups=64\n",mgVals);
+       Require(mgProg->stages.at("StageUnlimited").maxGroups==0&&
+               mgProg->stages.at("StageTwelve").maxGroups==12&&
+               mgProg->stages.at("StageMany").maxGroups==64,
+               "unbounded/custom Stage max_groups parsing mismatch");
+     }
+     Reject("[Mod]\nformat=3\nid=BadSt3\ncontrols=ini\nscript_version=3\n[ActorSlotA]\ndefault=squad:0\n[StageA]\nslots=ActorSlotA\nmax_groups=-1\n");
+     Reject("[Mod]\nformat=3\nid=BadSt4\ncontrols=ini\nscript_version=3\n[ActorSlotA]\ndefault=squad:0\n[StageA]\nslots=ActorSlotA\nmax_groups=1.5\n");
+     Reject("[Mod]\nformat=3\nid=BadUiScopeNonLogic\ncontrols=ini\nscript_version=3\n[UIHost]\ntype=group\nscope=actions\n");
+     Reject("[Mod]\nformat=3\nid=BadUiScopeChild\ntype=logic\ncontrols=ini\nscript_version=3\n[UIRoot]\ntype=group\n[UIChild]\ntype=group\nparent=UIRoot\nscope=actions\n");
+
+     // Verify real examples/EFF-Functions/MMD-Core/mod.ini and Skirt-Auxiliary/mod.ini parse cleanly!
+     std::ifstream mmdFile("examples/EFF-Functions/MMD-Core/mod.ini",std::ios::binary);
+     if(mmdFile){
+       std::ostringstream ss;ss<<mmdFile.rdbuf();
+       EiemVariables mmdVals;
+       const auto mmdProg=Build(ss.str(),mmdVals);
+       Require(mmdProg->hasActionsHostUi,"MMD-Core missing scope=actions host UI");
+       Require(mmdProg->globalBonePoses.empty(),"MMD-Core must not retain split skirt rules");
+       Require(mmdProg->stages.at("StageMain").maxGroups==12,"MMD-Core StageMain maxGroups mismatch");
+       Require(mmdProg->stages.at("StageSeptet").slots.size()==7,"MMD-Core StageSeptet 7-slot count mismatch");
+     }
+     std::ifstream skirtFile("examples/EFF-Functions/Skirt-Auxiliary/mod.ini",std::ios::binary);
+     if(skirtFile){
+       std::ostringstream ss;ss<<skirtFile.rdbuf();
+       EiemVariables skirtVals;
+       const auto skirtProg=Build(ss.str(),skirtVals);
+       Require(skirtProg->hasActionsHostUi,"Skirt-Auxiliary missing scope=actions quick panel");
+       Require(skirtProg->globalBonePoses.size()==1,"Skirt-Auxiliary rule count mismatch");
+       const auto& r=skirtProg->globalBonePoses.front();
+       Require(r.skirtCapsule.has_value(),"Skirt-Auxiliary must compile do=solve skirt_capsule");
+       Require(r.skirtCapsule->followRatio&&r.skirtCapsule->leadIn&&r.skirtCapsule->clearanceShift&&
+               r.skirtCapsule->ringCoupling&&r.skirtCapsule->chainDepth==1,
+               "Skirt-Auxiliary must compile gly-style fixed-root skirt driver expressions");
+       Require(r.ReadsStoryActive()&&r.ReadsCustomAnimation()&&r.ReadsTargetAuthoredPhysics(),
+               "Skirt-Auxiliary rule missing story/custom/authored runtime inputs");
+     }
+     Reject("[Mod]\nformat=3\nid=BadCap1\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\ncapsule.chain_depth=0\ndo=solve skirt_capsule\n");
+     Reject("[Mod]\nformat=3\nid=BadCap2\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\ncapsule.chain_depth=9\ndo=solve skirt_capsule\n");
+     Reject("[Mod]\nformat=3\nid=BadCap3\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\nwhen=source.angle > 5\ndo=solve skirt_capsule\n");
+   }
  }
  bool failed=false;try{auto bad=P::Expression("1 / 0",{},"test");bad->Evaluate({});}catch(const std::exception&){failed=true;}Require(failed,"division zero accepted");
  std::cout<<"PASS control program: ordered actions, arithmetic, typed parameters, UI, cycles, material binding, face rules, timeline pairing, source preservation\n";return 0;

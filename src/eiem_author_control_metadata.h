@@ -82,7 +82,7 @@ inline void Validate(const State& s){
       if(op==EiemExpression::Variable)Require(s.defaults.count(node->variable),"author visibility variable absent");pending.push_back({node,true});if(node->third)pending.push_back({node->third.get(),false});if(node->right)pending.push_back({node->right.get(),false});if(node->left)pending.push_back({node->left.get(),false});}
     for(const auto& shape:row.second.shapes)Require(!shape.first.empty()&&s.controls.count(shape.second),"author Part shape variable absent");}
   Package p;p.defaults=s.defaults;p.persistent=s.persistent;p.controls=s.controls;p.shapeAnimations=s.animations;
-  for(const auto& row:s.animations){const auto& a=row.second;Require(row.first==a.id&&!a.id.empty()&&std::isfinite(a.duration)&&a.duration>0&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty())&&(EiemValidKeyChord(a.key)||(!a.key.vk&&!a.key.modifiers)),"author sampled animation differs");
+  for(const auto& row:s.animations){const auto& a=row.second;Require(row.first==a.id&&!a.id.empty()&&std::isfinite(a.duration)&&a.duration>0&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty()||a.HasCamera()||a.HasAudio())&&(EiemValidKeyChord(a.key)||(!a.key.vk&&!a.key.modifiers)),"author sampled animation differs");
     for(const auto& track:a.tracks){Require(a.sampleSource||track.second.size()>=2,"author sampled animation lacks samples");for(auto value:track.second)Require(std::isfinite(value),"author sampled animation value nonfinite");}}
   ValidateShapeAnimations(p);
   for(const auto& id:s.materialAnimations)Require(s.animations.count(id),"author material animation absent");
@@ -100,7 +100,7 @@ inline void Validate(const State& s){
 template<class W>void Write(W& w,const State& s){
   Require(!s.program,"unified control program requires controls=ini; binary controls would lose declarations");
   for(const auto& row:s.materialTracks)Require(row.second.sampleVariable.empty(),"material sample Rules require controls=ini");
-  for(const auto& row:s.animations)Require(!row.second.sampleSource&&row.second.nativeOutputs.empty()&&row.second.faceTracks.empty()&&row.second.transformTracks.empty()&&!row.second.DrivesGameRig(),"lazy/native animations require controls=ini");
+  for(const auto& row:s.animations)Require(!row.second.sampleSource&&row.second.nativeOutputs.empty()&&row.second.faceTracks.empty()&&row.second.transformTracks.empty()&&!row.second.DrivesGameRig()&&!row.second.HasCamera()&&!row.second.HasAudio(),"lazy/native animations require controls=ini");
   for(const auto& row:s.effects)Require(!row.second.hierarchy,"author Transform hierarchies require controls=ini");
   for(const auto& row:s.effects)Require(row.second.native->gameResources.empty(),"game resource references require controls=ini");
   Validate(s);w.N(s.keySwitchEnabled);std::map<std::string,double> defaults(s.defaults.begin(),s.defaults.end());w.N(defaults.size());for(const auto& row:defaults){w.S(row.first);w.D(row.second);}

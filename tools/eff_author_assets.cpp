@@ -145,7 +145,8 @@ struct DeclaredControls {
  std::shared_ptr<EiemControlProgram::Program> program;
 };
 inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section>& sections,bool fullManifest=false){
- using namespace EiemDirectory;namespace P=EiemControlProgram;DeclaredControls result;std::set<std::string> clips,gameClockClips;
+ using namespace EiemDirectory;namespace P=EiemControlProgram;DeclaredControls result;std::set<std::string> clips,gameClockClips,cameraClips;
+ bool hasAudio=false,hasCamera=false;
  std::map<std::string,const Section*> index;
  std::set<std::string> controlledVariables;
  for(const auto& s:sections){
@@ -158,13 +159,89 @@ inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section
    clips.insert(clipId);
    auto clock=s.values.find("clock");
    if(clock!=s.values.end()&&clock->second=="game")gameClockClips.insert(clipId);
+   bool clipHasCamera=false;
+   for(const auto& row:s.values)if(Begins(row.first,"camera.")){
+    Require(row.first=="camera.transform"||row.first=="camera.fov"||row.first=="camera.near"||
+            row.first=="camera.space"||row.first=="camera.height_ref"||row.first=="camera.cuts",
+            "unknown Animation camera field: "+row.first);
+    clipHasCamera=true;
+   }
+   if(clipHasCamera){
+    hasCamera=true;cameraClips.insert(clipId);
+    Require(s.values.count("samples")&&s.values.count("camera.transform")&&s.values.count("camera.fov"),
+            "Animation camera requires samples, camera.transform, and camera.fov");
+    (void)Integer(s.values.at("camera.transform"));
+    const auto fovCh=Integer(s.values.at("camera.fov"));
+    if(s.values.count("camera.near")){
+     const auto nearCh=Integer(s.values.at("camera.near"));
+     Require(nearCh!=fovCh,"camera.near channel overlaps camera.fov");
+    }
+    const auto spIt=s.values.find("camera.space");
+    const std::string space=spIt==s.values.end()?std::string("stage"):spIt->second;
+    Require(space=="stage"||space=="actor"||
+            (Begins(space,"ActorSlot")&&space.size()>9&&Identifier(space)),
+            "invalid camera.space (expected stage, actor, or ActorSlot*)");
+    if(auto hrIt=s.values.find("camera.height_ref");hrIt!=s.values.end()){
+     const double hr=Number(hrIt->second);
+     Require(hr>0.0&&hr<10.0,"camera.height_ref must be within (0, 10)");
+    }
+    if(auto cutsIt=s.values.find("camera.cuts");cutsIt!=s.values.end()&&!cutsIt->second.empty()){
+     uint32_t prev=0;bool any=false;
+     for(const auto& token:Split(cutsIt->second)){
+      const auto frame=Integer(token);
+      Require(frame<=1000000u,"camera.cuts frame index exceeds range");
+      Require(!any||uint32_t(frame)>prev,"camera.cuts must be strictly increasing");
+      prev=uint32_t(frame);any=true;
+     }
+    }
+   }
+  }
+  if(Begins(s.id,"Audio")){
+   hasAudio=true;
+   Require(s.id.size()>5&&Identifier(s.id),"invalid Audio section id: "+s.id);
+   Keys(s,{"resource","duration"},{"label","volume","offset","loop","autoplay","mute_game_bgm","key"});
+   Require(Number(s.values.at("duration"))>0.0,"Audio duration must be positive");
+   if(auto volIt=s.values.find("volume");volIt!=s.values.end()){
+    const double vol=Number(volIt->second);
+    Require(vol>=0.0&&vol<=2.0,"Audio volume must be within 0..2");
+   }
+   if(auto offIt=s.values.find("offset");offIt!=s.values.end()){
+    Require(std::abs(Number(offIt->second))<=3600.0,"Audio offset out of range");
+   }
+   if(auto it=s.values.find("loop");it!=s.values.end())(void)KeySwitchEnabled(it->second);
+   if(auto it=s.values.find("autoplay");it!=s.values.end())(void)KeySwitchEnabled(it->second);
+   if(auto it=s.values.find("mute_game_bgm");it!=s.values.end())(void)KeySwitchEnabled(it->second);
+   if(auto it=s.values.find("key");it!=s.values.end()&&!it->second.empty()){
+    EiemKeyChord chord{};
+    Require(EiemParseKeyChord(it->second,&chord),"invalid Audio key chord");
+   }
+   clips.insert(s.id);
+  }
+ }
+ if(fullManifest){
+  for(const auto& s:sections)if(Begins(s.id,"Audio")){
+   const auto& resId=s.values.at("resource");
+   auto resIt=index.find(resId);
+   Require(resIt!=index.end()&&resIt->second->values.count("type")&&resIt->second->values.at("type")=="audio",
+           "Audio resource is unresolved: "+resId);
   }
  }
  result.program=P::Declare(sections,result.values,result.persistent);P::Compile(*result.program,sections,result.values,clips);
+ if(hasAudio)Require(result.program&&result.program->scriptVersion>=3,"Audio requires script_version=3");
+ if(hasCamera)Require(result.program&&result.program->scriptVersion>=3,"Camera animation requires script_version=3");
  for(const auto& row:result.program->parameters)if(!row.second.id.empty())controlledVariables.insert(row.first);
- for(const auto& [id,timeline]:result.program->timelines)
-  for(const auto& clip:timeline.clips)
-   Require(!gameClockClips.count(clip),"["+id+"] Timeline cannot include clock=game Animation: "+clip);
+ for(const auto& [id,timeline]:result.program->timelines){
+  size_t cameraMembers=0;
+  for(const auto& member:timeline.clips){
+   bool memberHasCamera=false;
+   for(const auto& clip:result.program->PlaybackCandidates(member)){
+    Require(!gameClockClips.count(clip),"["+id+"] Timeline cannot include clock=game Animation: "+clip);
+    if(cameraClips.count(clip))memberHasCamera=true;
+   }
+   if(memberHasCamera)++cameraMembers;
+  }
+  Require(cameraMembers<=1,"["+id+"] Timeline can contain at most one camera Animation");
+ }
  struct DriverKey {std::string material,property,kind,part;unsigned component=0;};
  std::vector<DriverKey> materialDrivers;
  for(const auto& b:result.program->bindings){
@@ -253,7 +330,13 @@ extern "C" __declspec(dllexport) int __cdecl EFF_ControlProgram_Describe(
     else out<<",\"control\":"<<quote(r.control);
     out<<",\"characters\":[";bool firstChar=true;for(const auto& ch:r.characters){if(!firstChar)out<<',';firstChar=false;out<<quote(ch);}
     out<<"]}";}
-  out<<"],\"defaults\":{";first=true;for(const auto& row:values){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<row.second;}out<<"},\"source\":{";first=true;for(const auto& row:program->rawSections){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<quote(row.second);}out<<"}}";return copy(out.str(),0);
+  out<<"],\"rig_profiles\":[";first=true;for(const auto& rp:program->rigProfiles){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(rp.id)<<",\"name\":"<<quote(rp.name)<<",\"priority\":"<<rp.priority<<",\"when\":"<<quote(rp.whenText)<<'}';}
+  out<<"],\"variants\":[";first=true;for(const auto& [vid,v]:program->variants){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(vid)<<",\"label\":"<<quote(v.label)<<",\"default\":"<<quote(v.defaultClip)<<",\"profiles\":{";bool fp=true;for(const auto& [pk,pv]:v.byProfile){if(!fp)out<<',';fp=false;out<<quote(pk)<<':'<<quote(pv);}out<<"}}";}
+  out<<"],\"stages\":[";first=true;for(const auto& [sid,st]:program->stages){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(sid)<<",\"name\":"<<quote(st.name)<<",\"label\":"<<quote(st.label)<<",\"anchor\":"<<quote(st.anchor)<<",\"slots\":[";bool fs=true;for(const auto& sl:st.slots){if(!fs)out<<',';fs=false;out<<quote(sl);}out<<"]}";}
+  out<<"],\"actor_slots\":[";first=true;for(const auto& [slid,sl]:program->actorSlots){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(slid)<<",\"name\":"<<quote(sl.name)<<",\"label\":"<<quote(sl.label)<<",\"default\":"<<quote(sl.defaultSource)<<"}";}
+  out<<"],\"actor_prefabs\":[";first=true;for(const auto& [pid,ap]:program->actorPrefabs){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(pid)<<",\"name\":"<<quote(ap.name)<<",\"label\":"<<quote(ap.label)<<"}";}
+  out<<"],\"stage_rules\":"<<program->stageRules.size()<<",\"contacts\":"<<program->contacts.size();
+  out<<",\"defaults\":{";first=true;for(const auto& row:values){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<row.second;}out<<"},\"source\":{";first=true;for(const auto& row:program->rawSections){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<quote(row.second);}out<<"}}";return copy(out.str(),0);
  }catch(const std::exception& e){return copy(std::string("FAIL ")+e.what(),1);}
 }
 // Manager uses the current runtime's declaration grammar, without compiling

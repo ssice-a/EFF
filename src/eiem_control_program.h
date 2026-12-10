@@ -3,6 +3,8 @@
 #include "eiem_expression.h"
 #include "eiem_control_render_rules.h"
 #include "eiem_keys.h"
+#include "eiem_rig_profile.h"
+#include "eiem_contact_ik.h"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -36,6 +38,9 @@ inline bool ReservedLocal(const std::string& name){
 inline bool IsTrackPlane(const std::string& command){
   return StartsWord(command,"track")&&Trim(command.substr(5))=="plane";
 }
+inline bool IsSolveSkirtCapsule(const std::string& command){
+  return StartsWord(command,"solve")&&Trim(command.substr(5))=="skirt_capsule";
+}
 inline std::set<std::string> Dependencies(const Expr& e){
   std::set<std::string> result;
   if(e)e->VisitNodes([&](const EiemExpression& node){
@@ -52,15 +57,16 @@ inline Expr Expression(const std::string& text,const EiemVariables& declared,con
   Check(valid,where+": "+error);
   return e;
 }
-inline constexpr unsigned ScriptVersion=2;
+inline constexpr unsigned ScriptVersion=3;
 inline constexpr double MaxShapeWeight=(std::numeric_limits<float>::max)()/100.0;
 template<class Settings> unsigned ReadScriptVersion(const Settings& mod){
   const auto field=mod.find("script_version");
   if(field==mod.end())return 0;
-  Check(field->second=="1"||field->second==std::to_string(ScriptVersion),"[Mod] unsupported script_version: "+field->second);
+  Check(field->second=="1"||field->second=="2"||field->second==std::to_string(ScriptVersion),
+        "[Mod] unsupported script_version: "+field->second);
   const auto controls=mod.find("controls");
   Check(controls!=mod.end()&&controls->second=="ini","[Mod] script_version requires controls=ini");
-  return field->second=="1"?1:ScriptVersion;
+  return field->second=="1"?1:field->second=="2"?2:ScriptVersion;
 }
 enum class Type { Float, Integer, Boolean };
 struct Instruction {
@@ -146,7 +152,15 @@ struct Binding {
   std::string source;
   bool sampled=false;
 };
-struct Ui {std::string id,type,parent,label,variable,action,description;int order=0;bool expanded=false;Expr visible,enabled;};
+struct Ui {
+  std::string id,type,parent,label,variable,action,description;
+  int order=0;
+  bool expanded=false;
+  Expr visible,enabled;
+  std::vector<std::string> options;
+  std::string timeline,slot,stage,scope;
+  bool showProfile=true,showSpeed=true,showCamera=true,showAudio=true,showMix=true,showFollow=true;
+};
 struct ClothAngleLimit {
   float degrees,stiffness;
   bool operator==(const ClothAngleLimit& other) const {
@@ -253,6 +267,7 @@ struct BonePoseRule {
   EiemAuthorBoneAnimation::Axis sourceAxis,targetAxis;
   std::array<Limits,3> limits{};
   unsigned reads=0,writes=0;
+  bool conditionUsesSource=false;
   std::optional<EiemAuthorBoneAnimation::PlaneTrack> planeTrack;
   Expr influence;
   bool ReadsRotation() const {return planeTrack.has_value()||(reads&1);}
@@ -277,6 +292,114 @@ struct BonePoseRule {
   }
   double Offset(const std::vector<double>& inputs) const {return Evaluate(inputs)[0];}
 };
+inline constexpr std::array<const char*,12> GlobalBoneInputs{
+  "source.angle","source.position.x","source.position.y","source.position.z",
+  "source.scale.x","source.scale.y","source.scale.z",
+  "source2.angle","runtime.stage_active","runtime.custom_animation","target.authored_physics",
+  "runtime.story_active"};
+struct GlobalBonePoseRule {
+  using Values=BonePoseRule::Values;
+  using Limits=BonePoseRule::Limits;
+  inline static constexpr Values Rest=BonePoseRule::Rest;
+  struct SkirtCapsuleConfig {
+    std::string pelvisPattern="bip001_pelvis";
+    std::string thighLPattern="bip001_l_thigh";
+    std::string thighRPattern="bip001_r_thigh";
+    std::string calfLPattern="bip001_l_calf";
+    std::string calfRPattern="bip001_r_calf";
+    std::string footLPattern="bip001_l_foot";
+    std::string footRPattern="bip001_r_foot";
+    bool chainRootsOnly=true;
+    int chainDepth=1;
+    Expr thighRadius,kneeRadius,calfRadius,pelvisRadius,margin;
+    Expr frontLift,backLift,sideLift,followRatio,leadIn,clearanceShift,ringCoupling,includeCalf,maxAngle,smoothing;
+    Expr nativeCollider,nativeColliderScale,nativeColliderMode,nativeColliderFriction;
+  };
+  std::string id;
+  int priority=0;
+  std::string sourcePattern,source2Pattern;
+  std::vector<std::string> targetPatterns;
+  std::vector<std::string> excludeTargetPatterns;
+  std::vector<std::string> characters;
+  EiemAuthorBoneAnimation::Axis sourceAxis{0.f,0.f,1.f};
+  EiemAuthorBoneAnimation::Axis source2Axis{0.f,0.f,1.f};
+  EiemAuthorBoneAnimation::Axis targetAxis{0.f,0.f,1.f};
+  std::array<Limits,3> limits{};
+  unsigned reads=0,writes=0;
+  bool conditionUsesSource=false;
+  std::optional<EiemAuthorBoneAnimation::PlaneTrack> planeTrack;
+  std::optional<SkirtCapsuleConfig> skirtCapsule;
+  Expr influence;
+  Expr condition;
+  Block block;
+  std::vector<std::string> parameters;
+
+  bool ReadsRotation() const {return planeTrack.has_value()||(reads&1);}
+  bool ReadsPosition() const {return planeTrack.has_value()||(reads&0x0e);}
+  bool ReadsScale() const {return (reads&0x70)!=0;}
+  bool ReadsSource2() const {return (reads&0x80)!=0;}
+  bool ReadsStageActive() const {return (reads&0x100)!=0;}
+  bool ReadsCustomAnimation() const {return (reads&0x200)!=0;}
+  bool ReadsTargetAuthoredPhysics() const {return (reads&0x400)!=0;}
+  bool ReadsStoryActive() const {return (reads&0x800)!=0;}
+  size_t InputCount() const {
+    size_t count=0;
+    for(size_t i=0;i<GlobalBoneInputs.size();++i)if(reads&(1u<<i))++count;
+    return count;
+  }
+  static bool WildcardMatch(std::string_view text,std::string_view pat) noexcept {
+    size_t ti=0,pi=0,star=std::string_view::npos,match=0;
+    while(ti<text.size()){
+      if(pi<pat.size()&&pat[pi]==text[ti]){++ti;++pi;}
+      else if(pi<pat.size()&&pat[pi]=='*'){star=pi++;match=ti;}
+      else if(star!=std::string_view::npos){pi=star+1;ti=++match;}
+      else return false;
+    }
+    while(pi<pat.size()&&pat[pi]=='*')++pi;
+    return pi==pat.size();
+  }
+  static bool MatchesBonePattern(std::string_view fullPathLower,std::string_view leafLower,std::string_view patLower) noexcept {
+    if(patLower.empty())return false;
+    if(patLower.size()>=3&&patLower.substr(0,3)=="**/")patLower.remove_prefix(3);
+    if(patLower.find('/')==std::string_view::npos)return WildcardMatch(leafLower,patLower);
+    if(WildcardMatch(fullPathLower,patLower))return true;
+    // Also allow suffix path match at any '/' boundary (e.g. bip001_pelvis/eff_skirt_*).
+    for(size_t pos=fullPathLower.find('/');pos!=std::string_view::npos;pos=fullPathLower.find('/',pos+1)){
+      if(WildcardMatch(fullPathLower.substr(pos+1),patLower))return true;
+    }
+    return false;
+  }
+  bool MatchesCharacter(const std::string& character) const {
+    if(characters.empty())return true;
+    if(character.empty())return false;
+    const auto normalized=FaceRule::NormalizeCharacter(character);
+    const auto shortName=FaceRule::ShortCharacter(normalized);
+    for(const auto& pattern:characters){
+      if(pattern==normalized||pattern==shortName||FaceRule::ShortCharacter(pattern)==shortName)return true;
+    }
+    return false;
+  }
+  bool MatchesTarget(std::string_view fullPathLower,std::string_view leafLower) const noexcept {
+    bool matched=false;
+    for(const auto& pat:targetPatterns){
+      if(MatchesBonePattern(fullPathLower,leafLower,pat)){matched=true;break;}
+    }
+    if(!matched)return false;
+    for(const auto& ex:excludeTargetPatterns){
+      if(MatchesBonePattern(fullPathLower,leafLower,ex))return false;
+    }
+    return true;
+  }
+  Values Evaluate(const std::vector<double>& inputs) const {
+    auto values=Rest;
+    if(!condition->EvaluateSlots(inputs))return values;
+    block.Run(inputs.size(),[&](size_t slot){return inputs[slot];},[&](size_t output,double value){
+      const auto [minimum,maximum]=limits[output==0?0:output<4?1:2];
+      values[output]=std::clamp(value,minimum,maximum);
+    });
+    return values;
+  }
+};
 struct Executable {
   struct Step {Instruction::Op op;size_t operand;Expr expression;};
   struct Slot {std::string name;std::optional<Parameter> parameter;};
@@ -289,7 +412,95 @@ struct Executable {
   size_t duration=0, eventOld=0, eventNew=0;
 };
 struct Program {
-  struct Timeline {std::vector<std::string> clips;bool loop=false;};
+  struct Timeline {
+    std::vector<std::string> clips;
+    bool loop=false;
+    std::string master;
+    std::string label;
+    std::string stage;
+    std::map<std::string,std::string> slotClips; // ActorSlotId -> clip or Variant id
+  };
+  struct Variant {
+    std::string id,label,defaultClip;
+    std::map<std::string,std::string> byProfile; // normalized lowercase profile -> clip id
+    std::string Resolve(const std::string& activeProfile) const {
+      if(!activeProfile.empty()){
+        const auto key=EiemRigProfile::NormalizeKey(activeProfile);
+        if(auto it=byProfile.find(key);it!=byProfile.end())return it->second;
+      }
+      return defaultClip;
+    }
+    std::set<std::string> Candidates() const {
+      std::set<std::string> result;
+      if(!defaultClip.empty())result.insert(defaultClip);
+      for(const auto& [k,v]:byProfile)result.insert(v);
+      return result;
+    }
+    bool operator==(const Variant& other) const {
+      return id==other.id&&defaultClip==other.defaultClip&&byProfile==other.byProfile;
+    }
+  };
+  struct ActorPrefab {
+    std::string id,name,label,skeleton,bundleResource,bundleAsset,sourcePackage;
+    std::vector<std::string> parts;
+    bool global=false;
+  };
+  struct ActorSlot {
+    std::string id,name,label;
+    std::string defaultSource="squad:0";
+    bool allowSquad=true,allowGame=true;
+    std::vector<std::string> allowAuthor;
+    std::array<float,3> offset{0.f,0.f,0.f};
+    float yaw=0.f;
+    std::map<std::string,std::string> gamePrefabs; // char_id -> logical .prefab path
+    bool global=false;
+  };
+  struct Stage {
+    enum class Mode { Free, Replace } mode=Mode::Replace;
+    enum class MissingLead { Wait, Spawn, Skip } missingLead=MissingLead::Wait;
+    enum class StoryPolicy { KeepLive, Yield } inStory=StoryPolicy::KeepLive;
+    std::string id,name,label;
+    std::string anchor="player";
+    std::vector<std::string> slots;
+    bool gizmo=true;
+    bool groundSnap=true;
+    bool allowTransform=false;
+    unsigned maxGroups=0; // 0 = unlimited; INI max_groups sets per-stage cap
+    bool explicitMissingLead=false;
+    bool explicitInStory=false;
+    bool explicitAllowTransform=false;
+    bool global=false;
+
+    MissingLead EffectiveMissingLead(bool isReplaceMode) const noexcept {
+      return explicitMissingLead?missingLead:(isReplaceMode?MissingLead::Wait:MissingLead::Spawn);
+    }
+    StoryPolicy EffectiveInStory(bool isReplaceMode) const noexcept {
+      return explicitInStory?inStory:(isReplaceMode?StoryPolicy::KeepLive:StoryPolicy::Yield);
+    }
+    bool EffectiveAllowTransform(bool isReplaceMode) const noexcept {
+      return explicitAllowTransform?allowTransform:!isReplaceMode;
+    }
+  };
+  struct StageRule {
+    std::string id,slot,overlay,whenText;
+    EiemContactIk::BlendMode blend=EiemContactIk::BlendMode::Override;
+    std::array<float,3> offset{0.f,0.f,0.f};
+    float yaw=0.f;
+    bool hasOffset=false,hasYaw=false;
+    Expr weight;
+    std::shared_ptr<const EiemStageCondition::Condition> condition;
+    int priority=0;
+    size_t order=0;
+  };
+  struct ContactRule {
+    std::string id,sourceSlot,effector,targetSlot,targetBone,whenText;
+    std::array<float,3> offset{0.f,0.f,0.f},poleOffset{0.f,0.f,0.f};
+    bool hasPole=false,matchRotation=false;
+    Expr weight;
+    std::shared_ptr<const EiemStageCondition::Condition> condition;
+    int priority=0;
+    size_t order=0;
+  };
   unsigned scriptVersion=0;
   std::map<std::string,Parameter> parameters;
   std::map<std::string,Action> actions;
@@ -301,6 +512,18 @@ struct Program {
   std::vector<GlobalCloth> globalCloths;
   std::vector<FaceRule> faceRules;
   std::vector<BonePoseRule> bonePoses;
+  std::vector<GlobalBonePoseRule> globalBonePoses;
+  std::vector<EiemRigProfile::Rule> rigProfiles;
+  std::map<std::string,Variant> variants;
+  std::map<std::string,ActorPrefab> actorPrefabs;
+  std::map<std::string,ActorSlot> actorSlots;
+  std::map<std::string,Stage> stages;
+  std::vector<StageRule> stageRules;
+  std::vector<ContactRule> contacts;
+  std::set<std::string> externalActorSlots;
+  std::set<std::string> externalStages;
+  bool usesGlobalRigProfiles=false;
+  bool hasActionsHostUi=false;
   std::map<std::string,Timeline> timelines;
   std::map<std::string,Ui> ui;
   std::map<std::string,std::vector<std::string>> children;
@@ -308,6 +531,15 @@ struct Program {
   std::vector<std::string> derivedOrder;
   std::map<std::string,std::string> rawSections;
   Executable executable;
+
+  std::string ResolvePlaybackId(const std::string& id,const std::string& activeProfile) const {
+    if(auto it=variants.find(id);it!=variants.end())return it->second.Resolve(activeProfile);
+    return id;
+  }
+  std::set<std::string> PlaybackCandidates(const std::string& id) const {
+    if(auto it=variants.find(id);it!=variants.end())return it->second.Candidates();
+    return {id};
+  }
 };
 inline const Binding* MaterialBinding(const Program* program,const char* id){
   if(!program)return nullptr;
@@ -758,7 +990,9 @@ inline void AddBonePose(Program& p,const std::string& id,const RuleFields& field
   else Check(!fields.count("limits.position"),"limits.position requires target.position_offset");
   if(rule.writes&0x70)readLimits("limits.scale",2,1,std::numeric_limits<float>::min(),FLT_MAX);
   else Check(!fields.count("limits.scale"),"limits.scale requires target.scale_multiplier");
-  auto names=Dependencies(rule.condition);
+  auto condNames=Dependencies(rule.condition);
+  for(size_t i=0;i<8;++i)if(condNames.count(GlobalBoneInputs[i])){rule.conditionUsesSource=true;break;}
+  auto names=std::move(condNames);
   names.merge(Dependencies(rule.influence));
   for(const auto& step:rule.block.code)names.merge(Dependencies(step.expression));
   std::map<std::string,size_t> slots;
@@ -777,6 +1011,228 @@ inline void AddBonePose(Program& p,const std::string& id,const RuleFields& field
   if(rule.influence)rule.influence->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
   CompileBlock(rule.block,slots.size(),[&](const std::string& name){return slots.at(name);});
   p.bonePoses.push_back(std::move(rule));
+}
+inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields& fields,const EiemVariables& declared){
+  Check(p.scriptVersion>=3,"global bone pose requires script_version=3");
+  Check(p.globalBonePoses.size()<256,"too many global bone pose rules");
+  for(const auto& [name,value]:fields)
+    Check(name=="scope"||name=="target"||name=="priority"||name=="match.source"||name=="match.source2"||
+          name=="match.target"||name=="exclude.target"||name=="match.character"||
+          name=="match.pelvis"||name=="match.thigh_l"||name=="match.thigh_r"||
+          name=="match.calf_l"||name=="match.calf_r"||name=="match.foot_l"||name=="match.foot_r"||
+          name=="source.axis"||name=="source2.axis"||
+          name=="target.axis"||name=="when"||name=="limits"||name=="limits.position"||name=="limits.scale"||
+          name=="do"||name=="plane.direction"||name=="plane.point"||name=="plane.offset"||
+          name=="plane.influence"||name=="plane.rotation_limits"||
+          name=="capsule.chain_roots_only"||name=="capsule.chain_depth"||
+          name=="capsule.thigh_radius"||name=="capsule.knee_radius"||name=="capsule.calf_radius"||
+          name=="capsule.pelvis_radius"||
+          name=="capsule.margin"||name=="capsule.front_lift"||name=="capsule.back_lift"||
+          name=="capsule.side_lift"||name=="capsule.follow_ratio"||name=="capsule.lead_in"||
+          name=="capsule.clearance_shift"||name=="capsule.ring_coupling"||
+          name=="capsule.include_calf"||name=="capsule.max_angle"||name=="capsule.smoothing"||
+          name=="capsule.native_collider"||name=="capsule.native_collider_scale"||
+          name=="capsule.native_collider_mode"||name=="capsule.native_collider_friction",
+          "unknown global bone pose Rule field: "+name);
+  Check(fields.count("match.target")&&fields.count("do"),"global bone pose requires match.target and do");
+  const auto command=Trim(fields.at("do"));
+  const bool isSkirtCapsule=IsSolveSkirtCapsule(command);
+  if(!isSkirtCapsule)Check(fields.count("match.source"),"global bone pose requires match.source");
+  auto normBonePat=[](std::string s){
+    s=Trim(s);
+    std::replace(s.begin(),s.end(),'\\','/');
+    std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return char(std::tolower(c));});
+    Check(!s.empty()&&s.size()<=256&&s.find("..")==s.npos&&s.find_first_of("\r\n")==s.npos,
+          "invalid global bone selector: "+s);
+    return s;
+  };
+  GlobalBonePoseRule rule;
+  rule.id=id;
+  rule.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
+  if(fields.count("match.source")&&!Trim(fields.at("match.source")).empty())
+    rule.sourcePattern=normBonePat(fields.at("match.source"));
+  if(fields.count("match.source2")&&!Trim(fields.at("match.source2")).empty())
+    rule.source2Pattern=normBonePat(fields.at("match.source2"));
+  {
+    const auto items=EiemControlRenderRules::List(fields.at("match.target"));
+    Check(!items.empty(),"global bone pose requires at least one match.target bone pattern");
+    std::set<std::string> unique;
+    for(const auto& raw:items){
+      auto pat=normBonePat(raw);
+      Check(unique.insert(pat).second,"duplicate global bone pose target selector: "+raw);
+      rule.targetPatterns.push_back(std::move(pat));
+    }
+  }
+  if(fields.count("exclude.target")&&!Trim(fields.at("exclude.target")).empty()){
+    const auto items=EiemControlRenderRules::List(fields.at("exclude.target"));
+    std::set<std::string> unique;
+    for(const auto& raw:items){
+      auto pat=normBonePat(raw);
+      if(unique.insert(pat).second)rule.excludeTargetPatterns.push_back(std::move(pat));
+    }
+  }
+  if(fields.count("match.character")){
+    const auto items=EiemControlRenderRules::List(fields.at("match.character"));
+    std::set<std::string> unique;
+    for(const auto& raw:items){
+      auto item=FaceRule::NormalizeCharacter(raw);
+      if(item=="*"){
+        Check(items.size()==1,"wildcard character match cannot be combined with specific characters");
+        rule.characters.clear();
+        break;
+      }
+      Check(!item.empty()&&item.size()<=128&&
+            std::all_of(item.begin(),item.end(),[](unsigned char c){return std::isalnum(c)||c=='_';}),
+            "invalid global bone pose character selector: "+raw);
+      Check(unique.insert(item).second,"duplicate global bone pose character selector: "+raw);
+      rule.characters.push_back(std::move(item));
+    }
+  }
+  const bool hasSourceAxis=fields.count("source.axis")!=0;
+  if(hasSourceAxis)rule.sourceAxis=UnitBoneAxis(EiemControlRenderRules::Vector<3>(fields.at("source.axis")));
+  if(fields.count("source2.axis"))rule.source2Axis=UnitBoneAxis(EiemControlRenderRules::Vector<3>(fields.at("source2.axis")));
+  else rule.source2Axis=rule.sourceAxis;
+  const bool hasTargetAxis=fields.count("target.axis")!=0;
+  if(hasTargetAxis)rule.targetAxis=UnitBoneAxis(EiemControlRenderRules::Vector<3>(fields.at("target.axis")));
+
+  Check(!fields.count("when")||!Trim(fields.at("when")).empty(),"empty global bone pose when condition");
+  auto inputs=declared;
+  for(const auto* field:GlobalBoneInputs)inputs.emplace(field,0);
+  auto condition=Field(fields,"when","true");
+  std::replace(condition.begin(),condition.end(),'\n',' ');
+  rule.condition=Expression(condition,inputs,id,true);
+  if(isSkirtCapsule){
+    Check(std::none_of(fields.begin(),fields.end(),[](const auto& entry){return Starts(entry.first,"plane.");}),
+          "plane fields cannot be used with do=solve skirt_capsule");
+    Check(!fields.count("limits")&&!fields.count("limits.position")&&!fields.count("limits.scale"),
+          "skirt_capsule uses capsule.max_angle instead of limits");
+    GlobalBonePoseRule::SkirtCapsuleConfig cfg;
+    if(fields.count("match.pelvis"))cfg.pelvisPattern=normBonePat(fields.at("match.pelvis"));
+    if(fields.count("match.thigh_l"))cfg.thighLPattern=normBonePat(fields.at("match.thigh_l"));
+    if(fields.count("match.thigh_r"))cfg.thighRPattern=normBonePat(fields.at("match.thigh_r"));
+    if(fields.count("match.calf_l"))cfg.calfLPattern=normBonePat(fields.at("match.calf_l"));
+    if(fields.count("match.calf_r"))cfg.calfRPattern=normBonePat(fields.at("match.calf_r"));
+    if(fields.count("match.foot_l"))cfg.footLPattern=normBonePat(fields.at("match.foot_l"));
+    if(fields.count("match.foot_r"))cfg.footRPattern=normBonePat(fields.at("match.foot_r"));
+    if(fields.count("capsule.chain_roots_only"))cfg.chainRootsOnly=Boolean(fields.at("capsule.chain_roots_only"));
+    if(fields.count("capsule.chain_depth")){
+      const int d=int(std::llround(Number(fields.at("capsule.chain_depth"))));
+      Check(d>=1&&d<=8,"capsule.chain_depth must be between 1 and 8");
+      cfg.chainDepth=d;
+    }
+    auto capExpr=[&](const char* key,const char* fallback){
+      return Expression(Field(fields,key,fallback),inputs,id+"."+key,true);
+    };
+    cfg.thighRadius=capExpr("capsule.thigh_radius","0.105");
+    cfg.kneeRadius=capExpr("capsule.knee_radius","0.082");
+    cfg.calfRadius=capExpr("capsule.calf_radius","0.064");
+    cfg.pelvisRadius=capExpr("capsule.pelvis_radius","0.095");
+    cfg.margin=capExpr("capsule.margin","0.032");
+    cfg.frontLift=capExpr("capsule.front_lift","1");
+    cfg.backLift=capExpr("capsule.back_lift","1");
+    cfg.sideLift=capExpr("capsule.side_lift","1");
+    cfg.followRatio=capExpr("capsule.follow_ratio","1.12");
+    cfg.leadIn=capExpr("capsule.lead_in","8");
+    cfg.clearanceShift=capExpr("capsule.clearance_shift","0.020");
+    cfg.ringCoupling=capExpr("capsule.ring_coupling","0.62");
+    cfg.includeCalf=capExpr("capsule.include_calf","0");
+    cfg.maxAngle=capExpr("capsule.max_angle","128");
+    cfg.smoothing=capExpr("capsule.smoothing","0.10");
+    cfg.nativeCollider=capExpr("capsule.native_collider","1");
+    cfg.nativeColliderScale=capExpr("capsule.native_collider_scale","0.90");
+    cfg.nativeColliderMode=capExpr("capsule.native_collider_mode","2");
+    cfg.nativeColliderFriction=capExpr("capsule.native_collider_friction","0.06");
+    rule.skirtCapsule=std::move(cfg);
+  }else if(IsTrackPlane(command)){
+    Check(std::none_of(fields.begin(),fields.end(),[](const auto& entry){return Starts(entry.first,"capsule.");}),
+          "capsule fields require do=solve skirt_capsule");
+    Check(fields.count("plane.direction")&&fields.count("plane.point")&&fields.count("plane.offset"),
+          "track plane requires plane.direction, plane.point and plane.offset");
+    Check(!fields.count("limits")&&!fields.count("limits.position")&&!fields.count("limits.scale"),
+          "track plane uses plane.rotation_limits");
+    auto direction=UnitBoneAxis(EiemControlRenderRules::Vector<3>(fields.at("plane.direction")));
+    auto point=EiemControlRenderRules::Vector<3>(fields.at("plane.point"));
+    Check(point[0]!=0||point[1]!=0||point[2]!=0,"plane.point cannot be zero");
+    auto offset=Number(fields.at("plane.offset"));
+    Check(std::abs(offset)<=FLT_MAX,"plane.offset is out of range");
+    auto entries=EiemControlRenderRules::List(Field(fields,"plane.rotation_limits","-180,180,-180,180,-180,180"));
+    Check(entries.size()==6,"plane.rotation_limits requires three lower and upper angle pairs");
+    std::array<BonePoseRule::Limits,3> limits;
+    for(size_t i=0;i<3;++i){
+      const auto low=Number(entries[2*i]),high=Number(entries[2*i+1]);
+      Check(-180<=low&&low<=0&&0<=high&&high<=180,"plane.rotation_limits must include zero and stay within ±180 degrees");
+      limits[i]={low,high};
+    }
+    rule.planeTrack=EiemAuthorBoneAnimation::PlaneTrack{rule.sourceAxis,direction,point,float(offset),limits};
+    rule.influence=Expression(Field(fields,"plane.influence","1"),inputs,id,true);
+  }else{
+    Check(std::none_of(fields.begin(),fields.end(),[](const auto& entry){return Starts(entry.first,"plane.");}),
+          "plane fields require do=track plane");
+    Check(std::none_of(fields.begin(),fields.end(),[](const auto& entry){return Starts(entry.first,"capsule.");}),
+          "capsule fields require do=solve skirt_capsule");
+    auto action=ReadAction({id,id},command,inputs,{},p.scriptVersion,BlockKind::Bone);
+    rule.block={std::move(action.code),action.locals};
+    for(const auto& step:rule.block.code)if(step.op==Instruction::Assign)rule.writes|=1u<<step.jump;
+    Check(rule.writes!=0,"global bone pose requires at least one target assignment");
+  }
+  const auto readLimits=[&](const char* key,size_t slot,double neutral,double lb,double ub){
+    Check(fields.count(key),"global bone pose requires "+std::string(key));
+    const auto list=EiemControlRenderRules::List(fields.at(key));
+    Check(list.size()==2,std::string(key)+" requires minimum,maximum");
+    const double minimum=Number(list[0]),maximum=Number(list[1]);
+    Check(lb<=minimum&&minimum<=neutral&&neutral<=maximum&&maximum<=ub,
+          std::string(key)+" must include the neutral value and stay within its domain");
+    rule.limits[slot]={minimum,maximum};
+  };
+  if(rule.writes&1)readLimits("limits",0,0,-180,180);
+  else Check(!fields.count("limits"),"limits requires target.rotation_offset");
+  if(rule.writes&0x0e)readLimits("limits.position",1,0,-FLT_MAX,FLT_MAX);
+  else Check(!fields.count("limits.position"),"limits.position requires target.position_offset");
+  if(rule.writes&0x70)readLimits("limits.scale",2,1,std::numeric_limits<float>::min(),FLT_MAX);
+  else Check(!fields.count("limits.scale"),"limits.scale requires target.scale_multiplier");
+
+  auto condNames=Dependencies(rule.condition);
+  for(size_t i=0;i<8;++i)if(condNames.count(GlobalBoneInputs[i])){rule.conditionUsesSource=true;break;}
+  auto names=std::move(condNames);
+  names.merge(Dependencies(rule.influence));
+  if(rule.skirtCapsule){
+    const auto& cfg=*rule.skirtCapsule;
+    for(const auto* e:{&cfg.thighRadius,&cfg.kneeRadius,&cfg.calfRadius,&cfg.pelvisRadius,&cfg.margin,
+                       &cfg.frontLift,&cfg.backLift,&cfg.sideLift,&cfg.followRatio,&cfg.leadIn,
+                       &cfg.clearanceShift,&cfg.ringCoupling,
+                       &cfg.includeCalf,&cfg.maxAngle,&cfg.smoothing,
+                       &cfg.nativeCollider,&cfg.nativeColliderScale,&cfg.nativeColliderMode,&cfg.nativeColliderFriction})
+      names.merge(Dependencies(*e));
+  }
+  for(const auto& step:rule.block.code)names.merge(Dependencies(step.expression));
+  std::map<std::string,size_t> slots;
+  for(size_t i=0;i<GlobalBoneInputs.size();++i)if(names.erase(GlobalBoneInputs[i])){
+    rule.reads|=1u<<i;
+    const auto slot=slots.size();
+    slots.emplace(GlobalBoneInputs[i],slot);
+  }
+  Check(!rule.ReadsSource2()||!rule.source2Pattern.empty(),"source2.angle requires match.source2");
+  if(rule.skirtCapsule){
+    Check(!(rule.reads&0xffu),"skirt_capsule cannot read source.* or source2.angle");
+  }
+  rule.parameters.assign(names.begin(),names.end());
+  for(const auto& parameter:rule.parameters){
+    const auto slot=slots.size();
+    slots.emplace(parameter,slot);
+  }
+  rule.condition->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
+  if(rule.influence)rule.influence->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
+  if(rule.skirtCapsule){
+    auto& cfg=*rule.skirtCapsule;
+    auto bind=[&](Expr& e){if(e)e->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});};
+    bind(cfg.thighRadius);bind(cfg.kneeRadius);bind(cfg.calfRadius);bind(cfg.pelvisRadius);bind(cfg.margin);
+    bind(cfg.frontLift);bind(cfg.backLift);bind(cfg.sideLift);bind(cfg.followRatio);bind(cfg.leadIn);
+    bind(cfg.clearanceShift);bind(cfg.ringCoupling);
+    bind(cfg.includeCalf);bind(cfg.maxAngle);bind(cfg.smoothing);
+    bind(cfg.nativeCollider);bind(cfg.nativeColliderScale);bind(cfg.nativeColliderMode);bind(cfg.nativeColliderFriction);
+  }
+  CompileBlock(rule.block,slots.size(),[&](const std::string& name){return slots.at(name);});
+  p.globalBonePoses.push_back(std::move(rule));
 }
 inline bool ValidFaceControl(const std::string& name){
   return !name.empty()&&name.size()<=128&&(Starts(name,"eye_")||Starts(name,"brow_")||Starts(name,"mouth_"))&&
@@ -870,6 +1326,12 @@ inline void AddRule(Program& p,const std::string& id,const RuleFields& fields,
                     const std::map<std::string,ClothProfileInputs>& clothProfiles,
                     const std::map<std::string,BoneAlias>& bones,
                     EiemVariables& defaults,const EiemVariables& declared,const std::set<std::string>& clips){
+  if(Field(fields,"scope","mod")=="global"&&Field(fields,"target")=="game.character.bone_pose"){
+    auto mod=index.find("Mod");
+    Check(mod!=index.end()&&Field(*mod->second,"type")=="logic","global Rules require a Mod with type=logic");
+    AddGlobalBonePose(p,id,fields,defaults);
+    return;
+  }
   if(fields.count("source")||fields.count("limits")||Starts(Field(fields,"target"),"Bone")){
     for(const auto& [name,value]:fields)
       Check(name=="scope"||name=="source"||name=="target"||name=="when"||name=="limits"||
@@ -1077,17 +1539,365 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     Check(p.scriptVersion>=2,"Bone requires script_version=2");
     bones.emplace(section.id,ReadBoneAlias(section.values,index));
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::set<std::string> audioIds;
+  for(const auto& section:sections)if(Starts(section.id,"Audio"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>5,"Audio requires script_version=3 and a named section");
+    Check(audioIds.insert(section.id).second,"duplicate Audio playback id: "+section.id);
+    playback.insert(section.id);
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  auto readGlobalScope=[&](const RuleFields& fields,const char* what)->bool{
+    const auto scope=Field(fields,"scope","mod");
+    Check(scope=="mod"||scope=="global",std::string(what)+" scope must be mod or global: "+scope);
+    if(scope=="global"){
+      auto mod=index.find("Mod");
+      Check(mod!=index.end()&&Field(*mod->second,"type")=="logic",
+            std::string("global ")+what+" requires a Mod with type=logic");
+      return true;
+    }
+    return false;
+  };
+  auto validNamedId=[](const std::string& s,const char* prefix){
+    const size_t n=std::strlen(prefix);
+    if(s.size()<=n||s.compare(0,n,prefix)!=0)return false;
+    return std::all_of(s.begin(),s.end(),[](unsigned char c){return std::isalnum(c)||c=='_'||c=='-';});
+  };
+  std::set<std::string> profileKeys;
+  for(const auto& section:sections)if(Starts(section.id,"RigProfile"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>10,"RigProfile requires script_version=3 and a named section");
+    const auto& fields=section.values;
+    for(const auto& [name,value]:fields)
+      Check(name=="when"||name=="priority"||name=="scope","unknown RigProfile field: "+name);
+    Check(fields.count("when"),"RigProfile requires when condition");
+    EiemRigProfile::Rule rule;
+    rule.id=section.id;
+    rule.name=section.id.substr(10);
+    Check(std::all_of(rule.name.begin(),rule.name.end(),[](unsigned char c){return std::isalnum(c)||c=='_'||c=='-';}),
+          "invalid RigProfile name: "+rule.name);
+    const auto key=EiemRigProfile::NormalizeKey(rule.name);
+    Check(profileKeys.insert(key).second,"duplicate RigProfile name: "+rule.name);
+    rule.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
+    rule.order=p.rigProfiles.size();
+    rule.global=readGlobalScope(fields,"RigProfile");
+    rule.whenText=Trim(fields.at("when"));
+    rule.condition=EiemRigProfile::Parse(rule.whenText);
+    Check(p.rigProfiles.size()<128,"too many RigProfile sections");
+    p.rigProfiles.push_back(std::move(rule));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::stable_sort(p.rigProfiles.begin(),p.rigProfiles.end(),[](const auto& a,const auto& b){
+    return std::tie(b.priority,a.order)<std::tie(a.priority,b.order);
+  });
+  std::set<std::string> variantIds;
+  for(const auto& section:sections)if(Starts(section.id,"Variant"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>7&&playback.insert(section.id).second,
+          "Variant requires script_version=3 and a unique named section");
+    const auto& fields=section.values;
+    Program::Variant variant;
+    variant.id=section.id;
+    variant.label=Field(fields,"label",section.id.substr(7).c_str());
+    for(const auto& [name,value]:fields){
+      if(name=="label")continue;
+      if(name=="default"){
+        Check(clips.count(value)||audioIds.count(value),"unknown Variant default clip: "+value);
+        variant.defaultClip=value;
+      }else if(Starts(name,"profile.")){
+        const auto rawProfile=name.substr(8);
+        Check(!rawProfile.empty()&&std::all_of(rawProfile.begin(),rawProfile.end(),[](unsigned char c){
+          return std::isalnum(c)||c=='_'||c=='-';
+        }),"invalid Variant profile key: "+rawProfile);
+        const auto norm=EiemRigProfile::NormalizeKey(rawProfile);
+        if(!profileKeys.empty()){
+          Check(profileKeys.count(norm),"Variant references undeclared RigProfile: "+rawProfile);
+        }else{
+          p.usesGlobalRigProfiles=true;
+        }
+        Check(clips.count(value)||audioIds.count(value),"unknown Variant clip: "+value);
+        Check(variant.byProfile.emplace(norm,value).second,"duplicate Variant profile entry: "+rawProfile);
+      }else{
+        Check(false,"unknown Variant field: "+name);
+      }
+    }
+    Check(!variant.defaultClip.empty()||!variant.byProfile.empty(),"Variant requires at least one default or profile clip");
+    variantIds.insert(section.id);
+    p.variants.emplace(section.id,std::move(variant));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::set<std::string> actorPrefabIds;
+  for(const auto& section:sections)if(Starts(section.id,"ActorPrefab"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>11,"ActorPrefab requires script_version=3 and a named section");
+    const auto& fields=section.values;
+    Program::ActorPrefab prefab;
+    prefab.id=section.id;
+    prefab.name=section.id.substr(11);
+    prefab.label=Field(fields,"label",prefab.name.c_str());
+    prefab.global=readGlobalScope(fields,"ActorPrefab");
+    for(const auto& [name,value]:fields)
+      Check(name=="label"||name=="skeleton"||name=="parts"||name=="bundle"||name=="asset"||name=="scope",
+            "unknown ActorPrefab field: "+name);
+    if(fields.count("skeleton")){
+      prefab.skeleton=fields.at("skeleton");
+      const auto sk=index.find(prefab.skeleton);
+      Check(Starts(prefab.skeleton,"Skeleton")&&sk!=index.end()&&Field(*sk->second,"type")=="skeleton",
+            "ActorPrefab Skeleton declaration absent: "+prefab.skeleton);
+    }
+    if(fields.count("parts")){
+      prefab.parts=EiemControlRenderRules::List(fields.at("parts"));
+      for(const auto& partId:prefab.parts)
+        Check(Starts(partId,"Part")&&index.count(partId),"ActorPrefab Part absent: "+partId);
+    }
+    if(fields.count("bundle")){
+      prefab.bundleResource=fields.at("bundle");
+      const auto res=index.find(prefab.bundleResource);
+      Check(res!=index.end()&&Field(*res->second,"type")=="actor-prefab","ActorPrefab bundle resource absent: "+prefab.bundleResource);
+      prefab.bundleAsset=Field(fields,"asset");
+    }
+    Check(!prefab.bundleResource.empty()||(!prefab.skeleton.empty()&&!prefab.parts.empty()),
+          "ActorPrefab requires bundle=<Resource> or skeleton+parts");
+    Check(actorPrefabIds.insert(section.id).second,"duplicate ActorPrefab: "+section.id);
+    p.actorPrefabs.emplace(section.id,std::move(prefab));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  auto validActorSource=[&](const std::string& src){
+    if(src.empty()||src=="none"||src=="hidden")return true;
+    if(src=="squad:0"||src=="squad:1"||src=="squad:2"||src=="squad:3")return true;
+    if(Starts(src,"author:")){
+      const auto ref=src.substr(7);
+      return actorPrefabIds.count(ref)!=0||actorPrefabIds.count("ActorPrefab"+ref)!=0;
+    }
+    if(Starts(src,"game:")){
+      const auto ref=src.substr(5);
+      return !ref.empty()&&ref.size()<=256&&ref.find('\\')==ref.npos&&ref.find("..")==ref.npos;
+    }
+    return false;
+  };
+  std::set<std::string> actorSlotIds;
+  for(const auto& section:sections)if(Starts(section.id,"ActorSlot"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>9,"ActorSlot requires script_version=3 and a named section");
+    const auto& fields=section.values;
+    Program::ActorSlot slot;
+    slot.id=section.id;
+    slot.name=section.id.substr(9);
+    slot.label=Field(fields,"label",slot.name.c_str());
+    slot.defaultSource=Field(fields,"default","squad:0");
+    slot.allowSquad=Boolean(Field(fields,"allow_squad","true"));
+    slot.allowGame=Boolean(Field(fields,"allow_game","true"));
+    slot.global=readGlobalScope(fields,"ActorSlot");
+    for(const auto& [name,value]:fields){
+      if(name=="label"||name=="default"||name=="allow_squad"||name=="allow_game"||
+         name=="allow_author"||name=="offset"||name=="yaw"||name=="scope")continue;
+      if(Starts(name,"game_prefab.")){
+        const auto code=name.substr(12);
+        Check(!code.empty()&&!value.empty()&&value.find('\\')==value.npos&&value.find("..")==value.npos,
+              "invalid ActorSlot game_prefab mapping: "+name);
+        slot.gamePrefabs.emplace(EiemRigProfile::NormalizeKey(code),value);
+        continue;
+      }
+      Check(false,"unknown ActorSlot field: "+name);
+    }
+    Check(validActorSource(slot.defaultSource),"invalid ActorSlot default source: "+slot.defaultSource);
+    if(fields.count("allow_author")&&!Trim(fields.at("allow_author")).empty()){
+      for(const auto& raw:EiemControlRenderRules::List(fields.at("allow_author"))){
+        const std::string resolved=actorPrefabIds.count(raw)?raw:("ActorPrefab"+raw);
+        Check(actorPrefabIds.count(resolved)!=0,"ActorSlot allow_author references absent ActorPrefab: "+raw);
+        slot.allowAuthor.push_back(resolved);
+      }
+    }
+    if(fields.count("offset"))slot.offset=EiemControlRenderRules::Vector<3>(fields.at("offset"));
+    if(fields.count("yaw"))slot.yaw=EiemControlRenderRules::Float(fields.at("yaw"));
+    Check(actorSlotIds.insert(section.id).second,"duplicate ActorSlot: "+section.id);
+    p.actorSlots.emplace(section.id,std::move(slot));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::set<std::string> stageIds;
+  for(const auto& section:sections)if(Starts(section.id,"Stage")&&!Starts(section.id,"StageRule"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>5&&playback.insert(section.id).second,
+          "Stage requires script_version=3 and a unique named section");
+    const auto& fields=section.values;
+    for(const auto& [name,value]:fields)
+      Check(name=="label"||name=="anchor"||name=="slots"||name=="mode"||name=="gizmo"||name=="ground_snap"||
+            name=="scope"||name=="missing_lead"||name=="in_story"||name=="allow_transform"||name=="max_groups",
+            "unknown Stage field: "+name);
+    Check(fields.count("slots"),"Stage requires slots");
+    Program::Stage stage;
+    stage.id=section.id;
+    stage.name=section.id.substr(5);
+    stage.label=Field(fields,"label",stage.name.c_str());
+    const auto modeText=Field(fields,"mode","replace");
+    if(modeText=="free")stage.mode=Program::Stage::Mode::Free;
+    else if(modeText=="replace")stage.mode=Program::Stage::Mode::Replace;
+    else Check(false,"invalid Stage mode (expected free or replace): "+modeText);
+    stage.missingLead=stage.mode==Program::Stage::Mode::Replace?Program::Stage::MissingLead::Wait:Program::Stage::MissingLead::Spawn;
+    stage.inStory=stage.mode==Program::Stage::Mode::Replace?Program::Stage::StoryPolicy::KeepLive:Program::Stage::StoryPolicy::Yield;
+    stage.allowTransform=(stage.mode==Program::Stage::Mode::Free);
+    if(fields.count("missing_lead")){
+      const auto& ml=fields.at("missing_lead");
+      if(ml=="wait")stage.missingLead=Program::Stage::MissingLead::Wait;
+      else if(ml=="spawn")stage.missingLead=Program::Stage::MissingLead::Spawn;
+      else if(ml=="skip")stage.missingLead=Program::Stage::MissingLead::Skip;
+      else Check(false,"invalid Stage missing_lead (expected wait, spawn, or skip): "+ml);
+      stage.explicitMissingLead=true;
+    }
+    if(fields.count("in_story")){
+      const auto& st=fields.at("in_story");
+      if(st=="keep_live")stage.inStory=Program::Stage::StoryPolicy::KeepLive;
+      else if(st=="yield")stage.inStory=Program::Stage::StoryPolicy::Yield;
+      else Check(false,"invalid Stage in_story (expected keep_live or yield): "+st);
+      stage.explicitInStory=true;
+    }
+    if(fields.count("allow_transform")){
+      stage.allowTransform=Boolean(fields.at("allow_transform"));
+      stage.explicitAllowTransform=true;
+    }
+    if(fields.count("max_groups")){
+      const auto mg=Number(fields.at("max_groups"));
+      Check(std::isfinite(mg)&&mg==std::trunc(mg)&&mg>=0&&mg<=1000000,
+            "Stage max_groups must be a non-negative integer (0 = unlimited)");
+      stage.maxGroups=unsigned(mg);
+    }
+    stage.gizmo=Boolean(Field(fields,"gizmo","true"));
+    stage.groundSnap=Boolean(Field(fields,"ground_snap","true"));
+    stage.global=readGlobalScope(fields,"Stage");
+    stage.anchor=Field(fields,"anchor","player");
+    Check(stage.anchor=="player"||stage.anchor=="latched"||actorSlotIds.count(stage.anchor)||
+          validNamedId(stage.anchor,"ActorSlot"),
+          "invalid Stage anchor (expected player, latched, or ActorSlot*): "+stage.anchor);
+    if(Starts(stage.anchor,"ActorSlot")&&!actorSlotIds.count(stage.anchor))
+      p.externalActorSlots.insert(stage.anchor);
+    std::set<std::string> uniqueSlots;
+    stage.slots=EiemControlRenderRules::List(fields.at("slots"));
+    Check(!stage.slots.empty()&&stage.slots.size()<=8,"Stage requires 1 to 8 ActorSlots");
+    for(const auto& slotId:stage.slots){
+      Check((actorSlotIds.count(slotId)||validNamedId(slotId,"ActorSlot"))&&uniqueSlots.insert(slotId).second,
+            "unknown or duplicate Stage ActorSlot: "+slotId);
+      if(!actorSlotIds.count(slotId))p.externalActorSlots.insert(slotId);
+    }
+    stageIds.insert(section.id);
+    p.stages.emplace(section.id,std::move(stage));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
   for(const auto& section:sections)if(Starts(section.id,"Timeline"))try{
     Check(p.scriptVersion>=2&&section.id.size()>8&&playback.insert(section.id).second,
           "Timeline requires script_version=2 and a unique named section");
     const auto& fields=section.values;
-    for(const auto& [name,value]:fields)Check(name=="clips"||name=="loop","unknown Timeline field: "+name);
-    auto members=EiemControlRenderRules::List(fields.at("clips"));
-    Check(members.size()>=2,"Timeline requires at least two clips");
+    std::map<std::string,std::string> slotClips;
+    for(const auto& [name,value]:fields){
+      if(name=="clips"||name=="loop")continue;
+      if(p.scriptVersion>=3&&(name=="master"||name=="label"||name=="stage"))continue;
+      if(p.scriptVersion>=3&&Starts(name,"slot.")){
+        const auto slotId=name.substr(5);
+        Check(actorSlotIds.count(slotId)||validNamedId(slotId,"ActorSlot"),
+              "Timeline slot binding references invalid ActorSlot: "+slotId);
+        if(!actorSlotIds.count(slotId))p.externalActorSlots.insert(slotId);
+        Check(clips.count(value)||variantIds.count(value),"Timeline slot binding references unknown clip/variant: "+value);
+        Check(slotClips.emplace(slotId,value).second,"duplicate Timeline slot binding: "+slotId);
+        continue;
+      }
+      Check(false,"unknown Timeline field: "+name);
+    }
+    std::string stageId=Field(fields,"stage");
+    if(!stageId.empty()){
+      if(stageIds.count(stageId)){
+        const auto& stSlots=p.stages.at(stageId).slots;
+        for(const auto& [slotId,cid]:slotClips)
+          Check(std::find(stSlots.begin(),stSlots.end(),slotId)!=stSlots.end(),
+                "Timeline slot binding is not a member of Stage "+stageId+": "+slotId);
+      }else{
+        Check(validNamedId(stageId,"Stage"),"Timeline stage references invalid Stage: "+stageId);
+        p.externalStages.insert(stageId);
+        playback.insert(stageId);
+      }
+    }
+    std::vector<std::string> members;
+    if(fields.count("clips"))members=EiemControlRenderRules::List(fields.at("clips"));
     std::set<std::string> unique;
-    for(const auto& id:members)Check(clips.count(id)&&unique.insert(id).second,"unknown or duplicate Timeline clip: "+id);
-    p.timelines.emplace(section.id,Program::Timeline{std::move(members),Boolean(Field(fields,"loop","false"))});
+    for(const auto& id:members)
+      Check((clips.count(id)||audioIds.count(id)||variantIds.count(id))&&unique.insert(id).second,"unknown or duplicate Timeline clip: "+id);
+    for(const auto& [slotId,cid]:slotClips)if(unique.insert(cid).second)members.push_back(cid);
+    Check(members.size()>=(p.scriptVersion>=3?1u:2u),
+          p.scriptVersion>=3?"Timeline requires at least one clip":"Timeline requires at least two clips");
+    std::string master=Field(fields,"master");
+    if(!master.empty()){
+      bool validMaster=unique.count(master)!=0&&audioIds.count(master)!=0;
+      if(!validMaster&&unique.count(master)&&variantIds.count(master)){
+        const auto candidates=p.variants.at(master).Candidates();
+        validMaster=!candidates.empty()&&std::all_of(candidates.begin(),candidates.end(),
+          [&](const auto& c){return audioIds.count(c)!=0;});
+      }
+      Check(p.scriptVersion>=3&&validMaster,"Timeline master must reference a member Audio clip: "+master);
+    }
+    p.timelines.emplace(section.id,Program::Timeline{
+      std::move(members),Boolean(Field(fields,"loop","false")),std::move(master),Field(fields,"label"),
+      std::move(stageId),std::move(slotClips)});
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::set<std::string> knownActorSlots=actorSlotIds;
+  knownActorSlots.insert(p.externalActorSlots.begin(),p.externalActorSlots.end());
+  for(const auto& section:sections)if(Starts(section.id,"StageRule"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>9,"StageRule requires script_version=3 and a named section");
+    const auto& fields=section.values;
+    for(const auto& [name,value]:fields)
+      Check(name=="when"||name=="slot"||name=="offset"||name=="yaw"||name=="overlay"||
+            name=="blend"||name=="weight"||name=="priority","unknown StageRule field: "+name);
+    Check(fields.count("slot"),"StageRule requires slot");
+    Program::StageRule rule;
+    rule.id=section.id;
+    rule.slot=fields.at("slot");
+    Check(knownActorSlots.count(rule.slot)||validNamedId(rule.slot,"ActorSlot"),
+          "StageRule references absent ActorSlot: "+rule.slot);
+    if(!actorSlotIds.count(rule.slot)){p.externalActorSlots.insert(rule.slot);knownActorSlots.insert(rule.slot);}
+    rule.whenText=Trim(Field(fields,"when","true"));
+    rule.condition=EiemStageCondition::Parse(rule.whenText,knownActorSlots);
+    rule.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
+    rule.order=p.stageRules.size();
+    if(fields.count("offset")){rule.offset=EiemControlRenderRules::Vector<3>(fields.at("offset"));rule.hasOffset=true;}
+    if(fields.count("yaw")){rule.yaw=EiemControlRenderRules::Float(fields.at("yaw"));rule.hasYaw=true;}
+    if(fields.count("overlay")){
+      rule.overlay=fields.at("overlay");
+      Check(clips.count(rule.overlay)||variantIds.count(rule.overlay),"StageRule overlay references unknown clip/variant: "+rule.overlay);
+    }
+    const auto blend=Field(fields,"blend","override");
+    Check(blend=="override"||blend=="additive","StageRule blend must be override or additive: "+blend);
+    rule.blend=blend=="additive"?EiemContactIk::BlendMode::Additive:EiemContactIk::BlendMode::Override;
+    rule.weight=Expression(Field(fields,"weight","1"),defaults,section.id+".weight",true);
+    Check(rule.hasOffset||rule.hasYaw||!rule.overlay.empty(),"StageRule requires offset, yaw, or overlay");
+    Check(p.stageRules.size()<256,"too many StageRule sections");
+    p.stageRules.push_back(std::move(rule));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::stable_sort(p.stageRules.begin(),p.stageRules.end(),[](const auto& a,const auto& b){
+    return std::tie(b.priority,a.order)<std::tie(a.priority,b.order);
+  });
+  for(const auto& section:sections)if(Starts(section.id,"Contact"))try{
+    Check(p.scriptVersion>=3&&section.id.size()>7,"Contact requires script_version=3 and a named section");
+    const auto& fields=section.values;
+    for(const auto& [name,value]:fields)
+      Check(name=="source_slot"||name=="effector"||name=="target_slot"||name=="target_bone"||
+            name=="offset"||name=="pole_offset"||name=="weight"||name=="when"||
+            name=="match_rotation"||name=="priority","unknown Contact field: "+name);
+    Check(fields.count("source_slot")&&fields.count("effector"),"Contact requires source_slot and effector");
+    Program::ContactRule contact;
+    contact.id=section.id;
+    contact.sourceSlot=fields.at("source_slot");
+    Check(knownActorSlots.count(contact.sourceSlot)||validNamedId(contact.sourceSlot,"ActorSlot"),
+          "Contact source_slot absent: "+contact.sourceSlot);
+    if(!actorSlotIds.count(contact.sourceSlot)){p.externalActorSlots.insert(contact.sourceSlot);knownActorSlots.insert(contact.sourceSlot);}
+    contact.effector=Trim(fields.at("effector"));
+    Check(!contact.effector.empty(),"Contact effector cannot be empty");
+    if(fields.count("target_slot")){
+      contact.targetSlot=fields.at("target_slot");
+      Check(knownActorSlots.count(contact.targetSlot)||validNamedId(contact.targetSlot,"ActorSlot"),
+            "Contact target_slot absent: "+contact.targetSlot);
+      if(!actorSlotIds.count(contact.targetSlot)){p.externalActorSlots.insert(contact.targetSlot);knownActorSlots.insert(contact.targetSlot);}
+      Check(fields.count("target_bone")&&!Trim(fields.at("target_bone")).empty(),"Contact with target_slot requires target_bone");
+      contact.targetBone=Trim(fields.at("target_bone"));
+    }
+    if(fields.count("offset"))contact.offset=EiemControlRenderRules::Vector<3>(fields.at("offset"));
+    if(fields.count("pole_offset")){contact.poleOffset=EiemControlRenderRules::Vector<3>(fields.at("pole_offset"));contact.hasPole=true;}
+    contact.matchRotation=Boolean(Field(fields,"match_rotation","false"));
+    contact.weight=Expression(Field(fields,"weight","1"),defaults,section.id+".weight",true);
+    contact.whenText=Trim(Field(fields,"when","true"));
+    contact.condition=EiemStageCondition::Parse(contact.whenText,knownActorSlots);
+    contact.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
+    contact.order=p.contacts.size();
+    Check(p.contacts.size()<128,"too many Contact sections");
+    p.contacts.push_back(std::move(contact));
+  }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  std::stable_sort(p.contacts.begin(),p.contacts.end(),[](const auto& a,const auto& b){
+    return std::tie(b.priority,a.order)<std::tie(a.priority,b.order);
+  });
   for(const auto& section:sections)try{
     const auto& v=section.values;auto get=[&](const char* k,const std::string& fallback=std::string{}){auto f=v.find(k);return f==v.end()?fallback:f->second;};
     if(Starts(section.id,"Parameter")){
@@ -1127,7 +1937,61 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
         }
       }
       auto order=Number(get("order","0"));Check(order==std::trunc(order)&&order>=(std::numeric_limits<int>::min)()&&order<=(std::numeric_limits<int>::max)(),"UI order requires a 32-bit integer");u.order=int(order);u.expanded=Boolean(get("expanded","false"));
-      Check(u.type=="group"||u.type=="row"||u.type=="tabs"||u.type=="tab"||u.type=="slider"||u.type=="number"||u.type=="checkbox"||u.type=="button"||u.type=="text","unsupported UI type: "+u.type);
+      u.scope=get("scope");
+      if(!u.scope.empty()){
+        Check(p.scriptVersion>=3&&(u.scope=="mod"||u.scope=="actions"),"UI scope must be mod or actions: "+u.scope);
+        if(u.scope=="actions"){
+          auto mod=index.find("Mod");
+          Check(mod!=index.end()&&Field(*mod->second,"type")=="logic",
+                "UI scope=actions requires a Mod with type=logic");
+          Check(u.parent.empty(),"UI scope=actions must be set on a root UI section without parent");
+          p.hasActionsHostUi=true;
+        }else{
+          u.scope.clear();
+        }
+      }
+      const bool v3StageWidget=p.scriptVersion>=3&&(u.type=="dropdown"||u.type=="timeline_bar"||u.type=="actor_picker"||
+          u.type=="action_selector"||u.type=="stage_mode_picker"||u.type=="stage_groups"||
+          u.type=="stage_camera_toggle"||u.type=="stage_follow_toggle"||u.type=="stage_audio_controls"||u.type=="stage_audio_mix");
+      Check(u.type=="group"||u.type=="row"||u.type=="tabs"||u.type=="tab"||u.type=="slider"||u.type=="number"||u.type=="checkbox"||u.type=="button"||u.type=="text"||v3StageWidget,"unsupported UI type: "+u.type);
+      if(u.type=="dropdown"){
+        Check(v.count("options"),"UI dropdown requires options=A|B|...");
+        std::string raw=v.at("options");
+        size_t pos=0;
+        while(pos<=raw.size()){
+          const auto bar=raw.find('|',pos);
+          const auto item=Trim(raw.substr(pos,bar==raw.npos?raw.size()-pos:bar-pos));
+          Check(!item.empty(),"UI dropdown option cannot be empty");
+          u.options.push_back(item);
+          if(bar==raw.npos)break;
+          pos=bar+1;
+        }
+        Check(u.options.size()>=2&&u.options.size()<=256,"UI dropdown requires 2 to 256 options");
+      }
+      if(u.type=="actor_picker"){
+        u.slot=get("slot");
+        Check(p.actorSlots.count(u.slot)||validNamedId(u.slot,"ActorSlot"),
+              "UI actor_picker requires a declared ActorSlot: "+u.slot);
+        if(!p.actorSlots.count(u.slot))p.externalActorSlots.insert(u.slot);
+        if(!v.count("label")&&p.actorSlots.count(u.slot))u.label=p.actorSlots.at(u.slot).label;
+      }
+      if(u.type=="timeline_bar"||u.type=="stage_groups"){
+        u.timeline=get("timeline");
+        u.stage=get("stage");
+        Check(u.timeline.empty()||u.stage.empty(),"UI "+u.type+" cannot specify both timeline and stage");
+        if(!u.timeline.empty())Check(p.timelines.count(u.timeline),"UI "+u.type+" references absent Timeline: "+u.timeline);
+        if(!u.stage.empty()){
+          Check(p.stages.count(u.stage)||validNamedId(u.stage,"Stage"),
+                "UI "+u.type+" references absent Stage: "+u.stage);
+          if(!p.stages.count(u.stage))p.externalStages.insert(u.stage);
+        }
+        u.showProfile=Boolean(get("show_profile","true"));
+        u.showSpeed=Boolean(get("show_speed","true"));
+        u.showCamera=Boolean(get("show_camera","true"));
+        u.showAudio=Boolean(get("show_audio","true"));
+        u.showMix=Boolean(get("show_mix","true"));
+        u.showFollow=Boolean(get("show_follow","true"));
+      }
       if(v.count("visible"))u.visible=Expression(v.at("visible"),defaults,section.id,p.scriptVersion>=2);if(v.count("enabled"))u.enabled=Expression(v.at("enabled"),defaults,section.id,p.scriptVersion>=2);p.ui.emplace(u.id,std::move(u));
     }else if(Starts(section.id,"Dissolve")){
       Check(p.dissolves.size()<16,"too many dissolve rules");
@@ -1145,7 +2009,7 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
         Expression(get("enabled","true"),defaults,section.id,p.scriptVersion>=2),Expression(v.at("value"),defaults,section.id,p.scriptVersion>=2),
         EiemControlRenderRules::Priority(get("priority","0")),section.id});
     }
-    if(Starts(section.id,"Parameter")||Starts(section.id,"Action")||Starts(section.id,"Event")||Starts(section.id,"Binding")||Starts(section.id,"UI")||EiemControlRenderRules::IsSection(section.id)||EiemControlRenderRules::IsRuleSection(section.id))p.rawSections[section.id]=section.source;
+    if(Starts(section.id,"Parameter")||Starts(section.id,"Action")||Starts(section.id,"Event")||Starts(section.id,"Binding")||Starts(section.id,"UI")||Starts(section.id,"Audio")||EiemControlRenderRules::IsSection(section.id)||EiemControlRenderRules::IsRuleSection(section.id))p.rawSections[section.id]=section.source;
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
   PrepareDerived(p);
   for(const auto& a:p.actions)for(const auto& n:a.second.code){if(n.op==Instruction::Call)Check(Starts(n.target,"Action")&&p.actions.count(n.target),n.where+": action absent: "+n.target);if(n.op==Instruction::Assign&&p.parameters.count(n.target))Check(!p.parameters.at(n.target).computed,n.where+": computed parameter is read only");}
@@ -1164,7 +2028,7 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
   for(const auto& row:p.ui){const auto& u=row.second;
     if(!u.parent.empty()){Check(p.ui.count(u.parent),u.id+": UI parent absent");const auto& type=p.ui.at(u.parent).type;Check(type=="group"||type=="row"||type=="tabs"||type=="tab",u.id+": parent is not a layout");Check((type=="tabs")== (u.type=="tab"),u.id+": tab must belong to tabs");}
     else Check(u.type!="tab",u.id+": tab requires tabs parent");
-    if(u.type=="slider"||u.type=="number"||u.type=="checkbox"){Check(p.parameters.count(u.variable)&&p.parameters.at(u.variable).exposed,u.id+": parameter must be public");Check(u.type!="checkbox"||p.parameters.at(u.variable).type==Type::Boolean,u.id+": checkbox requires bool");p.placedParameters.insert(u.variable);}
+    if(u.type=="slider"||u.type=="number"||u.type=="checkbox"||u.type=="dropdown"){Check(p.parameters.count(u.variable)&&p.parameters.at(u.variable).exposed,u.id+": parameter must be public");Check(u.type!="checkbox"||p.parameters.at(u.variable).type==Type::Boolean,u.id+": checkbox requires bool");Check(u.type!="dropdown"||(p.parameters.at(u.variable).type==Type::Integer&&!p.parameters.at(u.variable).computed),u.id+": dropdown requires a writable int parameter");p.placedParameters.insert(u.variable);}
     if(u.type=="button")Check(p.actions.count(u.action)&&p.actions.at(u.action).exposed,u.id+": action must be public");
     if(u.type=="text"&&!u.variable.empty())Check(defaults.count(u.variable),u.id+": display variable absent");
     parents[u.id];if(!u.parent.empty())parents[u.parent].push_back(u.id);p.children[u.parent].push_back(u.id);

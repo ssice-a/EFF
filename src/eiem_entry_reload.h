@@ -15,10 +15,10 @@ void ReportRuntimeMemory() noexcept {
     {std::lock_guard<std::mutex> lock(NativeBundle::memoryMutex);
       bundleRequests=NativeBundle::memoryRequests.size();bundles=NativeBundle::memoryBundles.size();
       bundleUnloads=NativeBundle::memoryUnloads.size();}
-    Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu materialOverrideRenderers=%zu dissolveMasks=%zu",
+    Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu dissolveMasks=%zu",
       RuntimeShapes::lastFrame,int(measured),(unsigned long long)memory.PrivateUsage,
       (unsigned long long)memory.WorkingSetSize,bundleRequests,bundles,bundleUnloads,
-      RuntimeMaterialOverrides::renderers.size(),RuntimeMaterials::dissolveTextures.size());
+      RuntimeMaterials::dissolveTextures.size());
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(!settings.Get().detailedDiagnostics)DemandLoadingProbe::ReportGameTextureMemory(RuntimeShapes::lastFrame);
 #endif

@@ -2,7 +2,7 @@
 #include "eiem_demand_dependency_scope.h"
 #include "eiem_demand_material_build.h"
 #include "eiem_demand_texture_build.h"
-#include "eiem_native_generation_identity.h"
+namespace EiemNativeGenerationIdentity=::EiemNativeGenerationIdentity;
 // Included inside DemandLoadingProbe after the current-manifest resolver.
 // Only real load-tree entry points permit preparation; proxy/catalog creation
 // and unrelated dependency queries cannot open author or game payloads.
@@ -474,14 +474,18 @@ std::vector<uint64_t> SharedAdded(const std::shared_ptr<SharedScope>& shared,voi
   // dependency list must be supplied here, including generation aliases.
   std::vector<uint64_t> inherited,seed=before,added;EiemDemandSharedGraph::Input input;
   if(shared->graph.Find(hash,input)&&input.versionedRoot){
+    auto aliasIfAllowed=[&](uint64_t& key){
+      if(input.generationIsolated&&!input.isolatedNativeSources.count(key))return;
+      uint64_t alias=0;if(PublishedRootAlias(*shared,key,alias))key=alias;
+    };
     if(direct){
       auto list=prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest);
       StartupDependencies::originalDirect(manifest,input.categorySource,list.Get(),StartupDependencies::api.directInfo);
       inherited=StartupDependencies::ReadList(list.Get());
-      for(auto& key:inherited){uint64_t alias=0;if(PublishedRootAlias(*shared,key,alias))key=alias;}
+      for(auto& key:inherited)aliasIfAllowed(key);
     }else{
       shared->graph.Native(hash,inherited);
-      if(!selection)for(auto& key:inherited){uint64_t alias=0;if(PublishedRootAlias(*shared,key,alias))key=alias;}
+      if(!selection)for(auto& key:inherited)aliasIfAllowed(key);
     }
   }
   inherited=project(std::move(inherited));
@@ -619,10 +623,19 @@ struct SharedDependencyRetainScope {
   std::shared_ptr<const SharedDependencySelection> bound;
   void* manifest;
   bool track=false;
+  bool restrictAliases=false;
+  std::set<uint64_t> allowedAliases;
   SharedDependencyRetainScope(void* proxy,const std::shared_ptr<SharedScope>& state,uint64_t hash,void* manifest=nullptr)
     :parent(proxy),owner(state),key(hash),manifest(owner?owner->manifest->object.Get():manifest){
     if(!parent||!key||(!owner&&(!manifest||!sharedInputsEnabled)))return;
     bound=owner?Read(owner,key):NativeDependencySelection(parent,key,true);
+    if(owner){
+      EiemDemandSharedGraph::Input ownInput;
+      if(owner->graph.Find(key,ownInput)&&ownInput.generationIsolated){
+        restrictAliases=true;
+        allowedAliases=ownInput.isolatedNativeSources;
+      }
+    }
     track=owner||bound||(previous&&previous->track&&previous->manifest==this->manifest);
     current=this;
   }
@@ -886,7 +899,7 @@ bool SharedTreeInput(void* manager,void* proxy,uint64_t& key,EiemDemandSharedGra
   }catch(...){return false;}
 }
 void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
-  if(!sharedTreeRawArmed)return;unsigned sequence=0;
+  if(!sharedTreeRawArmed||sharedTreeRawObservations.load(std::memory_order_relaxed)>=96)return;unsigned sequence=0;
   try{const char* ns="?";const char* type="?";uint64_t key=0;bool proxyType=false,matched=false;void* manifest=nullptr;
     if(main){auto klass=il2cpp_object_get_class(main);if(klass){ns=il2cpp_class_get_namespace(klass);type=il2cpp_class_get_name(klass);
       proxyType=type&&!strcmp(type,"BundleProxy");if(proxyType)il2cpp_field_get_value(main,sharedApi.proxyHashField,&key);}}
@@ -906,19 +919,25 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandProxySelect);
   void* manifest=nullptr;uint64_t selected=hash;bool pinned=false;
   std::shared_ptr<SharedScope> current,treeOwner;
+  const SharedDependencyRetainScope* ownerScope=nullptr;
+  bool inNativeTree=false;
   try{manifest=Call(StartupDependencies::api.managerManifest,manager);
     if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->manifest==manifest){
       pinned=tree->Select(hash,selected);
       for(auto scope=tree;scope&&scope->manifest==manifest;scope=scope->previous){
-        if(scope->owner){treeOwner=scope->owner;break;}
+        if(scope->owner){treeOwner=scope->owner;ownerScope=scope;break;}
       }
+      inNativeTree=!treeOwner;
       if(treeOwner)current=ExistingShared(manifest);
     }
     // Some game paths select a cached BundleProxy before querying dependencies.
     // A real request may also discover dependency-only targets whose logical
     // identity is absent from the public manifest. Negative groups are cached.
+    // Never redirect an unmatched native dependency of an isolated consumer to
+    // a carrier whose scoped CAB was not written into that consumer's externals.
+    const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
     EiemDemandSharedGraph::Input published;
-    if(!pinned&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
+    if(!pinned&&!aliasDisallowed&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
       auto verdict=CachedCandidate(state,hash);
       if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target||!state->unresolved.empty()||!state->unresolvedRestorations.empty()){
         PrepareDependencyGroup(state,hash,nullptr);
@@ -933,7 +952,15 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   // committed generation alias even if another preparation attempt failed.
   bool aliased=false;
   try{current=treeOwner?treeOwner:ExistingShared(manifest);
-    aliased=pinned?selected!=hash:current&&PublishedRootAlias(*current,hash,selected);}
+    const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
+    if(pinned)aliased=selected!=hash;
+    else if(!aliasDisallowed&&current&&PublishedRootAlias(*current,hash,selected)){
+      EiemDemandSharedGraph::Input candidateInput;
+      if(inNativeTree&&current->graph.Find(selected,candidateInput)&&candidateInput.generationIsolated&&candidateInput.carrierOnly){
+        selected=hash;
+      }else aliased=true;
+    }
+  }
   catch(const std::exception& e){auto sequence=++sharedProxyObservations;if(sequence<=32)
     Log("[DEMAND-SHARED-PROXY-GAP] phase=select key=%016llX reason=%s",hash,e.what());}
   // Call exactly once, outside EFF's exception handlers. Native failures
@@ -1431,6 +1458,7 @@ void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const ui
   const auto nativeRoots=roots.size();
   for(size_t i=0;i<nativeRoots;++i){uint64_t alias=0;if(shared->bundleNamespace.Alias(roots[i],alias))roots.push_back(alias);}
   auto evicted=shared->graph.RetireUnreachable(roots);
+  shared->generationNames=std::move(evicted.liveGenerationNames);
   // Reusing a prepared carrier skips assembly. Its target and Part records
   // are still required when another Prefab is built against that carrier.
   auto liveMods=std::move(evicted.liveAssemblyMods);
@@ -1998,8 +2026,8 @@ struct DependencyGroup {
     const auto queued=material.authored.edits.queue.value_or(-1);
     if(scoped)cacheKey+="\nmaterial.scoped";
     if(shadowSlot.second&&(queued<0||queued>M::geometryLastQueue)&&EiemDemandTargetLookup::Inspection::GameBundleSource(shadowSlot.first)){
-      // A different shader may represent a deliberate effect material. Use
-      // the compatibility queue only for the same native shader family.
+      // A different shader may represent a deliberate VFX/flame material. Use
+      // the directional-shadow queue clamp only for the same native shader family.
       Open(binding.bundle);
       auto [donor,index]=DependencySource(binding.reference.first,binding.bundle);
       auto [original,originalIndex]=DependencySource(shadowSlot.first,consumer);
@@ -2154,8 +2182,9 @@ void CommitDependencyInputs(DependencyGroup& group){
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandIsolate);
   auto shared=group.shared;auto manifest=group.manifest;
     group.Stage("isolate-native-generation-identities");
-    std::vector<EiemNativeGenerationIdentity::View> sourceViews,versionedRoots;
+    std::vector<EiemNativeGenerationIdentity::View> versionedRoots;
     std::vector<EiemDemandSharedGraph::Input*> unpublished;
+    auto generationNames=shared->generationNames;
     for(auto& input:group.inputs){
       auto source=input.sourceView?input.sourceView:input.view;
       if(input.versionedRoot)versionedRoots.push_back(source);
@@ -2164,18 +2193,23 @@ void CommitDependencyInputs(DependencyGroup& group){
         auto previous=prior.sourceView?prior.sourceView:prior.view;
         Require((source==previous||EiemInputSpanView::SameBytes(*source,*previous))&&
           input.dependencies==prior.dependencies,"cached native generation input changed");
+        const bool promoteConsumer=prior.carrierOnly&&!input.carrierOnly;
         input=std::move(prior);
+        if(promoteConsumer)input.carrierOnly=false;
       }else{
-        sourceViews.push_back(source);unpublished.push_back(&input);
+        const auto ownNames=EiemNativeGenerationIdentity::Collect(shared->serial,{source});
+        input.memberNames.clear();
+        for(const auto& row:ownNames){
+          if(group.privateMembers.count(row.first))continue;
+          auto inserted=generationNames.emplace(row);
+          Require(inserted.second||inserted.first->second==row.second,"native generation member mapping changed");
+          input.memberNames.emplace(row);
+        }
+        unpublished.push_back(&input);
       }
     }
-    auto generationNames=shared->generationNames;
-    for(const auto& row:EiemNativeGenerationIdentity::Collect(shared->serial,sourceViews)){
-      if(group.privateMembers.count(row.first))continue;
-      auto prior=generationNames.emplace(row);Require(prior.second||prior.first->second==row.second,"native generation member mapping changed");}
-    auto isolatedNames=generationNames;
-    for(const auto& row:group.privateMembers)isolatedNames.insert_or_assign(row.first,row.second);
-    const EiemNativeGenerationIdentity::PathNames isolatedPaths(isolatedNames);
+    std::map<uint64_t,const EiemDemandSharedGraph::Input*> groupByKey;
+    for(const auto& input:group.inputs)groupByKey.emplace(input.key,&input);
     const auto scriptPreloads=unpublished.empty()?EiemNativeGenerationIdentity::ScriptPreloads{}:
       EiemNativeGenerationIdentity::CollectScriptPreloads(versionedRoots);
     for(auto* pending:unpublished){
@@ -2184,9 +2218,41 @@ void CommitDependencyInputs(DependencyGroup& group){
         input.metadataLeaf=group.MetadataLeaf();
         Require(input.metadataLeaf,"no native metadata leaf for standalone Bundle: "+input.name);
       }
+      // Only rewrite externals whose target Bundle actually belongs to this
+      // input's reachable graph dependencies. Unmatched native Bundles (such as
+      // a shared FBX carrying unmodified LOD0 eyes for a UIModel while a
+      // postmodel modifies its LOD1-3 meshes) must keep their original CAB.
+      EiemNativeGenerationIdentity::Names localNames;
+      std::set<uint64_t> isolatedSources;
+      std::set<uint64_t> visited;
+      std::vector<uint64_t> work{input.key};
+      for(size_t wi=0;wi<work.size();++wi){
+        const auto curKey=work[wi];
+        if(!visited.insert(curKey).second)continue;
+        EiemDemandSharedGraph::Input liveNode;
+        const EiemDemandSharedGraph::Input* node=nullptr;
+        if(auto found=groupByKey.find(curKey);found!=groupByKey.end())node=found->second;
+        else if(shared->graph.Find(curKey,liveNode))node=&liveNode;
+        if(node){
+          for(const auto& row:node->memberNames){
+            auto inserted=localNames.emplace(row);
+            Require(inserted.second||inserted.first->second==row.second,"local native generation member mapping changed");
+          }
+          if(input.versionedRoot&&node->versionedRoot&&node->key!=input.key&&node->categorySource)
+            isolatedSources.insert(node->categorySource);
+          work.insert(work.end(),node->dependencies.begin(),node->dependencies.end());
+        }
+        if(auto edgeIt=group.edges.find(curKey);edgeIt!=group.edges.end())
+          work.insert(work.end(),edgeIt->second.begin(),edgeIt->second.end());
+        auto graphEdges=shared->graph.Edges(curKey);
+        work.insert(work.end(),graphEdges.begin(),graphEdges.end());
+      }
+      for(const auto& row:group.privateMembers)localNames.insert_or_assign(row.first,row.second);
+      const EiemNativeGenerationIdentity::PathNames isolatedPaths(localNames);
       input.sourceView=input.view;
       input.view=EiemNativeGenerationIdentity::Isolate(input.sourceView,isolatedPaths,input.name,scriptPreloads);
       input.generationIsolated=true;
+      input.isolatedNativeSources=std::move(isolatedSources);
     }
     group.Stage("commit-shared-graph");
     std::map<uint64_t,uint64_t> stagedVfsRoutes;
@@ -2272,6 +2338,7 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
  Require(author!=state->catalog->authors.end(),"effect author Catalog does not belong to the installed generation");
  auto prototype=StartupDependencies::NewListForManifest(state->object.Get());DependencyGroup group;
  group.manifest=state;group.shared=shared;group.prototype=prototype.Get();group.usedMods.insert(author->first);
+ const auto bundlePrefix="effect/"+effect.key+"/";
  auto privateIdentity=effect.authorRoot+"\n"+effect.key;auto privateHash=Sha(reinterpret_cast<const unsigned char*>(privateIdentity.data()),privateIdentity.size());uint64_t privateScope=0;
  memcpy(&privateScope,privateHash.data(),8);if(!privateScope)privateScope=1;
  for(const auto& row:EiemNativeGenerationIdentity::Collect(privateScope,sourceViews))
@@ -2286,7 +2353,7 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
  }
  if(group.root){group.schedulingPack=pack;group.keys.push_back(group.root);group.Native(group.root);}
  auto lease=std::make_shared<EffectResourceLease>();
- std::vector<uint64_t> bundleKeys;for(size_t i=0;i<effect.bundles.size();++i){auto name=shared->bundleNamespace.ResourceName("effect/"+effect.key+"/"+std::to_string(i));bundleKeys.push_back(group.Key(name));}
+ std::vector<uint64_t> bundleKeys;for(size_t i=0;i<effect.bundles.size();++i){auto name=shared->bundleNamespace.ResourceName(bundlePrefix+std::to_string(i));bundleKeys.push_back(group.Key(name));}
  group.consumer=bundleKeys.at(effect.root);
  std::map<std::string,NativeReference> resources;
  M::Shared materials;
@@ -2325,7 +2392,7 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
  for(size_t i=0;i<sourceViews.size();++i){
   auto view=EiemEffectRelocation::Bind(sourceViews[i],i,effect.gameResources,[&](const auto& resource){return gameResources.at(&resource);},
     effect.authorResources,[&](const auto& resource){return resources.at(resource.resource);});
-  auto input=group.Input("effect/"+effect.key+"/"+std::to_string(i),view);input.key=bundleKeys[i];
+  auto input=group.Input(bundlePrefix+std::to_string(i),view);input.key=bundleKeys[i];
   R::Reader nativeView(view->Size(),[view](size_t at,unsigned char* out,size_t n){Require(view->ReadAt(at,out,n)==n,"effect native source truncated");});
   auto member=std::find_if(nativeView.directory.members.begin(),nativeView.directory.members.end(),[](const auto& row){return row.flags&4;});
   Require(member!=nativeView.directory.members.end(),"effect native Bundle has no SerializedFile");input.cab=member->name;
@@ -2592,6 +2659,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     {EiemLoadPerformance::Scope rootsPerformance(EiemLoadPerformance::DemandRoots);
     group.Stage("stage-versioned-root-inputs");
     for(const auto& row:versionedRoots){auto input=group.VersionedRoot(row.first,row.second);
+      input.carrierOnly=(row.first!=hash);
       rootAliases.emplace_back(row.first,input.key);
       // Cache the manifest's immutable keys. Resolve generation aliases when
       // the native tree actually selects its proxies.

@@ -1,3 +1,14 @@
+# EFF v2.0.27
+
+- Adds INI script v3 (`script_version=3`) with native camera animation, standalone WASAPI/MediaFoundation audio playback (with per-group track controls and game BGM handoff), rig-profile adaptation, contact IK, and multi-actor stage playback supporting both `replace` and `free` modes, companion dancers on world and UI pages, and an interactive terrain-aware 3D stage gizmo.
+- Adds the global bone pose rule engine (`target=game.character.bone_pose`, `do=solve skirt_capsule`) for anti-clipping skirt root posing, and splits the sample functional rules into modular packages under `examples/EFF-Functions/` (`Character-Weather`, `MMD-Core`, `Outfit-Dissolve`, `Secondary-Physics`, `Skirt-Auxiliary`).
+- Reorganizes the Ins control panel by category with Chinese character name mapping, adjustable font scaling, improved layout bounds, and lower per-frame polling overhead across animation, physics, and loading hot paths.
+- Fixes native secondary physics participation during custom animations and restores directional shadow visibility for semi-transparent replacement materials in the open world.
+- Fixes missing 3D UI model particle effects (such as Rossi and Endmin UI effects) by preserving authored `m_RenderInUI=0` across shared world/NPC/UI effect generations instead of triggering 3D `CharUI` camera `HGUIParticleComponent` culling.
+- Fixes disappearing native eyes/face meshes when switching characters (such as Rossi and Si) in the Formation UI by scoping generation CAB isolation strictly to each consumer's matched carriers and pruning retired `generationNames` entries across `postmodel`/`uimodel` load and reclaim cycles.
+
+Download `EFF_v2.0.27_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible; INI script v3 stage/camera/audio/global-bone-pose features require **EFF v2.0.27 or newer**.
+
 # EFF v2.0.26
 
 - Adds INI script v2 (`script_version=2`) and compact Format 3 assembly (`assembly_version=1`), including `[SourceSlots…]`, shared `lod.path`, material rules (`target=Material…` and `when=animation.sampled($channel)`), local `let` variables, `min`/`max`/`clamp`/`lerp`, expanded `event.source` filters, bone pose rules (`[Bone…]` and `do=track plane`), native facial expression rules (`target=game.character.face`, `target.face.<ctrl>`, `do=expression`), and shared animation timelines (`[Timeline…]`, including body + facial clip pairing). [INI script guide](https://github.com/ssice-a/EFF/blob/v2.0.26/docs/ini-script-language.md)

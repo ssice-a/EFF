@@ -57,7 +57,7 @@ def deploy(author, output):
             # Pass actual source as a separate argument, avoiding shell quoting.
             check = ('import sys; sys.path.insert(0, sys.argv[1]); '
                      'from nativepack import control_program as p; '
-                     'assert p.script_version(sys.argv[2]) == 2; '
+                     'assert p.script_version(sys.argv[2]) >= 3; '
                      'assert p.describe(sys.argv[3], sys.argv[2])["defaults"]["$probe"] == 2')
             subprocess.run([sys.executable, '-c', check, str(REPO / 'tools'), str(target),
                             '[ParameterProbe]\nvariable=$probe\ndefault=2\n'], check=True)

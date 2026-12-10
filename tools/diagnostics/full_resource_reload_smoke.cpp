@@ -436,6 +436,173 @@ void Reset(){
  RuntimeControls::specs.clear();RuntimeControls::Spec spec;spec.marker="marker";RuntimeControls::specs.emplace("marker",spec);
  transformParents={{prefabTransform,nullptr},{skeletonRoot,prefabTransform},{bip,skeletonRoot},{renderTransform,prefabTransform},{bone,bip},{left,bip},{right,bip},{leftBone,left},{rightBone,right},{foreignRoot,nullptr}};
 }
+void StagePrefabLifetimeRegression(){
+ namespace S=RuntimeStage;
+ namespace N=NativeBundle;
+ Reset();
+ const auto root=std::filesystem::current_path()/"bin"/("stage-prefab-smoke-"+std::to_string(GetCurrentProcessId()));
+ std::filesystem::create_directories(root/"assets");
+ const auto path=root/"assets"/"stage.ab";
+ struct Cleanup {
+   std::filesystem::path path,root;HANDLE event;
+   decltype(N::api) api;
+   decltype(il2cpp_object_new) objectNew;
+   decltype(N::originalUnloadAsync) unload;
+   bool views;
+   RuntimeShapes::Ref prefabType;
+   ~Cleanup(){
+     S::slots.clear();S::authorBundles.clear();S::authorInputQueue.clear();
+     CloseHandle(queueEvent);queueEvent=event;N::api=api;il2cpp_object_new=objectNew;
+     N::originalUnloadAsync=unload;N::viewCallbacksReady=views;
+     FullResourceReload::prefabType=std::move(prefabType);
+     std::filesystem::remove(path);std::filesystem::remove(root/"assets");
+     std::filesystem::remove(root/"mod.ini");std::filesystem::remove(root);
+   }
+ } cleanup{path,root,queueEvent,N::api,il2cpp_object_new,N::originalUnloadAsync,
+           N::viewCallbacksReady,FullResourceReload::prefabType};
+ queueEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+ const std::string ini=
+   "[Mod]\nformat=3\nid=StagePrefabTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+   "[ResourceStage]\ntype=actor-prefab\npath=assets/stage.ab\n"
+   "[ActorPrefabCast]\nbundle=ResourceStage\nasset=Cast\n";
+ EiemResourceReloadPlan::Save(path,Bytes(64,0x55));
+ EiemResourceReloadPlan::Save(root/"mod.ini",Bytes(ini.begin(),ini.end()));
+ auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root);
+ auto author=std::make_shared<DemandLoadingProbe::N::Author>(catalog);
+ DemandLoadingProbe::InstalledGeneration next;
+ next.serial=8;next.authors.emplace(author->package.id,author);
+ next.snapshot[author->package.id].files=catalog->FileFingerprints();
+ const auto& def=author->package.program->actorPrefabs.at("ActorPrefabCast");
+ const auto source=S::ResolveAuthorPrefabSource(next,author->package.id,def);
+ auto first=S::RequestAuthorBundle(source),second=S::RequestAuthorBundle(source);
+ Require(first==second&&!first->input->ready&&opened==0,"slot requests opened or duplicated the Bundle on the frame thread");
+ S::ProcessAuthorBundleInput();
+ Require(first->input->ready&&first->input->view&&opened==0,"worker did not publish immutable input independently of Unity");
+ N::api.streamClass=(void*)0xB500;N::api.streamCtor=(void*)88;N::api.streamAsync=(void*)50;N::api.byteClass=byteClass;
+ N::viewCallbacksReady=true;
+ il2cpp_object_new=[](void*)->void*{auto bytes=std::make_unique<Bytes>(8);auto ptr=bytes->data();storage.push_back(std::move(bytes));return ptr;};
+ FullResourceReload::prefabType=RuntimeShapes::Ref::Make(gameObjectClass,false);
+ N::originalUnloadAsync=[](void*,bool destroy)->void*{Require(destroy,"cancelled Stage Bundle did not release objects");++unloadCalls;return createRequest;};
+ first->assets.try_emplace("Cast");
+ const auto key=std::make_pair(author->package.id,std::string("ActorSlotOne"));
+ auto& slot=S::slots[key];
+ slot.authorSpawn=std::make_unique<S::SpawnedAuthorPrefab>();
+ slot.authorSpawn->prefabId=def.id;slot.authorSpawn->source=source;slot.authorSpawn->generation=7;
+ slot.authorSpawn->load=first;
+ auto& gameKeep=S::slots[{"Game","Kept"}];gameKeep.gameSpawn=std::make_unique<S::SpawnedGamePrefab>();
+ gameKeep.gameSpawn->logicalPath="assets/unrelated.prefab";
+ auto& gameDrop=S::slots[{"Game","Changed"}];gameDrop.gameSpawn=std::make_unique<S::SpawnedGamePrefab>();
+ gameDrop.gameSpawn->logicalPath="assets/changed.prefab";
+ S::ReleaseSpawnedForReload(next,[](const auto& spawn){return spawn.logicalPath=="assets/changed.prefab";});
+ Require(slot.authorSpawn&&slot.authorSpawn->generation==8&&gameKeep.gameSpawn&&!gameDrop.gameSpawn,
+         "selective F10 dropped a retained Stage slot or kept an affected one");
+ auto advance=[](){++RuntimeShapes::lastFrame;S::AdvanceAuthorBundles();};
+ advance();
+ const auto request=first->request.Get();
+ Require(opened==1&&request,"shared worker inputs did not produce one asynchronous Bundle request");
+ first.reset();
+ advance();
+ Require(second->request.Get()==request&&!unloadCalls,"one cancelled user interrupted a shared request");
+ scheduleDone[request]=true;
+ advance();
+ Require(second->assets.at("Cast").request.Get()==assetRequest&&!unloadCalls,"Bundle completion did not start async asset load");
+ next.serial=9;next.snapshot.at(author->package.id).files.at("assets/stage.ab")="different";
+ S::ReleaseSpawnedForReload(next,[](const auto&){return false;});
+ Require(!slot.authorSpawn&&gameKeep.gameSpawn,"changed authored Bundle did not retire its slot");
+ second.reset();
+ advance();
+ Require(!unloadCalls&&S::authorBundles.size()==1,"retirement unloaded a Bundle with a pending asset request");
+ scheduleDone[assetRequest]=true;
+ advance();
+ Require(unloadCalls==1&&S::authorBundles.size()==1,"completed cancelled Bundle was not unloaded asynchronously");
+ scheduleDone[createRequest]=true;
+ advance();N::CollectMemory();
+ Require(S::authorBundles.empty()&&N::memoryBundles.empty(),"finished Stage unload retained native backing");
+}
+
+void PendingFacePresetRegression(){
+ Reset();
+ using Mode=EiemControlProgram::FaceRule::Mode;
+ GameFaceAnimation::NativeFacePresets presets;
+ auto& request=presets.requests["happy"];
+ request.lease.handle=RuntimeShapes::Ref::Make(leaseHandle,false);
+ for(int frame=1;frame<=3;++frame){
+   GameFaceAnimation::FaceLayerState state;
+   presets.Evaluate("happy",.5f,frame,state,Mode::Override);
+   Require(state.pendingPreset&&!state.HasWork(),"unfinished preset was indistinguishable from a missing rule");
+ }
+ request.ready=true;
+ request.data.staticControls.emplace_back("smile",.8f);
+ GameFaceAnimation::FaceLayerState state;
+ presets.Evaluate("happy",.5f,4,state,Mode::Override);
+ Require(!state.pendingPreset&&state.HasWork()&&state.entries.front().weight==.4f,
+         "completed asynchronous face preset did not supply its result");
+}
+
+void StageCachedOwnershipRegression(){
+ namespace S=RuntimeStage;
+ using RuntimeShapes::Ref;
+ Reset();
+ auto weak=Ref::Make(animation,true);
+ S::liveOwnedAnimators.insert_or_assign(animation,weak);
+ Require(S::HasLiveAnimators()&&S::OwnsLiveAnimator(animation),"Stage did not register the live Animator");
+ handles.at(*weak.handle)=nullptr;
+ Require(!S::OwnsLiveAnimator(animation)&&S::liveOwnedAnimators.empty(),"expired Animator still blocked native playback");
+
+ const auto components=FullResourceReload::api.components;
+ auto skinType=RuntimeGameBones::api.skinType;
+ const auto getter=RuntimeShapes::originalEnabledGetter;
+ FullResourceReload::api.components=(void*)86;
+ RuntimeGameBones::api.skinType=Ref::Make((void*)81,false);
+ RuntimeShapes::originalEnabledGetter=[](void* r){return r==newRenderer;};
+ S::CachedSceneActor actor;
+ actor.root=Ref::Make(oldRoot,true);
+ controlRenderers[oldRoot]={oldRenderer};
+ Require(!S::IsActorVisible(actor),"disabled skin made the actor visible");
+ controlRenderers[oldRoot].push_back(newRenderer);
+ ++FullResourceReload::ownerRevision;
+ Require(S::IsActorVisible(actor)&&actor.skins.size()==2,"part swap did not discover a new renderer beside the old disabled one");
+ FullResourceReload::api.components=components;
+ RuntimeGameBones::api.skinType=std::move(skinType);
+ RuntimeShapes::originalEnabledGetter=getter;
+ Reset();
+}
+
+void FaceNegativeCacheInvalidationRegression(){
+ using namespace RuntimeGameBones;
+ Reset();
+ const auto ready=GameFaceAnimation::api.ready;
+ const auto avatar=GameFaceAnimation::api.avatar;
+ const auto complete=GameFaceAnimation::directFaceApi.complete;
+ const bool story=RuntimeControls::storyOwnsAnimation,contract=RuntimeControls::storyAnimationContract;
+ const auto control=RuntimeControls::revision,faceRev=RuntimeControls::faceRuleRevision;
+ GameFaceAnimation::api.ready=nullptr;
+ GameFaceAnimation::api.avatar=(void*)22;
+ GameFaceAnimation::directFaceApi.complete=(void*)1;
+ RuntimeControls::storyAnimationContract=true;
+ RuntimeControls::storyOwnsAnimation=true;
+ auto& cached=negCoreFaceCache[weaponPart];
+ cached={Ref::Make(weaponPart,true),{},FullResourceReload::ownerRevision,
+         FullResourceReload::materialCloneRevision,faceRev,control,true,true};
+ const auto baseline=aliveCalls;
+ ApplyCoreFaceOverride(weaponPart,nullptr,0);
+ Require(aliveCalls==baseline,"valid negative cache did not skip face work");
+ RuntimeControls::storyOwnsAnimation=false;
+ ApplyCoreFaceOverride(weaponPart,nullptr,1);
+ Require(aliveCalls>baseline,"leaving story did not invalidate the face miss");
+ cached.protectsNative=false;
+ const auto afterStory=aliveCalls;
+ RuntimeControls::revision^=1;
+ RuntimeControls::faceRuleRevision^=1;
+ ApplyCoreFaceOverride(weaponPart,nullptr,2);
+ Require(aliveCalls>afterStory,"XOR-colliding revisions hid a face cache invalidation");
+ negCoreFaceCache.erase(weaponPart);
+ RuntimeControls::revision=control;RuntimeControls::faceRuleRevision=faceRev;
+ RuntimeControls::storyOwnsAnimation=story;RuntimeControls::storyAnimationContract=contract;
+ GameFaceAnimation::directFaceApi.complete=complete;
+ GameFaceAnimation::api.avatar=avatar;GameFaceAnimation::api.ready=ready;
+}
+
 void PrefabProxyInvalidationRegression(){
  using namespace FullResourceReload;Reset();constexpr uint64_t hash=0x91A02B3C4D5E6F70ULL;
  RememberPrefabProxy(hash,instance);
@@ -582,7 +749,7 @@ void PrefabProxyRetainedWorldOwnerRegression(){
    "F10 removed the live world model before a foreign prefab holder released");
  RuntimeShapes::SetEnabled(oldRenderer,true);
  RuntimeShapes::SetEnabled(oldRenderer,false);
- RuntimeAnimations::Frame(.5,int((uintptr_t(oldRenderer)>>4)%64));
+ RuntimeAnimations::Frame(.5,int((uintptr_t(oldRenderer)>>4)%64),false);
  Require(RuntimeShapes::bound.count(oldRenderer)&&!RuntimeShapes::bound.at(oldRenderer).nativeEnabled,
    "retained Renderer lost its native visibility intent");
  Require(survivorHeight==1.f,"retained Renderer stopped another character's bone animation");
@@ -1259,24 +1426,53 @@ void CrossGroupRootDeclarationRegression(){
  std::cout<<"PASS later scene reuses the complete prepared source declaration without loading resources\n";
 }
 void LazyAnimationOwnerLifetimeRegression(){
- namespace D=DemandLoadingProbe;namespace A=EiemDemandAuthorResources;
- auto root=std::filesystem::temp_directory_path()/("eff-lazy-animation-owners-"+std::to_string(GetTickCount64()));
+ namespace D=DemandLoadingProbe;
+ auto folder=std::filesystem::temp_directory_path()/("eff-lazy-animation-owners-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+ auto root=folder/"plugin/mods/owners";
  std::filesystem::create_directories(root);
- struct Cleanup{std::filesystem::path path;~Cleanup(){std::error_code ignored;std::filesystem::remove_all(path,ignored);}} cleanup{root};
- {std::ofstream out(root/"mod.ini");out<<"[Mod]\nformat=3\nid=LazyOwners\ncontrols=ini\n[Constants]\npersist $speed=1\n$x=0\n[ControlX]\nvariable=$x\nlabel=X\nmin=0\nmax=1\n[ResourceSamples]\ntype=animation-samples\npath=motion.effanim\n[AnimationLoop]\nsamples=ResourceSamples\nduration=1\nspeed_variable=$speed\nspeed=1\nloop=1\nautoplay=1\ntrack.0=$x\n";}
- EiemRuntimeAuthorDirectory::Writer bytes;bytes.S("EFF_ANIMATION_SAMPLES/1");bytes.N(1);bytes.N(2);bytes.D(0);bytes.D(1);bytes.N(0);
- {std::ofstream out(root/"motion.effanim",std::ios::binary);out.write(reinterpret_cast<const char*>(bytes.b.data()),bytes.b.size());}
- auto catalog=std::make_shared<A::Catalog>(root);auto author=std::make_shared<D::N::Author>(catalog);auto generation=std::make_shared<D::InstalledGeneration>();generation->authors.emplace(author->package.id,author);
+ struct Cleanup{std::filesystem::path folder,game;std::shared_ptr<const D::InstalledGeneration> installed;
+   ~Cleanup(){gameDirectory=game;std::atomic_store(&D::installedGeneration,installed);std::error_code ignored;std::filesystem::remove_all(folder,ignored);}
+ } cleanup{folder,gameDirectory,D::CurrentInstalledGeneration()};
+ gameDirectory=folder;std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>{});
+ const std::string ini="[Mod]\nformat=3\nid=LazyOwners\ncontrols=ini\n[Constants]\npersist $speed=1\n$x=0\n[ControlX]\nvariable=$x\nlabel=X\nmin=0\nmax=1\n[ResourceSamples]\ntype=animation-samples\npath=motion.effanim\n[AnimationLoop]\nsamples=ResourceSamples\nduration=1\nspeed_variable=$speed\nspeed=1\nloop=1\nautoplay=1\ntrack.0=$x\n";
+ auto saveIni=[&](const std::string& value){std::ofstream out(root/"mod.ini");out<<value;Require(bool(out),"write animation reload fixture INI");};
+ saveIni(ini);
+ auto sampleBytes=[](double end){EiemRuntimeAuthorDirectory::Writer bytes;bytes.S("EFF_ANIMATION_SAMPLES/1");bytes.N(1);bytes.N(2);bytes.D(0);bytes.D(end);bytes.N(0);return bytes.b;};
+ auto saveSamples=[&](const Bytes& samples){std::ofstream out(root/"motion.effanim",std::ios::binary);out.write(reinterpret_cast<const char*>(samples.data()),samples.size());Require(bool(out),"write animation reload fixture samples");};
+ saveSamples(sampleBytes(1));
+ auto generation=D::BuildInstalledGeneration();Require(generation->authors.size()==1,"animation reload fixture Mod not installed");
+ std::atomic_store(&D::installedGeneration,generation);
+ auto author=generation->authors.begin()->second;auto catalog=author->catalog;
  auto state=std::make_shared<D::Manifest>();state->serial=0xEA110;state->catalog=generation;auto shared=std::make_shared<D::SharedScope>(state);
  EiemShapeAnimation::Player player;player.Prepare(author->package);Require(catalog->OpenAnimationSamples()==0,"unhit autoplay read animation samples");
  for(uint64_t key:{1,2}){shared->preparedGroups[key]=key;auto& usage=shared->rootUsage[key];usage.mods.insert(author->package.id);usage.animationOwners.emplace(author->package.id,catalog->AcquireAnimationOwner());}
  player.Advance(author->package,author->package.defaults,.25);Require(catalog->OpenAnimationSamples()==1,"matched owners did not activate samples");
  D::RetireSharedLocked(shared,1);player.Advance(author->package,author->package.defaults,.25);
  Require(catalog->OpenAnimationSamples()==1&&std::abs(player.output.at("$x")-.5)<1e-6,"one owner retirement invalidated another owner's samples");
- auto refreshed=std::make_shared<A::Catalog>(root);refreshed->ShareAnimationActivity(*catalog);Require(refreshed->Directory().runtime.animations.at("Loop").SamplesActive(),"control-only reload lost existing owner activity");
+ const auto& oldClip=author->package.shapeAnimations.at("Loop");const auto* loaded=player.Samples(oldClip);
+ auto checkReload=[&](const std::shared_ptr<const D::InstalledGeneration>& next){
+   const auto& package=next->authors.at(author->package.id)->package;const auto& clip=package.shapeAnimations.at("Loop");
+   Require(clip.sampleSource!=oldClip.sampleSource&&clip.SamplesActive(),"reload did not isolate validation or retain existing owner activity");
+   EiemShapeAnimation::Player reloaded;reloaded.Prepare(package);reloaded.RetainCompatible(package,author->package,player);
+   Require(std::abs(reloaded.output.at("$x")-.5)<1e-6&&reloaded.Samples(clip)==loaded,"reload lost playback position or decoded another copy of unchanged samples");
+ };
+ auto unchanged=D::BuildInstalledGeneration();Require(!unchanged->delta.changed,"no-op animation F10 changed resources");checkReload(unchanged);
+ auto renamed=ini;renamed.replace(renamed.find("label=X"),7,"label=Renamed");saveIni(renamed);
+ auto refreshed=D::BuildInstalledGeneration();Require(refreshed->delta.controlOnlyPackages.count(author->package.id),"label edit was not a control-only reload");checkReload(refreshed);
+ auto invalid=ini;invalid.replace(invalid.find("max=1"),5,"max=0.25");saveIni(invalid);
+ auto rejected=D::BuildInstalledGeneration();bool rejectedBinding=false;
+ const auto& invalidPackage=rejected->authors.at(author->package.id)->package;
+ Require(invalidPackage.loadError.empty()&&invalidPackage.controls.at("$x").maximum==.25,"invalid-samples test did not publish the new INI range");
+ try{invalidPackage.shapeAnimations.at("Loop").sampleSource->Open();}catch(const std::exception& e){rejectedBinding=std::string(e.what())=="animation weight exceeds shape range";}
+ Require(rejectedBinding&&player.Samples(oldClip)==loaded,"invalid INI binding bypassed revalidation or poisoned old playback");
+ saveIni(ini);saveSamples(sampleBytes(.5));
+ auto changed=D::BuildInstalledGeneration();auto changedData=changed->authors.at(author->package.id)->package.shapeAnimations.at("Loop").sampleSource->Open();
+ Require(changedData.get()!=loaded&&changedData->scalar.at(0).back()==.5f,"edited samples reused old decoded bytes");
  D::RetireSharedLocked(shared,2);player.Advance(author->package,author->package.defaults,.1);
- Require(catalog->OpenAnimationSamples()==0&&player.output.empty()&&!refreshed->Directory().runtime.animations.at("Loop").SamplesActive(),"final owner retirement retained sampled payload/output");
- std::cout<<"PASS lazy animation owners: unhit autoplay, shared payload, partial/final retirement and control-only F10 activity\n";
+ const auto& newCatalog=refreshed->authors.at(author->package.id)->catalog;
+ Require(catalog->OpenAnimationSamples()==0&&player.output.empty()&&!newCatalog->Directory().runtime.animations.at("Loop").SamplesActive()&&newCatalog->OpenAnimationSamples()==0,
+   "final owner retirement retained sampled payload/output");
+ std::cout<<"PASS lazy animation owners: no-op and INI-only F10 reuse, changed samples, binding revalidation and final retirement\n";
 }
 void PreparedGenerationRootLifetimeRegression(){
  namespace D=DemandLoadingProbe;namespace G=EiemDemandSharedGraph;
@@ -2222,24 +2418,35 @@ void IniRenderGenerationRegression(){
    std::error_code error;std::filesystem::remove_all(fixture,error);}
  } restore{gameDirectory,fixture,D::CurrentInstalledGeneration()};
  gameDirectory=fixture;
- const auto root=fixture/"plugin/mods/EFF-Functions";
- std::filesystem::create_directories(root);
- const auto bytes=EiemDirectory::Read("examples/EFF-Functions/mod.ini");
+ const auto dissolveRoot=fixture/"plugin/mods/EFF-Functions/Outfit-Dissolve";
+ const auto weatherRoot=fixture/"plugin/mods/EFF-Functions/Character-Weather";
+ std::filesystem::create_directories(dissolveRoot);
+ std::filesystem::create_directories(weatherRoot);
+ const auto bytes=EiemDirectory::Read("examples/EFF-Functions/Outfit-Dissolve/mod.ini");
+ const auto weatherBytes=EiemDirectory::Read("examples/EFF-Functions/Character-Weather/mod.ini");
  const std::string source(bytes.begin(),bytes.end());
  const auto write=[&](const std::string& text) {
-   std::ofstream out(root/"mod.ini",std::ios::binary|std::ios::trunc);
+   std::ofstream out(dissolveRoot/"mod.ini",std::ios::binary|std::ios::trunc);
    out<<text;
    Require(bool(out),"write INI render fixture");
  };
  write(source);
+ {
+   std::ofstream out(weatherRoot/"mod.ini",std::ios::binary|std::ios::trunc);
+   out.write(reinterpret_cast<const char*>(weatherBytes.data()),std::streamsize(weatherBytes.size()));
+   Require(bool(out),"write weather INI fixture");
+ }
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>{});
  auto added=D::BuildInstalledGeneration();
- Require(added->packages->empty()&&added->standalone->size()==1&&added->targets.empty(),"functional Mod entered model replacement graph");
- const auto& owner=added->standalone->front();
+ Require(added->packages->empty()&&added->standalone->size()==2&&added->targets.empty(),"functional Mods entered model replacement graph");
+ const auto dissolveIt=std::find_if(added->standalone->begin(),added->standalone->end(),[](const auto& p){return DeclaredId(p)=="EFF_Outfit_Dissolve";});
+ const auto weatherIt=std::find_if(added->standalone->begin(),added->standalone->end(),[](const auto& p){return DeclaredId(p)=="EFF_Character_Weather";});
+ Require(dissolveIt!=added->standalone->end()&&weatherIt!=added->standalone->end(),"modular EFF-Functions packs missing");
+ const auto& owner=*dissolveIt;
  const auto instance=owner.id;
- Require(DeclaredId(owner)=="EFF_Functions"&&owner.functional&&owner.program&&
-         owner.program->dissolves.size()==1&&owner.program->surfaces.size()==2&&
-         owner.program->ui.count("UIWeatherOverride")&&added->delta.addedPackages.count(instance)&&
+ Require(DeclaredId(owner)=="EFF_Outfit_Dissolve"&&owner.functional&&owner.program&&
+         owner.program->dissolves.size()==1&&weatherIt->program&&weatherIt->program->surfaces.size()==2&&
+         weatherIt->program->ui.count("UIWeatherOverride")&&added->delta.addedPackages.count(instance)&&
          added->snapshot.at(instance).files.size()==1,"native functional Mod lost rules, UI or INI-only identity");
  auto controls=RuntimeControls::PrepareInstalled(added->packages,added->standalone,EiemGlobalConfig{});
  Require(controls.renderRules.dissolves.size()==1&&controls.renderRules.dissolves.front().rule->profiles.size()==4&&
@@ -2251,20 +2458,23 @@ void IniRenderGenerationRegression(){
  write(changed);
  Require(!D::InstalledGenerationFilesUnchanged(*added),"edited rules passed the old F10 snapshot guard");
  auto edited=D::BuildInstalledGeneration();
+ const auto editedDissolveIt=std::find_if(edited->standalone->begin(),edited->standalone->end(),[&](const auto& p){return p.id==instance;});
  Require(edited->delta.controlOnlyPackages.count(instance)&&edited->delta.targets.empty()&&
-         edited->standalone->front().program->dissolves.front().profiles.front()->seconds==.90f,
+         editedDissolveIt!=edited->standalone->end()&&
+         editedDissolveIt->program->dissolves.front().profiles.front()->seconds==.90f,
          "dissolve edit was ignored or requested a model rebuild");
  D::PublishInstalledGeneration(edited);
  write(changed+"\n[LuaScriptOld]\npath=old.lua\n");
  auto invalid=D::BuildInstalledGeneration({},0,{},true);
- Require(invalid->standalone->size()==1&&
-         invalid->standalone->front().loadError.find("replaced by INI")!=std::string::npos&&
-         invalid->standalone->front().program==edited->standalone->front().program,
+ const auto invalidDissolveIt=std::find_if(invalid->standalone->begin(),invalid->standalone->end(),[&](const auto& p){return p.id==instance;});
+ Require(invalid->standalone->size()==2&&invalidDissolveIt!=invalid->standalone->end()&&
+         invalidDissolveIt->loadError.find("replaced by INI")!=std::string::npos&&
+         invalidDissolveIt->program==editedDissolveIt->program,
          "retired Lua logic was accepted or a rejected edit lost the previous INI rules");
  D::PublishInstalledGeneration(invalid);
- std::filesystem::remove(root/"mod.ini");
+ std::filesystem::remove(dissolveRoot/"mod.ini");
  auto removed=D::BuildInstalledGeneration();
- Require(removed->delta.removedPackages.count(instance)&&removed->standalone->empty(),"removed functional Mod remained installed");
+ Require(removed->delta.removedPackages.count(instance)&&removed->standalone->size()==1,"removed functional Mod remained installed");
  std::cout<<"PASS native functional Mod discovery, control-only F10, legacy logic rejection and removal\n";
 }
 void CharacterAppearanceRegression(){
@@ -2351,6 +2561,35 @@ void CharacterAppearanceRegression(){
  auto excluded=G::ExcludeMods(std::make_shared<const D::InstalledGeneration>(chosen),{"A"});
  Require(excluded->appearance.empty()&&excluded->appearanceChoices==chosen.appearanceChoices&&
    excluded->targets.size()==3&&excluded->authors.count("B"),"unavailable appearance did not fall back to automatic");
+ // Verify 6-category taxonomy, weapon grouping isolation from Character(), and Chinese/English name mapping.
+ Require(C::Weapon("assets/beyond/arts/entity/wpn/sword/wpn_sword_0022/models/s_wpn_sword_0022_01.fbx")=="wpn_sword_0022"&&
+   C::Weapon("assets/beyond/dynamicassets/gameplay/prefabs/weapons/wpn_claym_0008_ink_refined.prefab")=="wpn_claym_0008_ink"&&
+   C::Character("assets/beyond/arts/entity/wpn/sword/wpn_sword_0022/models/s_wpn_sword_0022_01.fbx").empty()&&
+   C::CategoryOf("wpn_sword_0022")==C::Category::Weapons&&C::CategoryOf("laevat")==C::Category::Characters&&
+   C::CategoryOf(C::Effects)==C::Category::Effects&&C::CategoryOf(C::UiMods)==C::Category::Other,
+   "weapon/category classification mismatch");
+ std::map<std::string,std::string> liveNames{{"wpn_sword_0022",u8"宏愿"},{"chr_0099_future",u8"新干员"}};
+ Require(C::TargetDisplayLabel("laevat",false,&liveNames)==std::string(u8"莱万汀 (laevat)")&&
+   C::TargetDisplayLabel("laevat",true,&liveNames)=="Laevatain (laevat)"&&
+   C::TargetDisplayLabel("endminf",false,&liveNames)==std::string(u8"管理员（女） (endminf)")&&
+   C::TargetDisplayLabel("wpn_sword_0022",false,&liveNames)==std::string(u8"单手剑 · 宏愿 (wpn_sword_0022)")&&
+   C::TargetDisplayLabel("chr_0099_future",false,&liveNames)==std::string(u8"新干员 (chr_0099_future)"),
+   "operator/weapon display name mapping mismatch");
+ {
+   Package wpnMod,wpnVfx;
+   wpnMod.id="WpnSkin";wpnVfx.id="WpnVfx";
+   const Identity wpnId{"assets/beyond/arts/entity/wpn/sword/wpn_sword_0022/models/s_wpn_sword_0022_01.fbx","Blade"};
+   wpnMod.parts["PartBlade"].mesh="MeshBlade";wpnMod.rules["ReplaceBlade"].parts={"PartBlade"};
+   wpnMod.targetIndex.emplace(wpnId,"ReplaceBlade");
+   wpnVfx.effects["Fx1"].targetPrefab="assets/beyond/dynamicassets/gameplay/prefabs/weapons/wpn_sword_0022_refined.prefab";
+   wpnVfx.effects["Fx1"].variable="$fx_1";
+   const auto catGroups=C::Build({wpnMod,wpnVfx});
+   Require(catGroups.count("wpn_sword_0022")&&catGroups.at("wpn_sword_0022").members.size()==2&&
+     catGroups.count(C::Effects)&&catGroups.at(C::Effects).members.size()==1&&
+     C::IsStandaloneEffect(wpnVfx)&&!C::IsStandaloneEffect(wpnMod)&&
+     C::DefaultGroup(catGroups)=="wpn_sword_0022",
+     "weapon + VFX multi-facet grouping mismatch");
+ }
  std::cout<<"PASS character groups, appearance delta, native composition, additive animation, original restoration and preference reload\n";
 }
 void InstalledCharacterAppearanceRegression(const std::filesystem::path& folder){
@@ -3186,8 +3425,8 @@ void GlobalMaterialCloneRegression(){
  const auto cloneRevision=materialCloneRevision;
  modelPath=character;
  fixtureProxyHash=0x4A11;
- Require(RuntimeControls::materialOverrides.empty()&&!RuntimeControls::characterSurface,
-         "character fixture started with an active material override");
+ Require(!RuntimeControls::characterSurface,
+         "character fixture started with an active surface override");
  ProxyPreload(instance,false,nullptr);
  Require(proxyCloneResult==restoredRoot&&liveMaterialClones.at(restoredRoot).path==character&&
          liveControlledClones.empty()&&RuntimeShapes::bound.empty()&&materialCloneRevision==cloneRevision+1,
@@ -3213,25 +3452,27 @@ void GlobalMaterialCloneRegression(){
  fixtureProxyHash=0x4A12;
  ProxyPreload(instance,false,nullptr);
  Require(liveMaterialClones.empty(),"unselected scene prefab was tracked");
- EiemControlRenderRules::MaterialOverride rule;
- rule.path=scenery;
- RuntimeControls::materialOverrides={rule};
+ // Verify async character clone tracking (also active when only globalBonePoses is present).
+ RuntimeControls::renderRules.surfaces.clear();
+ RuntimeControls::globalBonePoses.push_back({nullptr,nullptr});
+ modelPath=character;
+ fixtureProxyHash=0x4A13;
  api.cloneDone=(void*)31;api.cloneResults=(void*)182;scheduleDone[cloneOperation]=false;
  originalInstantiateAsync=[](void*,int,void*,void*,void*)->void*{return cloneOperation;};
  cloneResultReads=0;
  ProxyPreload(instance,true,nullptr);
  PollControlledClones();
  Require(proxyCloneResult==cloneOperation&&pendingMaterialClones.count(cloneOperation)&&
-         !cloneResultReads&&liveMaterialClones.empty(),"pending scene instance was treated as a live target");
+         !cloneResultReads&&liveMaterialClones.empty(),"pending character instance was treated as a live target");
  scheduleDone[cloneOperation]=true;
  PollControlledClones();
- Require(cloneResultReads==1&&pendingMaterialClones.empty()&&liveMaterialClones.at(restoredRoot).path==scenery&&
+ Require(cloneResultReads==1&&pendingMaterialClones.empty()&&liveMaterialClones.at(restoredRoot).path==character&&
          liveControlledClones.empty()&&RuntimeShapes::bound.empty()&&ownerRevision==resourceRevision&&
-         !leaseRequests&&!sceneQueries,"path-selected scene target bypassed native ownership or touched the resource selection");
- RuntimeControls::materialOverrides.clear();RuntimeControls::renderRules.surfaces.clear();
+         !leaseRequests&&!sceneQueries,"global character clone target bypassed native ownership or touched the resource selection");
+ RuntimeControls::globalBonePoses.clear();
  RuntimeShapes::enabled=false;
  Reset();
- std::cout<<"PASS global material ownership: original characters before enable, exact scene path, async completion and native release\n";
+ std::cout<<"PASS global material ownership: original characters before enable, async completion and native release\n";
 }
 void UIControlCompletionRegression(){
  Reset();RuntimeShapes::enabled=true;
@@ -4283,7 +4524,7 @@ void EmbeddedMaterialVfsRegression(const char* game,const char* logicalBundle,co
       "matched PFB is not connected to one of its selected shared Material inputs");}
  for(const auto& id:selectedMaterials){
   auto material=catalog->GetMaterial(id,[&](const auto& texture){return group.TextureInput(texture);});
-  auto input=group.MaterialInput(*material,{});
+  auto input=group.MaterialInput(*material);
   Require(input.view&&input.asset.second&&input.asset.first==input.cab,
     "real Material variant input is incomplete");
   for(const auto& texture:material->textureAssets){
@@ -5655,12 +5896,112 @@ void GameRigAnimationRegression(){
  RuntimeControls::Swap(controls);
  std::cout<<"PASS game rig clip clock, independent skeleton tracks, Mod arbitration, F10 and exact shape binding\n";
 }
+void AudioBgmInstanceRegression(){
+ namespace A=Entry::RuntimeAudio;
+ static void* const manager=(void*)0xEE01;
+ static void* const first=(void*)0xEE02;
+ static void* const second=(void*)0xEE03;
+ static void* current=first;
+ static bool rejectRelease=false;
+ static std::vector<std::pair<void*,bool>> calls;
+ current=first;rejectRelease=false;calls.clear();
+ const auto oldFrame=RuntimeShapes::lastFrame;
+ RuntimeShapes::lastFrame=0;
+ A::bgmApi={{(void*)0xEE01,false},(void*)0xEE02,(void*)0xEE03,(void*)0xEE04};
+ auto oldField=il2cpp_field_get_value;
+ auto oldInvoke=il2cpp_runtime_invoke;
+ il2cpp_field_get_value=[](void* self,void* field,void* out){
+  Require(self==Test::instance&&field==(void*)0xEE01,"BGM audioManager receiver/field differs");
+  *static_cast<void**>(out)=manager;
+ };
+ il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** error)->void*{
+  *error=nullptr;
+  if(method==(void*)0xEE02){
+   Require(self==manager,"get_music receiver differs");
+   return current;
+  }
+  if(method==(void*)0xEE03||method==(void*)0xEE04){
+   const bool mute=method==(void*)0xEE03;
+   Require((self==first||self==second)&&args&&Entry::String(args[0])=="EFF.Audio","mute token/receiver differs");
+   calls.emplace_back(self,mute);
+   if(!mute&&rejectRelease)*error=first;
+   return nullptr;
+  }
+  return Test::Invoke(method,self,args,error);
+ };
+ A::SetGameBgmMuted(true);
+ A::SetGameBgmMuted(true);
+ Require(calls==decltype(calls){{first,true}},"BGM mute was not acquired exactly once");
+ RuntimeShapes::lastFrame+=30;
+ current=second;rejectRelease=true;A::SetGameBgmMuted(true);
+ Require(calls==decltype(calls){{first,true},{first,false}}&&A::mutedMusic.Get()==first,
+   "failed BGM handoff released the original owner or muted a second instance");
+ rejectRelease=false;A::SetGameBgmMuted(true);
+ Require(calls==decltype(calls){{first,true},{first,false},{first,false},{second,true}}&&A::mutedMusic.Get()==second,
+   "BGM owner handoff used the wrong music instance");
+ rejectRelease=true;A::YieldToGame();
+ Require(A::mutedMusic.Get()==second,"failed unmute lost the owned music instance");
+ rejectRelease=false;A::YieldToGame();A::SetGameBgmMuted(false);
+ Require(!A::mutedMusic.Get()&&calls.size()==6&&calls.back()==std::make_pair(second,false),
+   "BGM did not retry release exactly once on the original receiver");
+ A::bgmApi={};il2cpp_field_get_value=oldField;il2cpp_runtime_invoke=oldInvoke;
+ RuntimeShapes::lastFrame=oldFrame;
+ std::cout<<"PASS author BGM mute: exact receiver, single token, music instance handoff, retryable native takeover\n";
+}
+
+void InstalledEffectUIRegression(const std::filesystem::path& root){
+ namespace D=Entry::EffectDebug;namespace I=EiemNativeGenerationIdentity;
+ auto catalog=std::make_shared<EiemDemandAuthorResources::Catalog>(root);
+ Package package;EiemAuthorControlMetadata::Apply(catalog->Directory().runtime,package);catalog->BindEffects(package);
+ size_t renderers=0;
+ for(const auto& row:package.effects){
+  const auto& effect=*row.second.native;
+  for(size_t i=0;i<effect.bundles.size();++i){
+   auto source=D::SourceInput(effect,i);
+   auto bound=EiemEffectRelocation::Bind(source,i,effect.gameResources,[](const auto&){
+     return EiemEffectRelocation::Reference{"CAB-11111111111111111111111111111111",11};
+    },effect.authorResources,[](const auto&){
+     return EiemEffectRelocation::Reference{"CAB-22222222222222222222222222222222",22};
+    });
+   auto inspect=[](const I::View& view){
+    std::map<std::pair<size_t,int64_t>,bool> flags;
+    EiemNativeRandomAccess::Reader reader(view->Size(),[view](size_t at,unsigned char* out,size_t count){
+      Require(view->ReadAt(at,out,count)==count,"installed effect fixture truncated");
+    });
+    for(size_t m=0;m<reader.directory.members.size();++m){
+     const auto& member=reader.directory.members[m];if(!(member.flags&4))continue;
+     const auto layout=reader.Layout(member);
+     for(const auto& object:layout.objects){
+      const auto& type=layout.types.at(object.second.type);if(type.classId!=199)continue;
+      auto fields=reader.Fields(member,layout,object.first,{"m_RenderInUI"});
+      flags.emplace(std::make_pair(m,object.first),Integer(fields.at("m_RenderInUI"))!=0);
+     }
+    }
+    return flags;
+   };
+   const auto authoredFlags=inspect(bound);
+   auto names=I::Collect(1,{bound});
+   auto isolated=I::Isolate(bound,names,"effect/fixture/0");
+   const auto isolatedFlags=inspect(isolated);
+   Require(authoredFlags==isolatedFlags,"effect isolation mutated authored m_RenderInUI");
+   for(const auto& flag:isolatedFlags){
+    Require(!flag.second,"installed 3D effect enabled m_RenderInUI (triggers HGUIParticleComponent culling on 3D CharUI camera)");
+    ++renderers;
+   }
+  }
+ }
+ Require(renderers!=0,"installed effect fixture contained no particle renderer");
+ std::cout<<"PASS installed effect 3D/UI renderer preservation: renderers="<<renderers<<" authored m_RenderInUI=0 preserved for 3D World & CharUI cameras\n";
+}
+
 int main(int argc,char** argv){
  using namespace Test;using namespace FullResourceReload;
  using FullResourceReload::Bundle;
  try{
   Setup();Reset();
   struct UIWeaponApiFixtureLifetime {~UIWeaponApiFixtureLifetime(){FullResourceReload::uiWeaponDependenciesApi={};}} uiWeaponApiLifetime;
+  if(argc==2&&std::string(argv[1])=="--audio-bgm-instance"){AudioBgmInstanceRegression();return 0;}
+  if(argc==3&&std::string(argv[1])=="--installed-effect-ui"){InstalledEffectUIRegression(std::filesystem::u8path(argv[2]));return 0;}
   if(argc==2&&std::string(argv[1])=="--profile-load-misses"){ProfileLoadMisses();return 0;}
   if(argc==2&&std::string(argv[1])=="--game-rig-animation"){GameRigAnimationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--story-controls"){
@@ -5671,6 +6012,8 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--weapon-owner-closure"){Entry::logFile=stdout;ParentWeaponGenerationRegression(true);ParentWeaponGenerationRegression(true,false);Entry::logFile=nullptr;std::cout<<"PASS weapon-only F10 uses native owner, detached weapon, absent observation, unrelated character isolation and retry\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--unloaded-prefab-proxy"){PrefabProxyAlreadyUnloadedRegression();std::cout<<"PASS historical unloaded prefab proxy retirement preserves the active-holder barrier\n";return 0;}
   if(argc==2&&std::string(argv[1])=="--retained-world-owner"){PrefabProxyRetainedWorldOwnerRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--stage-prefab-lifetime"){StagePrefabLifetimeRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--pending-face-preset"){PendingFacePresetRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--installed-controls"){StandaloneControlPublicationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--ini-render-generation"){IniRenderGenerationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--toggle-mods"){ToggleModsRegression();return 0;}
@@ -5686,11 +6029,13 @@ int main(int argc,char** argv){
   if(argc==2&&std::string(argv[1])=="--demand-ui-owner-retire"){DemandUIOwnerRetirementRegression();DemandUIPendingRequestRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--effect-resource-lifetime"){EffectSharedResourceLifetimeRegression();CachedResourceLogicalUsageRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--generation-root-lifetime"){PreparedGenerationRootLifetimeRegression();return 0;}
+  if(argc==2&&std::string(argv[1])=="--lazy-animation-owners"){LazyAnimationOwnerLifetimeRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--retarget-native-routes"){NativeSourceRouteIsolationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--retired-generation-index"){RetiredGenerationRouteIndexRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--dead-proxy-observations"){DeadProxyObservationRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--deferred-shared-retirement"){DeferredSharedRetirementRegression();return 0;}
   if(argc==2&&std::string(argv[1])=="--removed-dependency-mesh"){Entry::logFile=stdout;RemovedDependencyMeshGenerationRegression();RemovedDependencyMeshGenerationRegression(true);RemovedDependencyMeshGenerationRegression(true,true);RemovedDependencyMeshGenerationRegression(true,false,false,true);Entry::logFile=nullptr;return 0;}
+  if(argc==2&&std::string(argv[1])=="--shared-carrier-isolation"){SharedCarrierIsolationAndReclaimRegression();return 0;}
   if(argc==3&&std::string(argv[1])=="--effect-shared-inputs"){RealEffectSharedInputRegression(std::filesystem::u8path(argv[2]));return 0;}
   if(argc==8&&std::string(argv[1])=="--material-vfs"){EmbeddedMaterialVfsRegression(argv[2],argv[3],argv[4],argv[5],argv[6],argv[7]);return 0;}
   if(argc==9&&std::string(argv[1])=="--material-vfs-source"){EmbeddedMaterialVfsRegression(argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8]);return 0;}
@@ -5703,6 +6048,10 @@ int main(int argc,char** argv){
   StartupDependencyListBindingRegression();
   StartupDependencyHookRegression();
   auto check=[](const char* name,auto action){try{action();}catch(const std::exception& e){throw std::runtime_error(std::string(name)+": "+e.what());}};
+  check("shared asynchronous Stage Prefab lifetime",StagePrefabLifetimeRegression);
+  check("pending native face preset",PendingFacePresetRegression);
+  check("negative face cache story and revision isolation",FaceNegativeCacheInvalidationRegression);
+  check("Stage weak Animator and part swap visibility",StageCachedOwnershipRegression);
   check("idle stream lifetime",IdleStreamLifetimeRegression);
   check("same-CAB Bundle reload",NativeBundleIdentityReloadRegression);
   check("same-CAB native source handoff",NativeSourceHandoffRegression);
@@ -5725,6 +6074,7 @@ int main(int argc,char** argv){
   check("queued shared retirement progresses without another request",DeferredSharedRetirementRegression);
   check("removed dependency-only Mesh restores native resources",[]{RemovedDependencyMeshGenerationRegression();RemovedDependencyMeshGenerationRegression(true);RemovedDependencyMeshGenerationRegression(true,true);RemovedDependencyMeshGenerationRegression(true,false,true);});
   check("story PFB late Mesh dependency discovery",[]{RemovedDependencyMeshGenerationRegression(true,false,false,true);});
+  check("shared carrier CAB isolation across postmodel/uimodel/reclaim",SharedCarrierIsolationAndReclaimRegression);
   check("cached Resource logical source lifetime",CachedResourceLogicalUsageRegression);
   check("synthetic unload releases native and authored dependencies",SyntheticUnloadDependencyRegression);
   check("generation Prefab retains native dependencies",VersionedRootNativeDependenciesRegression);
@@ -5849,6 +6199,7 @@ int main(int argc,char** argv){
   check("production capture completion",ProductionCaptureCompletionRegression);
   check("lazy animation owners",LazyAnimationOwnerLifetimeRegression);
   check("game rig animation",GameRigAnimationRegression);
+  check("audio BGM instance ownership and retry",AudioBgmInstanceRegression);
   check("Material property bindings",MaterialBindingRegression);check("standby prop lifecycle",PerformLifecycleRegression);check("native performance preloads",PerformPreloadRegression);
 #if defined(EIEM_DIAGNOSTICS)
   check("animation attachment probe contract",AnimationAttachmentProbeRegression);check("unmodified skin probe contract",UnmodifiedSkinProbeRegression);check("actual performance attachment probe",PerformanceProbeRegression);check("native resource release probe",PerformanceReleaseProbeRegression);

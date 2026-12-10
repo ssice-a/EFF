@@ -141,14 +141,18 @@ void SplitOwnerChecks(){
  auto savedHelperRelease=FullResourceReload::originalHelperRelease;FullResourceReload::originalHelperRelease=[](void*,void*){};
  FullResourceReload::HelperReleased((void*)0xFA13,nullptr);FullResourceReload::originalHelperRelease=savedHelperRelease;
  Require(A::bindings.size()==2,"releasing one helper retired a model still owned by another helper");
- EffectTest::rejectNextUIRenderSet=true;Test::uiOwned.insert(Test::newRoot);FullResourceReload::RecordUIModel(Test::uiLoader,Test::newRoot,"assets/ui-model.prefab",nullptr,nullptr);
+ auto tick=[](){for(unsigned i=0;i<12;++i){for(auto& r:Test::scheduleDone)r.second=true;Test::done=1;A::Frame();D::Collect();}};
+ tick();
+ auto openedBeforeUi=Test::opened;
+ Test::uiOwned.insert(Test::newRoot);FullResourceReload::RecordUIModel(Test::uiLoader,Test::newRoot,"assets/ui-model.prefab",nullptr,nullptr);
  Require(A::bindings.size()==3,"world/NPC/UI roots did not receive independent effect bindings");
- auto tick=[](){for(unsigned i=0;i<12;++i){for(auto& r:Test::scheduleDone)r.second=true;Test::done=1;A::Frame();D::Collect();}};tick();
+ tick();
  auto& npc=A::bindings.at(A::KeyFor(p.id,effect.id,Test::unrelatedRoot,Test::left));
  auto& ui=A::bindings.at(A::KeyFor(p.id,effect.id,Test::newRoot,Test::bip));
- Require(world.instance&&npc.instance&&ui.instance&&world.generation==npc.generation&&npc.generation==ui.generation,"model instances failed to share native resources with independent playback");
+ Require(world.instance&&npc.instance&&ui.instance&&world.generation==npc.generation&&npc.generation==ui.generation,
+  "world, NPC and 3D UIModel did not share one prepared effect generation");
+ Require(Test::opened==openedBeforeUi,"3D UIModel effect needlessly loaded a duplicate native archive");
  Require(world.instance->object.Get()!=npc.instance->object.Get()&&npc.instance->object.Get()!=ui.instance->object.Get()&&npc.parent.Get()==Test::left&&ui.parent.Get()==Test::bip,"effect used another model instance's skeleton or clone");
- Require(EffectTest::renderInUI[EffectTest::particleRenderers.at(ui.instance->particles.front().Get())],"UI render flag did not recover after activation retry");
 
  RuntimeControls::panel.modsHidden=true;tick();
  Require(!world.instance&&!npc.instance&&!ui.instance,"F11 retained live effects");
@@ -156,8 +160,6 @@ void SplitOwnerChecks(){
  Require(world.instance&&npc.instance&&ui.instance,"F11 restore failed to resume mounted effects");
 
  auto uiObject=ui.instance->object.Get();auto oldUi=ui.instance;auto writes=EffectTest::layerWrites;A::Frame();A::Frame();Require(EffectTest::layerWrites==writes,"unchanged effect layers were rewritten every frame");
- auto uiParticle=ui.instance->particles.front().Get(),worldParticle=world.instance->particles.front().Get(),npcParticle=npc.instance->particles.front().Get();
- Require(EffectTest::renderInUI[EffectTest::particleRenderers.at(uiParticle)]&&!EffectTest::renderInUI[EffectTest::particleRenderers.at(worldParticle)]&&!EffectTest::renderInUI[EffectTest::particleRenderers.at(npcParticle)],"UI render retry changed the world/NPC renderer or failed to enable the UI renderer");
  EffectTest::layers[Test::auxiliaryRenderer]=22;A::Frame();Require(ui.instance==oldUi&&EffectTest::layers.at(uiObject)==22&&EffectTest::layers.at(EffectTest::effectChildren.at(uiObject))==22&&EffectTest::layers.at(world.instance->object.Get())==8,"late UI layer assignment did not follow owner or affected world instance");
  // Game scene cleanup can destroy a registered clone without releasing its
  // model. Only that owner must recover, including after an unchanged F9.
@@ -171,7 +173,7 @@ void SplitOwnerChecks(){
  Require(ui.instance==uiBeforeReload&&world.instance==worldBefore&&npc.instance==npcBefore,"unchanged F9 interrupted world/NPC/UI playback");
  auto refreshed=effect;refreshed.native=EffectTest::Manifest('6');
  A::pendingStandalone=std::make_shared<const std::vector<Package>>();A::pendingEffects[p.id]={{refreshed.id,refreshed}};A::pendingForceReload=true;A::reloadPending=true;tick();
- Require(world.instance!=worldBefore&&npc.instance!=npcBefore&&ui.instance!=uiBeforeReload&&world.generation==ui.generation&&world.generation==npc.generation,"changed F9 did not update all world/NPC/UI instances independently");
+ Require(world.instance!=worldBefore&&npc.instance!=npcBefore&&ui.instance!=uiBeforeReload&&world.generation==npc.generation&&npc.generation==ui.generation,"changed F9 did not update all world/NPC/UI instances independently");
  // A weapon/helper can be nested under a registered character owner. The
  // canonical owner directory deliberately collapses descendants, but its
  // attachment's renderer paths are relative to that exact child root. F10
@@ -297,7 +299,7 @@ void LazyOwnerMetadataChecks(){
  std::cout<<"PASS Format 3 lazy effect bone mount: immutable control publication, metadata-only owner, missing unhit Mesh deferred\n";
 }
 void Checks(){
- il2cpp_runtime_invoke=Invoke;RuntimeShapes::api.getEnabled=(void*)920;D::api.activeHierarchy=(void*)919;EffectTest::dead.clear();EffectTest::badName=false;EffectTest::foreignBundle=false;Test::done=1;
+ il2cpp_runtime_invoke=Invoke;RuntimeShapes::api.getEnabled=(void*)920;RuntimeShapes::api.activeInHierarchy=D::api.activeHierarchy=(void*)919;EffectTest::dead.clear();EffectTest::badName=false;EffectTest::foreignBundle=false;Test::done=1;
   auto original=EffectTest::Manifest('1');Package p;p.id="AttachmentMod";p.parts["PartBody"].mesh="MeshBody";p.meshes["MeshBody"].bones={"Bone"};p.defaults["$fx_test"]=1;p.controls["$fx_test"]={"effect",0,1};
  EffectAttachment effect;effect.id="test";effect.label="test";effect.part="PartBody";effect.variable="$fx_test";effect.native=original;p.effects.emplace(effect.id,effect);
  Test::transformParents[Test::right]=Test::oldRoot;auto boneEffect=effect;boneEffect.bone="Right";Require(A::Parent(Test::oldRoot,Test::oldRenderer,p,boneEffect)==Test::right,"effect cannot mount a skeleton bone absent from owner Mesh palette");

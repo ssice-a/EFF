@@ -1,5 +1,9 @@
 #pragma once
 
+namespace RuntimeGlobalBonePoses {
+void RefreshRootCloth(void* rootGo) noexcept;
+}
+
 namespace RuntimeGlobalCloth {
 using RuntimeShapes::Alive;
 using RuntimeShapes::Call;
@@ -21,7 +25,7 @@ size_t activeProfiles=0;
 
 struct Target {
   std::vector<size_t> profiles;
-  Ref bone,parent,animator,object;
+  Ref bone,parent,animator,object,root;
   bool preview=false;
   std::shared_ptr<const std::vector<Ref>> companionSkins;
 };
@@ -52,7 +56,7 @@ std::map<void*,Binding> bindings;
 std::vector<void*> previewRotationBones;
 uint64_t controls=~uint64_t(0),values=~uint64_t(0);
 uint64_t owners=~uint64_t(0),clones=~uint64_t(0),companionVisibility=~uint64_t(0);
-uint64_t timelineRevision=0,seenTimelineRevision=~uint64_t(0);
+uint64_t timelineRevision=0,seenTimelineRevision=~uint64_t(0),seenStageSpawnRevision=~uint64_t(0);
 void* findTransform=nullptr;
 bool pending=false,pendingOwners=false;
 
@@ -226,6 +230,9 @@ void Bind(void** assemblies,size_t count) noexcept {
 
 void InvalidateAnimationCloth(const Target& target) {
   auto animator=target.animator.Get();
+  RuntimeStage::InvalidateClothForAnimator(animator);
+  if(auto rootGo=target.root.Get();Alive(rootGo))RuntimeGlobalBonePoses::RefreshRootCloth(rootGo);
+  else if(auto obj=target.object.Get();Alive(obj))RuntimeGlobalBonePoses::RefreshRootCloth(obj);
   auto group=RuntimeGameBones::rigs.find(animator);
   if(group==RuntimeGameBones::rigs.end()||group->second.animator.Get()!=animator)return;
   for(auto& [package,rig]:group->second.packages){
@@ -351,7 +358,8 @@ void Start(Binding& binding,const Profile& profile) {
   AppendChildren(bone,nullptr,ignoreList);
   Set(data.Get(),native.type,int32_t(1));        // BoneCloth
   Set(data.Get(),native.connection,int32_t(0));  // Line
-  Set(data.Get(),native.mode,int32_t(10));       // AnimatorLinkage
+  const bool spawnedStage=RuntimeStage::IsAnimatorSpawned(animator);
+  Set(data.Get(),native.mode,int32_t(spawnedStage?0:10));       // Normal for spawned stand-ins, AnimatorLinkage for live rigs
   Set(data.Get(),native.rootRotation,0.f);
   const auto& settings=Settings(binding.target,profile);
   WriteSettings(data.Get(),settings);
@@ -513,9 +521,19 @@ void* InstanceAnimator(const ModelSource& source) {
       return animator;
     }
   }
-  // Standalone prefabs can own an Animator directly. Do not walk through
-  // parents into the scene, where another character may own the hierarchy.
-  return GetComponent(root,RuntimeGameBones::api.animatorType);
+  // Standalone prefabs can own an Animator directly or on a child transform
+  // (e.g. spawned game:<char_id> stand-ins). Do not walk upward into the scene.
+  if(auto ownerAnim=source.owner.Get();Alive(ownerAnim)&&RuntimeStage::IsAnimatorSpawned(ownerAnim))
+    return ownerAnim;
+  if(auto direct=GetComponent(root,RuntimeGameBones::api.animatorType);Alive(direct))return direct;
+  if(Models::api.components&&RuntimeGameBones::api.animatorType.Get()){
+    unsigned char inactive=1;
+    void* args[]={RuntimeGameBones::api.animatorType.Get(),&inactive};
+    auto arr=Ref::Make(Call(Models::api.components,root,args),false);
+    auto items=Models::ReferenceArray(arr.Get());
+    if(!items.empty()&&Alive(items.front()))return items.front();
+  }
+  return nullptr;
 }
 
 void Discover(Root& owner,const Ref& animator) {
@@ -578,7 +596,7 @@ void Discover(Root& owner,const Ref& animator) {
       if(!Alive(parent)||!GameAnimationCloth::Descendant(parent,animatorRoot))continue;
       for(auto profile:matches)++usage[profile];
       candidates.push_back({std::move(matches),Ref::Make(bone,true),Ref::Make(parent,true),
-                            owner.animator,objectRef,preview,companions});
+                            owner.animator,objectRef,owner.source.root,preview,companions});
     }
     for(size_t i=first;i<candidates.size();++i){
       auto& matches=candidates[i].profiles;
@@ -645,6 +663,22 @@ void Reconcile(bool lifecycleChanged) {
     add(part.root,part.path,part.model.handle?OwnerKind::World:OwnerKind::Standalone,part.model);
   for(const auto& [key,model]:Models::liveUIModels)if(model.loader.Get())
     add(model.root,model.path,OwnerKind::Preview,model.loader);
+  for(const auto& [key,inst]:RuntimeStage::slots){
+    if(!inst.active||!inst.isSpawned||!Alive(inst.root.Get()))continue;
+    std::string stagePath;
+    if(inst.gameSpawn&&!inst.gameSpawn->logicalPath.empty())stagePath=inst.gameSpawn->logicalPath;
+    else if(!inst.metrics.code.empty())
+      stagePath="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0000_"+inst.metrics.code+"_postmodel.prefab";
+    else if(!inst.metrics.authorId.empty()){
+      std::string safeAuthor;
+      for(unsigned char ch:inst.metrics.authorId){
+        if(std::isalnum(ch))safeAuthor.push_back(char(std::tolower(ch)));
+      }
+      if(!safeAuthor.empty())
+        stagePath="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0000_"+safeAuthor+"_postmodel.prefab";
+    }
+    if(!stagePath.empty())add(inst.root,stagePath,OwnerKind::Standalone,inst.animator);
+  }
   for(const auto& [key,reference]:timelineActors){
     auto animator=reference.Get();
     if(key!=animator||!Alive(animator))continue;
@@ -733,24 +767,26 @@ bool Update(Binding& binding,const Profile* profile) {
     if(!process.Get()||!Scalar<unsigned char>(GameAnimationCloth::api.running,process.Get()))return true;
     auto team=Scalar<int>(api.team,process.Get());
     if(team<=0)return true;
-    auto manager=Ref::Make(Call(api.teamManager),false);
-    if(!manager.Get())return true;
-    void* registry=nullptr;
-    il2cpp_field_get_value(manager.Get(),api.teamAnimators,&registry);
-    if(!registry)return true;
-    void* registeredAnimator=nullptr;
-    void* lookup[]={&team,&registeredAnimator};
-    if(!Scalar<unsigned char>(api.tryGetTeamAnimator,registry,lookup)||!Alive(registeredAnimator)){
-      if(binding.pendingTeam!=team){
-        binding.pendingTeam=team;
-        Log("[GLOBAL-CLOTH-WAIT] rule=%s team=%d expectedAnimator=%d",
-            profile->rule->id.c_str(),team,Models::Id(animator));
+    if(!RuntimeStage::IsAnimatorSpawned(animator)){
+      auto manager=Ref::Make(Call(api.teamManager),false);
+      if(!manager.Get())return true;
+      void* registry=nullptr;
+      il2cpp_field_get_value(manager.Get(),api.teamAnimators,&registry);
+      if(!registry)return true;
+      void* registeredAnimator=nullptr;
+      void* lookup[]={&team,&registeredAnimator};
+      if(!Scalar<unsigned char>(api.tryGetTeamAnimator,registry,lookup)||!Alive(registeredAnimator)){
+        if(binding.pendingTeam!=team){
+          binding.pendingTeam=team;
+          Log("[GLOBAL-CLOTH-WAIT] rule=%s team=%d expectedAnimator=%d",
+              profile->rule->id.c_str(),team,Models::Id(animator));
+        }
+        return true;
       }
-      return true;
+      if(registeredAnimator!=animator)
+        throw std::runtime_error("native cloth team "+std::to_string(team)+" Animator mismatch: expected "+
+          std::to_string(Models::Id(animator))+", registered "+std::to_string(Models::Id(registeredAnimator)));
     }
-    if(registeredAnimator!=animator)
-      throw std::runtime_error("native cloth team "+std::to_string(team)+" Animator mismatch: expected "+
-        std::to_string(Models::Id(animator))+", registered "+std::to_string(Models::Id(registeredAnimator)));
     binding.ready=true;
     binding.pendingTeam=0;
     Log("[GLOBAL-CLOTH-READY] rule=%s component=%p team=%d animator=%d",
@@ -878,7 +914,8 @@ void Frame() noexcept {
       refresh=true;
     }
     const bool lifecycleChanged=owners!=Models::ownerRevision||clones!=Models::materialCloneRevision||
-                                seenTimelineRevision!=timelineRevision;
+                                seenTimelineRevision!=timelineRevision||
+                                seenStageSpawnRevision!=RuntimeStage::spawnRevision;
     const bool companionChanged=companionVisibility!=RuntimeShapes::companionVisibilityRevision;
     if(((enabled&&activeProfiles)||!bindings.empty())&&
        (lifecycleChanged||companionChanged||(enabled&&pendingOwners&&frame%8==0))){
@@ -886,6 +923,7 @@ void Frame() noexcept {
       owners=Models::ownerRevision;
       clones=Models::materialCloneRevision;
       seenTimelineRevision=timelineRevision;
+      seenStageSpawnRevision=RuntimeStage::spawnRevision;
       companionVisibility=RuntimeShapes::companionVisibilityRevision;
       refresh=true;
     }

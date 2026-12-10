@@ -18,7 +18,7 @@
 
 ## 全局换装消融与角色表面
 
-在功能 Mod 的 `[Mod]` 中设置 `format=3`、`type=logic` 和 `controls=ini`。作者可用 `[Rule…]` 和 `[Transition…]` 配置换装消融、湿润和积雪，游戏启动或 F10 时编译。已有 `[Dissolve…]` 与 `[CharacterSurface…]` 配置仍可读取。 [EFF-Functions](../examples/EFF-Functions/mod.ini)
+在功能 Mod 的 `[Mod]` 中设置 `format=3`、`type=logic` 和 `controls=ini`。作者可用 `[Rule…]` 和 `[Transition…]` 配置换装消融、湿润和积雪，游戏启动或 F10 时编译。已有 `[Dissolve…]` 与 `[CharacterSurface…]` 配置仍可读取。示例见 [Outfit-Dissolve](../examples/EFF-Functions/Outfit-Dissolve/mod.ini) 与 [Character-Weather](../examples/EFF-Functions/Character-Weather/mod.ini)。
 
 - `[Dissolve…]` 根据 `shaders` 列表匹配当前材质。`trigger=keyboard` 针对键盘切换，`trigger=shortcut` 也接受面板及外部的切换请求。`seconds` 为过渡时长，范围 0.05–2 秒。`keyword`、`progress`、`visible`、`hidden`、`float.*` 和 `color.*` 定义 Shader 属性。`mask` 与 `texture` 可指定原生遮罩，`texture` 使用游戏的 `assets/…` 逻辑路径。`cutoff.position`、`cutoff.direction`、`cutoff.space`、`cutoff.axis` 和 `cutoff.padding` 配置扫过网格的平面。`cutoff.space=world` 和 `cutoff.axis=0, -1, 0` 配合示例中的 Shader 让隐藏从底部开始。
 - `[CharacterSurface…]` 选择 `channel=wetness` 或 `channel=snow`，由 `enabled` 表达式决定是否覆盖当前通道，`value` 表达式提供 0–1 的强度。可通过 `[Parameter…]` 和 `[UI…]` 暴露开关及滑块。规则应用于游戏支持该表面通道的角色材质，包括未安装角色 Mod 的模型；两个效果各自决定是否覆盖。

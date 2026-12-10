@@ -43,6 +43,9 @@ struct Input {
   // validation. The submitted view has independent SerializedFile identities.
   std::shared_ptr<const EiemInputSpanView::View> sourceView;
   bool generationIsolated=false;
+  std::map<std::string,std::string> memberNames;
+  std::set<uint64_t> isolatedNativeSources;
+  bool carrierOnly=false;
   std::optional<bool> observedDependencyReady;
   uint64_t observationScope=0;
   uint64_t metadataLeaf=0;
@@ -85,12 +88,14 @@ public:
     size_t inputs=0,viewBytes=0,dependencyNodes=0;
     std::vector<uint64_t> versionedSources;
     std::set<std::string> liveAssemblyMods;
+    std::map<std::string,std::string> liveGenerationNames;
   };
   void Commit(const std::vector<Input>& inputs,const EiemBundleDependencies::Keys& edges,
       const EiemBundleDependencies::Keys& native) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::map<uint64_t,Input> stagedInputs;std::map<std::string,uint64_t> stagedNames;
     std::map<uint64_t,std::vector<uint64_t>> stagedEdges;
+    std::vector<uint64_t> promotedConsumers;
     // A resource may first be requested by either a world or a UI consumer.
     // Keep the first native scheduling category; the consuming PFB is not
     // part of the immutable resource identity.
@@ -99,7 +104,9 @@ public:
       if(contentSame)*contentSame=viewSame;
       return left.name==right.name&&left.cab==right.cab&&viewSame&&
         left.dependencies==right.dependencies&&left.versionedRoot==right.versionedRoot&&
-        left.generationIsolated==right.generationIsolated&&left.assemblyMods==right.assemblyMods;};
+        left.generationIsolated==right.generationIsolated&&
+        left.isolatedNativeSources==right.isolatedNativeSources&&
+        left.assemblyMods==right.assemblyMods;};
     for(const auto& input:inputs){Require(input.key&&input.categorySource&&!input.name.empty()&&!input.cab.empty()&&input.view,
         "shared native input declaration incomplete");
       auto prior=inputs_.find(input.key);if(prior!=inputs_.end()){bool contentSame=false;if(!same(prior->second,input,&contentSame))Require(false,
@@ -110,8 +117,10 @@ public:
         " viewContentSame="+std::to_string(contentSame)+
         " dependenciesSame="+std::to_string(prior->second.dependencies==input.dependencies)+
         " assemblyModsSame="+std::to_string(prior->second.assemblyMods==input.assemblyMods)+
-        " versionedRootSame="+std::to_string(prior->second.versionedRoot==input.versionedRoot));}
+        " versionedRootSame="+std::to_string(prior->second.versionedRoot==input.versionedRoot));
+        if(prior->second.carrierOnly&&!input.carrierOnly)promotedConsumers.push_back(input.key);}
       else{auto inserted=stagedInputs.emplace(input.key,input);Require(inserted.second||same(inserted.first->second,input),"shared native input batch key collision");
+        if(!inserted.second&&inserted.first->second.carrierOnly&&!input.carrierOnly)inserted.first->second.carrierOnly=false;
         auto named=names_.find(input.name);Require(named==names_.end()||named->second==input.key,"shared native input name collision");
         auto stagedName=stagedNames.emplace(input.name,input.key);Require(stagedName.second||stagedName.first->second==input.key,"shared native input batch name collision");}
       const auto publishedEdges=edges_.find(input.key);
@@ -146,6 +155,7 @@ public:
     // All allocations and validations are complete. Existing vectors swap,
     // while preallocated map nodes merge into the published generation.
     inputs_.merge(stagedInputs);names_.merge(stagedNames);
+    for(auto key:promotedConsumers)inputs_.at(key).carrierOnly=false;
     for(auto& row:stagedEdges){auto current=edges_.find(row.first);if(current!=edges_.end())current->second.swap(row.second);}
     edges_.merge(newEdges);
     for(auto& row:stagedReverse){auto current=reverse_.find(row.first);if(current!=reverse_.end())current->second.swap(row.second);}
@@ -211,6 +221,7 @@ public:
     for(auto it=inputs_.begin();it!=inputs_.end();){
       if(reachable.count(it->first)){
         result.liveAssemblyMods.insert(it->second.assemblyMods.begin(),it->second.assemblyMods.end());
+        result.liveGenerationNames.insert(it->second.memberNames.begin(),it->second.memberNames.end());
         ++it;
       }else{
         if(it->second.view)result.viewBytes+=it->second.view->Size();

@@ -27,8 +27,12 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
   auto& streamingFlag=fields.at("m_StreamingMipmaps");
   const auto readable=fields.find("m_IsReadable");
   const bool fullChain=(std::max(d.width,d.height)>>(d.mips-1))==1;
+  const bool blockAligned=d.format==4||((d.width&3)==0&&(d.height&3)==0);
   // External pixel storage and residency policy are independent in Texture2D.
-  const bool externalPixels=Integer(streamSize)&&!streamPath.raw.empty();
+  // Unity's async .resS texture loader rejects block-compressed textures whose
+  // base dimensions are not multiples of 4 (falling back to solid white), so
+  // keep non-4x4-aligned BC textures inline in image data.
+  const bool externalPixels=blockAligned&&Integer(streamSize)&&!streamPath.raw.empty();
   const bool streamed=externalPixels&&d.mips>1&&fullChain&&Integer(streamingFlag)&&
     readable!=fields.end()&&!Integer(readable->second);
   for(const auto& edit:std::vector<std::pair<const char*,uint64_t>>{{"m_Width",d.width},{"m_Height",d.height},

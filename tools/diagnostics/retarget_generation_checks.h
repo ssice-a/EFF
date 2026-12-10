@@ -522,3 +522,270 @@ void RemovedDependencyMeshGenerationRegression(bool externalMesh=false,bool fall
  }catch(...){cleanup();throw;}cleanup();
  std::cout<<"PASS removed dependency-only target: crossBundle="<<externalMesh<<" fallback="<<fallback<<" nativeRoute="<<routed<<" baseline Mesh/Renderer/Shader/Texture, repeated F10 and pinned old generations\n";
 }
+
+void SharedCarrierIsolationAndReclaimRegression(){
+ using namespace Test;namespace D=DemandLoadingProbe;namespace S=StartupDependencies;
+ auto saved=std::make_tuple(D::api,D::sharedApi,S::api,S::originalAll,S::originalDirect,D::originalSharedProxyLookup,
+   il2cpp_runtime_invoke,il2cpp_object_new,propertyElementWidth,D::sharedInputsEnabled.load(),D::enabled.load(),gameDirectory);
+ auto savedDepth=D::sharedRequestDepth;
+ auto catalog=D::CurrentInstalledGeneration();auto manifests=D::manifests;auto scopes=D::scopes;auto sharedScopes=D::sharedScopes;
+ const auto folder=std::filesystem::absolute("bin")/("shared-carrier-isolation-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+ Require(std::filesystem::create_directory(folder),"shared carrier isolation fixture exists");
+ auto cleanup=[&]{
+  {std::lock_guard<std::mutex> lock(D::sharedVfsRouteIndexMutex);
+   for(auto it=D::sharedVfsRouteIndex.begin();it!=D::sharedVfsRouteIndex.end();){auto owner=it->second.owner.lock();
+    if(owner&&!sharedScopes.count(owner->serial))it=D::sharedVfsRouteIndex.erase(it);else ++it;}}
+  for(const auto& row:D::sharedScopes)if(!sharedScopes.count(row.first))D::registry.RetireScope(row.first);
+  D::manifests=manifests;D::scopes=scopes;D::sharedScopes=sharedScopes;
+  std::atomic_store(&D::installedGeneration,catalog);
+  D::api=std::get<0>(saved);D::sharedApi=std::get<1>(saved);S::api=std::get<2>(saved);
+  S::originalAll=std::get<3>(saved);S::originalDirect=std::get<4>(saved);D::originalSharedProxyLookup=std::get<5>(saved);
+  il2cpp_runtime_invoke=std::get<6>(saved);il2cpp_object_new=std::get<7>(saved);propertyElementWidth=std::get<8>(saved);
+  D::sharedInputsEnabled=std::get<9>(saved);D::enabled=std::get<10>(saved);gameDirectory=std::get<11>(saved);
+  D::sharedRequestDepth=savedDepth;dependencyLists.clear();dependencyNames.clear();D::PruneLocked();
+  std::error_code error;std::filesystem::remove_all(folder,error);
+ };
+ static constexpr uint64_t kLod0=0xFEE301,kFbx=0xFEE302,kPost=0xFEE303,kUi=0xFEE304,kNative=0xFEE305;
+ static std::string physical;
+ static std::map<std::string,std::pair<uint64_t,uint64_t>> segments;
+ static std::vector<uint64_t> lookedUpKeys;
+ static MInfo physicalMethod{},encryptedMethod{};
+ try{
+  auto makeCarrier=[](const std::string& cab,const std::string& path,const std::vector<std::pair<int64_t,std::string>>& meshes){
+   RetargetNativeFixture::Fixture f;f.cab=cab;
+   for(auto it=f.objects.begin();it!=f.objects.end();)if(it->first!=300)it=f.objects.erase(it);else ++it;
+   auto& rows=ArrayValue(f.T(300),Child(f.T(300),f.V(300),"m_Container"));
+   auto tmpl=rows.children.back();rows.children.clear();
+   std::vector<int64_t> preloadIds;
+   for(const auto& mesh:meshes){
+    f.Add(mesh.first,5);SetString(f.T(mesh.first),Child(f.T(mesh.first),f.V(mesh.first),"m_Name"),mesh.second);
+    preloadIds.push_back(mesh.first);
+    auto row=tmpl;SetString(f.T(300),Child(f.T(300),row,"first"),path);
+    auto& info=Child(f.T(300),row,"second");
+    SetReference(f.T(300),Child(f.T(300),info,"asset"),{cab,mesh.first},f.refs,cab);
+    SetInteger(f.T(300),Child(f.T(300),info,"preloadIndex"),0);
+    SetInteger(f.T(300),Child(f.T(300),info,"preloadSize"),int64_t(meshes.size()));
+    rows.children.push_back(std::move(row));
+   }
+   rows.count=rows.children.size();
+   auto& preloads=ArrayValue(f.T(300),Child(f.T(300),f.V(300),"m_PreloadTable"));
+   preloads.children.clear();preloads.raw.clear();preloads.rawOrigins.clear();
+   for(auto id:preloadIds){auto v=ArrayElement(f.T(300),preloads);SetReference(f.T(300),v,{cab,id},f.refs,cab);preloads.children.push_back(std::move(v));}
+   preloads.count=preloads.children.size();
+   const auto ser=f.BytesOf();
+   return EiemNativeInput::EndfieldInput::Encode(RetargetNativeFixture::Bundle(ser,cab),{{cab,4,ser}});
+  };
+  auto makeConsumer=[](const std::string& cab,const std::pair<std::string,int64_t>& meshA,
+      const std::pair<std::string,int64_t>& meshB,const std::pair<std::string,int64_t>& meshC){
+   RetargetNativeFixture::Fixture f;f.cab=cab;
+   f.objects.erase(100);
+   SetReference(f.T(12),Child(f.T(12),f.V(12),"m_Mesh"),meshA,f.refs,cab);
+   SetReference(f.T(22),Child(f.T(22),f.V(22),"m_Mesh"),meshB,f.refs,cab);
+   SetReference(f.T(32),Child(f.T(32),f.V(32),"m_Mesh"),meshC,f.refs,cab);
+   SetReference(f.T(13),Child(f.T(13),f.V(13),"m_AdditionalVertexStreams"),meshA,f.refs,cab);
+   auto& containers=ArrayValue(f.T(300),Child(f.T(300),f.V(300),"m_Container"));
+   containers.children.pop_back();containers.count=containers.children.size();
+   f.SetList(300,"m_PreloadTable",{10,11,12,13,20,21,22,23,200});
+   for(auto& row:containers.children)SetInteger(f.T(300),Child(f.T(300),Child(f.T(300),row,"second"),"preloadSize"),9);
+   const auto ser=f.BytesOf();
+   return EiemNativeInput::EndfieldInput::Encode(RetargetNativeFixture::Bundle(ser,cab),{{cab,4,ser}});
+  };
+  const Bytes lod0Bytes=makeCarrier("CAB-lod0-body","assets/lod0_body.asset",{{100,"BodyLod0"}});
+  const Bytes fbxBytes=makeCarrier("CAB-char-fbx","assets/char.fbx",{{100,"BodyLod1"},{101,"NativeEyes"}});
+  const Bytes postBytes=makeConsumer("CAB-postmodel",{"CAB-lod0-body",100},{"CAB-char-fbx",100},{"CAB-char-fbx",101});
+  const Bytes uiBytes=makeConsumer("CAB-uimodel",{"CAB-lod0-body",100},{"CAB-char-fbx",101},{"CAB-char-fbx",101});
+  const Bytes nativeBytes=makeConsumer("CAB-native-only",{"CAB-char-fbx",101},{"CAB-char-fbx",101},{"CAB-char-fbx",101});
+  physical=(folder/"carrier_isolation.ab").u8string();
+  segments.clear();
+  {std::ofstream file(std::filesystem::u8path(physical),std::ios::binary);uint64_t off=0;
+   for(const auto& item:std::vector<std::pair<std::string,const Bytes*>>{
+     {"meshes/lod0.ab",&lod0Bytes},{"meshes/char_fbx.ab",&fbxBytes},{"prefabs/postmodel.ab",&postBytes},
+     {"prefabs/uimodel.ab",&uiBytes},{"prefabs/native_only.ab",&nativeBytes}}){
+    segments[item.first]={off,item.second->size()};
+    file.write((const char*)item.second->data(),item.second->size());off+=item.second->size();
+   }Require(bool(file),"write shared carrier isolation fixture");}
+  gameDirectory=folder;std::filesystem::create_directories(folder/"plugin/mods");
+  auto mod=folder/"plugin/mods/RossiIsolation";std::filesystem::create_directory(mod);
+  {std::ofstream ini(mod/"mod.ini");
+   ini<<"[Mod]\nformat=3\nid=RossiIsolation\n"
+      <<"[ReplaceLod0]\ntarget.path=assets/lod0_body.asset\ntarget.asset=BodyLod0\nhandling=skip\n"
+      <<"[ReplaceLod1]\ntarget.path=assets/char.fbx\ntarget.asset=BodyLod1\nhandling=skip\n";}
+  D::sharedInputsEnabled=true;D::enabled=true;propertyElementWidth=8;
+  D::api={};D::api.packSize=16;D::api.bundleOffset=0;D::api.assetOffset=8;D::api.lookup=(void*)181;D::api.subLookup=(void*)181;
+  S::api={};S::api.listCtor=(void*)140;S::api.listClass=(void*)700;S::api.listItems=(void*)18;S::api.listSize=(void*)19;
+  S::api.listAdd=(void*)141;S::api.bundleName=(void*)143;S::api.managerManifest=(void*)0xFEE315;
+  S::api.manifestData=(void*)150;S::api.mappedBase=(void*)151;S::api.mappedLength=(void*)152;
+  S::api.bundleSize=64;S::api.bundleNameOffset=20;S::api.bundleKeyOffset=40;
+  dependencyNames={{"meshes/lod0.ab",kLod0},{"meshes/char_fbx.ab",kFbx},
+    {"prefabs/postmodel.ab",kPost},{"prefabs/uimodel.ab",kUi},{"prefabs/native_only.ab",kNative}};
+  BuildDependencyManifest();
+  S::originalAll=[](void*,uint64_t key,void* list,void*)->bool{
+   auto& deps=dependencyLists[list];deps.clear();
+   if(key==kPost||key==kUi){deps.push_back(kLod0);deps.push_back(kFbx);}
+   if(key==kNative){deps.push_back(kFbx);deps.push_back(kPost);}
+   return true;
+  };
+  S::originalDirect=[](void*,uint64_t key,void* list,void*)->bool{
+   auto& deps=dependencyLists[list];deps.clear();
+   if(key==kPost||key==kUi){deps.push_back(kLod0);deps.push_back(kFbx);}
+   if(key==kNative){deps.push_back(kFbx);deps.push_back(kPost);}
+   return true;
+  };
+  il2cpp_object_new=[](void*)->void*{auto value=std::make_unique<Bytes>(8);auto p=value->data();storage.push_back(std::move(value));dependencyLists[p]={};return p;};
+  physicalMethod.mp=(void*)+[](void*,void*)->void*{return Test::StringValue(physical);};
+  encryptedMethod.mp=(void*)+[](void*,void*)->unsigned char{return 0;};
+  D::sharedApi={};D::sharedApi.vfsInstance=(void*)0xFEE310;D::sharedApi.vfsQuery=(void*)0xFEE311;
+  D::sharedApi.infoSize=16;D::sharedApi.offset=0;D::sharedApi.length=8;D::sharedApi.offsetWidth=D::sharedApi.lengthWidth=8;
+  D::sharedApi.vfsPhysical=&physicalMethod;D::sharedApi.vfsEncrypted=&encryptedMethod;
+  D::originalSharedProxyLookup=[](void*,uint64_t key,bool,void*)->void*{
+   lookedUpKeys.push_back(key);return (void*)(uintptr_t(0xD00000)+(key&0xFFFF));
+  };
+  il2cpp_runtime_invoke=[](void* method,void* self,void** args,void** exception)->void*{
+   if(method==(void*)0xFEE310){*exception=nullptr;return (void*)0xFEE312;}
+   if(method==(void*)0xFEE315){*exception=nullptr;return dependencyManifest;}
+   if(method==(void*)0xFEE311){*exception=nullptr;
+    const auto path=String(args[0]);
+    for(const auto& row:segments){
+     if(path.find(row.first)!=std::string::npos){
+      memcpy(args[1],&row.second.first,8);memcpy((char*)args[1]+8,&row.second.second,8);return &yes;
+     }
+    }
+    return &no;
+   }
+   return Invoke(method,self,args,exception);
+  };
+  auto readMeshExternalCab=[](const EiemDemandSharedGraph::Input& input,int64_t filterId){
+   EiemNativeRandomAccess::Reader reader(input.view->Size(),[view=input.view](size_t at,unsigned char* out,size_t n){
+    Require(view->ReadAt(at,out,n)==n,"isolated view truncated");});
+   const auto& member=reader.directory.members.at(0);auto layout=reader.Layout(member);
+   const auto fields=reader.Fields(member,layout,filterId,{"m_Mesh"});
+   const auto& type=layout.types.at(layout.objects.at(filterId).type);
+   const auto file=Integer(Child(type,fields.at("m_Mesh"),"m_FileID"));
+   Require(file>0&&size_t(file)<=layout.externals.size(),"Mesh external missing");
+   return layout.externals[size_t(file)-1];
+  };
+  auto lookupUnderScope=[&](void* proxy,const std::shared_ptr<D::SharedScope>& owner,uint64_t ownerKey,uint64_t depKey){
+   lookedUpKeys.clear();
+   D::SharedDependencyRetainScope scope(proxy,owner,ownerKey,dependencyManifest);
+   D::SharedGetOrCreate(manager,depKey,true,nullptr);
+   Require(lookedUpKeys.size()==1,"SharedGetOrCreate did not invoke native lookup exactly once");
+   return lookedUpKeys.front();
+  };
+  auto runFreshManifest=[&](){
+   std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>{});
+   D::PublishInstalledGeneration(D::BuildInstalledGeneration());
+   return D::Current(dependencyManifest);
+  };
+  D::sharedRequestDepth=1;
+
+  // Scenario 1: postmodel commits (LOD0 + FBX) -> postmodel & carriers retire ->
+  // uimodel commits (LOD0 only, native eyes in FBX). Stale FBX CAB must NOT leak.
+  {
+   auto state=runFreshManifest();auto shared=D::SharedFor(state);auto list=S::NewListForManifest(dependencyManifest);
+   Require(D::PrepareDependencyGroup(state,kPost,list.Get()),"Scenario 1: postmodel did not prepare");
+   uint64_t postAlias=0,lod0Alias=0,fbxAlias=0;
+   EiemDemandSharedGraph::Input postInput,lod0Input,fbxInput;
+   Require(shared->bundleNamespace.Alias(kPost,postAlias)&&shared->graph.Find(postAlias,postInput)&&
+     shared->bundleNamespace.Alias(kLod0,lod0Alias)&&shared->graph.Find(lod0Alias,lod0Input)&&
+     shared->bundleNamespace.Alias(kFbx,fbxAlias)&&shared->graph.Find(fbxAlias,fbxInput),
+     "Scenario 1: postmodel did not publish both LOD0 and FBX carriers");
+   Require(!postInput.carrierOnly&&lod0Input.carrierOnly&&fbxInput.carrierOnly,
+     "Scenario 1: carrierOnly flags differ between root consumer and mesh carriers");
+   Require(postInput.isolatedNativeSources==std::set<uint64_t>({kLod0,kFbx}),
+     "Scenario 1: postmodel isolatedNativeSources omitted a matched carrier");
+   Require(readMeshExternalCab(postInput,12)!=std::string("CAB-lod0-body")&&
+     readMeshExternalCab(postInput,22)!=std::string("CAB-char-fbx")&&
+     readMeshExternalCab(postInput,32)==readMeshExternalCab(postInput,22),
+     "Scenario 1: postmodel externals were not isolated to its matched carriers");
+   D::RetireSharedLocked(shared,postAlias);
+   D::RetireSharedLocked(shared,lod0Alias);
+   D::RetireSharedLocked(shared,fbxAlias);
+   Require(shared->graph.Size()==0&&shared->generationNames.empty(),
+     "Scenario 1: retiring postmodel and carriers left stale generationNames behind");
+   Require(D::PrepareDependencyGroup(state,kUi,list.Get()),"Scenario 1: uimodel did not prepare after reclaim");
+   uint64_t uiAlias=0;EiemDemandSharedGraph::Input uiInput,uiLod0;
+   Require(shared->bundleNamespace.Alias(kUi,uiAlias)&&shared->graph.Find(uiAlias,uiInput)&&
+     shared->graph.Find(lod0Alias,uiLod0)&&!shared->graph.Contains(fbxAlias),
+     "Scenario 1: uimodel published FBX carrier unexpectedly or missed LOD0");
+   Require(uiInput.isolatedNativeSources==std::set<uint64_t>({kLod0}),
+     "Scenario 1: uimodel isolatedNativeSources leaked retired FBX");
+   Require(readMeshExternalCab(uiInput,12)!=std::string("CAB-lod0-body")&&
+     readMeshExternalCab(uiInput,22)=="CAB-char-fbx",
+     "Scenario 1: uimodel rewrote unmodified native-eyes FBX external to a dead scoped CAB");
+   Require(lookupUnderScope((void*)0xE301,shared,uiAlias,kLod0)==lod0Alias&&
+     lookupUnderScope((void*)0xE301,shared,uiAlias,kFbx)==kFbx,
+     "Scenario 1: uimodel load tree misrouted LOD0 or raw FBX");
+   auto uiDirect=D::SharedAdded(shared,dependencyManifest,uiAlias,{},true,list.Get());
+   auto uiAll=D::SharedAdded(shared,dependencyManifest,uiAlias,{},false,list.Get());
+   Require(std::find(uiDirect.begin(),uiDirect.end(),lod0Alias)!=uiDirect.end()&&
+     std::find(uiDirect.begin(),uiDirect.end(),kFbx)!=uiDirect.end()&&
+     std::find(uiDirect.begin(),uiDirect.end(),fbxAlias)==uiDirect.end()&&
+     std::find(uiAll.begin(),uiAll.end(),lod0Alias)!=uiAll.end()&&
+     std::find(uiAll.begin(),uiAll.end(),kFbx)!=uiAll.end()&&
+     std::find(uiAll.begin(),uiAll.end(),fbxAlias)==uiAll.end(),
+     "Scenario 1: SharedAdded misrouted uimodel dependencies");
+  }
+
+  // Scenario 2 & 4: postmodel + FBX' STAY LIVE when uimodel and an unmodified native prefab load.
+  {
+   auto state=runFreshManifest();auto shared=D::SharedFor(state);auto list=S::NewListForManifest(dependencyManifest);
+   Require(D::PrepareDependencyGroup(state,kPost,list.Get()),"Scenario 2: postmodel did not prepare");
+   uint64_t postAlias=0,lod0Alias=0,fbxAlias=0,uiAlias=0;
+   Require(shared->bundleNamespace.Alias(kPost,postAlias)&&shared->bundleNamespace.Alias(kLod0,lod0Alias)&&
+     shared->bundleNamespace.Alias(kFbx,fbxAlias),"Scenario 2: postmodel aliases missing");
+   D::MarkSharedProxyActive(shared,postAlias);D::MarkSharedProxyActive(shared,lod0Alias);D::MarkSharedProxyActive(shared,fbxAlias);
+   Require(D::PrepareDependencyGroup(state,kUi,list.Get()),"Scenario 2: uimodel did not prepare while postmodel was live");
+   EiemDemandSharedGraph::Input uiInput;
+   Require(shared->bundleNamespace.Alias(kUi,uiAlias)&&shared->graph.Find(uiAlias,uiInput),
+     "Scenario 2: uimodel input missing");
+   Require(uiInput.isolatedNativeSources==std::set<uint64_t>({kLod0}),
+     "Scenario 2: uimodel inherited live postmodel's FBX carrier");
+   Require(readMeshExternalCab(uiInput,12)!=std::string("CAB-lod0-body")&&
+     readMeshExternalCab(uiInput,22)=="CAB-char-fbx",
+     "Scenario 2: live postmodel's FBX generation name leaked into uimodel externals");
+   Require(lookupUnderScope((void*)0xE302,shared,uiAlias,kLod0)==lod0Alias&&
+     lookupUnderScope((void*)0xE302,shared,uiAlias,kFbx)==kFbx,
+     "Scenario 2: uimodel load tree aliased unmatched FBX to postmodel's live scoped FBX");
+   Require(lookupUnderScope((void*)0xE303,shared,postAlias,kLod0)==lod0Alias&&
+     lookupUnderScope((void*)0xE303,shared,postAlias,kFbx)==fbxAlias,
+     "Scenario 2: postmodel load tree lost its scoped FBX carrier");
+   auto uiDirect=D::SharedAdded(shared,dependencyManifest,uiAlias,{},true,list.Get());
+   auto uiAll=D::SharedAdded(shared,dependencyManifest,uiAlias,{},false,list.Get());
+   auto postDirect=D::SharedAdded(shared,dependencyManifest,postAlias,{},true,list.Get());
+   auto postAll=D::SharedAdded(shared,dependencyManifest,postAlias,{},false,list.Get());
+   Require(std::find(uiDirect.begin(),uiDirect.end(),kFbx)!=uiDirect.end()&&
+     std::find(uiDirect.begin(),uiDirect.end(),fbxAlias)==uiDirect.end()&&
+     std::find(uiAll.begin(),uiAll.end(),kFbx)!=uiAll.end()&&
+     std::find(uiAll.begin(),uiAll.end(),fbxAlias)==uiAll.end()&&
+     std::find(postDirect.begin(),postDirect.end(),fbxAlias)!=postDirect.end()&&
+     std::find(postAll.begin(),postAll.end(),fbxAlias)!=postAll.end(),
+     "Scenario 2: SharedAdded did not enforce per-input isolatedNativeSources");
+   // Scenario 4: unmodified native prefab in native tree (owner == nullptr).
+   std::shared_ptr<D::SharedScope> noOwner;
+   Require(lookupUnderScope((void*)0xE304,noOwner,kNative,kFbx)==kFbx,
+     "Scenario 4: unmodified native prefab received a carrierOnly isolated FBX alias");
+   Require(lookupUnderScope((void*)0xE304,noOwner,kNative,kPost)==postAlias,
+     "Scenario 4: unmodified native prefab failed to resolve a non-carrier modded consumer Prefab");
+  }
+
+  // Scenario 3: Reverse order — uimodel FIRST, postmodel SECOND.
+  {
+   auto state=runFreshManifest();auto shared=D::SharedFor(state);auto list=S::NewListForManifest(dependencyManifest);
+   Require(D::PrepareDependencyGroup(state,kUi,list.Get()),"Scenario 3: uimodel did not prepare first");
+   uint64_t uiAlias=0,lod0Alias=0,postAlias=0,fbxAlias=0;
+   EiemDemandSharedGraph::Input uiInput;
+   Require(shared->bundleNamespace.Alias(kUi,uiAlias)&&shared->bundleNamespace.Alias(kLod0,lod0Alias)&&
+     shared->graph.Find(uiAlias,uiInput),"Scenario 3: initial uimodel/LOD0 missing");
+   Require(readMeshExternalCab(uiInput,22)=="CAB-char-fbx","Scenario 3: initial uimodel corrupted FBX external");
+   Require(D::PrepareDependencyGroup(state,kPost,list.Get()),"Scenario 3: postmodel did not prepare second");
+   Require(shared->bundleNamespace.Alias(kPost,postAlias)&&shared->bundleNamespace.Alias(kFbx,fbxAlias),
+     "Scenario 3: postmodel/FBX aliases missing");
+   Require(lookupUnderScope((void*)0xE305,shared,uiAlias,kFbx)==kFbx&&
+     lookupUnderScope((void*)0xE305,shared,uiAlias,kLod0)==lod0Alias&&
+     lookupUnderScope((void*)0xE306,shared,postAlias,kFbx)==fbxAlias&&
+     lookupUnderScope((void*)0xE306,shared,postAlias,kLod0)==lod0Alias,
+     "Scenario 3: reverse load order broke uimodel/postmodel FBX carrier isolation");
+  }
+ }catch(...){cleanup();throw;}cleanup();
+ std::cout<<"PASS shared carrier isolation & reclaim: post->reclaim->ui, live post+ui, ui->post, unmodified native prefab guard\n";
+}

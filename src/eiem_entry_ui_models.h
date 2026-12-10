@@ -39,7 +39,7 @@ inline thread_local UIRequestScope* UIRequestScope::current=nullptr;
 void UICancel(void* self,int request,void* info);
 void UIHandleCallback(void* self,void* callback,void* info){
  originalUIHandleCallback(self,callback,info);
- if(!RuntimeShapes::Main()||!UIRequestScope::current)return;
+ if(!UIRequestScope::current||!RuntimeShapes::Main())return;
  bool needed=false;for(auto scope=UIRequestScope::current;scope;scope=scope->previous)
   needed=needed||(scope->requestState&&!scope->requestState->completed&&scope->requestState->candidatePrefab.Get());
  if(!needed)return;
@@ -177,6 +177,7 @@ void CancelUIModels(Attempt& a){for(auto& owner:a.owners)CancelUIModel(owner.uiR
 
 void ForgetUIModel(void* root){
  if(!liveUIModels.count(root))return;
+ RuntimeStage::OwnerReleasing(root);
  EffectDebug::OwnerReleasing(root);
  RuntimeAttachments::OwnerReleasing(root);
  ForgetHelperModels(root);

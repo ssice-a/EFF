@@ -10,6 +10,18 @@ struct Api {
   void *data=nullptr,*process=nullptr,*running=nullptr,*apply=nullptr;
   void *roots=nullptr,*ignored=nullptr,*simulate=nullptr,*blend=nullptr;
   void *listArray=nullptr,*listSize=nullptr;
+  void *updateMode=nullptr,*cullingSettings=nullptr,*cameraCullingMode=nullptr,*cameraCullingMethod=nullptr;
+  void *distanceCullingLength=nullptr,*useDistanceCulling=nullptr;
+  void *dataSimulate=nullptr,*dataBlend=nullptr,*resetWhenWeightLow=nullptr;
+  void *lodProp=nullptr,*abilityLodProp=nullptr,*dataLod=nullptr,*dataAbilityLod=nullptr;
+  void *initProperties=nullptr,*setParameterChange=nullptr,*buildAndRun=nullptr,*disableAutoBuild=nullptr,*setSkipWriting=nullptr;
+  void *isCamCulled=nullptr,*isLodCulled=nullptr,*isDistCulled=nullptr,*isSkipWriting=nullptr;
+  void *isProcessEnable=nullptr,*getTeamId=nullptr,*startUse=nullptr,*endUse=nullptr,*getUpdateMode=nullptr;
+  void *teamManager=nullptr,*teamSetEnable=nullptr,*containsTeamData=nullptr,*getTeamDataRef=nullptr;
+  size_t tdFlagOff=0,tdSimOff=0,tdFadeOff=0,tdBlendOff=0,tdResetSimOff=0;
+  uint64_t tdCullMask=0;
+  bool teamDataReady=false,hasTdResetSim=false;
+  void *behaviourActive=nullptr,*setBehaviourEnabled=nullptr;
 } api;
 
 enum class Backend {Beyond,Magica};
@@ -96,6 +108,134 @@ void Bind(void** assemblies,size_t count) {
     next.blend=FullResourceReload::Field(cloth,"blendWeightProperty","System.Single");
     next.type=Ref::Make(il2cpp_type_get_object(il2cpp_class_get_type(cloth)),false);
     Require(next.type.Get(),"cloth component type missing");
+    // Optional fields/methods for standalone spawned stand-in cloth activation (non-fatal if absent).
+    auto bindInt32Enum=[](void* klass,const char* name) noexcept -> void* {
+      try {
+        auto f=FullResourceReload::Field(klass,name,nullptr);
+        auto t=f?il2cpp_field_get_type(f):nullptr;
+        uint32_t align=0;
+        if(t&&il2cpp_type_get_type(t)==0x11&&
+           il2cpp_class_value_size(il2cpp_class_from_type(t),&align)==sizeof(int32_t))return f;
+      }catch(...){}
+      return nullptr;
+    };
+    try { next.initProperties=Exact(cloth,"InitAnimationProperty",{},"System.Void",false); } catch(...){}
+    try { next.setParameterChange=Exact(cloth,"SetParameterChange",{},"System.Void",false); } catch(...){}
+    try { next.buildAndRun=Exact(cloth,"BuildAndRun",{},"System.Boolean",false); } catch(...){}
+    try { next.disableAutoBuild=Exact(cloth,"DisableAutoBuild",{},"System.Void",false); } catch(...){}
+    try { next.setSkipWriting=Exact(cloth,"SetSkipWriting",{"System.Boolean"},"System.Void",false); } catch(...){}
+    try { next.isCamCulled=Exact(process,"IsCameraCullingInvisible",{},"System.Boolean",false); } catch(...){}
+    try { next.isLodCulled=Exact(process,"IsLodCulled",{},"System.Boolean",false); } catch(...){}
+    try { next.isDistCulled=Exact(process,"IsDistanceCullingInvisible",{},"System.Boolean",false); } catch(...){}
+    try { next.isSkipWriting=Exact(process,"IsSkipWriting",{},"System.Boolean",false); } catch(...){}
+    try { next.isProcessEnable=Exact(process,"get_IsEnable",{},"System.Boolean",false); } catch(...){}
+    try { next.getTeamId=Exact(process,"get_TeamId",{},"System.Int32",false); } catch(...){}
+    try { next.startUse=Exact(process,"StartUse",{},"System.Void",false); } catch(...){}
+    try { next.endUse=Exact(process,"EndUse",{},"System.Void",false); } catch(...){}
+    try {
+      void* it=nullptr;
+      while(auto m=il2cpp_class_get_methods(process,&it)){
+        const char* mn=il2cpp_method_get_name(m);
+        if(mn&&!std::strcmp(mn,"GetClothUpdateMode")&&il2cpp_method_get_param_count(m)==0){next.getUpdateMode=m;break;}
+      }
+    } catch(...){}
+    try {
+      auto magica=FindClass("BeyondDynamicBone","MagicaManager",assemblies,count);
+      auto teamMgr=FindClass("BeyondDynamicBone","TeamManager",assemblies,count);
+      if(magica&&teamMgr){
+        next.teamManager=Exact(magica,"get_Team",{},"BeyondDynamicBone.TeamManager",true);
+        next.teamSetEnable=Exact(teamMgr,"SetEnable",{"System.Int32","System.Boolean"},"System.Void",false);
+        next.containsTeamData=Exact(teamMgr,"ContainsTeamData",{"System.Int32"},"System.Boolean",false);
+        void* it=nullptr;
+        while(auto m=il2cpp_class_get_methods(teamMgr,&it)){
+          const char* mn=il2cpp_method_get_name(m);
+          if(mn&&!std::strcmp(mn,"GetTeamDataRef")&&il2cpp_method_get_param_count(m)==1){next.getTeamDataRef=m;break;}
+        }
+        auto readFlagMask=[&](const char* name) noexcept -> uint64_t {
+          try {
+            auto f=FullResourceReload::Field(teamMgr,name,nullptr,true);
+            if(!f||!il2cpp_field_static_get_value)return 0;
+            auto ft=il2cpp_field_get_type(f);
+            auto fc=ft?il2cpp_class_from_type(ft):nullptr;
+            uint32_t align=0;
+            const size_t sz=fc?il2cpp_class_value_size(fc,&align):0;
+            if(sz==1){uint8_t b=0;il2cpp_field_static_get_value(f,&b);return b<64?(1ULL<<b):0;}
+            if(sz==4){int32_t b=0;il2cpp_field_static_get_value(f,&b);return (b>=0&&b<64)?(1ULL<<b):0;}
+            if(sz==8){uint64_t v=0;il2cpp_field_static_get_value(f,&v);return v<64?(1ULL<<v):v;}
+          }catch(...){}
+          return 0;
+        };
+        next.tdCullMask=readFlagMask("Flag_CameraCullingInvisible")|
+                        readFlagMask("Flag_SkipWriting")|
+                        readFlagMask("Flag_DistanceCullingInvisible")|
+                        readFlagMask("Flag_Lod_LodOut")|
+                        readFlagMask("Flag_Lod_Culled");
+        void* tdClass=nullptr;
+        if(il2cpp_class_get_nested_types){
+          void* nit=nullptr;
+          while(auto nested=il2cpp_class_get_nested_types(teamMgr,&nit)){
+            const char* nn=il2cpp_class_get_name(nested);
+            if(nn&&!std::strcmp(nn,"TeamData")){tdClass=nested;break;}
+          }
+        }
+        if(!tdClass&&next.getTeamDataRef&&il2cpp_method_get_return_type){
+          if(auto rt=il2cpp_method_get_return_type(next.getTeamDataRef))
+            tdClass=il2cpp_class_from_type(rt);
+        }
+        if(!tdClass)tdClass=FindClass("BeyondDynamicBone","TeamData",assemblies,count);
+        if(tdClass){
+          uint32_t align=0;
+          const size_t tdSize=il2cpp_class_value_size(tdClass,&align);
+          constexpr size_t hdr=2*sizeof(void*);
+          auto tdOff=[&](const char* name,size_t elemSize,size_t& out) noexcept -> bool {
+            try {
+              auto f=FullResourceReload::Field(tdClass,name,nullptr);
+              const size_t raw=il2cpp_field_get_offset(f);
+              if(raw>=hdr&&(raw-hdr)+elemSize<=tdSize){out=raw-hdr;return true;}
+            }catch(...){}
+            return false;
+          };
+          if(tdOff("flag",sizeof(uint64_t),next.tdFlagOff)&&
+             tdOff("clothSimulateWeight",sizeof(float),next.tdSimOff)&&
+             tdOff("clothLodFadeWeight",sizeof(float),next.tdFadeOff)&&
+             tdOff("blendWeight",sizeof(float),next.tdBlendOff)&&
+             next.containsTeamData&&next.getTeamDataRef){
+            next.teamDataReady=true;
+            next.hasTdResetSim=tdOff("resetSimulationToAnimationPose",sizeof(int32_t),next.tdResetSimOff);
+          }
+          Log("[GAME-ANIMATION-CLOTH-TEAMDATA] ready=%d size=%zu flagOff=0x%zx simOff=0x%zx fadeOff=0x%zx blendOff=0x%zx resetOff=0x%zx cullMask=0x%llx",
+              int(next.teamDataReady),tdSize,next.tdFlagOff,next.tdSimOff,next.tdFadeOff,next.tdBlendOff,
+              next.hasTdResetSim?next.tdResetSimOff:size_t(0),
+              static_cast<unsigned long long>(next.tdCullMask));
+        }
+      }
+    } catch(...){}
+    try {
+      if(auto behaviour=FindClass("UnityEngine","Behaviour",assemblies,count)){
+        next.behaviourActive=Exact(behaviour,"get_isActiveAndEnabled",{},"System.Boolean",false);
+        next.setBehaviourEnabled=Exact(behaviour,"set_enabled",{"System.Boolean"},"System.Void",false);
+      }
+    } catch(...){}
+    next.updateMode=bindInt32Enum(data,"updateMode");
+    try { next.dataSimulate=FullResourceReload::Field(data,"clothSimulateWeight","System.Single"); } catch(...){}
+    try { next.dataBlend=FullResourceReload::Field(data,"blendWeight","System.Single"); } catch(...){}
+    try { next.resetWhenWeightLow=FullResourceReload::Field(data,"resetSimulationToAnimationPoseWhenWeightLow","System.Boolean"); } catch(...){}
+    try { next.lodProp=FullResourceReload::Field(cloth,"clothAnimatorLODThresholdProperty","System.Int32"); } catch(...){}
+    try { next.abilityLodProp=FullResourceReload::Field(cloth,"clothAnimatorAbilityLODThresholdProperty","System.Int32"); } catch(...){}
+    try { next.dataLod=FullResourceReload::Field(data,"clothAnimatorLODThreshold","System.Int32"); } catch(...){}
+    try { next.dataAbilityLod=FullResourceReload::Field(data,"clothAnimatorAbilityLODThreshold","System.Int32"); } catch(...){}
+    try {
+      auto cullField=FullResourceReload::Field(data,"cullingSettings",nullptr);
+      auto cullType=cullField?il2cpp_field_get_type(cullField):nullptr;
+      if(cullType&&il2cpp_type_get_type(cullType)==0x12){
+        auto cullClass=il2cpp_class_from_type(cullType);
+        next.cullingSettings=cullField;
+        next.cameraCullingMode=bindInt32Enum(cullClass,"cameraCullingMode");
+        next.cameraCullingMethod=bindInt32Enum(cullClass,"cameraCullingMethod");
+        try { next.distanceCullingLength=FullResourceReload::Field(cullClass,"distanceCullingLength","System.Single"); } catch(...){}
+        try { next.useDistanceCulling=FullResourceReload::Field(cullClass,"useDistanceCulling","System.Boolean"); } catch(...){}
+      }
+    }catch(...){}
     api=std::move(next);
   } catch(const std::exception& error) {
     Log("[GAME-ANIMATION-CLOTH-GAP] bind=%s",error.what());
@@ -103,6 +243,24 @@ void Bind(void** assemblies,size_t count) {
 }
 
 struct Weights {float simulate,blend;};
+struct StageOverride {
+  Weights weights{1.f,1.f};
+  int32_t lodThreshold=0;
+  int32_t abilityLodThreshold=0;
+  uint8_t resetWhenWeightLow=0;
+  bool hasLod=false;
+  bool hasAbilityLod=false;
+  bool hasResetLow=false;
+  bool lockedWeight=false;
+  bool runningSynced=false;
+  bool buildRetried=false;
+  bool rebuiltForNormal=false;
+  int notRunningFrames=0;
+  int verifyCountdown=0;
+  int propCheckCountdown=0;
+  Ref cachedProcess;
+  int32_t cachedTeamId=-1;
+};
 struct Chain {
   Ref component;
   std::vector<Ref> roots,ignored;
@@ -112,6 +270,7 @@ struct Chain {
   bool affected=false;
   Backend backend=Backend::Beyond;
   std::vector<Ref> moving;
+  std::optional<StageOverride> stageOverride;
 };
 
 std::vector<Ref> ReadTransforms(void* data,void* field,void* sizeField,void* arrayField,bool keepSlots=false) {
@@ -161,6 +320,14 @@ std::vector<int> ReadMagicaIndices(void* data,void* field) {
 
 bool Descendant(void* target,void* ancestor) {
   if(!target||!ancestor||target==ancestor)return false;
+  if(RuntimeBones::methods.getParentIcall){
+    void* cur=RuntimeBones::methods.getParentIcall(target);
+    for(int depth=0;cur&&depth<64;++depth){
+      if(cur==ancestor)return true;
+      cur=RuntimeBones::methods.getParentIcall(cur);
+    }
+    return false;
+  }
   void* args[]={ancestor};
   return Scalar<unsigned char>(FullResourceReload::api.isChild,target,args)!=0;
 }
@@ -225,6 +392,13 @@ bool MayMove(const Chain& chain,void* bone) {
   return std::any_of(chain.roots.begin(),chain.roots.end(),[&](const Ref& value){return Descendant(bone,value.Get());});
 }
 
+bool IsClothRoot(const Chain& chain,void* bone) {
+  if(chain.backend!=Backend::Beyond)return false;
+  for(const auto& ignored:chain.ignored)
+    if(ignored.Get()==bone||Descendant(bone,ignored.Get()))return false;
+  return std::any_of(chain.roots.begin(),chain.roots.end(),[&](const Ref& value){return value.Get()==bone;});
+}
+
 bool ReadsPose(const Chain& chain,void* bone) {
   if(chain.backend==Backend::Magica&&std::any_of(chain.moving.begin(),chain.moving.end(),
       [&](const Ref& moving){return Descendant(moving.Get(),bone);}))return true;
@@ -243,6 +417,14 @@ Weights Read(void* component,Backend backend=Backend::Beyond) {
 void Write(void* component,Weights weights,Backend backend=Backend::Beyond) {
   il2cpp_field_set_value(component,backend==Backend::Magica?magicaApi.simulate:api.simulate,&weights.simulate);
   il2cpp_field_set_value(component,backend==Backend::Magica?magicaApi.blend:api.blend,&weights.blend);
+  if(backend==Backend::Beyond){
+    // Dirty cached shadow fields so OnDidApplyAnimationProperties commits to SerializeData & SetParameterChange.
+    PhysicsRuntime::ForceDirtyShadowProperties(component);
+    if(PhysicsRuntime::originalApplyAnimProps){
+      PhysicsRuntime::CallOriginalApplyAnimProps(component);
+      return;
+    }
+  }
   // The native property handler commits both values and dirties the solver's
   // parameters through the same path used by animated cloth properties.
   Call(backend==Backend::Magica?magicaApi.apply:api.apply,component);
@@ -280,6 +462,674 @@ void Update(Chain& chain) {
   if(current.blend!=1.f)previous.blend=current.blend;
   chain.restore=previous;
   Write(component,{1.f,1.f},chain.backend);
+}
+
+struct ChainDiag {
+  bool running=false;
+  bool processEnabled=true;
+  bool behaviourEnabled=true;
+  bool camCulled=false;
+  bool lodCulled=false;
+  bool distCulled=false;
+  bool skipWrite=false;
+  bool hasTeamData=false;
+  int32_t updateMode=-1;
+  float simulate=1.f;
+  float blend=1.f;
+  float tdSimulate=-1.f;
+  float tdLodFade=-1.f;
+  float tdBlend=-1.f;
+  uint64_t tdFlag=0;
+};
+
+inline void* CachedTeamManagerForFrame() noexcept {
+  static int cachedFrame=-1;
+  static void* cachedTm=nullptr;
+  const int curFrame=RuntimeShapes::lastFrame;
+  if(cachedFrame==curFrame&&cachedTm)return cachedTm;
+  cachedFrame=curFrame;
+  cachedTm=nullptr;
+  if(!api.teamManager)return nullptr;
+  try { cachedTm=Call(api.teamManager,nullptr); } catch(...) { cachedTm=nullptr; }
+  return cachedTm;
+}
+
+inline void* GetTeamDataPtrById(int32_t tid) noexcept {
+  if(tid<=0||!api.teamDataReady||!api.teamManager||!api.containsTeamData||!api.getTeamDataRef)
+    return nullptr;
+  try {
+    auto tm=CachedTeamManagerForFrame();
+    if(!tm)return nullptr;
+    auto containsFn=reinterpret_cast<unsigned char(*)(void*,int32_t,void*)>(((MInfo*)api.containsTeamData)->mp);
+    if(containsFn){
+      if(!containsFn(tm,tid,api.containsTeamData))return nullptr;
+    }else{
+      void* cArgs[]={&tid};
+      if(!Scalar<unsigned char>(api.containsTeamData,tm,cArgs))return nullptr;
+    }
+    auto fn=reinterpret_cast<void*(*)(void*,int32_t,void*)>(((MInfo*)api.getTeamDataRef)->mp);
+    return fn?fn(tm,tid,api.getTeamDataRef):nullptr;
+  }catch(...){return nullptr;}
+}
+
+inline void* GetTeamDataPtr(void* process) noexcept {
+  if(!process||!api.teamDataReady||!api.getTeamId||!api.teamManager||!api.containsTeamData||!api.getTeamDataRef)
+    return nullptr;
+  try {
+    int32_t tid=Scalar<int32_t>(api.getTeamId,process);
+    return GetTeamDataPtrById(tid);
+  }catch(...){return nullptr;}
+}
+
+inline bool SyncTeamDataPtr(unsigned char* td,float wantSim,float wantBlend,bool* driftedOut=nullptr) noexcept {
+  if(!td)return false;
+  uint64_t flag=0;
+  float curSim=0.f,curFade=0.f,curBlend=0.f;
+  std::memcpy(&flag,td+api.tdFlagOff,sizeof(flag));
+  std::memcpy(&curSim,td+api.tdSimOff,sizeof(curSim));
+  std::memcpy(&curFade,td+api.tdFadeOff,sizeof(curFade));
+  std::memcpy(&curBlend,td+api.tdBlendOff,sizeof(curBlend));
+  bool drifted=false;
+  if(api.tdCullMask&&(flag&api.tdCullMask)!=0){
+    flag&=~api.tdCullMask;
+    std::memcpy(td+api.tdFlagOff,&flag,sizeof(flag));
+    drifted=true;
+  }
+  if(!std::isfinite(curFade)||curFade<0.999f){
+    float one=1.f;
+    std::memcpy(td+api.tdFadeOff,&one,sizeof(one));
+    drifted=true;
+  }
+  if(!std::isfinite(curSim)||curSim<wantSim-0.001f){
+    std::memcpy(td+api.tdSimOff,&wantSim,sizeof(wantSim));
+    drifted=true;
+  }
+  if(!std::isfinite(curBlend)||curBlend<wantBlend-0.01f){
+    std::memcpy(td+api.tdBlendOff,&wantBlend,sizeof(wantBlend));
+    drifted=true;
+  }
+  if(api.hasTdResetSim){
+    int32_t resetVal=0;
+    std::memcpy(&resetVal,td+api.tdResetSimOff,sizeof(resetVal));
+    if(resetVal!=0){
+      resetVal=0;
+      std::memcpy(td+api.tdResetSimOff,&resetVal,sizeof(resetVal));
+      drifted=true;
+    }
+  }
+  if(driftedOut)*driftedOut=drifted;
+  return true;
+}
+
+inline bool SyncTeamDataDirect(void* process,float wantSim,float wantBlend,bool* driftedOut=nullptr) noexcept {
+  return SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtr(process)),wantSim,wantBlend,driftedOut);
+}
+
+inline ChainDiag InspectChain(const Chain& chain) noexcept {
+  ChainDiag d;
+  auto comp=chain.component.Get();
+  if(!RuntimeShapes::Alive(comp))return d;
+  try {
+    const auto w=Read(comp,chain.backend);
+    d.simulate=w.simulate;
+    d.blend=w.blend;
+    d.running=Running(chain);
+    if(api.behaviourActive)d.behaviourEnabled=Scalar<unsigned char>(api.behaviourActive,comp)!=0;
+    if(chain.backend==Backend::Beyond){
+      auto process=Ref::Make(Call(api.process,comp),false);
+      if(process.Get()){
+        if(api.isProcessEnable)d.processEnabled=Scalar<unsigned char>(api.isProcessEnable,process.Get())!=0;
+        if(api.isCamCulled)d.camCulled=Scalar<unsigned char>(api.isCamCulled,process.Get())!=0;
+        if(api.isLodCulled)d.lodCulled=Scalar<unsigned char>(api.isLodCulled,process.Get())!=0;
+        if(api.isDistCulled)d.distCulled=Scalar<unsigned char>(api.isDistCulled,process.Get())!=0;
+        if(api.isSkipWriting)d.skipWrite=Scalar<unsigned char>(api.isSkipWriting,process.Get())!=0;
+        if(api.getUpdateMode)d.updateMode=Scalar<int32_t>(api.getUpdateMode,process.Get());
+        if(auto td=static_cast<unsigned char*>(GetTeamDataPtr(process.Get()))){
+          d.hasTeamData=true;
+          std::memcpy(&d.tdFlag,td+api.tdFlagOff,sizeof(d.tdFlag));
+          std::memcpy(&d.tdSimulate,td+api.tdSimOff,sizeof(d.tdSimulate));
+          std::memcpy(&d.tdLodFade,td+api.tdFadeOff,sizeof(d.tdLodFade));
+          std::memcpy(&d.tdBlend,td+api.tdBlendOff,sizeof(d.tdBlend));
+        }
+      }
+    }
+  }catch(...){}
+  return d;
+}
+
+inline void SetSkipWriting(void* comp,bool skip) noexcept {
+  if(!api.setSkipWriting||!RuntimeShapes::Alive(comp))return;
+  try {
+    unsigned char v=skip?1:0;
+    void* args[]={&v};
+    Call(api.setSkipWriting,comp,args);
+  }catch(...){}
+}
+
+struct StandInConfigResult {
+  size_t total=0;
+  size_t vanilla=0;
+  size_t modeChanged=0;
+  size_t cullChanged=0;
+  size_t lodChanged=0;
+  size_t rebuilt=0;
+  size_t runningAlready=0;
+};
+
+// Rebuilds a spawned stand-in BeyondBoneCloth component so ClothProcess bakes
+// updateMode=Normal (0) instead of AnimatorLinkage (10), which otherwise stalls at dt=0
+// when there is no RuntimeAnimatorController. Works identically for both vanilla AND
+// authored extra-skeleton (__EFF_*) chains!
+inline bool RebuildStandInClothComponent(void* component,bool authored,StandInConfigResult* stats=nullptr) noexcept {
+  if(!RuntimeShapes::Alive(component))return false;
+  constexpr int32_t kStandInLodThreshold=999;
+  try {
+    // 1. Disable component first so OnDisable() tears down any half-built AnimatorLinkage ClothProcess.
+    if(api.setBehaviourEnabled){
+      unsigned char off=0;
+      void* offArgs[]={&off};
+      try{Call(api.setBehaviourEnabled,component,offArgs);}catch(...){}
+    }
+    if(api.endUse){
+      try{
+        auto proc=Ref::Make(Call(api.process,component),false);
+        if(proc.Get())Call(api.endUse,proc.Get());
+      }catch(...){}
+    }
+
+    // 2. Patch SerializeData BEFORE BuildAndRun so ClothProcess initializes with Normal (0) updateMode.
+    float targetBlend=1.f;
+    auto data=Ref::Make(Call(api.data,component),false);
+    if(data.Get()){
+      if(api.updateMode){
+        int32_t mode=0;
+        il2cpp_field_get_value(data.Get(),api.updateMode,&mode);
+        if(mode!=0){
+          int32_t normal=0;
+          il2cpp_field_set_value(data.Get(),api.updateMode,&normal);
+          if(stats)++stats->modeChanged;
+        }
+      }
+      if(api.cullingSettings){
+        void* culling=nullptr;
+        il2cpp_field_get_value(data.Get(),api.cullingSettings,&culling);
+        if(culling){
+          if(api.cameraCullingMode){
+            int32_t cullMode=0;
+            il2cpp_field_get_value(culling,api.cameraCullingMode,&cullMode);
+            if(cullMode!=0){
+              int32_t off=0;
+              il2cpp_field_set_value(culling,api.cameraCullingMode,&off);
+              if(stats)++stats->cullChanged;
+            }
+          }
+          // ClothProcess.UpdateCullingAnimatorAndRenderers only binds interlockingAnimator (+0x3c8)
+          // when cameraCullingMode==30 || cameraCullingMethod==0 (AutomaticRenderer) || updateMode==10!
+          // Setting cameraCullingMethod=0 guarantees interlockingAnimator is non-null under updateMode=Normal(0),
+          // preventing CameraCullingPostProcess from raising Flag_Lod_LodOut and fading clothLodFadeWeight to 0.
+          if(api.cameraCullingMethod){
+            int32_t method=0;
+            il2cpp_field_get_value(culling,api.cameraCullingMethod,&method);
+            if(method!=0){
+              int32_t autoRenderer=0;
+              il2cpp_field_set_value(culling,api.cameraCullingMethod,&autoRenderer);
+              if(stats)++stats->cullChanged;
+            }
+          }
+          if(api.useDistanceCulling){
+            uint8_t useDist=0;
+            il2cpp_field_get_value(culling,api.useDistanceCulling,&useDist);
+            if(useDist!=0){
+              uint8_t off=0;
+              il2cpp_field_set_value(culling,api.useDistanceCulling,&off);
+            }
+          }
+          if(api.distanceCullingLength){
+            float dl=0.f;
+            il2cpp_field_get_value(culling,api.distanceCullingLength,&dl);
+            if(dl>0.f){
+              float zero=0.f;
+              il2cpp_field_set_value(culling,api.distanceCullingLength,&zero);
+            }
+          }
+        }
+      }
+      if(api.dataLod){
+        int32_t lod=0;
+        il2cpp_field_get_value(data.Get(),api.dataLod,&lod);
+        if(lod<kStandInLodThreshold){
+          int32_t hi=kStandInLodThreshold;
+          il2cpp_field_set_value(data.Get(),api.dataLod,&hi);
+          if(stats)++stats->lodChanged;
+        }
+      }
+      if(api.dataAbilityLod){
+        int32_t alod=0;
+        il2cpp_field_get_value(data.Get(),api.dataAbilityLod,&alod);
+        if(alod<kStandInLodThreshold){
+          int32_t hi=kStandInLodThreshold;
+          il2cpp_field_set_value(data.Get(),api.dataAbilityLod,&hi);
+        }
+      }
+      if(api.resetWhenWeightLow){
+        uint8_t off=0;
+        il2cpp_field_set_value(data.Get(),api.resetWhenWeightLow,&off);
+      }
+      if(api.dataSimulate){
+        float one=1.f;
+        il2cpp_field_set_value(data.Get(),api.dataSimulate,&one);
+      }
+      if(api.dataBlend){
+        if(authored){
+          float curBlend=1.f;
+          il2cpp_field_get_value(data.Get(),api.dataBlend,&curBlend);
+          targetBlend=(std::isfinite(curBlend)&&curBlend>0.05f)?std::clamp(curBlend,0.05f,1.f):1.f;
+        }
+        il2cpp_field_set_value(data.Get(),api.dataBlend,&targetBlend);
+      }
+    }
+    if(api.lodProp){
+      int32_t hi=kStandInLodThreshold;
+      il2cpp_field_set_value(component,api.lodProp,&hi);
+    }
+    if(api.abilityLodProp){
+      int32_t hi=kStandInLodThreshold;
+      il2cpp_field_set_value(component,api.abilityLodProp,&hi);
+    }
+    if(api.disableAutoBuild)try{Call(api.disableAutoBuild,component);}catch(...){}
+    if(api.initProperties)try{Call(api.initProperties,component);}catch(...){}
+
+    // 3. Re-enable and explicitly BuildAndRun with Normal updateMode!
+    if(api.setBehaviourEnabled){
+      unsigned char on=1;
+      void* onArgs[]={&on};
+      try{Call(api.setBehaviourEnabled,component,onArgs);}catch(...){}
+    }
+    bool built=false;
+    if(api.buildAndRun){
+      try{built=Scalar<unsigned char>(api.buildAndRun,component)!=0;}catch(...){}
+    }
+    PhysicsRuntime::ForceSetWeightIgnorePlaying(component,1.f);
+    try{Write(component,{1.f,targetBlend},Backend::Beyond);}catch(...){}
+    SetSkipWriting(component,false);
+    if(api.setParameterChange)try{Call(api.setParameterChange,component);}catch(...){}
+    try{
+      auto proc=Ref::Make(Call(api.process,component),false);
+      if(proc.Get())SyncTeamDataDirect(proc.Get(),1.f,targetBlend);
+    }catch(...){}
+    if(built&&stats)++stats->rebuilt;
+    return built;
+  }catch(...){
+    return false;
+  }
+}
+
+// Keep stage-owned BeyondBoneCloth chains (both vanilla AND authored extra skeletons)
+// pinned at full simulation weight and un-culled LOD continuously across Cross-Frame jobs,
+// restoring original fields only when the stage stops.
+inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
+  if(chain.backend!=Backend::Beyond){
+    if(chain.eligible)Update(chain);
+    return;
+  }
+  auto comp=chain.component.Get();
+  if(!RuntimeShapes::Alive(comp))return;
+  const bool forceSimWeight=isSpawned||chain.eligible;
+  const bool forceFullBlend=(!chain.authored)&&forceSimWeight;
+  constexpr int32_t kStageLodThreshold=999;
+
+  if(!chain.stageOverride){
+    StageOverride ov;
+    ov.weights=Read(comp,Backend::Beyond);
+    if(api.lodProp){
+      il2cpp_field_get_value(comp,api.lodProp,&ov.lodThreshold);
+      ov.hasLod=true;
+    }
+    if(api.abilityLodProp){
+      il2cpp_field_get_value(comp,api.abilityLodProp,&ov.abilityLodThreshold);
+      ov.hasAbilityLod=true;
+    }
+    auto data=Ref::Make(Call(api.data,comp),false);
+    if(data.Get()&&api.resetWhenWeightLow){
+      il2cpp_field_get_value(data.Get(),api.resetWhenWeightLow,&ov.resetWhenWeightLow);
+      ov.hasResetLow=true;
+    }
+    const float initWantBlend=forceFullBlend?1.f:((std::isfinite(ov.weights.blend)&&ov.weights.blend>0.05f)?std::clamp(ov.weights.blend,0.05f,1.f):1.f);
+    if(forceSimWeight){
+      PhysicsRuntime::LockStageWeight(comp,std::isfinite(ov.weights.simulate)?ov.weights.simulate:1.f,initWantBlend);
+      ov.lockedWeight=true;
+    }
+    chain.stageOverride=ov;
+  }
+
+  auto& ov=*chain.stageOverride;
+  const float wantBlend=forceFullBlend?1.f:((std::isfinite(ov.weights.blend)&&ov.weights.blend>0.05f)?std::clamp(ov.weights.blend,0.05f,1.f):1.f);
+  const float minWantBlend=forceFullBlend?0.999f:std::min(wantBlend,0.999f)*0.95f;
+  // Steady-state zero-boxing fast path: sync live TeamData via cached teamId + direct mp
+  // (zero il2cpp_runtime_invoke, zero GC boxing, zero GCHandle churn across ~95 chains/frame!).
+  if(ov.runningSynced&&ov.verifyCountdown>0){
+    --ov.verifyCountdown;
+    bool drifted=false;
+    if(--ov.propCheckCountdown<=0){
+      ov.propCheckCountdown=8;
+      if(api.lodProp){
+        int32_t cur=0;
+        il2cpp_field_get_value(comp,api.lodProp,&cur);
+        if(cur<kStageLodThreshold)drifted=true;
+      }
+      if(!drifted&&api.abilityLodProp){
+        int32_t cur=0;
+        il2cpp_field_get_value(comp,api.abilityLodProp,&cur);
+        if(cur<kStageLodThreshold)drifted=true;
+      }
+      if(!drifted&&forceSimWeight){
+        const auto cur=Read(comp,Backend::Beyond);
+        if(!std::isfinite(cur.simulate)||cur.simulate<0.999f||
+           !std::isfinite(cur.blend)||cur.blend<minWantBlend)
+          drifted=true;
+      }
+    }
+    if(!drifted&&forceSimWeight&&api.teamDataReady){
+      bool synced=false;
+      if(ov.cachedTeamId>0&&ov.cachedProcess.Get()){
+        if(auto td=static_cast<unsigned char*>(GetTeamDataPtrById(ov.cachedTeamId))){
+          // SyncTeamDataPtr repairs cull/fade/sim/blend directly in TeamData memory.
+          // Do NOT fall through to the slow SerializeData path for transient cull/fade clears!
+          SyncTeamDataPtr(td,1.f,wantBlend,nullptr);
+          synced=true;
+        }else{
+          ov.cachedTeamId=-1;
+          ov.cachedProcess={};
+        }
+      }
+      if(!synced){
+        try{
+          auto proc=Ref::Make(Call(api.process,comp),false);
+          if(proc.Get()){
+            int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
+            if(tid>0){
+              ov.cachedProcess=Ref::Make(proc.Get(),true);
+              ov.cachedTeamId=tid;
+            }
+            if(!SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtrById(tid)),1.f,wantBlend,nullptr))
+              drifted=true;
+          }else{
+            drifted=true;
+          }
+        }catch(...){drifted=true;}
+      }
+    }
+    if(!drifted)return;
+  }
+
+  const bool running=Running(chain);
+  if(!running){
+    ov.runningSynced=false;
+    ov.verifyCountdown=0;
+    ov.propCheckCountdown=0;
+    ov.cachedTeamId=-1;
+    ov.cachedProcess={};
+    ++ov.notRunningFrames;
+    if(isSpawned&&!ov.rebuiltForNormal&&ov.notRunningFrames==15){
+      ov.rebuiltForNormal=true;
+      ov.buildRetried=true;
+      const bool ok=RebuildStandInClothComponent(comp,chain.authored);
+      Log("[STAGE-CLOTH-RETRY] component=%p authored=%d rebuildOk=%d",comp,int(chain.authored),int(ok));
+    }
+    return;
+  }
+
+  // If a spawned stand-in ClothProcess baked AnimatorLinkage (10) at Instantiate time,
+  // rebuild it ONCE with Normal (0) so BeyondDynamicBone steps with real dt instead of 0!
+  if(isSpawned&&!ov.rebuiltForNormal&&api.getUpdateMode){
+    try{
+      auto proc=Ref::Make(Call(api.process,comp),false);
+      if(proc.Get()){
+        const int32_t curMode=Scalar<int32_t>(api.getUpdateMode,proc.Get());
+        ov.rebuiltForNormal=true;
+        if(curMode==10){
+          const bool ok=RebuildStandInClothComponent(comp,chain.authored);
+          ov.runningSynced=false;
+          ov.verifyCountdown=0;
+          Log("[STAGE-CLOTH-REBUILD] component=%p authored=%d prevMode=%d ok=%d",
+              comp,int(chain.authored),int(curMode),int(ok));
+          return;
+        }
+      }
+    }catch(...){}
+  }
+
+  bool dirty=false;
+  const bool firstRunningSync=!ov.runningSynced;
+  static uint32_t verifyStagger=0;
+  ov.verifyCountdown=120+int((verifyStagger++*17u)%60u);
+  auto data=Ref::Make(Call(api.data,comp),false);
+
+  if(api.lodProp){
+    int32_t cur=0;
+    il2cpp_field_get_value(comp,api.lodProp,&cur);
+    if(cur<kStageLodThreshold){
+      int32_t hi=kStageLodThreshold;
+      il2cpp_field_set_value(comp,api.lodProp,&hi);
+      if(data.Get()&&api.dataLod)il2cpp_field_set_value(data.Get(),api.dataLod,&hi);
+      dirty=true;
+    }
+  }
+  if(api.abilityLodProp){
+    int32_t cur=0;
+    il2cpp_field_get_value(comp,api.abilityLodProp,&cur);
+    if(cur<kStageLodThreshold){
+      int32_t hi=kStageLodThreshold;
+      il2cpp_field_set_value(comp,api.abilityLodProp,&hi);
+      if(data.Get()&&api.dataAbilityLod)il2cpp_field_set_value(data.Get(),api.dataAbilityLod,&hi);
+      dirty=true;
+    }
+  }
+
+  if(isSpawned&&data.Get()){
+    if(api.updateMode){
+      int32_t mode=0;
+      il2cpp_field_get_value(data.Get(),api.updateMode,&mode);
+      if(mode==10){
+        int32_t normal=0;
+        il2cpp_field_set_value(data.Get(),api.updateMode,&normal);
+        dirty=true;
+      }
+    }
+    if(api.cullingSettings){
+      void* culling=nullptr;
+      il2cpp_field_get_value(data.Get(),api.cullingSettings,&culling);
+      if(culling){
+        if(api.cameraCullingMode){
+          int32_t cm=0;
+          il2cpp_field_get_value(culling,api.cameraCullingMode,&cm);
+          if(cm!=0){
+            int32_t off=0;
+            il2cpp_field_set_value(culling,api.cameraCullingMode,&off);
+            dirty=true;
+          }
+        }
+        if(api.cameraCullingMethod){
+          int32_t m=0;
+          il2cpp_field_get_value(culling,api.cameraCullingMethod,&m);
+          if(m!=0){
+            int32_t autoRenderer=0;
+            il2cpp_field_set_value(culling,api.cameraCullingMethod,&autoRenderer);
+            dirty=true;
+          }
+        }
+        if(api.useDistanceCulling){
+          uint8_t useDist=0;
+          il2cpp_field_get_value(culling,api.useDistanceCulling,&useDist);
+          if(useDist!=0){
+            uint8_t off=0;
+            il2cpp_field_set_value(culling,api.useDistanceCulling,&off);
+            dirty=true;
+          }
+        }
+        if(api.distanceCullingLength){
+          float dl=0.f;
+          il2cpp_field_get_value(culling,api.distanceCullingLength,&dl);
+          if(dl>0.f){
+            float zero=0.f;
+            il2cpp_field_set_value(culling,api.distanceCullingLength,&zero);
+            dirty=true;
+          }
+        }
+      }
+    }
+  }
+
+  if(forceSimWeight){
+    if(data.Get()&&api.resetWhenWeightLow){
+      uint8_t cur=0;
+      il2cpp_field_get_value(data.Get(),api.resetWhenWeightLow,&cur);
+      if(cur!=0){
+        uint8_t off=0;
+        il2cpp_field_set_value(data.Get(),api.resetWhenWeightLow,&off);
+        dirty=true;
+      }
+    }
+    const auto cur=Read(comp,Backend::Beyond);
+    if(firstRunningSync||!std::isfinite(cur.simulate)||cur.simulate<0.999f){
+      if(!PhysicsRuntime::ForceSetWeightIgnorePlaying(comp,1.f)){
+        float one=1.f;
+        il2cpp_field_set_value(comp,api.simulate,&one);
+      }
+      if(data.Get()&&api.dataSimulate){
+        float one=1.f;
+        il2cpp_field_set_value(data.Get(),api.dataSimulate,&one);
+      }
+      dirty=true;
+    }
+    if(firstRunningSync||!std::isfinite(cur.blend)||cur.blend<wantBlend-0.01f){
+      float b=wantBlend;
+      il2cpp_field_set_value(comp,api.blend,&b);
+      if(data.Get()&&api.dataBlend)il2cpp_field_set_value(data.Get(),api.dataBlend,&b);
+      dirty=true;
+    }
+  }
+
+  if(firstRunningSync||dirty){
+    if(isSpawned){
+      if(api.behaviourActive&&api.setBehaviourEnabled&&!Scalar<unsigned char>(api.behaviourActive,comp)){
+        unsigned char on=1;
+        void* enArgs[]={&on};
+        try{Call(api.setBehaviourEnabled,comp,enArgs);}catch(...){}
+      }
+      if(api.isProcessEnable){
+        auto proc=Ref::Make(Call(api.process,comp),false);
+        if(proc.Get()&&!Scalar<unsigned char>(api.isProcessEnable,proc.Get())){
+          if(api.startUse)try{Call(api.startUse,proc.Get());}catch(...){}
+          if(api.getTeamId&&api.teamManager&&api.teamSetEnable){
+            try{
+              int32_t tid=Scalar<int32_t>(api.getTeamId,proc.Get());
+              if(tid>0){
+                if(auto tm=Call(api.teamManager,nullptr)){
+                  unsigned char on=1;
+                  void* tArgs[]={&tid,&on};
+                  Call(api.teamSetEnable,tm,tArgs);
+                }
+              }
+            }catch(...){}
+          }
+        }
+      }
+      SetSkipWriting(comp,false);
+    }
+    // Always dirty shadow fields before OnDidApplyAnimationProperties so SerializeData + SetParameterChange commit!
+    PhysicsRuntime::ForceDirtyShadowProperties(comp);
+    if(PhysicsRuntime::originalApplyAnimProps)PhysicsRuntime::CallOriginalApplyAnimProps(comp);
+    else try{Call(api.apply,comp);}catch(...){}
+    if(api.setParameterChange)try{Call(api.setParameterChange,comp);}catch(...){}
+    if(forceSimWeight&&api.teamDataReady){
+      try{
+        auto proc=Ref::Make(Call(api.process,comp),false);
+        if(proc.Get()){
+          int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
+          if(tid>0){
+            ov.cachedProcess=Ref::Make(proc.Get(),true);
+            ov.cachedTeamId=tid;
+          }
+          SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtrById(tid)),1.f,wantBlend);
+        }
+      }catch(...){}
+    }
+    ov.runningSynced=true;
+    ov.propCheckCountdown=8;
+  }
+}
+
+inline void RestoreStageOverride(Chain& chain) noexcept {
+  if(chain.backend!=Backend::Beyond){
+    try{Restore(chain);}catch(...){}
+    return;
+  }
+  auto saved=std::exchange(chain.stageOverride,std::nullopt);
+  if(!saved)return;
+  auto comp=chain.component.Get();
+  std::optional<float> latestGameWeight;
+  if(saved->lockedWeight)latestGameWeight=PhysicsRuntime::UnlockStageWeight(comp);
+  if(!RuntimeShapes::Alive(comp))return;
+  try {
+    auto data=Ref::Make(Call(api.data,comp),false);
+    if(saved->hasLod&&api.lodProp){
+      int32_t v=saved->lodThreshold;
+      il2cpp_field_set_value(comp,api.lodProp,&v);
+      if(data.Get()&&api.dataLod)il2cpp_field_set_value(data.Get(),api.dataLod,&v);
+    }
+    if(saved->hasAbilityLod&&api.abilityLodProp){
+      int32_t v=saved->abilityLodThreshold;
+      il2cpp_field_set_value(comp,api.abilityLodProp,&v);
+      if(data.Get()&&api.dataAbilityLod)il2cpp_field_set_value(data.Get(),api.dataAbilityLod,&v);
+    }
+    if(saved->hasResetLow&&data.Get()&&api.resetWhenWeightLow){
+      uint8_t v=saved->resetWhenWeightLow;
+      il2cpp_field_set_value(data.Get(),api.resetWhenWeightLow,&v);
+    }
+    if(saved->lockedWeight){
+      float restoreSim=latestGameWeight.value_or(saved->weights.simulate);
+      if(std::isfinite(restoreSim)){
+        if(!PhysicsRuntime::ForceSetWeightIgnorePlaying(comp,restoreSim))
+          il2cpp_field_set_value(comp,api.simulate,&restoreSim);
+        if(data.Get()&&api.dataSimulate)il2cpp_field_set_value(data.Get(),api.dataSimulate,&restoreSim);
+      }
+      if(std::isfinite(saved->weights.blend)){
+        float b=saved->weights.blend;
+        il2cpp_field_set_value(comp,api.blend,&b);
+        if(data.Get()&&api.dataBlend)il2cpp_field_set_value(data.Get(),api.dataBlend,&b);
+      }
+    }
+    PhysicsRuntime::ForceDirtyShadowProperties(comp);
+    if(PhysicsRuntime::originalApplyAnimProps)PhysicsRuntime::CallOriginalApplyAnimProps(comp);
+    else try{Call(api.apply,comp);}catch(...){}
+    if(api.setParameterChange)try{Call(api.setParameterChange,comp);}catch(...){}
+  }catch(...){}
+}
+
+// Spawned stand-in character prefabs (and extra generated skeletons) have no gameplay
+// Entity/LOD/AnimatorController. Rebuild every BeyondBoneCloth (vanilla + authored __EFF_*)
+// cleanly with updateMode=Normal (0), culling=Off, LOD=999, and full simulation weight!
+inline StandInConfigResult ConfigureStandInCloth(void* owner) noexcept {
+  StandInConfigResult stats;
+  if(!RuntimeShapes::Alive(owner)||!api.type.Get()||!FullResourceReload::api.components)return stats;
+  try {
+    unsigned char includeInactive=1;
+    void* args[]={api.type.Get(),&includeInactive};
+    auto components=Ref::Make(Call(FullResourceReload::api.components,owner,args),false);
+    for(auto component:FullResourceReload::ReferenceArray(components.Get())){
+      if(!RuntimeShapes::Alive(component))continue;
+      ++stats.total;
+      const bool authored=PhysicsRuntime::IsAuthoredGroup(component);
+      if(!authored)++stats.vanilla;
+      RebuildStandInClothComponent(component,authored,&stats);
+      auto process=Ref::Make(Call(api.process,component),false);
+      if(process.Get()&&Scalar<unsigned char>(api.running,process.Get()))++stats.runningAlready;
+    }
+  }catch(const std::exception& error){
+    Log("[STAGE-CLOTH-GAP] configure stand-in=%s",error.what());
+  }
+  return stats;
 }
 
 // Only the native Transform jobs borrow the authored pose. Timeline, Animator,
@@ -343,30 +1193,50 @@ struct JobScope {
 };
 
 struct ProjectedTransforms {
-  std::vector<Input> restore;
+  struct Saved {
+    void* transform=nullptr;
+    EiemAuthorBoneAnimation::TransformSample pose{};
+    bool scaleChanged=false;
+  };
+  static std::vector<Saved>& Scratch() noexcept {
+    static thread_local std::vector<Saved> buf;
+    return buf;
+  }
+  size_t base=0;
   size_t applied=0;
 
   template<class ReadPose>
   void Apply(const Projection& active,bool writing,const ReadPose& readPose) {
+    auto& restore=Scratch();
+    base=restore.size();
     const auto& inputs=active.inputs;
-    restore.reserve(inputs.size());
+    if(restore.capacity()<base+inputs.size())restore.reserve(base+inputs.size());
     for(const auto& input:inputs){
       auto transform=input.transform.Get();
       Require(RuntimeShapes::Alive(transform),"display cloth Transform retired");
       const auto current=readPose(transform);
-      if(current==input.pose&&(!writing||!active.outputs.count(transform)))continue;
-      restore.push_back({input.transform,current});
+      const bool differs=(current!=input.pose);
+      if(!differs&&(!writing||!active.outputs.count(transform)))continue;
+      const bool scaleDiffers=current[7]!=input.pose[7]||current[8]!=input.pose[8]||current[9]!=input.pose[9];
+      restore.push_back({transform,current,scaleDiffers});
       ++applied;
-      if(current!=input.pose)RuntimeBones::Write(transform,input.pose);
+      if(differs){
+        if(scaleDiffers)RuntimeBones::Write(transform,input.pose);
+        else RuntimeBones::WriteLocalPosRot(transform,input.pose);
+      }
     }
   }
 
   ~ProjectedTransforms(){
+    auto& restore=Scratch();
     while(applied)try{
-      const auto& input=restore[--applied];
-      if(auto transform=input.transform.Get();RuntimeShapes::Alive(transform))
-        RuntimeBones::Write(transform,input.pose);
+      const auto& saved=restore[base+(--applied)];
+      if(RuntimeShapes::Alive(saved.transform)){
+        if(saved.scaleChanged)RuntimeBones::Write(saved.transform,saved.pose);
+        else RuntimeBones::WriteLocalPosRot(saved.transform,saved.pose);
+      }
     }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] restore display pose=%s",error.what());}
+    restore.resize(base);
   }
 };
 
@@ -433,10 +1303,25 @@ JobHandle ReadTransform(void* manager,JobHandle dependency,void* method) {
   return originalRead(manager,dependency,method);
 }
 
+bool (*needSpawnWriteSample)() noexcept=nullptr;
+void (*onSpawnWriteSample)() noexcept=nullptr;
+
 JobHandle WriteManagedTransform(TransformJob write,void* manager,JobHandle dependency,void* method) {
-  if(!projection||projection->writing)return write(manager,dependency,method);
+  if(!projection||projection->writing){
+    auto handle=write(manager,dependency,method);
+    if(!projection&&needSpawnWriteSample&&onSpawnWriteSample&&needSpawnWriteSample()){
+      Complete(handle);
+      onSpawnWriteSample();
+    }
+    return handle;
+  }
   JobScope scope(projection->writing);
-  return write(manager,dependency,method);
+  auto handle=write(manager,dependency,method);
+  if(needSpawnWriteSample&&onSpawnWriteSample&&needSpawnWriteSample()){
+    Complete(handle);
+    onSpawnWriteSample();
+  }
+  return handle;
 }
 
 JobHandle WriteTransform(void* manager,JobHandle dependency,void* method) {
@@ -491,6 +1376,10 @@ void ScheduleWrite(void* params,void* array,JobHandle* result) {
     }
   }
   schedule();
+  if(!projection&&needSpawnWriteSample&&onSpawnWriteSample&&needSpawnWriteSample()){
+    Complete(*result);
+    onSpawnWriteSample();
+  }
 }
 
 bool CanProject() {

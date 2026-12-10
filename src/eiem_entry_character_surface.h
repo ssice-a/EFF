@@ -54,7 +54,7 @@ void CopyPerDraw(void* source,void* target) {
 }
 
 void Set(void* renderer,int index,const PerDraw* value){
-  if(index==slot&&value&&GetCurrentThreadId()==mainThread.load(std::memory_order_relaxed)&&overlay.mask){
+  if(GetCurrentThreadId()==mainThread.load(std::memory_order_relaxed)&&overlay.mask&&index==slot&&value){
     auto found=outputs.find(renderer);
     if(found!=outputs.end()&&found->second.renderer.Get()==renderer){
       auto next=*value;

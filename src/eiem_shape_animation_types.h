@@ -3,8 +3,18 @@
 struct ShapeAnimation {
  struct NativeOutput {std::string hierarchy,file,asset,revision;std::function<std::shared_ptr<const EiemInputSpanView::View>()> open;};
  std::vector<NativeOutput> nativeOutputs;
+ struct AudioTrack {
+  std::string resource;
+  std::filesystem::path filePath;
+  std::string fingerprint;
+  float volume = 1.f;
+  double offset = 0.0;
+  bool muteGameBgm = false;
+ };
  std::string id,label,speedVariable;EiemKeyChord key{};double duration=0,speed=1;bool loop=true,autoplay=false,gameClock=false,clipClock=false;
  bool DrivesGameRig()const noexcept{return gameClock||clipClock;}
+ bool HasCamera()const noexcept{return camera.has_value();}
+ bool HasAudio()const noexcept{return audio.has_value();}
  std::map<std::string,std::vector<float>> tracks;
  struct BoneTrack {std::string skeleton,path;std::vector<std::array<float,10>> samples;size_t channel=0;size_t node=SIZE_MAX;};
  std::vector<BoneTrack> boneTracks;
@@ -14,11 +24,19 @@ struct ShapeAnimation {
  std::map<std::string,size_t> scalarChannels;
  struct FaceTrack {std::string skeleton,control;std::vector<float> samples;size_t channel=0;};
  std::vector<FaceTrack> faceTracks;
+ std::optional<EiemCameraAnimation::Track> camera;
+ std::optional<AudioTrack> audio;
  bool SamplesActive()const noexcept{return !sampleSource||sampleSource->Active();}
  const std::vector<float>& ScalarSamples(const std::string& name,const EiemAnimationSamples::Data* data)const{return data?data->scalar.at(scalarChannels.at(name)):tracks.at(name);}
  const std::vector<float>& FaceSamples(const FaceTrack& track,const EiemAnimationSamples::Data* data)const{return data?data->scalar.at(track.channel):track.samples;}
  const std::vector<std::array<float,10>>& BoneSamples(const BoneTrack& track,const EiemAnimationSamples::Data* data)const{return data?data->bone.at(track.channel):track.samples;}
  const std::vector<std::array<float,10>>& TransformSamples(const TransformTrack& track,const EiemAnimationSamples::Data* data)const{return data?data->bone.at(track.channel):track.samples;}
+ const std::vector<std::array<float,10>>& CameraTransforms(const EiemAnimationSamples::Data* data)const{return data?data->bone.at(camera->transformChannel):camera->transforms;}
+ const std::vector<float>& CameraFovs(const EiemAnimationSamples::Data* data)const{return data?data->scalar.at(camera->fovChannel):camera->fovs;}
+ const std::vector<float>* CameraNears(const EiemAnimationSamples::Data* data)const{
+  if(!camera||!camera->HasNear())return nullptr;
+  return data?&data->scalar.at(camera->nearChannel):&camera->nears;
+ }
 };
 inline std::pair<std::string,ShapeAnimation> DecodeShapeAnimation(const Resource& resource){
  Require(resource.kind==8&&resource.blocks.size()==1&&resource.blocks.count("@shape-animation"),"shape animation resource layout");

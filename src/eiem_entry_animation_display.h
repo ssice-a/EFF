@@ -9,7 +9,8 @@ using EiemAuthorBoneAnimation::TransformSample;
 
 struct Api {
   void *transformClass=nullptr,*setArrayItem=nullptr,*cloneArray=nullptr;
-  void *culling=nullptr,*setCulling=nullptr;
+  void *culling=nullptr,*setCulling=nullptr,*setActive=nullptr;
+  void *getLocalPos=nullptr,*getLocalRot=nullptr,*getLocalScale=nullptr;
 } api;
 using GetBones=void*(*)(void*);
 using SetBones=void(*)(void*,void*);
@@ -34,12 +35,16 @@ struct Palette {
   bool dirty=false;
 };
 std::map<void*,Palette*> installed;
+std::atomic<bool> hasInstalled{false};
+uint64_t topologyRevision=0;
+uint64_t TopologyRevision() noexcept {return topologyRevision;}
 
 bool OnUnityThread() noexcept {
   return GetCurrentThreadId()==RuntimeShapes::visibilityThread.load(std::memory_order_relaxed);
 }
 
 void* GetNativeBones(void* renderer) {
+  if(!hasInstalled.load(std::memory_order_relaxed))return originalGet(renderer);
   if(OnUnityThread()&&!RuntimeShapes::scope){
     auto found=installed.find(renderer);
     if(found!=installed.end()&&found->second->installed)try{return Call(api.cloneArray,found->second->native.Get());}
@@ -49,6 +54,7 @@ void* GetNativeBones(void* renderer) {
 }
 
 float GetNativeWeight(void* renderer,int index) {
+  if(!hasInstalled.load(std::memory_order_relaxed))return originalGetWeight(renderer,index);
   if(OnUnityThread()&&!RuntimeShapes::scope){
     auto binding=installed.find(renderer);
     if(binding!=installed.end()){
@@ -60,6 +66,7 @@ float GetNativeWeight(void* renderer,int index) {
 }
 
 void SetNativeWeight(void* renderer,int index,float value) {
+  if(!hasInstalled.load(std::memory_order_relaxed)){originalSetWeight(renderer,index,value);return;}
   if(OnUnityThread()&&!RuntimeShapes::scope){
     auto binding=installed.find(renderer);
     if(binding!=installed.end()){
@@ -74,10 +81,15 @@ void SetNativeWeight(void* renderer,int index,float value) {
 }
 
 bool SamePalette(void* left,void* right) {
-  return left==right||(left&&right&&FullResourceReload::ReferenceArray(left)==FullResourceReload::ReferenceArray(right));
+  if(left==right)return true;
+  if(!left||!right)return false;
+  size_t n1=0,n2=0;
+  if(!ArrayLength(left,&n1)||!ArrayLength(right,&n2)||n1!=n2)return false;
+  return n1==0||std::memcmp(static_cast<const char*>(left)+32,static_cast<const char*>(right)+32,n1*sizeof(void*))==0;
 }
 
 void SetNativeBones(void* renderer,void* bones) {
+  if(!hasInstalled.load(std::memory_order_relaxed)){originalSet(renderer,bones);return;}
   if(OnUnityThread()&&!RuntimeShapes::scope){
     auto found=installed.find(renderer);
     if(found!=installed.end())try {
@@ -98,6 +110,7 @@ void SetNativeBones(void* renderer,void* bones) {
 
 template<RootSlot slot>
 void* GetNativeRoot(void* renderer) {
+  if(!hasInstalled.load(std::memory_order_relaxed))return rootApis[slot].get(renderer);
   if(OnUnityThread()&&!RuntimeShapes::scope){
     auto found=installed.find(renderer);
     if(found!=installed.end()&&found->second->roots[slot].installed)
@@ -108,6 +121,7 @@ void* GetNativeRoot(void* renderer) {
 
 template<RootSlot slot>
 void SetNativeRoot(void* renderer,void* transform) {
+  if(!hasInstalled.load(std::memory_order_relaxed)){rootApis[slot].set(renderer,transform);return;}
   if(OnUnityThread()){
     auto found=installed.find(renderer);
     if(found!=installed.end()){
@@ -132,12 +146,17 @@ Ref MakePalette(const std::vector<void*>& slots) {
 }
 
 struct Node {Ref source,display;};
+struct Binding;
+std::vector<Binding*> activeBindings;
+std::map<void*,void*> activeSourceToDisplay;
 
 struct Binding {
-  Ref animator,root;
+  Ref animator,animatorRoot,root;
   std::map<void*,Node> nodes;
   std::map<void*,Palette> palettes;
   std::optional<int> previousCulling;
+  mutable int verifiedFrame=-2;
+  mutable bool verifiedResult=false;
 
   ~Binding(){Reset();}
   Binding()=default;
@@ -145,21 +164,36 @@ struct Binding {
   Binding& operator=(const Binding&)=delete;
 
   void Reset() noexcept {
+    activeBindings.erase(std::remove(activeBindings.begin(),activeBindings.end(),this),activeBindings.end());
+    bool removedMaps=false;
+    for(const auto& [source,node]:nodes){
+      auto it=activeSourceToDisplay.find(source);
+      if(it!=activeSourceToDisplay.end()&&it->second==node.display.Get()){
+        activeSourceToDisplay.erase(it);
+        removedMaps=true;
+      }
+    }
     if(!RuntimeShapes::managedAlive)return;
+    verifiedFrame=-2;verifiedResult=false;
+    if(removedMaps)++topologyRevision;
+    // Reparent any custom [AttachEffect*] instances back onto native bones BEFORE destroying
+    // the display root GameObject so Unity DestroyImmediate never destroys active effects.
+    if(removedMaps)RuntimeAttachments::SyncDisplayParents();
     for(auto& [renderer,palette]:palettes){
       if(auto found=installed.find(renderer);found!=installed.end()&&found->second==&palette)installed.erase(found);
       try{
         if(palette.renderer.Get()!=renderer||!Alive(renderer))continue;
         if(palette.mesh.Get()==RuntimeShapes::SourceMesh(renderer))for(const auto& [index,weight]:palette.weights)
           if(originalGetWeight(renderer,index)==weight.applied)originalSetWeight(renderer,index,weight.native);
+        if(palette.installed&&palette.native.Get())originalSet(renderer,palette.native.Get());
         for(size_t slot=0;slot<palette.roots.size();++slot){
           auto& root=palette.roots[slot];
-          if(root.installed&&rootApis[slot].get(renderer)==root.display.Get())
+          if(root.installed&&Alive(root.native.Get())&&rootApis[slot].get(renderer)==root.display.Get())
             rootApis[slot].set(renderer,root.native.Get());
         }
-        if(palette.installed)originalSet(renderer,palette.native.Get());
       }catch(const std::exception& error){Log("[GAME-ANIMATION-DISPLAY-GAP] restore palette=%s",error.what());}
     }
+    hasInstalled.store(!installed.empty(),std::memory_order_release);
     palettes.clear();
     nodes.clear();
     try{
@@ -169,9 +203,27 @@ struct Binding {
       }
     }catch(const std::exception& error){Log("[GAME-ANIMATION-DISPLAY-GAP] restore culling=%s",error.what());}
     previousCulling.reset();
-    try{if(root.Get())RuntimeAuthorTransforms::Destroy(root);}
+    try{
+      if(auto go=root.Get();Alive(go)){
+        if(api.setActive){
+          unsigned char off=0;
+          void* actArgs[]={&off};
+          Call(api.setActive,go,actArgs);
+        }
+        if(RuntimeAuthorTransforms::api.destroy){
+          RuntimeAuthorTransforms::Destroy(root);
+        }else if(RuntimeShapes::api.destroy){
+          void* dArgs[]={go};
+          Call(RuntimeShapes::api.destroy,nullptr,dArgs);
+        }else{
+          RuntimeAuthorTransforms::Bind();
+          RuntimeAuthorTransforms::Destroy(root);
+        }
+      }
+    }
     catch(const std::exception& error){Log("[GAME-ANIMATION-DISPLAY-GAP] destroy=%s",error.what());}
     animator={};
+    animatorRoot={};
     root={};
   }
 
@@ -195,12 +247,13 @@ struct Binding {
   }
 
   template<class ReadPose>
-  void Prepare(void* ownerAnimator,void* animatorRoot,const std::vector<void*>& renderers,const ReadPose& readPose) {
+  void Prepare(void* ownerAnimator,void* ownerAnimatorRoot,const std::vector<void*>& renderers,const ReadPose& readPose) {
     Require(!root.Get()&&enabled&&!renderers.empty(),"display has no matched skin Renderer");
     RuntimeAuthorTransforms::Bind();
     RuntimeBones::BindMethods();
     animator=Ref::Make(ownerAnimator,true);
-    auto [object,displayRoot]=RuntimeAuthorTransforms::Create("EFF display pose",animatorRoot);
+    animatorRoot=Ref::Make(ownerAnimatorRoot,true);
+    auto [object,displayRoot]=RuntimeAuthorTransforms::Create("EFF display pose",ownerAnimatorRoot);
     root=std::move(object);
     for(auto renderer:renderers){
       auto native=Ref::Make(originalGet(renderer),false);
@@ -208,8 +261,8 @@ struct Binding {
       auto slots=FullResourceReload::ReferenceArray(native.Get());
       if(slots.empty())continue;
       bool remapped=false;
-      for(auto& slot:slots)if(Alive(slot)&&GameAnimationCloth::Descendant(slot,animatorRoot)){
-        slot=CopyBranch(slot,animatorRoot,displayRoot.Get(),readPose);
+      for(auto& slot:slots)if(Alive(slot)&&GameAnimationCloth::Descendant(slot,ownerAnimatorRoot)){
+        slot=CopyBranch(slot,ownerAnimatorRoot,displayRoot.Get(),readPose);
         remapped=true;
       }
       if(!remapped)continue;
@@ -219,12 +272,20 @@ struct Binding {
           Ref::Make(RuntimeShapes::SourceMesh(renderer),true)}).first->second;
       for(size_t slot=0;slot<palette.roots.size();++slot){
         auto source=rootApis[slot].get(renderer);
-        if(!Alive(source)||source==animatorRoot||!GameAnimationCloth::Descendant(source,animatorRoot))continue;
-        auto target=CopyBranch(source,animatorRoot,displayRoot.Get(),readPose);
+        if(!Alive(source)||source==ownerAnimatorRoot||!GameAnimationCloth::Descendant(source,ownerAnimatorRoot))continue;
+        auto target=CopyBranch(source,ownerAnimatorRoot,displayRoot.Get(),readPose);
         palette.roots[slot]={Ref::Make(source,true),Ref::Make(target,false)};
       }
     }
     Require(!palettes.empty(),"display has no remappable skin palettes");
+    // Also mirror any active [AttachEffect*] target bones (e.g. zero-weight cloth tip bones
+    // like EFF_SkirtFront_Center_04) so they receive solved animation & cloth poses too.
+    std::vector<void*> extraEffectBones;
+    RuntimeAttachments::CollectEffectBones(ownerAnimatorRoot,extraEffectBones);
+    for(void* bone:extraEffectBones){
+      if(Alive(bone)&&bone!=ownerAnimatorRoot&&GameAnimationCloth::Descendant(bone,ownerAnimatorRoot))
+        CopyBranch(bone,ownerAnimatorRoot,displayRoot.Get(),readPose);
+    }
   }
 
   void Publish() {
@@ -251,14 +312,32 @@ struct Binding {
       palette.installed=true;
       originalSet(renderer,palette.display.Get());
     }
+    hasInstalled.store(!installed.empty(),std::memory_order_release);
+    verifiedFrame=-2;verifiedResult=false;
+    if(std::find(activeBindings.begin(),activeBindings.end(),this)==activeBindings.end())
+      activeBindings.push_back(this);
+    for(const auto& [source,node]:nodes){
+      if(auto disp=node.display.Get();Alive(source)&&Alive(disp))
+        activeSourceToDisplay[source]=disp;
+    }
+    ++topologyRevision;
+    RuntimeAttachments::SyncDisplayParents();
   }
 
   bool Current() const {
-    return Alive(root.Get())&&std::all_of(palettes.begin(),palettes.end(),[](const auto& row){
+    const int frame=RuntimeShapes::lastFrame;
+    if(frame>=0&&verifiedFrame==frame&&verifiedResult){
+      for(const auto& [renderer,palette]:palettes)
+        if(!palette.installed||palette.dirty)return false;
+      return true;
+    }
+    const bool ok=Alive(root.Get())&&std::all_of(palettes.begin(),palettes.end(),[](const auto& row){
       const auto& [renderer,palette]=row;
       return palette.installed&&!palette.dirty&&palette.renderer.Get()==renderer&&Alive(renderer)&&
              palette.mesh.Get()==RuntimeShapes::SourceMesh(renderer);
     });
+    if(frame>=0){verifiedFrame=frame;verifiedResult=ok;}
+    return ok;
   }
 
   void SetShape(void* renderer,int index,float value) {
@@ -279,6 +358,39 @@ struct Binding {
         RuntimeBones::Write(node.display.Get(),readPose(source));
   }
 };
+
+void* ActiveTarget(void* source) noexcept {
+  if(!source||activeSourceToDisplay.empty())return nullptr;
+  auto it=activeSourceToDisplay.find(source);
+  if(it==activeSourceToDisplay.end())return nullptr;
+  return Alive(it->second)?it->second:nullptr;
+}
+
+void* EnsureBoneForSource(void* source) noexcept {
+  if(!Alive(source)||activeBindings.empty())return nullptr;
+  if(auto existing=ActiveTarget(source))return existing;
+  for(auto* b:activeBindings){
+    if(!b||!b->Current())continue;
+    auto animRoot=b->animatorRoot.Get();
+    auto rootGo=b->root.Get();
+    if(!Alive(animRoot)||!Alive(rootGo)||source==animRoot)continue;
+    try{
+      if(!GameAnimationCloth::Descendant(source,animRoot))continue;
+      auto displayRootTr=Call(FullResourceReload::api.goTransform,rootGo);
+      if(!Alive(displayRootTr))continue;
+      auto target=b->CopyBranch(source,animRoot,displayRootTr,[](void* s){
+        return RuntimeBones::Read(s);
+      });
+      for(const auto& [src,node]:b->nodes){
+        if(auto disp=node.display.Get();Alive(src)&&Alive(disp))
+          activeSourceToDisplay[src]=disp;
+      }
+      ++topologyRevision;
+      return Alive(target)?target:nullptr;
+    }catch(...){}
+  }
+  return nullptr;
+}
 
 template<RootSlot slot>
 bool InstallRoots(const char* getterName,const char* setterName) {
@@ -301,6 +413,13 @@ void Install(void** assemblies,size_t count) {
     next.cloneArray=Exact(array,"Clone",{},"System.Object",false);
     next.culling=Exact(animator,"get_cullingMode",{},"UnityEngine.AnimatorCullingMode",false);
     next.setCulling=Exact(animator,"set_cullingMode",{"UnityEngine.AnimatorCullingMode"},"System.Void",false);
+    if(auto go=FindClass("UnityEngine","GameObject",assemblies,count))
+      next.setActive=Exact(go,"SetActive",{"System.Boolean"},"System.Void",false);
+    if(next.transformClass){
+      next.getLocalPos=Exact(next.transformClass,"get_localPosition",{},"UnityEngine.Vector3",false);
+      next.getLocalRot=Exact(next.transformClass,"get_localRotation",{},"UnityEngine.Quaternion",false);
+      next.getLocalScale=Exact(next.transformClass,"get_localScale",{},"UnityEngine.Vector3",false);
+    }
     auto getter=il2cpp_resolve_icall("UnityEngine.SkinnedMeshRenderer::get_bones()");
     auto setter=il2cpp_resolve_icall("UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])");
     Require(next.transformClass&&next.cloneArray&&next.setArrayItem&&next.culling&&next.setCulling&&getter&&setter,

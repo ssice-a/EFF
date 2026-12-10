@@ -186,7 +186,7 @@ sweep.padding=0.05
 
 这条事件在 EFF 接受快捷键造成的显隐变更后、应用到 Renderer 前发出。上例限定物理键。省略键盘条件时也接受 Ins 中的快捷键按钮。显示在过渡开头提交，隐藏等过渡结束提交。Shader 不支持这些字段或资源无法准备时，按原换装逻辑提交显隐。快速反按从当前进度转向。`game:` 引用由游戏资源加载器按逻辑路径准备。修改 `seconds` 可调整时间，修改 `color._DissolveEmissiveColor` 和 `float._DissolveEmissiveEdge` 可调整边缘。改完按 F10 生效。
 
-全局换装消融规则可以用 `enabled` 表达式控制启停，省略时规则默认启用。在 Ins 关闭示例中的「换装消融」会立即结束该规则正在播放的过渡并应用目标显隐，换装快捷键继续可用。「角色雨雪材质」和「附加物理」各有独立开关。 [EFF-Functions 示例](../examples/EFF-Functions/mod.ini)
+全局换装消融规则可以用 `enabled` 表达式控制启停，省略时规则默认启用。在 Ins 关闭示例中的「换装消融」会立即结束该规则正在播放的过渡并应用目标显隐，换装快捷键继续可用。「角色雨雪材质」和「附加物理」各有独立开关。示例见 [EFF-Functions](../examples/EFF-Functions/)（[Outfit-Dissolve](../examples/EFF-Functions/Outfit-Dissolve/mod.ini)、[Character-Weather](../examples/EFF-Functions/Character-Weather/mod.ini)、[Secondary-Physics](../examples/EFF-Functions/Secondary-Physics/mod.ini)）。
 
 ## 角色材质湿润与积雪
 
@@ -237,7 +237,7 @@ do=play Entry
 
 ## 全局角色骨骼物理
 
-设为 `type=logic` 的 Mod 可以对当前加载的角色启用游戏的 `BeyondBoneCloth`。规则通过骨架结构选取目标，穿原版服装的角色也能命中。在 `match` 中可写完整的 PFB 相对路径，或用 `**/父骨骼/目标骨骼` 匹配连续的层级后缀。路径区分大小写。新增角色如果沿用这些层级，就会自动命中。新骨架命名可在 INI 中追加。 [EFF-Functions 示例](../examples/EFF-Functions/mod.ini)
+设为 `type=logic` 的 Mod 可以对当前加载的角色启用游戏的 `BeyondBoneCloth`。规则通过骨架结构选取目标，穿原版服装的角色也能命中。在 `match` 中可写完整的 PFB 相对路径，或用 `**/父骨骼/目标骨骼` 匹配连续的层级后缀。路径区分大小写。新增角色如果沿用这些层级，就会自动命中。新骨架命名可在 INI 中追加。 [Secondary-Physics 示例](../examples/EFF-Functions/Secondary-Physics/mod.ini)
 
 Ins 按适用范围组织 Mod。「全局规则」显示声明了跨角色生效的消融、材质或物理规则的包。单个角色的动画、模型和控制项在该角色下。EFF-Functions 的「附加物理」提供胸部物理参数。动画的追加模型可从 Blender 随骨架和蒙皮导出原生物理组。 [Physics 作者资源](physics-authoring-v5.md)
 

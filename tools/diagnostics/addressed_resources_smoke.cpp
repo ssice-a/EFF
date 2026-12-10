@@ -263,23 +263,27 @@ void TextureStreamingLayout(){
  const auto& type=setup.fixture.T(400);
  auto& donorTexture=setup.fixture.V(400);
  SetInteger(type,Child(type,donorTexture,"m_StreamingMipmapsPriority"),3);
- struct Case {unsigned format,mips,cap;bool externalPixels,sourceStream,readable,expectedStream;};
- for(const Case& test:std::vector<Case>{{25,5,0,true,true,false,true},{27,5,8,true,true,false,true},
-     {25,1,0,true,true,false,false},{25,3,0,true,true,false,false},{4,5,0,true,true,false,true},
-     {25,5,0,true,false,false,false},{25,5,0,true,true,true,false},
-     {25,5,0,false,false,false,false},{25,5,0,false,true,false,false}}){
+ struct Case {unsigned width,height,format,mips,cap;bool donorExternal,sourceStream,readable,expectedExternal,expectedStream;};
+ for(const Case& test:std::vector<Case>{
+     {16,16,25,5,0,true,true,false,true,true},{16,16,27,5,8,true,true,false,true,true},
+     {16,16,25,1,0,true,true,false,true,false},{16,16,25,3,0,true,true,false,true,false},
+     {16,16,4,5,0,true,true,false,true,true},
+     {16,16,25,5,0,true,false,false,true,false},{16,16,25,5,0,true,true,true,true,false},
+     {16,16,25,5,0,false,false,false,false,false},{16,16,25,5,0,false,true,false,false,false},
+     {251,384,25,9,0,true,true,false,false,false},{251,384,25,9,0,true,false,false,false,false},
+     {251,384,27,9,0,true,true,false,false,false},{251,384,4,9,0,true,true,false,true,true}}){
   SetInteger(type,Child(type,donorTexture,"m_StreamingMipmaps"),test.sourceStream);
   SetInteger(type,Child(type,donorTexture,"m_IsReadable"),test.readable);
   auto& donorStream=Child(type,donorTexture,"m_StreamData");
-  SetString(type,Child(type,donorStream,"path"),test.externalPixels?"archive:/"+setup.fixture.cab+"/"+setup.fixture.cab+".resS":"");
-  SetInteger(type,Child(type,donorStream,"size"),test.externalPixels?4:0);
+  SetString(type,Child(type,donorStream,"path"),test.donorExternal?"archive:/"+setup.fixture.cab+"/"+setup.fixture.cab+".resS":"");
+  SetInteger(type,Child(type,donorStream,"size"),test.donorExternal?4:0);
   auto donor=EndfieldInput::Encode(EiemAuthorMeshBundle::EnvelopeHeader(),
     {{setup.fixture.cab,4,setup.fixture.BytesOf()}, {setup.fixture.cab+".resS",0,Bytes(4,0xCD)}});
   Random::ReadRange read=[&](size_t at,unsigned char* out,size_t size){memcpy(out,donor.data()+at,size);};
   Random::Reader reader(donor.size(),read);
   auto layout=reader.Layout(reader.directory.members.front());
-  auto dds=Dds::Header(16,16,test.mips,test.format,true);
-  const auto originalBytes=Dds::MipBytes(16,16,test.mips,test.format);
+  auto dds=Dds::Header(test.width,test.height,test.mips,test.format,true);
+  const auto originalBytes=Dds::MipBytes(test.width,test.height,test.mips,test.format);
   Bytes payload(originalBytes);
   for(size_t i=0;i<payload.size();++i)payload[i]=static_cast<unsigned char>(i*11+17);
   dds.insert(dds.end(),payload.begin(),payload.end());
@@ -297,7 +301,7 @@ void TextureStreamingLayout(){
   for(const auto& view:{native->input,isolated}){
    Bytes bytes(view->Size());Require(view->ReadAt(0,bytes.data(),bytes.size())==bytes.size(),"Texture archive read truncated");
    const auto bundle=EndfieldInput::Decode(bytes);
-   Require(bundle.members.size()==(test.externalPixels?2:1),"Texture archive has the wrong resource members");
+   Require(bundle.members.size()==(test.expectedExternal?2:1),"Texture archive has the wrong resource members");
    const auto& member=bundle.members.front();
    const auto emittedLayout=ParseSerialized(member.bytes);
    const auto& textureType=emittedLayout.types.at(emittedLayout.objects.at(native->id).type);
@@ -311,9 +315,10 @@ void TextureStreamingLayout(){
      Integer(Child(textureType,texture,"m_StreamingMipmapsPriority"))==3&&
      Integer(Child(textureType,texture,"m_CompleteImageSize"))==expected.size()&&
      Integer(Child(textureType,texture,"m_Width"))==effective.width&&
+     Integer(Child(textureType,texture,"m_Height"))==effective.height&&
      Integer(Child(textureType,texture,"m_MipCount"))==effective.mips&&
      Integer(Child(textureType,stream,"offset"))==0,"Texture streaming metadata differs");
-   if(test.externalPixels){
+   if(test.expectedExternal){
     const auto& pixels=bundle.members.at(1);
     Require(inlinePixels.empty()&&pixels.name==member.name+".resS"&&
       Text(path.data(),path.size())=="archive:/"+member.name+"/"+pixels.name&&

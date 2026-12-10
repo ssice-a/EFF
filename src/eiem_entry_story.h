@@ -29,6 +29,8 @@ struct TimelineClothHandle {
 };
 std::map<void*,TimelineClothHandle> timelineClothHandles;
 std::atomic<uint64_t> timelineBindingRevision{0};
+uint64_t storyActorRevision=0;
+uint64_t ActorRevision() noexcept {return storyActorRevision;}
 
 void (*originalBindingTracks)(void*,void*,void*)=nullptr;
 void BindingTracks(void* self,void* handle,void* info) {
@@ -77,12 +79,22 @@ std::map<void*,Ref> ReadTimelineClothActors(void* handle) {
   return actors;
 }
 
+void CollectLiveStoryAnimators(std::vector<void*>& out) noexcept {
+  out.clear();
+  for (const auto& [handle, state] : timelineClothHandles) {
+    for (const auto& [key, actor] : state.actors) {
+      if (actor.Get() == key && Alive(key)) out.push_back(key);
+    }
+  }
+}
+
 void RefreshTimelineCloth(void* world) noexcept {
   if(!timelineClothApi.ready)return;
   try {
     std::array<void*,3> live{};
     size_t count=0;
-    if(world&&!RuntimeControls::globalCloths.empty()){
+    const bool wantTimelineActors = !RuntimeControls::globalCloths.empty() || !RuntimeControls::animations.empty();
+    if(world&&wantTimelineActors){
       const auto addHandle=[&](const ObjectField& field,void* getter){
         if(auto manager=ReadBoundObject(field,world))if(auto handle=Call(getter,manager)){
           unsigned char stopped=0;
@@ -128,6 +140,7 @@ void RefreshTimelineCloth(void* world) noexcept {
       changed=true;
     }
     if(changed){
+      ++storyActorRevision;
       std::map<void*,Ref> actors;
       for(const auto& [handle,state]:timelineClothHandles)
         for(const auto& [key,actor]:state.actors)if(actor.Get()==key)actors.try_emplace(key,actor);
@@ -135,6 +148,7 @@ void RefreshTimelineCloth(void* world) noexcept {
     }
   }catch(const std::exception& error){
     timelineClothHandles.clear();
+    ++storyActorRevision;
     RuntimeGlobalCloth::SetTimelineActors({});
     static unsigned reports=0;
     if(reports++<4)Log("[STORY-CLOTH-GAP] lifecycle=%s",error.what());
@@ -173,6 +187,9 @@ void InstallTimelineCloth(void* handle,const char* handleName,void** assemblies,
 void Enter() {
   if(std::exchange(RuntimeControls::storyOwnsAnimation,true))return;
   RuntimeGameBones::YieldToGame();
+  RuntimeStage::YieldForStory();
+  RuntimeCamera::YieldToGame();
+  RuntimeAudio::YieldToGame();
   Log("[STORY-ANIMATION] nativeOwnership=1");
 }
 
@@ -192,19 +209,35 @@ bool NativeBusy(void* world){
 
 void Refresh() noexcept {
   if(!installed||!RuntimeControls::storyAnimationContract||entryDepth)return;
+  // Story entry is already hooked synchronously via PlayMainTimelineSync/_PlayMainTimelineStep2/
+  // _BeforePrepareCommon/_DoPrepareCommon (NativeEntry -> Enter()). When NOT currently in a story,
+  // skip per-frame 12-invoke NativeBusy polling (run a lightweight 1Hz fallback safety check only).
+  if(!RuntimeControls::storyOwnsAnimation&&timelineClothHandles.empty()){
+    static ULONGLONG nextIdleCheck=0;
+    const auto now=GetTickCount64();
+    if(now<nextIdleCheck)return;
+    nextIdleCheck=now+1000;
+  }
   try {
     const auto instance=Call(FullResourceReload::api.instance);
     const auto world=instance?ReadBoundObject(FullResourceReload::api.world,instance):nullptr;
     const auto busy=NativeBusy(world);
     if(busy)Enter();
-    else if(std::exchange(RuntimeControls::storyOwnsAnimation,false))Log("[STORY-ANIMATION] nativeOwnership=0");
-    RefreshTimelineCloth(busy?world:nullptr);
+    else if(std::exchange(RuntimeControls::storyOwnsAnimation,false)){
+      RuntimeStage::OnStoryExit();
+      Log("[STORY-ANIMATION] nativeOwnership=0");
+    }
+    if(busy||!timelineClothHandles.empty())RefreshTimelineCloth(busy?world:nullptr);
   }catch(const std::exception& error){
     // Animation takes over the native Animator. A failed ownership check
     // invalidates that capability, while ordinary asset loading can continue.
     RuntimeControls::storyAnimationContract=false;
     RuntimeControls::storyOwnsAnimation=false;
     RuntimeGameBones::YieldToGame();
+    RuntimeStage::YieldToGame();
+    RuntimeGlobalBonePoses::RestoreAll();
+    RuntimeCamera::YieldToGame();
+    RuntimeAudio::YieldToGame();
     RefreshTimelineCloth(nullptr);
     Log("[STORY-ANIMATION-GAP] read=%s",error.what());
   }

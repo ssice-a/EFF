@@ -314,10 +314,7 @@ struct DirectFacePose {
   }
 
   static TransformSample Current(void* transform) {
-    const auto p=Scalar<FaceVector>(directFaceApi.position,transform);
-    const auto r=Scalar<Rotation>(directFaceApi.rotation,transform);
-    const auto s=Scalar<FaceVector>(directFaceApi.scale,transform);
-    return {p[0],p[1],p[2],r[0],r[1],r[2],r[3],s[0],s[1],s[2]};
+    return RuntimeBones::ReadLocalPose(transform,directFaceApi.position,directFaceApi.rotation,directFaceApi.scale);
   }
 
   void BindBones(void* avatar,const Clip& clip,const std::vector<const Clip::FaceTrack*>& selected,
@@ -435,6 +432,7 @@ struct DirectFacePose {
 };
 
 struct FaceLayerState {
+  bool pendingPreset=false;
   struct Entry {
     std::string control;
     float weight=0;
@@ -463,7 +461,9 @@ struct DynamicDirectFacePose {
   struct Bone {
     Ref transform;
     FaceOffset rest;
+    TransformSample restSample{};
     std::optional<TransformSample> before,applied;
+    bool dirty=false;
   };
   struct ControlDelta {
     int boneId=-1;
@@ -473,19 +473,42 @@ struct DynamicDirectFacePose {
     uint32_t part=0;
     std::vector<ControlDelta> deltas;
   };
+  struct DenseDelta {
+    size_t boneIndex=0;
+    FaceOffset offset;
+  };
   std::map<int,Bone> bones;
   std::map<uint32_t,std::vector<int>> partBones;
   std::map<std::string,Control> controls;
   std::set<int> dirtyBones;
+  // Dense zero-allocation cache for direct clip facial playback (e.g. multi-actor Stage dancers).
+  std::vector<std::pair<int,Bone*>> denseBones;
+  std::map<int,size_t> boneIdToDense;
+  const void* cachedClipPtr=nullptr;
+  std::string cachedClipId;
+  size_t cachedTrackCount=0;
+  std::vector<std::vector<DenseDelta>> cachedTrackDeltas;
+  std::vector<FaceOffset> scratchAcc;
+  std::vector<uint8_t> scratchTouched;
+  std::vector<uint8_t> boneHasScaleDelta;
 
   void Clear() noexcept {
     bones.clear();
     partBones.clear();
     controls.clear();
     dirtyBones.clear();
+    denseBones.clear();
+    boneIdToDense.clear();
+    cachedClipPtr=nullptr;
+    cachedClipId.clear();
+    cachedTrackCount=0;
+    cachedTrackDeltas.clear();
+    scratchAcc.clear();
+    scratchTouched.clear();
+    boneHasScaleDelta.clear();
   }
 
-  void Bind(void* avatar,const std::function<void*(int,size_t)>& resolve) {
+  void Bind(void* avatar,const std::function<void*(int,size_t)>& resolve,bool strongBones=false) {
     Clear();
     if(!avatar)return;
     const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,api.controlNames));
@@ -498,9 +521,17 @@ struct DynamicDirectFacePose {
       if(id<0)continue;
       auto transform=resolve(id,slot);
       if(!RuntimeShapes::Alive(transform))continue;
-      bones.emplace(id,Bone{Ref::Make(transform,true),DirectFacePose::Offset(neutral[slot]),{},{}});
+      const auto rest=DirectFacePose::Offset(neutral[slot]);
+      bones.emplace(id,Bone{Ref::Make(transform,!strongBones),rest,ComposeFaceBone(rest,FaceOffset{}),{},{},false});
     }
     if(bones.empty())return;
+    denseBones.reserve(bones.size());
+    for(auto& [id,bone]:bones){
+      boneIdToDense.emplace(id,denseBones.size());
+      denseBones.emplace_back(id,&bone);
+    }
+    scratchAcc.resize(denseBones.size());
+    scratchTouched.resize(denseBones.size());
     std::map<uint32_t,std::set<int>> uniquePartBones;
     for(size_t i=0;i<names.size();++i){
       if(!names[i]||!mappings[i])continue;
@@ -531,7 +562,7 @@ struct DynamicDirectFacePose {
   }
 
   void BuildForCore(void* core,void* avatar,const std::set<void*>& excluded={},
-                    const std::function<void*(void*)>& targetFor={}) {
+                    const std::function<void*(void*)>& targetFor={},bool strongBones=false) {
     if(!directFaceApi.complete||!core||!avatar)return;
     Call(directFaceApi.complete,core);
     const auto transforms=FullResourceReload::ReferenceArray(ReadReference(core,directFaceApi.transforms));
@@ -541,12 +572,12 @@ struct DynamicDirectFacePose {
       auto transform=slot<0||size_t(slot)>=transforms.size()?nullptr:transforms[slot];
       if(!RuntimeShapes::Alive(transform)||excluded.count(transform))return static_cast<void*>(nullptr);
       return targetFor?targetFor(transform):transform;
-    });
+    },strongBones);
   }
 
   void BuildForNamedTargets(void* avatar,const std::map<std::string,void*>& targets,
                             const std::set<void*>& excluded={},
-                            const std::function<void*(void*)>& targetFor={}) {
+                            const std::function<void*(void*)>& targetFor={},bool strongBones=false) {
     if(!directFaceApi.boneNames||!avatar)return;
     const auto names=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.boneNames));
     const auto neutral=FullResourceReload::ReferenceArray(ReadReference(avatar,directFaceApi.basePose));
@@ -556,7 +587,7 @@ struct DynamicDirectFacePose {
       auto found=targets.find(String(names[slot]));
       if(found==targets.end()||!found->second||excluded.count(found->second))return static_cast<void*>(nullptr);
       return targetFor?targetFor(found->second):found->second;
-    });
+    },strongBones);
   }
 
   void ResolveControls(const std::string& name,std::vector<const Control*>& out) const {
@@ -603,6 +634,67 @@ struct DynamicDirectFacePose {
     }catch(const std::exception& error){Log("[GAME-FACE-GAP] restore direct bone=%s",error.what());}
     bone.before.reset();
     bone.applied.reset();
+    bone.dirty=false;
+  }
+
+  void ApplyDirectClip(const Clip& clip,const EiemAnimationSamples::Data* data,double phase) {
+    if(denseBones.empty())return;
+    if(cachedClipPtr!=static_cast<const void*>(&clip)||
+       cachedTrackCount!=clip.faceTracks.size()||cachedClipId!=clip.id){
+      cachedClipPtr=static_cast<const void*>(&clip);
+      cachedClipId=clip.id;
+      cachedTrackCount=clip.faceTracks.size();
+      cachedTrackDeltas.clear();
+      cachedTrackDeltas.resize(clip.faceTracks.size());
+      boneHasScaleDelta.assign(denseBones.size(),uint8_t(0));
+      std::vector<const Control*> resolved;
+      for(size_t tIdx=0;tIdx<clip.faceTracks.size();++tIdx){
+        resolved.clear();
+        ResolveControls(clip.faceTracks[tIdx].control,resolved);
+        auto& dst=cachedTrackDeltas[tIdx];
+        for(const auto* ctrl:resolved){
+          for(const auto& delta:ctrl->deltas){
+            if(auto it=boneIdToDense.find(delta.boneId);it!=boneIdToDense.end()){
+              dst.push_back({it->second,delta.offset});
+              if(delta.offset.scale[0]!=0.f||delta.offset.scale[1]!=0.f||delta.offset.scale[2]!=0.f)
+                boneHasScaleDelta[it->second]=1;
+            }
+          }
+        }
+      }
+    }
+    std::fill(scratchTouched.begin(),scratchTouched.end(),uint8_t(0));
+    for(size_t tIdx=0;tIdx<clip.faceTracks.size();++tIdx){
+      const auto& deltas=cachedTrackDeltas[tIdx];
+      if(deltas.empty())continue;
+      const double raw=EiemSampledAnimation::Sample(clip.FaceSamples(clip.faceTracks[tIdx],data),phase);
+      if(!std::isfinite(raw))continue;
+      const float w=std::clamp(float(raw),0.f,1.f);
+      if(w<=1e-5f)continue;
+      for(const auto& d:deltas){
+        if(!scratchTouched[d.boneIndex]){
+          scratchTouched[d.boneIndex]=1;
+          scratchAcc[d.boneIndex]=FaceOffset{};
+        }
+        auto& dst=scratchAcc[d.boneIndex];
+        for(size_t axis=0;axis<3;++axis){
+          dst.position[axis]+=d.offset.position[axis]*w;
+          dst.rotation[axis]+=d.offset.rotation[axis]*w;
+          dst.scale[axis]+=d.offset.scale[axis]*w;
+        }
+      }
+    }
+    for(size_t bi=0;bi<denseBones.size();++bi){
+      auto& bone=*denseBones[bi].second;
+      auto transform=bone.transform.Get();
+      if(!RuntimeShapes::Alive(transform))continue;
+      const auto target=scratchTouched[bi]?ComposeFaceBone(bone.rest,scratchAcc[bi]):bone.restSample;
+      if(bone.applied&&SameFaceSample(*bone.applied,target))continue;
+      bone.applied=target;
+      if(!bone.dirty){bone.dirty=true;dirtyBones.insert(denseBones[bi].first);}
+      if(bi<boneHasScaleDelta.size()&&boneHasScaleDelta[bi])RuntimeBones::Write(transform,target);
+      else RuntimeBones::WriteLocalPosRot(transform,target);
+    }
   }
 
   void Apply(void* core,const FaceLayerState& state,bool display=false,bool stableDisplayBase=false) {
@@ -676,10 +768,10 @@ struct DynamicDirectFacePose {
       if(!display){
         const auto current=DirectFacePose::Current(transform);
         if(!bone.applied||!SameFaceSample(current,*bone.applied))bone.before=current;
-        if(bone.applied&&SameFaceSample(current,target)){dirtyBones.insert(id);continue;}
+        if(bone.applied&&SameFaceSample(current,target)){if(!bone.dirty){bone.dirty=true;dirtyBones.insert(id);}continue;}
       }
       bone.applied=target;
-      dirtyBones.insert(id);
+      if(!bone.dirty){bone.dirty=true;dirtyBones.insert(id);}
       RuntimeBones::Write(transform,target);
     }
     for(const auto& [id,offset]:additiveAcc){
@@ -698,7 +790,7 @@ struct DynamicDirectFacePose {
       }
       const auto target=ComposeAdditiveFaceBone(basePose,bone.rest,offset);
       bone.applied=target;
-      dirtyBones.insert(id);
+      if(!bone.dirty){bone.dirty=true;dirtyBones.insert(id);}
       RuntimeBones::Write(transform,target);
     }
   }
@@ -709,6 +801,7 @@ struct DynamicDirectFacePose {
       if(!api.ready||Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
     }catch(const std::exception& error){
       Log("[GAME-FACE-GAP] complete dynamic pose=%s",error.what());
+      for(int id:dirtyBones)if(auto found=bones.find(id);found!=bones.end())found->second.dirty=false;
       dirtyBones.clear();
       return;
     }
@@ -1017,7 +1110,7 @@ struct NativeFacePresets {
         return;
       }
     }
-    if(!request.ready)return;
+    if(!request.ready){state.pendingPreset=true;return;}
     if(mode==EiemControlProgram::FaceRule::Mode::Replace)state.BeginReplacePreset();
     scale=std::clamp(scale,0.f,1.f);
     if(!request.data.isAnim){
