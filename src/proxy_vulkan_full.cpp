@@ -352,6 +352,36 @@ static bool IsPluginDisabled(const char* dllName) {
     return false;
 }
 
+static bool IsIgnoredHostProcess() {
+    wchar_t exePath[1024] = {};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, _countof(exePath));
+    if (len == 0 || len >= _countof(exePath)) return false;
+    const wchar_t* name = exePath;
+    for (const wchar_t* p = exePath; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') name = p + 1;
+    }
+    auto containsCI = [](const wchar_t* hay, const wchar_t* needle) -> bool {
+        for (const wchar_t* h = hay; *h; ++h) {
+            const wchar_t* a = h;
+            const wchar_t* b = needle;
+            while (*a && *b) {
+                wchar_t ca = (*a >= L'A' && *a <= L'Z') ? wchar_t(*a - L'A' + L'a') : *a;
+                wchar_t cb = (*b >= L'A' && *b <= L'Z') ? wchar_t(*b - L'A' + L'a') : *b;
+                if (ca != cb) break;
+                ++a; ++b;
+            }
+            if (!*b) return true;
+        }
+        return false;
+    };
+    return containsCI(name, L"platformprocess") ||
+           containsCI(name, L"qtwebengine") ||
+           containsCI(name, L"crashhandler") ||
+           containsCI(name, L"crashreport") ||
+           containsCI(name, L"zfgamebrowser") ||
+           containsCI(name, L"hgwebview");
+}
+
 void LoadPlugin() {
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA("plugin\\*.dll", &fd);
@@ -380,8 +410,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         // must not inject the RenderDoc/GfxTrace implicit layer on every
         // launch because that changes the game's Vulkan startup and runtime
         // cost even when no frame capture is requested.
+        if (IsIgnoredHostProcess()) return TRUE;
         EnableGfxTraceBeforeVulkanStarts();
 #else
+        if (IsIgnoredHostProcess()) return TRUE;
         DisableExternalGpuCaptureBeforeVulkanStarts();
 #endif
         CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)LoadPlugin, NULL, 0, NULL);

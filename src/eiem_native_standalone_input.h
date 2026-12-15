@@ -100,4 +100,211 @@ inline Input Build(R::Reader& reader,size_t memberIndex,const SerializedLayout& 
     [inputs=std::move(inputs)](size_t id,size_t at,unsigned char* out,size_t n){Require(inputs.at(id)->ReadAt(at,out,n)==n,"standalone native source read truncated");});
   return result;
 }
+struct CanonicalSingleAssetParts {
+  Bytes headerHead,metaHead,metaTail;
+  Type bundleType,assetType;
+  Value bundleTemplate;
+  Bytes bundleTemplateBytes;
+};
+// Extract donor-independent SerializedFile schema and AssetBundle skeleton so
+// identical standalone assets (e.g. content-addressed DDS Texture2Ds) emit
+// bit-identical CAB/PathID bytes regardless of which character or donor Bundle
+// supplied the schema template.
+inline CanonicalSingleAssetParts InspectCanonicalSingleAsset(R::Reader& reader,size_t memberIndex,
+    const SerializedLayout& source,int64_t assetId) {
+  const auto& member=reader.directory.members.at(memberIndex);
+  auto asset=source.objects.find(assetId);
+  Require(asset!=source.objects.end(),"canonical standalone native asset absent");
+  int64_t bundleId=0;
+  for(auto id:source.order)if(source.types.at(source.objects.at(id).type).classId==142){
+    Require(!bundleId,"canonical standalone native source has multiple AssetBundle directories");
+    bundleId=id;
+  }
+  Require(bundleId&&bundleId!=assetId,"canonical standalone native AssetBundle directory absent");
+  Require(source.dataOffset<=member.size,"canonical standalone metadata exceeds member");
+  auto prefix=reader.ReadAt(member.offset,source.dataOffset,reader.limits.metadataBytes);
+  auto native=ParseSerialized(prefix,member.size);
+  Require(native.dataOffset==source.dataOffset&&native.metadataSize==source.metadataSize&&
+      native.typeCountOffset==source.typeCountOffset&&native.countOffset==source.countOffset&&
+      native.tableEnd==source.tableEnd,"canonical standalone source metadata differs");
+  Require(source.typeCountOffset>=48&&source.tableEnd<=AddSize(48,source.metadataSize)&&
+      AddSize(48,source.metadataSize)<=prefix.size(),"canonical standalone metadata bounds differ");
+  CanonicalSingleAssetParts parts;
+  parts.headerHead.reserve(28);
+  parts.headerHead.insert(parts.headerHead.end(),prefix.begin(),prefix.begin()+20);
+  parts.headerHead.insert(parts.headerHead.end(),prefix.begin()+40,prefix.begin()+48);
+  parts.metaHead.assign(prefix.begin()+48,prefix.begin()+source.typeCountOffset);
+  Reader ext(prefix,source.tableEnd,false,AddSize(48,source.metadataSize));
+  const auto scripts=ext.Count();ext.Skip(MultiplySize(scripts,12));
+  const auto externalCount=ext.Count();
+  for(size_t i=0;i<externalCount;++i){ext.Z();ext.Skip(20);ext.Z();}
+  const size_t rawTailSize=AddSize(48,source.metadataSize)-ext.p;
+  Reader hdrFmt(prefix,8,true,12);
+  const uint64_t formatVersion=hdrFmt.Get(4);
+  if(formatVersion>=20&&rawTailSize>5)parts.metaTail.assign(5,0);
+  else parts.metaTail.assign(prefix.begin()+ext.p,prefix.begin()+AddSize(48,source.metadataSize));
+  parts.bundleType=source.types.at(source.objects.at(bundleId).type);
+  parts.assetType=source.types.at(asset->second.type);
+  parts.bundleTemplate=reader.Object(member,source,bundleId);
+  const auto& bt=parts.bundleType;
+  auto& b=parts.bundleTemplate;
+  SetString(bt,Child(bt,b,"m_Name"),"");
+  SetString(bt,Child(bt,b,"m_AssetBundleName"),"");
+  auto reset=[](Value& list){list.children.clear();list.raw.clear();list.rawOrigins.clear();list.count=0;};
+  reset(ArrayValue(bt,Child(bt,b,"m_Dependencies")));
+  reset(ArrayValue(bt,Child(bt,b,"m_PreloadTable")));
+  for(const char* name:{"m_Container","m_HashContainer"})reset(ArrayValue(bt,Child(bt,b,name)));
+  for(auto& child:b.children)if(bt.nodes.at(child.node).name=="m_SceneHashes")reset(ArrayValue(bt,child));
+  SerializedLayout emptyLayout;
+  auto& main=Child(bt,b,"m_MainAsset");
+  SetInteger(bt,Child(bt,main,"preloadIndex"),0);
+  SetInteger(bt,Child(bt,main,"preloadSize"),0);
+  SetReference(bt,Child(bt,main,"asset"),{"",0},emptyLayout,"");
+  parts.bundleTemplateBytes=EncodeValue(bt,b);
+  return parts;
+}
+inline int64_t CanonicalAssetPathId(const std::string& canonicalHex) {
+  Require(canonicalHex.size()>=16,"canonical standalone token too short for PathID");
+  uint64_t raw=0;
+  for(size_t i=0;i<16;++i){
+    const char c=canonicalHex[i];
+    uint64_t nibble=0;
+    if(c>='0'&&c<='9')nibble=uint64_t(c-'0');
+    else if(c>='a'&&c<='f')nibble=uint64_t(10+(c-'a'));
+    else if(c>='A'&&c<='F')nibble=uint64_t(10+(c-'A'));
+    else Require(false,"canonical standalone token has non-hex digit");
+    raw=(raw<<4)|nibble;
+  }
+  int64_t id=int64_t(raw&0x7FFFFFFFFFFFFFFFULL);
+  if(id<2)id+=2;
+  return id;
+}
+inline Input BuildCanonicalSingleAsset(const CanonicalSingleAssetParts& parts,P::RangePayload payload,
+    const std::string& token,const std::vector<StreamRange>& streams={}) {
+  Require(token.size()==64&&token.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos,
+    "canonical standalone token invalid");
+  auto canonical=token;
+  std::transform(canonical.begin(),canonical.end(),canonical.begin(),[](unsigned char c){return char(std::tolower(c));});
+  constexpr int64_t bundleId=1;
+  const int64_t assetId=CanonicalAssetPathId(canonical);
+  Input result;
+  result.cab="CAB-"+canonical.substr(0,32);
+  result.bundle="eff/"+canonical+".ab";
+  result.path="assets/eff/"+canonical;
+  result.asset={result.cab,assetId};
+  const auto& bt=parts.bundleType;
+  Value bundle=parts.bundleTemplate;
+  SerializedLayout emptyLayout;
+  SetString(bt,Child(bt,bundle,"m_Name"),result.bundle);
+  SetString(bt,Child(bt,bundle,"m_AssetBundleName"),result.bundle);
+  auto& preloads=ArrayValue(bt,Child(bt,bundle,"m_PreloadTable"));
+  {
+    auto entry=ArrayElement(bt,preloads);
+    SetReference(bt,entry,result.asset,emptyLayout,result.cab);
+    preloads.children.push_back(std::move(entry));
+    preloads.count=1;
+  }
+  auto& container=ArrayValue(bt,Child(bt,bundle,"m_Container"));
+  {
+    auto entry=ArrayElement(bt,container);
+    SetString(bt,Child(bt,entry,"first"),result.path);
+    auto& info=Child(bt,entry,"second");
+    SetInteger(bt,Child(bt,info,"preloadIndex"),0);
+    SetInteger(bt,Child(bt,info,"preloadSize"),1);
+    SetReference(bt,Child(bt,info,"asset"),result.asset,emptyLayout,result.cab);
+    container.children.push_back(std::move(entry));
+    container.count=1;
+  }
+  auto bundleBytes=std::make_shared<const Bytes>(EncodeValue(bt,bundle));
+  const size_t assetSize=payload.Size();
+  Require(bundleBytes->size()<=UINT32_MAX&&assetSize<=UINT32_MAX,"canonical standalone object size overflow");
+  Bytes metadata=parts.metaHead;
+  AppendInteger(metadata,2,4);
+  metadata.insert(metadata.end(),bt.nativeRecord.begin(),bt.nativeRecord.end());
+  metadata.insert(metadata.end(),parts.assetType.nativeRecord.begin(),parts.assetType.nativeRecord.end());
+  AppendInteger(metadata,2,4);
+  metadata.resize(AlignSize(metadata.size(),4));
+  const size_t tableOff=metadata.size();
+  metadata.resize(AddSize(tableOff,48));
+  AppendInteger(metadata,0,4); // 0 scripts
+  AppendInteger(metadata,0,4); // 0 externals
+  metadata.insert(metadata.end(),parts.metaTail.begin(),parts.metaTail.end());
+  const size_t metaSize=metadata.size();
+  const size_t dataOffset=AlignSize(AddSize(48,metaSize),16);
+  const size_t assetRelOffset=AlignSize(bundleBytes->size(),8);
+  const size_t padBetween=assetRelOffset-bundleBytes->size();
+  const size_t totalFileSize=AddSize(AddSize(dataOffset,assetRelOffset),assetSize);
+  // Write sorted object table (bundleId=1 < assetId>=2).
+  WriteInteger(metadata,tableOff+0,uint64_t(bundleId),8);
+  WriteInteger(metadata,tableOff+8,0,8);
+  WriteInteger(metadata,tableOff+16,bundleBytes->size(),4);
+  WriteInteger(metadata,tableOff+20,0,4);
+  WriteInteger(metadata,tableOff+24,uint64_t(assetId),8);
+  WriteInteger(metadata,tableOff+32,assetRelOffset,8);
+  WriteInteger(metadata,tableOff+40,assetSize,4);
+  WriteInteger(metadata,tableOff+44,1,4);
+  Bytes prefix(dataOffset,0);
+  std::copy_n(parts.headerHead.begin(),20,prefix.begin());
+  std::copy_n(parts.headerHead.begin()+20,8,prefix.begin()+40);
+  std::copy(metadata.begin(),metadata.end(),prefix.begin()+48);
+  WriteInteger(prefix,20,metaSize,4,true);
+  WriteInteger(prefix,24,totalFileSize,8,true);
+  WriteInteger(prefix,32,dataOffset,8,true);
+  auto checked=ParseSerialized(prefix,totalFileSize);
+  Require(checked.order.size()==2&&checked.types.size()==2&&checked.externals.empty()&&checked.scriptCount==0&&
+      checked.objects.at(bundleId).type==0&&checked.objects.at(assetId).type==1,
+      "canonical standalone SerializedFile metadata validation failed");
+  size_t streamBytes=0;
+  for(const auto& stream:streams){
+    Require(bool(stream.view)&&stream.offset<=stream.view->Size()&&stream.size<=stream.view->Size()-stream.offset,
+      "canonical standalone resource stream range differs");
+    streamBytes=AddSize(streamBytes,stream.size);
+  }
+  std::vector<EiemNativeViewWriter::Block> blocks;
+  for(size_t left=AddSize(totalFileSize,streamBytes);left;){
+    auto n=std::min(left,size_t(UINT32_MAX));
+    blocks.push_back({n,n,0});
+    left-=n;
+  }
+  std::vector<EiemNativeViewWriter::Member> members{{result.cab,4,0,totalFileSize}};
+  if(streamBytes)members.push_back({result.cab+".resS",0,totalFileSize,streamBytes});
+  auto envelope=std::make_shared<const Bytes>(EiemNativeViewWriter::Prefix(EiemAuthorMeshBundle::EnvelopeHeader(),blocks,members));
+  auto metaLiteral=std::make_shared<const Bytes>(std::move(prefix));
+  std::vector<std::shared_ptr<const EiemInputSpanView::View>> inputs;
+  std::vector<EiemInputSpanView::Span> spans{
+    {EiemInputSpanView::literalSource,0,envelope->size(),envelope},
+    {EiemInputSpanView::literalSource,0,metaLiteral->size(),metaLiteral},
+    {EiemInputSpanView::literalSource,0,bundleBytes->size(),bundleBytes}
+  };
+  result.literalBytes=AddSize(AddSize(envelope->size(),metaLiteral->size()),bundleBytes->size());
+  if(padBetween){
+    auto pad=std::make_shared<const Bytes>(padBetween,static_cast<unsigned char>(0));
+    spans.push_back({EiemInputSpanView::literalSource,0,pad->size(),pad});
+    result.literalBytes=AddSize(result.literalBytes,pad->size());
+  }
+  for(const auto& piece:payload.pieces){
+    if(piece.bytes){
+      spans.push_back({EiemInputSpanView::literalSource,0,piece.size,piece.bytes});
+      result.literalBytes=AddSize(result.literalBytes,piece.size);
+    }else{
+      Require(bool(piece.view),"canonical standalone payload piece missing source view");
+      const size_t idx=inputs.size();
+      inputs.push_back(piece.view);
+      spans.push_back({idx,piece.offset,piece.size,{}});
+      result.streamedBytes=AddSize(result.streamedBytes,piece.size);
+    }
+  }
+  for(const auto& stream:streams)if(stream.size){
+    const size_t idx=inputs.size();
+    inputs.push_back(stream.view);
+    spans.push_back({idx,stream.offset,stream.size,{}});
+    result.streamedBytes=AddSize(result.streamedBytes,stream.size);
+  }
+  std::vector<size_t> sizes;for(const auto& input:inputs)sizes.push_back(input->Size());
+  result.view=std::make_shared<const EiemInputSpanView::View>(std::move(spans),sizes,
+    [inputs=std::move(inputs)](size_t id,size_t at,unsigned char* out,size_t n){
+      Require(inputs.at(id)->ReadAt(at,out,n)==n,"canonical standalone source read truncated");
+    });
+  return result;
+}
 } // namespace EiemNativeStandaloneInput

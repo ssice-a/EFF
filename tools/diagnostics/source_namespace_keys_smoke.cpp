@@ -1,4 +1,4 @@
-#include "../../src/eiem_source_namespace_keys.h"
+#include "../../src/legacy/eiem_source_namespace_keys.h"
 #include <iostream>
 using namespace EiemSourceNamespaceKeys;
 using NamespaceSource=EiemSourceNamespaceKeys::Source;

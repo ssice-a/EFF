@@ -494,6 +494,7 @@ class RendererMemberBuilder {
   const std::map<std::string,std::string>* authorMarkers = nullptr;
   const RendererMaterialReferences* materialReferences = nullptr;
   const EiemMaterialSwitch::Consumers* materialSwitches = nullptr;
+  const std::set<RendererMaterialKey>* lazyMaterialParts = nullptr;
   uint64_t materialSwitchScope = 0;
   const MaterialPreloadIndex* materialClosures = nullptr;
   std::map<int64_t, std::map<uint32_t,int64_t>> skeletonBindings;
@@ -809,11 +810,8 @@ public:
         if(NullableReference(type, skinningRoot, layout, cab).second)Local(type, skinningRoot, 4);
         Require(roots.at(rootBone) == roots.at(tid), "Renderer root bone belongs to another hierarchy");
         for(const auto& bone:ConstArray(type,Child(type,original,"m_Bones")).children)nativeBones.push_back(Local(type,bone,4));}
-      std::optional<RendererBounds> splitSourceBounds;
-      if(skinned&&std::count_if(rule.parts.begin(),rule.parts.end(),[&](const auto& id){
-        const auto& part=package.parts.at(id);
-        return !part.additive&&!part.mesh.empty();
-      })>1)splitSourceBounds=NativeRendererBounds(type,original);
+      std::optional<RendererBounds> nativeSourceBounds;
+      if(skinned)nativeSourceBounds=NativeRendererBounds(type,original);
       size_t rendererComponents = 0, transformComponents = 0;
       const auto& goType = Schema(owner);
       for (const auto& item : ConstArray(goType, Child(goType, Tree(owner), "m_Component")).children) {
@@ -843,8 +841,11 @@ public:
         const bool appended = part.additive || replaced;
         replaced |= !appended;
         const bool merged=merge&&pid==merge->group->primary;
+        const bool isLazyPart=!merged&&lazyMaterialParts&&lazyMaterialParts->count({rid,pid})!=0;
         const auto rendererMarker=authorMarkers?authorMarkers->at(pid):RuntimePartName(package,pid,target);
         const auto switchMarker=merged?EiemMaterialSwitch::ScopedMarker(EiemMaterialSwitch::Marker(rendererMarker),materialSwitchScope):std::string{};
+        const auto lazyMarker=isLazyPart?EiemMaterialSwitch::ScopedMarker(EiemMaterialSwitch::LazyMarker(rendererMarker),materialSwitchScope):std::string{};
+        const auto& effectiveMarker=merged?switchMarker:(isLazyPart?lazyMarker:rendererMarker);
         const auto& mesh = package.meshes.at(part.mesh);
         if(authorMetadata&&validatedMetadata.insert(mesh.resource).second){
           auto binding=authorMetadata->find(mesh.resource);
@@ -864,7 +865,7 @@ public:
           retainedMaterials=RendererMaterials(type,original,layout,cab);if(!retainedMaterials.empty())materialReference=retainedMaterials.front();
         }else if(usesVariant){
           materialReference=variant->second;
-        }else if(merged||part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
+        }else if(merged||isLazyPart||part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
           const auto slots=RendererMaterialSlots(type,original,layout,cab);
           materialReference=SourceRendererMaterial(slots,part.materialSlot);
           if(!materialReference.second&&materialReferences&&!part.material.empty()&&
@@ -904,7 +905,7 @@ public:
           auto go = Tree(owner);
           SetString(goType, Child(goType, go, "m_Name"),outgoing?
             RendererPartTag("",switchMarker+std::string(EiemMaterialSwitch::outgoingSuffix)):
-            RendererPartTag(originalOwnerName,rendererMarker));
+            RendererPartTag(originalOwnerName,effectiveMarker));
           if(outgoing)SetInteger(goType,Child(goType,go,"m_IsActive"),0);
           auto& components = ArrayValue(goType, Child(goType, go, "m_Component"));
           components.children.clear();
@@ -938,8 +939,7 @@ public:
         } else if(authorMetadata) {
           // Keep both names and the native Renderer component intact for game
           // lookups. This child carries only the exact matched Part identity.
-          const auto& marker=merged?switchMarker:rendererMarker;
-          AddPartAnchor(rid,owner,tid,pid,RendererPartTag("",marker),dependencies);
+          AddPartAnchor(rid,owner,tid,pid,RendererPartTag("",effectiveMarker),dependencies);
         }
         SetReference(type, Child(type, renderer, "m_GameObject"), {cab, gid}, layout, cab);
         if(skinned)SetReference(type, Child(type, renderer, "m_Mesh"), {nativeMesh->cab, nativeMesh->id}, layout, cab);
@@ -987,9 +987,10 @@ public:
         // Convert one authored bindpose through this exact prefab hierarchy.
         if(rootSlot==bones.size()){rootSlot=0;boneToRoot=AffineMultiply(AffineInverse(WorldMatrix(partRoot)),WorldMatrix(bones.front()));}
         auto bounds = Bounds(resource, mesh,rootSlot,boneToRoot);
-        // Split replacements keep the native root and skinning frame. Retain
-        // its animation culling range even for a small standalone Part.
-        const auto sourceBounds=!part.additive&&partRoot==rootBone?splitSourceBounds:std::nullopt;
+        // Every skinned replacement or additive part sharing the native rootBone
+        // retains Endfield's animation-padded culling range so Unity never frustum-culls
+        // characters during dashes, leaps, skills, or close camera angles.
+        const auto sourceBounds=partRoot==rootBone?nativeSourceBounds:std::nullopt;
         if(sourceBounds)bounds=UnionRendererBounds(bounds,*sourceBounds);
         auto& aabb = Child(type, renderer, "m_AABB");
         SetVector(type, Child(type, aabb, "m_Center"), bounds.first);
@@ -1134,6 +1135,7 @@ public:
   void SetAuthorMarkers(const std::map<std::string,std::string>& markers) {authorMarkers=&markers;}
   void SetMaterialReferences(const RendererMaterialReferences& references) {materialReferences=&references;}
   void SetMaterialSwitches(const EiemMaterialSwitch::Consumers& switches,uint64_t scope) {materialSwitches=&switches;materialSwitchScope=scope;}
+  void SetLazyMaterialParts(const std::set<RendererMaterialKey>& lazy,uint64_t scope) {lazyMaterialParts=&lazy;if(scope)materialSwitchScope=scope;}
   void SetMaterialClosures(const MaterialPreloadIndex& closures) {materialClosures=&closures;}
   void SetCost(const std::function<void(const char*,double)>& callback) {cost=callback;}
   void SetMaterialPreloads(const MaterialPreloadIndex& preloads) { materialPreloads = &preloads; }

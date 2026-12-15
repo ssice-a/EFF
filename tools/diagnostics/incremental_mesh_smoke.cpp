@@ -1,5 +1,5 @@
-#include "../../src/eiem_resource_compiler.h"
-#include "../../src/eiem_compiled_mod_writer.h"
+#include "../../src/legacy/eiem_resource_compiler.h"
+#include "../../src/legacy/eiem_compiled_mod_writer.h"
 #include <iostream>
 using namespace EiemCompiledModWriter;
 int wmain(int argc,wchar_t** argv){try{

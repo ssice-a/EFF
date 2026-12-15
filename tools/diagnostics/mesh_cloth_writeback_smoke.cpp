@@ -107,7 +107,7 @@ void* Call(void* method,void* self=nullptr,void** args=nullptr) {
 }
 }
 
-#include "../../src/eiem_entry_mesh_cloth_writeback.h"
+#include "../../src/probes/eiem_entry_mesh_cloth_writeback.h"
 
 int main() {
   using namespace Fixture;

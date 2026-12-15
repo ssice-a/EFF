@@ -66,6 +66,7 @@ call tools\build_imgui.cmd static
 if errorlevel 1 goto entry_failed
 rc /nologo /fo "%entry_folder%\version.res" src\version.rc
 if errorlevel 1 goto entry_failed
+if "%entry_effects%"=="" if /i not "%entry_option%"=="capture" goto entry_split_build
 cl /nologo /utf-8 /O2 /Oi /Gy /Gw /GL /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
  /DEIEM_FORMAT3_RUNTIME=1 %entry_capture% %entry_effects% /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include ^
  /DEIEM_ANIMATION_ACL /I deps\acl\includes /I deps\rtm\includes ^
@@ -77,6 +78,50 @@ cl /nologo /utf-8 /O2 /Oi /Gy /Gw /GL /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 ^
  /link /DLL /DEBUG /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT bcrypt.lib user32.lib ^
  /PDB:"%entry_folder%\eff.pdb"
 if errorlevel 1 goto entry_failed
+goto entry_after_dll
+
+:entry_split_build
+if not exist "%entry_folder%\obj" mkdir "%entry_folder%\obj"
+if errorlevel 1 goto entry_failed
+cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /GL /Zi /MT /EHsc /std:c++17 /bigobj /W4 ^
+ /DEIEM_FORMAT3_RUNTIME=1 /DEIEM_SPLIT_TU_BUILD=1 %entry_capture% /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include ^
+ /DEIEM_ANIMATION_ACL /I deps\acl\includes /I deps\rtm\includes ^
+ /Fo"%entry_folder%\obj\\" ^
+ /Fd"%entry_folder%\eff_compile.pdb" ^
+ src\eff_core_controls.cpp ^
+ src\eff_native_demand.cpp ^
+ src\eff_audio_anim_math.cpp ^
+ src\eff_ui_panel.cpp ^
+ src\eff_runtime_demand.cpp ^
+ src\eff_runtime_surface.cpp ^
+ src\eff_runtime_animation.cpp ^
+ src\eff_runtime_stage.cpp
+if errorlevel 1 goto entry_failed
+if "%entry_option%"=="" (
+ lib /nologo /LTCG /OUT:bin\eff_core.lib ^
+  "%entry_folder%\obj\eff_core_controls.obj" ^
+  "%entry_folder%\obj\eff_native_demand.obj" ^
+  "%entry_folder%\obj\eff_audio_anim_math.obj" ^
+  "%entry_folder%\obj\eff_ui_panel.obj"
+ if errorlevel 1 goto entry_failed
+)
+link /nologo /DLL /DEBUG /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT ^
+ /OUT:"%entry_folder%\eff.dll" ^
+ /PDB:"%entry_folder%\eff.pdb" ^
+ "%entry_folder%\obj\eff_core_controls.obj" ^
+ "%entry_folder%\obj\eff_native_demand.obj" ^
+ "%entry_folder%\obj\eff_audio_anim_math.obj" ^
+ "%entry_folder%\obj\eff_ui_panel.obj" ^
+ "%entry_folder%\obj\eff_runtime_demand.obj" ^
+ "%entry_folder%\obj\eff_runtime_surface.obj" ^
+ "%entry_folder%\obj\eff_runtime_animation.obj" ^
+ "%entry_folder%\obj\eff_runtime_stage.obj" ^
+ "%entry_folder%\version.res" ^
+ deps\minhook_lib\lib\libMinHook.x64.lib ^
+ bcrypt.lib user32.lib
+if errorlevel 1 goto entry_failed
+
+:entry_after_dll
 python tools\diagnostics\verify_demand_loading_probe.py "%entry_folder%\eff.dll" --format3-runtime
 if errorlevel 1 goto entry_failed
 echo [2/5] Building DirectX proxy loader ...

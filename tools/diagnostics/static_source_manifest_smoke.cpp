@@ -1,5 +1,5 @@
 #define NOMINMAX
-#include "../../src/eiem_static_resource_sources.h"
+#include "../../src/legacy/eiem_static_resource_sources.h"
 #include <iostream>
 using namespace EiemStaticSources;
 using EiemResourceReloadPlan::Save;

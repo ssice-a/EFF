@@ -1,36 +1,32 @@
 #pragma once
 #include <optional>
 #include "eiem_model_pool_discard.h"
-#include "eiem_offline_resource_package.h"
-// Resource reload transaction: offline manifest -> prepared isolated inputs ->
-// root-scoped native Bundle graph -> prefab/owner preflight -> game-owned rebuild.
+#include "eiem_render_assembly_description.h"
+namespace Entry {
+// Live game owner lifecycle registry and native reload primitives.
 // No Renderer Mesh setters or private native/job memory writes are used.
-namespace EffectDebug { void OwnerReleasing(void*) noexcept; void* RouteReplacement(const std::string&,void*) noexcept; bool IsReplacementPrefab(void*) noexcept; }
+namespace EffectDebug { bool HasReplacements() noexcept; void OwnerReleasing(void*) noexcept; void* RouteReplacement(const std::string&,void*) noexcept; bool IsReplacementPrefab(void*) noexcept; }
+namespace RuntimeGlobalBonePoses { void OwnerReleasing(void*) noexcept; void RestoreAll() noexcept; }
 namespace FullResourceReload {
 using RuntimeShapes::Ref;
-using Plan=EiemResourceReloadPlan::Plan;
 using namespace EiemNativeInput;
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 struct Lease {Ref pathHash,handle,source;bool done=false,disposed=false,shared=false,verified=false;};
-struct SharedBundle {Ref object;int id=0;bool unloadCalled=false;};
-struct Bundle {Ref path,request,object,bytes;std::shared_ptr<NativeBundle::FileHold> file;int id=0;bool done=false,owned=false,unloadCalled=false;std::shared_ptr<SharedBundle> shared;};
-// Only verified, completed containers enter this weak index. The owning
-// generations hold the lease; the index never extends native lifetime.
-std::map<std::pair<std::string,std::string>,std::weak_ptr<SharedBundle>> bundleCache;
-struct Asset {Ref label,request,prefab;bool done=false;};
-struct Route {Ref source,candidate;int sourceId=0,candidateId=0;std::string path;};
-using Routes=std::vector<Route>;
-struct UIModelRequest {Ref loader,callback,closure,proxy,root,instantiateProxy,candidatePrefab;std::string path,error;uint64_t pathHash=0;void* completionInfo=nullptr;int id=0;bool submitted=false,completed=false,cancelled=false,delivered=false;};
+#endif
+struct UIModelRequest {Ref loader,callback,closure,proxy,root;std::string path,error;uint64_t pathHash=0;void* completionInfo=nullptr;int id=0;bool submitted=false,completed=false,cancelled=false,delivered=false,loaderDisposed=false;};
 struct PrefabDependency {std::string path;Ref rawAsset;};
-struct Owner {Ref entity,component,root,pathHash;std::string path;int oldRootId=0;std::map<std::string,std::pair<unsigned,int>> originalMeshes;bool viewPart=false;Ref config;
+struct Owner {Ref entity,component,root,pathHash;std::string path;int oldRootId=0;bool viewPart=false;Ref config;
  Ref animation,animationData,weapons,audio,performManager;
  std::vector<PrefabDependency> prefabDependencies;
  bool directAsset=false;Ref rawAsset;
- bool uiModel=false;Ref uiParent,uiCallback,uiPage;mutable Ref uiLoadedRoot;std::shared_ptr<UIModelRequest> uiRequest;};
+ bool uiModel=false;Ref uiParent,uiCallback,uiPage;mutable Ref uiLoadedRoot;std::shared_ptr<UIModelRequest> uiRequest;
+ bool npcCrowd=false,npcSpaceShipProxy=false;std::string npcId;std::vector<uint8_t> npcMaxPotentialNullable;};
 struct PrefabProxyRetainedError:std::runtime_error {using std::runtime_error::runtime_error;};
 // Unity serializes asset paths with a different case than the offline
 // manifest (for example `Assets/Beyond/...` versus `assets/beyond/...`).
 // Paths are identity keys here, so compare their normalized form while still
 // passing the manifest spelling to ResourceManager/StringPathHash.
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 inline std::string NormalizeAssetPath(std::string value) {
  std::replace(value.begin(),value.end(),'\\','/');
  while(value.size()>1&&value.front()=='/')value.erase(value.begin());
@@ -40,43 +36,13 @@ inline std::string NormalizeAssetPath(std::string value) {
 inline bool SameAssetPath(const std::string& a,const std::string& b) {
  return NormalizeAssetPath(a)==NormalizeAssetPath(b);
 }
+#endif
 void RememberPrefabProxy(uint64_t hash,void* proxy,void* source=nullptr);
 size_t InvalidatePrefabProxyCache(uint64_t hash,const std::string& path);
 size_t InvalidatePrefabProxyCache(uint64_t hash,const std::string& path,bool requireObserved);
 size_t InvalidatePrefabProxyCache(uint64_t hash,const std::string& path,bool requireObserved,bool logAttempt);
 size_t InvalidatePrefabProxyCache(const Owner& owner);
-inline const EiemResourceReloadPlan::Root* FindRoot(const Plan& plan,const std::string& path) {
- for(const auto& root:plan.roots)if(SameAssetPath(root.path,path))return &root;
- return nullptr;
-}
-struct Prepared {
- std::shared_ptr<const Plan> plan;RuntimeControls::State controls;EiemEntrySettings::Snapshot config;
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
- std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> demandGeneration;
-#endif
- std::map<size_t,std::shared_ptr<NativeBundle::FileHold>> files;
- std::shared_ptr<EiemPrefabRules::Context> rules;std::map<size_t,std::shared_ptr<const Bytes>> ruleInputs;
- std::map<size_t,std::shared_ptr<const EiemInputSpanView::View>> ruleViews;
- EiemOfflinePackage::Pointer pointer;
- std::shared_ptr<const std::vector<Package>> graph;
- std::map<std::filesystem::path,EiemNativeInput::InputFileStamp> authorFiles;
- std::map<uint64_t,size_t> rootHashes;
- unsigned base=0;bool testAuthor=false;
-};
-enum class Phase {Leases,Bundles,Assets,Verify,Ready,Owners,Rebuild,Passed,Reject,Drained,AwaitRequest,UIWait};
-struct VerifyWalk;
-struct Attempt {
- std::shared_ptr<Prepared> prepared;std::vector<Lease> leases;std::map<size_t,Bundle> bundles;std::vector<Asset> assets;
- std::vector<Owner> owners;Phase phase=Phase::AwaitRequest;size_t cursor=0,mutated=0;unsigned cloneCount=0;bool exposed=false;
- std::string error;ULONGLONG started=0;
- std::shared_ptr<VerifyWalk> verifier;
- uint64_t requestClock=0;std::map<int,double> costs;bool quarantined=false;
- ULONGLONG nativeStarted=0;
- std::set<size_t> selectedRoots;
- std::vector<size_t> neededBundles;size_t bundleRootCount=SIZE_MAX;
- uint64_t selectionRevision=0;
- std::shared_ptr<const Routes> previousRoutes,nextRoutes;bool uiStaged=false;
-};
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 struct NativeEnum {uint64_t bits=0;size_t width=0;void* Data(){return &bits;}};
 struct ObjectField {void* field=nullptr;bool isStatic=false;};
 struct Api {
@@ -85,7 +51,17 @@ struct Api {
  void *prefabType=nullptr,*rendererType=nullptr;
  void *components=nullptr,*materials=nullptr,*texture=nullptr,*textureIds=nullptr,*textureById=nullptr,*shader=nullptr,*width=nullptr,*height=nullptr,*mips=nullptr;
  void *shaderSupported=nullptr,*materialPassCount=nullptr,*materialKeywords=nullptr;
- void *getModel=nullptr,*getPath=nullptr,*modelCom=nullptr,*modelEntity=nullptr,*delegateTarget=nullptr,*released=nullptr;
+ void *getModel=nullptr,*getPath=nullptr,*modelCom=nullptr,*modelEntity=nullptr,*delegateTarget=nullptr,*released=nullptr,*entityIsHide=nullptr;
+ void *compIsPaused=nullptr,*compIsHidden=nullptr;
+ void *entityNpcCrowd=nullptr,*npcCrowdId=nullptr,*npcCrowdAvatarField=nullptr;
+ void *npcCrowdOnRelease=nullptr,*npcCrowdOnPreInit=nullptr,*npcCrowdInitSelf=nullptr;
+ void *npcAvatarGetModel=nullptr,*npcAvatarStart=nullptr;
+ void *gameInstancePlayer=nullptr;
+ ObjectField npcProxyMgr,npcProxyPoolMgr;
+ void *npcProxyGetByNpcId=nullptr,*npcProxySpaceShipActive=nullptr,*npcProxySpaceShipDeactive=nullptr;
+ void *npcProxyIsSpaceShip=nullptr,*npcProxyGetEntity=nullptr,*npcProxyMaxPotField=nullptr;
+ size_t npcNullableBoolSize=0;
+ void *npcProxyPoolRemove=nullptr;
  void *instance=nullptr,*discard=nullptr,*remove=nullptr,*loadModel=nullptr,*follow=nullptr;
  bool discardHasUnloadImmediately=false;
  ObjectField modelManager,effectManager,world,performManager;
@@ -98,7 +74,7 @@ struct Api {
  void *cloneDone=nullptr,*cloneResults=nullptr;
  void *childCount=nullptr,*getChild=nullptr,*componentGo=nullptr,*directComponents=nullptr;
  void *partRelease=nullptr,*partLoad=nullptr,*partSetup=nullptr;
- void *uiLoad=nullptr,*uiAsyncLoad=nullptr,*uiUnload=nullptr,*uiDictionaryContains=nullptr,*uiCallbackInvoke=nullptr,*uiUntrackedGet=nullptr,*uiActiveHierarchy=nullptr;
+ void *uiLoad=nullptr,*uiAsyncLoad=nullptr,*uiUnload=nullptr,*uiCancel=nullptr,*uiDictionaryContains=nullptr,*uiCallbackInvoke=nullptr,*uiUntrackedGet=nullptr,*uiActiveHierarchy=nullptr;
  void *uiLuaInstance=nullptr,*uiLuaDo=nullptr,*uiLuaCall=nullptr,*uiArraySet=nullptr,*uiObjectClass=nullptr;
  void *uiLuaKey=nullptr,*uiLuaEncode=nullptr,*uiLuaDecode=nullptr,*uiLuaCodeEquals=nullptr;
  void *uiLuaExceptionMessage=nullptr;
@@ -106,9 +82,13 @@ struct Api {
  void *handleUntrackedField=nullptr,*handleUntrackedClass=nullptr,*untrackedAssetGet=nullptr;
  void *rawAssetUnloaded=nullptr,*rawAssetRefCount=nullptr;
  void *gameObjectClass=nullptr;
-} api;
+ void *componentParent=nullptr,*objectMonoEntityField=nullptr;
+};
+#endif
+Api api;
 const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName,
-    uint64_t* materialScope,void** outgoingRenderer) {
+    uint64_t* materialScope,void** outgoingRenderer,bool* isLazyMaterial) {
+ if(isLazyMaterial)*isLazyMaterial=false;
  if(!mesh||!api.goTransform||!api.childCount||!api.getChild)return nullptr;
  using RuntimeShapes::Call;
  using RuntimeShapes::Scalar;
@@ -120,6 +100,7 @@ const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const st
  std::string matchMarker;
  std::map<std::string,Ref> outgoing;
  uint64_t scope=0;
+ bool lazy=false;
  for(int i=0;i<count;++i){
   void* args[]={&i};
   auto child=Call(api.getChild,transform.Get(),args);
@@ -141,9 +122,17 @@ const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const st
   result=part;
   if(outgoingRenderer&&part->materialSwitch)matchMarker=marker;
   size_t baseSize=0;
-  scope=EiemMaterialSwitch::MarkerScope(marker,baseSize);
+  uint64_t lazyScope=0;
+  if(EiemMaterialSwitch::HasLazyMarker(marker,baseSize,lazyScope)){
+   scope=lazyScope;
+   lazy=true;
+  }else{
+   scope=EiemMaterialSwitch::MarkerScope(marker,baseSize);
+   lazy=false;
+  }
  }
  if(materialScope)*materialScope=scope;
+ if(isLazyMaterial)*isLazyMaterial=lazy;
  if(outgoingRenderer&&!matchMarker.empty()){
   auto candidate=outgoing.find(matchMarker);
   if(candidate!=outgoing.end()){
@@ -155,34 +144,57 @@ const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const st
  }
  return result;
 }
-std::map<uint64_t,std::vector<Ref>> prefabProxiesByPath;
-std::map<uint64_t,std::vector<Ref>> prefabProxySourcesByPath;
-struct RawPrefab {Ref proxy,source;};
-// These are observations, not resource leases. A direct view part owns its
-// FAssetProxyHandle; keeping a weak managed reference must not retain that handle.
-std::map<std::string,std::vector<RawPrefab>> rawPrefabsByPath;
-std::atomic<bool> configured{false},enabled{false},busy{false};std::mutex mutex;
-std::atomic<bool> testAuthorCommitted{false};
-std::shared_ptr<Prepared> pending;std::shared_ptr<Attempt> attempt,activeNative;
-struct Ticket {EiemOfflinePackage::Pointer pointer;uint64_t clock=0;RuntimeControls::State controls;EiemEntrySettings::Snapshot config;
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
- std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> demandGeneration;
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
+using PrefabOwnerRegistry::RawPrefab;
+using PrefabOwnerRegistry::ControlledCloneOwner;
+using PrefabOwnerRegistry::LivePart;
+using PrefabOwnerRegistry::LiveHelperModel;
+using PrefabOwnerRegistry::UIRequestKey;
+using PrefabOwnerRegistry::LiveUIModel;
+inline auto& prefabProxiesByPath = PrefabOwnerRegistry::prefabProxiesByPath;
+inline auto& prefabProxySourcesByPath = PrefabOwnerRegistry::prefabProxySourcesByPath;
+inline auto& rawPrefabsByPath = PrefabOwnerRegistry::rawPrefabsByPath;
+inline auto& ownerRevision = PrefabOwnerRegistry::ownerRevision;
 #endif
-};
-std::shared_ptr<const Ticket> requested;
-std::shared_ptr<const EiemOfflinePackage::Pointer> latest;
-std::shared_ptr<const std::string> failedKey;
-EiemOfflinePackage::Pointer lastPrepared; // Disk worker only.
-std::shared_ptr<Prepared> diskPrepared;
-// One game ResourceManager lease per source path protects external shared
-// dependencies. Generations unload their own Bundle containers with false;
-// Unity retains objects referenced by live Renderers/capture consumers.
-std::map<std::string,Lease> sourceLeases;
-std::vector<std::shared_ptr<Attempt>> retained;
-std::map<std::string,Ref> observedPrefabs;
-uint64_t ownerRevision=0;
+std::atomic<bool> configured{false},enabled{false},busy{false};std::mutex mutex;
 using ResourceGetFn=void*(*)(void*,void*);
 ResourceGetFn originalResourceGet=nullptr;
+using AnimationSetupFn=bool(*)(void*,void*);
+AnimationSetupFn originalAnimationSetup=nullptr;
+struct PendingPerformPreload {Ref animation;std::string path;};
+std::unordered_map<void*,PendingPerformPreload> pendingPerformPreloads;
+thread_local void* activeChangeConfigAnim=nullptr;
+thread_local bool animationSetupRanDuringChangeConfig=false;
+thread_local bool reloadingPerformPreload=false;
+bool CharacterAnimationSetupHook(void* self,void* info){
+ const bool ok=originalAnimationSetup(self,info);
+ if(!self)return ok;
+ if(self==activeChangeConfigAnim){
+  if(ok)animationSetupRanDuringChangeConfig=true;
+  return ok;
+ }
+ if(!ok||pendingPerformPreloads.empty()||reloadingPerformPreload)return ok;
+ auto found=pendingPerformPreloads.find(self);
+ if(found==pendingPerformPreloads.end())return ok;
+ PendingPerformPreload pending=std::move(found->second);
+ pendingPerformPreloads.erase(found);
+ if(pending.animation.Get()!=self||!RuntimeShapes::Main())return ok;
+ if(!api.animationIdlePreload||!api.animationDashPreload)return ok;
+ struct PreloadGuard{bool prev=reloadingPerformPreload;PreloadGuard(){reloadingPerformPreload=true;}~PreloadGuard(){reloadingPerformPreload=prev;}} guard;
+ try{
+  auto started=std::chrono::steady_clock::now();
+  RuntimeShapes::Call(api.animationIdlePreload,self);
+  RuntimeShapes::Call(api.animationDashPreload,self);
+  Log("[FULL-RELOAD-PERFORM-PRELOAD-RESUMED] path=%s comp=%p nativeConfiguredLists=1 elapsedMs=%.3f",
+      pending.path.c_str(),self,
+      std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+ }catch(const std::exception& e){
+  Log("[FULL-RELOAD-PERFORM-PRELOAD-GAP] path=%s comp=%p reason=%s",pending.path.c_str(),self,e.what());
+ }catch(...){
+  Log("[FULL-RELOAD-PERFORM-PRELOAD-GAP] path=%s comp=%p reason=unknown",pending.path.c_str(),self);
+ }
+ return ok;
+}
 #if defined(EIEM_DIAGNOSTICS)
 struct AnimationLinkProbe {
  void *monoField=nullptr,*objectField=nullptr,*ownerField=nullptr,*animationField=nullptr;
@@ -209,9 +221,9 @@ thread_local bool proxyContext=false;thread_local uint64_t proxyPathHash=0;
 thread_local void* proxySource=nullptr;
 thread_local void* proxyOriginalSource=nullptr;
 thread_local std::string proxyLogicalPath;
-thread_local Ref proxyUIOverride;
-Ref CandidateUIProxy(void* proxy,uint64_t hash);
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 void* Call(void*,void*,void**);
+#endif
 void* ProxyPathGetter(void* proxy){
  if(api.proxyPath)return api.proxyPath;
  for(auto klass=proxy?il2cpp_object_get_class(proxy):nullptr;klass;klass=il2cpp_class_get_parent(klass))
@@ -229,30 +241,63 @@ using ProxyPreloadFn=void(*)(void*,bool,void*);ProxyPreloadFn originalProxyPrelo
 void ProxyPreload(void* self,bool asynchronous,void* info);
 void* RouteProxySource(void* source);
 using ProxyGetFn=void*(*)(void*);ProxyGetFn originalProxyGet=nullptr;
+bool IsTrackedModelPrefabPathUtf16(void* il2cppStr) noexcept {
+ __try{
+  if(!il2cppStr)return false;
+  const int32_t len=*reinterpret_cast<const int32_t*>(static_cast<const char*>(il2cppStr)+16);
+  if(len<4)return false;
+  const auto* chars=reinterpret_cast<const wchar_t*>(static_cast<const char*>(il2cppStr)+20);
+  auto contains=[&](const wchar_t* needle,int32_t nlen) noexcept -> bool {
+   if(len<nlen)return false;
+   for(int32_t i=0;i<=len-nlen;++i){
+    bool ok=true;
+    for(int32_t j=0;j<nlen;++j){
+     wchar_t c=chars[i+j];
+     if(c==L'\\')c=L'/';
+     else if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';
+     if(c!=needle[j]){ok=false;break;}
+    }
+    if(ok)return true;
+   }
+   return false;
+  };
+  // Never intercept vanilla skill/ability VFX prefabs whose paths contain chr_ (e.g.
+  // assets/beyond/arts/effects/battle/character/chr_0017_yvonne/... or p_fxbat_*)!
+  if(contains(L"/effects/",9)||contains(L"/abilityentities/",17)||
+     contains(L"abilityentity_",14)||contains(L"/fx/",4)||contains(L"p_fx",4))return false;
+  return contains(L"/characters/",12)||contains(L"/postmodels/",12)||
+         contains(L"/uimodels/",10)||contains(L"/npc/",5)||
+         contains(L"/cutscene/",10)||contains(L"/memoryshells/",14)||
+         contains(L"/actors/",8)||contains(L"/weapons/",9)||
+         contains(L"/weapon/",8)||contains(L"wpn_",4)||
+         contains(L"/enemies/",9)||contains(L"/enemy/",7)||
+         contains(L"eny_",4)||contains(L"enemy_",6)||
+         contains(L"/avatar/",8)||contains(L"chr_",4);
+ }__except(EXCEPTION_EXECUTE_HANDLER){return true;}
+}
 void* ProxyGet(void* self){auto source=originalProxyGet(self);if(readingSource||!enabled||!source)return source;
  if(api.gameObjectClass&&il2cpp_object_get_class(source)!=api.gameObjectClass)return source;
+ const bool needRepl=EffectDebug::HasReplacements();
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ const bool needObs=DemandLoadingProbe::HasObservedMeshTargets();
+#else
+ const bool needObs=false;
+#endif
+ if(!needRepl&&!needObs)return source;
  if(!RuntimeShapes::Main())return source;
  if(!api.proxyPath&&(!api.proxyInfo||!api.proxyAssetPath||!api.proxyInfoClass))return source;
  try{auto path=ProxyLogicalPath(self);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+  if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
 #endif
-  return EffectDebug::RouteReplacement(path,source);}
+  return needRepl?EffectDebug::RouteReplacement(path,source):source;}
  catch(const std::exception& e){Log("[EFFECT-PREFAB-ROUTE-GAP] phase=asset-proxy-get reason=%s gameResourcePreserved=1",e.what());return source;}catch(...){return source;}}
-std::shared_ptr<const Routes> routes=std::make_shared<Routes>();
-std::atomic<bool> hasRoutes{false};
-void StoreRoutes(std::shared_ptr<const Routes> next){
- const bool nonEmpty=next&&!next->empty();
- std::atomic_store(&routes,std::move(next));
- hasRoutes.store(nonEmpty,std::memory_order_release);
-}
 using CloneFn=void*(*)(void*);using CloneParentFn=void*(*)(void*,void*,bool);
 CloneFn originalClone=nullptr;CloneParentFn originalCloneParent=nullptr;
 using InstantiateFn=void*(*)(void*,void*,void*);using InstantiateParentFn=void*(*)(void*,void*,void*,void*);
 using InstantiateAsyncFn=void*(*)(void*,int,void*,void*,void*);
 InstantiateFn originalInstantiate=nullptr;InstantiateParentFn originalInstantiateParent=nullptr;
 CloneParentFn originalInstantiateImmediate=nullptr;InstantiateAsyncFn originalInstantiateAsync=nullptr;
-thread_local Attempt* rebuilding=nullptr;
 void* Routed(void* source,const char* entry="clone") noexcept {
 #if defined(EIEM_MESH_TARGET_PROBE)
  MeshTargetProbe::BeforeClone(source,entry);
@@ -260,28 +305,14 @@ void* Routed(void* source,const char* entry="clone") noexcept {
 #if defined(EIEM_MESH_NATIVE_ACCEPTANCE)
  if(auto replacement=MeshNativeAcceptance::Route(source,entry);replacement!=source)return replacement;
 #endif
+ (void)entry;
  if(!source)return source;
- const bool activeRoutes=hasRoutes.load(std::memory_order_acquire);
- if(!proxyContext&&!proxyOriginalSource&&!activeRoutes)return source;
+ if(!proxyContext&&!proxyOriginalSource)return source;
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::InstantiationRoute);
  try{
   if(proxyOriginalSource&&source==proxyOriginalSource&&EffectDebug::IsReplacementPrefab(proxySource)&&RuntimeShapes::Alive(proxySource)){
    performance.hit=true;
    return proxySource;
-  }
-  if(proxyContext&&source==proxySource&&RuntimeShapes::Alive(proxyUIOverride.Get())){
-   performance.hit=true;
-   if(rebuilding)++rebuilding->cloneCount;
-   Log("[FULL-RELOAD-UI-ROUTE] entry=%s sourceId=%d candidateId=%d exactRequestProxy=1",entry,RuntimeShapes::Scalar<int>(api.instanceId,source),RuntimeShapes::Scalar<int>(api.instanceId,proxyUIOverride.Get()));return proxyUIOverride.Get();
-  }
-  if(activeRoutes){
-   auto current=std::atomic_load(&routes);for(const auto& r:*current){
-    if(rebuilding&&r.candidate.Get()==source&&RuntimeShapes::Alive(source)&&RuntimeShapes::Scalar<int>(api.instanceId,source)==r.candidateId){++rebuilding->cloneCount;return source;}
-    if(r.source.Get()!=source)continue;performance.hit=true;
-    if(!RuntimeShapes::Alive(source)||RuntimeShapes::Scalar<int>(api.instanceId,source)!=r.sourceId||
-       !RuntimeShapes::Alive(r.candidate.Get())||RuntimeShapes::Scalar<int>(api.instanceId,r.candidate.Get())!=r.candidateId)return source;
-    if(rebuilding){++rebuilding->cloneCount;Log("[FULL-RELOAD-ROUTE] entry=%s sourceId=%d candidateId=%d",entry,r.sourceId,r.candidateId);}return r.candidate.Get();
-   }
   }
   if(proxyContext){auto routed=RouteProxySource(source);if(routed!=source)performance.hit=true;return routed;}
  }catch(const std::exception& e){if(proxyContext)Log("[FULL-RELOAD-PROXY-GAP] reason=%s gameSourcePreserved=1",e.what());}catch(...){}return source;
@@ -289,20 +320,30 @@ void* Routed(void* source,const char* entry="clone") noexcept {
 // Asset callbacks expose only inputs actually requested by the game. Discover
 // provenance on that exact Prefab, without filtering the shared template.
 // Weak sources never retain a Bundle or introduce a resource load.
-std::map<void*,Ref> controlledPrefabSources,pendingControlledClones;
-std::map<void*,std::string> controlledPrefabPaths,pendingControlledClonePaths;
-struct ControlledCloneOwner {Ref root;std::string path;};
-std::map<void*,ControlledCloneOwner> liveControlledClones;
-std::map<void*,ControlledCloneOwner> liveMaterialClones;
-std::set<void*> pendingMaterialClones;
-uint64_t materialCloneRevision=0;
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
+inline auto& controlledPrefabSources = PrefabOwnerRegistry::controlledPrefabSources;
+inline auto& pendingControlledClones = PrefabOwnerRegistry::pendingControlledClones;
+inline auto& controlledPrefabPaths = PrefabOwnerRegistry::controlledPrefabPaths;
+inline auto& pendingControlledClonePaths = PrefabOwnerRegistry::pendingControlledClonePaths;
+inline auto& liveControlledClones = PrefabOwnerRegistry::liveControlledClones;
+inline auto& liveMaterialClones = PrefabOwnerRegistry::liveMaterialClones;
+inline auto& pendingMaterialClones = PrefabOwnerRegistry::pendingMaterialClones;
+inline auto& materialCloneRevision = PrefabOwnerRegistry::materialCloneRevision;
+#endif
 bool Inherits(void* object,const char* ns,const char* name);
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 void ObservePrefabSource(void* source,const std::string& path={}) noexcept {
+#else
+void ObservePrefabSource(void* source,const std::string& path) noexcept {
+#endif
  try{
   if(!RuntimeShapes::enabled||!RuntimeShapes::Main()||!RuntimeShapes::Alive(source)||!Inherits(source,"UnityEngine","GameObject"))return;
   for(auto it=controlledPrefabSources.begin();it!=controlledPrefabSources.end();)if(!it->second.Get()){controlledPrefabPaths.erase(it->first);it=controlledPrefabSources.erase(it);}else ++it;
-  if(!path.empty())controlledPrefabPaths[source]=path;
-  auto known=controlledPrefabSources.find(source);if(known!=controlledPrefabSources.end()&&known->second.Get()==source)return;
+  auto known=controlledPrefabSources.find(source);
+  if(known!=controlledPrefabSources.end()&&known->second.Get()==source){
+    if(!path.empty())controlledPrefabPaths[source]=path;
+    return;
+  }
   unsigned char inactive=1;void* args[]={RuntimeShapes::api.rendererType,&inactive};
   auto objects=Ref::Make(RuntimeShapes::Call(RuntimeShapes::api.modelRenderers,source,args),false);size_t count=0;
   Require(ArrayLength(objects.Get(),&count),"requested Prefab Renderer array absent");
@@ -312,7 +353,11 @@ void ObservePrefabSource(void* source,const std::string& path={}) noexcept {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     controlled|=!DemandLoadingProbe::ProvenNativeMeshIdentities(mesh).empty();
 #endif
-    if(controlled){controlledPrefabSources[source]=Ref::Make(source,true);return;}
+    if(controlled){
+      controlledPrefabSources[source]=Ref::Make(source,true);
+      if(!path.empty())controlledPrefabPaths[source]=path;
+      return;
+    }
   }
  }catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] prefabProvenance=%s",e.what());}catch(...){}
 }
@@ -322,29 +367,42 @@ bool ControlledCloneSource(void* source) noexcept {
  }catch(...){return false;}
 }
 std::string ControlledSourcePath(void* source){if(!RuntimeShapes::enabled||controlledPrefabSources.empty()||!RuntimeShapes::Main())return {};auto known=controlledPrefabSources.find(source);if(known==controlledPrefabSources.end()||known->second.Get()!=source)return {};auto found=controlledPrefabPaths.find(source);return found==controlledPrefabPaths.end()?std::string():found->second;}
-void ForgetControlledClone(void* root){
- if(liveControlledClones.erase(root))++ownerRevision;
- if(liveMaterialClones.erase(root))++materialCloneRevision;
- controlledPrefabSources.erase(root);controlledPrefabPaths.erase(root);
-}
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
+using PrefabOwnerRegistry::ForgetControlledClone;
+using PrefabOwnerRegistry::PruneExpiredCaches;
+#endif
 std::string MaterialClonePath(void* source){
  try{
   if(!proxyContext||(source!=proxySource&&source!=proxyOriginalSource))return {};
-  if(!RuntimeShapes::enabled||!RuntimeShapes::Main()||
-      (RuntimeControls::renderRules.surfaces.empty()&&
-       RuntimeControls::globalCloths.empty()&&
-       RuntimeControls::globalBonePoses.empty()&&
-       RuntimeControls::globalFaceRules.empty()))return {};
+  if(!RuntimeShapes::enabled||!RuntimeShapes::Main())return {};
   const auto path=NormalizeAssetPath(proxyLogicalPath);
   if(path.empty())return {};
-  // Character paths establish the global-rule owner for unmodded clones.
-  if(!EiemCharacterMods::Character(path).empty())return path;
+  if(path.find("/effects/")!=std::string::npos||
+     path.find("/abilityentities/")!=std::string::npos||
+     path.find("abilityentity_")!=std::string::npos||
+     path.find("/fx/")!=std::string::npos||
+     path.find("p_fx")!=std::string::npos)return {};
+  // Always retain character/NPC/postmodel/UI clone paths even while modsHidden=1
+  // so F11 unhide knows the exact logical prefab path of native NPCs and clones.
+  if(!EiemCharacterMods::Character(path).empty()||
+     path.find("/npc/")!=std::string::npos||
+     path.find("/cutscene/")!=std::string::npos||
+     path.find("/postmodels/")!=std::string::npos||
+     path.find("/uimodels/")!=std::string::npos||
+     path.find("/memoryshells/")!=std::string::npos)return path;
  }catch(const std::exception& error){Log("[MATERIAL-CLONE-GAP] prefab=%s",error.what());}
  return {};
 }
 void* CompleteControlledClone(void* instance,bool controlled,const std::string& path={}) noexcept {
  if(controlled||!path.empty())try{
   if(RuntimeShapes::Alive(instance)&&Inherits(instance,"UnityEngine","GameObject")){
+   if(RuntimeStage::IsSpawningStandIn()){
+    if(controlled){
+     auto ready=RuntimeShapes::RegisterModel(instance);
+     if(settings.DetailedDiagnostics())Log("[CONTROL-RUNTIME-CLONE] instance=%p ready=%zu stageStandIn=1",instance,ready);
+    }
+    return instance;
+   }
    if(!controlled){liveMaterialClones[instance]={Ref::Make(instance,true),path};++materialCloneRevision;return instance;}
    auto previous=liveControlledClones.find(instance);bool added=previous==liveControlledClones.end()||previous->second.root.Get()!=instance;
    liveControlledClones[instance]={Ref::Make(instance,true),path};if(added)++ownerRevision;
@@ -356,19 +414,8 @@ void* CompleteControlledClone(void* instance,bool controlled,const std::string& 
  return instance;
 }
 void PollControlledClones() noexcept {
- if(liveMaterialClones.empty()&&pendingControlledClones.empty())return;
+ if(pendingControlledClones.empty())return;
  try{if(!RuntimeShapes::Main()||RuntimeShapes::registrationPaused)return;}catch(...){return;}
- if(!liveMaterialClones.empty()){
-   static ULONGLONG nextPrune=0;
-   const auto now=GetTickCount64();
-   if(now>=nextPrune){
-     nextPrune=now+1000;
-     for(auto it=liveMaterialClones.begin();it!=liveMaterialClones.end();){
-       if(RuntimeShapes::Alive(it->second.root.Get())){++it;continue;}
-       it=liveMaterialClones.erase(it);++materialCloneRevision;
-     }
-   }
- }
  for(auto it=pendingControlledClones.begin();it!=pendingControlledClones.end();){auto current=it++;auto key=current->first;try{
    auto operation=current->second.Get();if(!operation){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);pendingMaterialClones.erase(key);continue;}
    if(!RuntimeShapes::Scalar<unsigned char>(api.cloneDone,operation))continue;
@@ -381,25 +428,32 @@ void PollControlledClones() noexcept {
   catch(...){pendingControlledClones.erase(key);pendingControlledClonePaths.erase(key);pendingMaterialClones.erase(key);}
  }
 }
-void* Clone(void* source){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalClone(routed),controlled,path);}
-void* CloneParent(void* source,void* parent,bool world){auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalCloneParent(routed,parent,world),controlled,path);}
-void* Instantiate(void* source,void* position,void* rotation){auto routed=Routed(source,"position");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiate(routed,position,rotation),controlled,path);}
-void* InstantiateParent(void* source,void* parent,void* position,void* rotation){auto routed=Routed(source,"parent-position");
+std::string ResolveClonePath(void* source,void* routed,bool controlled){
+ auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);
+ if(controlled&&path.empty())path=MaterialClonePath(source);
+ return path;
+}
+inline bool NeedsCloneIntercept() noexcept {
+ return proxyContext||proxyOriginalSource!=nullptr||!controlledPrefabSources.empty();
+}
+void* Clone(void* source){if(!NeedsCloneIntercept())return originalClone(source);auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=ResolveClonePath(source,routed,controlled);return CompleteControlledClone(originalClone(routed),controlled,path);}
+void* CloneParent(void* source,void* parent,bool world){if(!NeedsCloneIntercept())return originalCloneParent(source,parent,world);auto routed=Routed(source);auto controlled=ControlledCloneSource(routed);auto path=ResolveClonePath(source,routed,controlled);return CompleteControlledClone(originalCloneParent(routed,parent,world),controlled,path);}
+void* Instantiate(void* source,void* position,void* rotation){if(!NeedsCloneIntercept())return originalInstantiate(source,position,rotation);auto routed=Routed(source,"position");auto controlled=ControlledCloneSource(routed);auto path=ResolveClonePath(source,routed,controlled);return CompleteControlledClone(originalInstantiate(routed,position,rotation),controlled,path);}
+void* InstantiateParent(void* source,void* parent,void* position,void* rotation){if(!NeedsCloneIntercept())return originalInstantiateParent(source,parent,position,rotation);auto routed=Routed(source,"parent-position");
 #if defined(EIEM_PREFAB_ROUTE_PROBE)
  if(proxyContext&&(routed!=source||proxyLogicalPath.find("chr_0028_wulfa_postmodel.prefab")!=std::string::npos)){
   static std::atomic<unsigned> probeCount{0};if(probeCount.fetch_add(1,std::memory_order_relaxed)<32){
-   auto current=std::atomic_load(&activeNative);bool rootMatched=false;void* candidate=nullptr;
-   if(current&&current->prepared){auto root=current->prepared->rootHashes.find(proxyPathHash);if(root!=current->prepared->rootHashes.end()&&root->second<current->assets.size()){rootMatched=true;candidate=current->assets[root->second].prefab.Get();}}
-   Log("[DIAG-PREFAB-ROUTE] path=%s hash=%016llX source=%p routed=%p proxySource=%p originalSource=%p rootMatched=%d candidate=%p changed=%d",
-    proxyLogicalPath.c_str(),(unsigned long long)proxyPathHash,source,routed,proxySource,proxyOriginalSource,int(rootMatched),candidate,int(source!=routed));
+   Log("[DIAG-PREFAB-ROUTE] path=%s hash=%016llX source=%p routed=%p proxySource=%p originalSource=%p changed=%d",
+    proxyLogicalPath.c_str(),(unsigned long long)proxyPathHash,source,routed,proxySource,proxyOriginalSource,int(source!=routed));
   }
  }
 #endif
- auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiateParent(routed,parent,position,rotation),controlled,path);}
-void* InstantiateImmediate(void* source,void* parent,bool world){auto routed=Routed(source,"immediate-parent");auto controlled=ControlledCloneSource(routed);auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);return CompleteControlledClone(originalInstantiateImmediate(routed,parent,world),controlled,path);}
+ auto controlled=ControlledCloneSource(routed);auto path=ResolveClonePath(source,routed,controlled);return CompleteControlledClone(originalInstantiateParent(routed,parent,position,rotation),controlled,path);}
+void* InstantiateImmediate(void* source,void* parent,bool world){if(!NeedsCloneIntercept())return originalInstantiateImmediate(source,parent,world);auto routed=Routed(source,"immediate-parent");auto controlled=ControlledCloneSource(routed);auto path=ResolveClonePath(source,routed,controlled);return CompleteControlledClone(originalInstantiateImmediate(routed,parent,world),controlled,path);}
 void* InstantiateAsync(void* source,int count,void* parent,void* position,void* rotation){
+ if(!NeedsCloneIntercept())return originalInstantiateAsync(source,count,parent,position,rotation);
  auto routed=Routed(source,"async-parent");auto controlled=ControlledCloneSource(routed);auto operation=originalInstantiateAsync(routed,count,parent,position,rotation);
- auto path=controlled?ControlledSourcePath(routed):MaterialClonePath(source);
+ auto path=ResolveClonePath(source,routed,controlled);
  if(operation&&(controlled||!path.empty()))try{
    if(!controlled)pendingMaterialClones.insert(operation);
    pendingControlledClonePaths[operation]=std::move(path);
@@ -407,7 +461,11 @@ void* InstantiateAsync(void* source,int count,void* parent,void* position,void* 
  }catch(const std::exception& e){pendingControlledClonePaths.erase(operation);pendingMaterialClones.erase(operation);Log("[CONTROL-RUNTIME-GAP] asyncCloneTrack=%s",e.what());}
  return operation;
 }
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 void* Call(void* m,void* self=nullptr,void** args=nullptr){return RuntimeShapes::Call(m,self,args);}
+#else
+void* Call(void* m,void* self,void** args){return RuntimeShapes::Call(m,self,args);}
+#endif
 void RememberPrefabProxy(uint64_t hash,void* proxy,void* source){
  Require(hash&&proxy,"prefab cache identity is absent");auto& proxies=prefabProxiesByPath[hash];bool seen=false;
  for(auto it=proxies.begin();it!=proxies.end();){auto value=it->Get();if(!value){it=proxies.erase(it);continue;}seen=seen||value==proxy;++it;}
@@ -425,12 +483,19 @@ bool CurrentPrefabProxy(void* proxy,uint64_t hash){
  // logical path recorded before that proxy was returned to the pool.
  return !current||current==hash;
 }
+bool RootContains(void* parentRoot,void* childRoot);
 bool HasUnownedPrefabProxy(uint64_t hash,const std::set<void*>& releasingRoots){
  auto found=prefabProxiesByPath.find(hash);if(found==prefabProxiesByPath.end())return false;
  for(const auto& observation:found->second){
   auto proxy=observation.Get();if(!CurrentPrefabProxy(proxy,hash))continue;
   if(RuntimeShapes::Scalar<unsigned char>(api.proxyWaitingUnload,proxy))continue;
-  if(!releasingRoots.count(Call(api.proxyGameObject,proxy)))return true;
+  auto proxyGo=Call(api.proxyGameObject,proxy);
+  if(releasingRoots.count(proxyGo))continue;
+  bool contained=false;
+  if(RuntimeShapes::Alive(proxyGo)){
+   for(void* root:releasingRoots)if(RootContains(root,proxyGo)){contained=true;break;}
+  }
+  if(!contained)return true;
  }
  return false;
 }
@@ -502,7 +567,18 @@ void* Self(const Ref& value,void* expected){auto p=value.Get();Require(p&&il2cpp
 void DiscardPool(void* manager,const Ref& path){EiemModelPoolDiscard::Discard({api.discard,api.discardHasUnloadImmediately},manager,Self(path,api.pathClass),[](void* method,void* receiver,void** args){Call(method,receiver,args);});}
 Ref Path(const std::string& path){auto text=Ref::Make(il2cpp_string_new(path.c_str()),false);void* args[]={text.Get()};return Ref::Make(Call(api.toPath,nullptr,args),false);}
 Ref Type(void* klass){Require(klass,"reload type absent");return Ref::Make(il2cpp_type_get_object(il2cpp_class_get_type(klass)),false);}
-Ref prefabType,rendererType,characterAudioType;
+Ref prefabType,rendererType,characterAudioType,objectMonoType;
+void* EntityFromComponentParent(void* comp) noexcept {
+ if(!comp||!api.componentParent||!api.objectMonoEntityField||!objectMonoType.Get()||!RuntimeShapes::Alive(comp))return nullptr;
+ try{
+  void* args[]={objectMonoType.Get()};
+  auto parentObj=Ref::Make(Call(api.componentParent,comp,args),false);
+  if(!RuntimeShapes::Alive(parentObj.Get()))return nullptr;
+  void* ent=nullptr;
+  il2cpp_field_get_value(parentObj.Get(),api.objectMonoEntityField,&ent);
+  return ent;
+ }catch(...){return nullptr;}
+}
 using PartFinishedFn=void(*)(void*,void*);
 PartFinishedFn originalPartFinished=nullptr;
 PartFinishedFn originalBasePartFinished=nullptr,originalPartReleased=nullptr,originalComplexPartReleased=nullptr;
@@ -526,12 +602,12 @@ using PartConfiguredFn=void(*)(void*,void*,void*);
 PartConfiguredFn originalPartConfigured=nullptr;
 using PartAddedFn=void(*)(void*,void*,void*);
 PartAddedFn originalPartAdded=nullptr;
-struct LivePart {Ref part,root;std::string path;bool persistent=false;Ref model;std::string ownershipError;bool ownerRecorded=false;};
-std::map<void*,LivePart> liveParts;
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
+inline auto& liveParts = PrefabOwnerRegistry::liveParts;
 // Some NPC models complete through EntityRenderHelper, without a view-part or
 // UIModelLoader callback. Keep that real owner event in the common registry.
-struct LiveHelperModel {Ref helper,root;};
-std::map<void*,LiveHelperModel> liveHelperModels;
+inline auto& liveHelperModels = PrefabOwnerRegistry::liveHelperModels;
+#endif
 PartFinishedFn originalHelperRelease=nullptr;
 void ForgetHelperModels(void* root);
 void ReleaseHelperRoot(void* root);
@@ -542,13 +618,14 @@ void HelperReady(void* helper){
  Ref retired;if(old!=liveHelperModels.end()&&old->second.root.Get()!=root.Get())retired=old->second.root;
  bool changed=old==liveHelperModels.end()||old->second.root.Get()!=root.Get();
  liveHelperModels[helper]={Ref::Make(helper,true),root};if(changed)++ownerRevision;
- RuntimeAttachments::QueueOwnerReady(root.Get());
+ if(changed&&!RuntimeControls::panel.modsHidden)RuntimeAttachments::QueueOwnerReady(root.Get());
  if(retired.handle)ReleaseHelperRoot(retired.Get());
  // Frame resolves this helper against completed part/UI owners after the
  // native completion stack has returned. Do not create duplicate bindings
  // while the surrounding model has not registered its root yet.
 }
 void HelperReleased(void* helper,void* info){
+ RuntimeMaterials::ReleaseScope materialRelease;
  try{if(RuntimeShapes::Main()){auto it=liveHelperModels.find(helper);if(it!=liveHelperModels.end()){auto root=it->second.root.Get();
    // A part/UI lifecycle will own its own release. A helper-only NPC must
    // detach before the game clears/reuses its hierarchy.
@@ -556,16 +633,46 @@ void HelperReleased(void* helper,void* info){
  }catch(const std::exception& e){Log("[FULL-RELOAD-HELPER-GAP] release=%s",e.what());}
  originalHelperRelease(helper,info);
 }
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 std::vector<void*> ReferenceArray(void* array,size_t expected=SIZE_MAX) {
+#else
+std::vector<void*> ReferenceArray(void* array,size_t expected) {
+#endif
  size_t count=0;Require(ArrayLength(array,&count)&&(expected==SIZE_MAX||count==expected),"reload native reference array coverage/limit");
  std::vector<void*> values(count);Require(!count||CopyRaw((char*)array+32,values.data(),count*sizeof(void*)),"reload native reference array read");return values;
 }
+struct FieldLookupKey {
+ void* klass;std::string name;std::string expected;bool isStatic;
+};
+struct FieldLookupView {
+ void* klass;std::string_view name;std::string_view expected;bool isStatic;
+};
+struct FieldLookupLess {
+ using is_transparent=void;
+ static auto Tie(const FieldLookupKey& k) noexcept {
+  return std::tuple<void*,bool,std::string_view,std::string_view>(k.klass,k.isStatic,k.name,k.expected);
+ }
+ static auto Tie(const FieldLookupView& k) noexcept {
+  return std::tuple<void*,bool,std::string_view,std::string_view>(k.klass,k.isStatic,k.name,k.expected);
+ }
+ template<class A,class B> bool operator()(const A& a,const B& b) const noexcept {return Tie(a)<Tie(b);}
+};
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 void* Field(void* klass,const char* name,const char* expected,bool isStatic=false){
+#else
+void* Field(void* klass,const char* name,const char* expected,bool isStatic){
+#endif
+ static thread_local std::map<FieldLookupKey,void*,FieldLookupLess> fieldCache;
+ const FieldLookupView view{klass,name?std::string_view(name):std::string_view{},expected?std::string_view(expected):std::string_view{},isStatic};
+ if(auto it=fieldCache.find(view);it!=fieldCache.end())return it->second;
+ void* startClass=klass;
  for(unsigned d=0;klass&&d<32;++d,klass=il2cpp_class_get_parent(klass)){void* it=nullptr;while(auto f=il2cpp_class_get_fields(klass,&it)){
   auto n=il2cpp_field_get_name(f);if(!n||strcmp(n,name))continue;auto t=il2cpp_type_get_name(il2cpp_field_get_type(f));
   auto flags=il2cpp_field_get_flags(f);std::string actual=t?t:"<missing type>";if(t)il2cpp_free((void*)t);
   Require((!expected||actual==expected)&&!!(flags&0x10)==isStatic,"reload field type/static contract differs: "+std::string(name)+
-          " expected="+(expected?expected:"<structural check>")+" static="+std::to_string(int(isStatic))+" actual="+actual+" flags="+std::to_string(flags));return f;
+          " expected="+(expected?expected:"<structural check>")+" static="+std::to_string(int(isStatic))+" actual="+actual+" flags="+std::to_string(flags));
+  if(startClass)fieldCache.emplace(FieldLookupKey{startClass,std::string(view.name),std::string(view.expected),isStatic},f);
+  return f;
  }}throw std::runtime_error("reload typed field absent: "+std::string(name));
 }
 void* ReadObject(void* obj,const char* name,const char* type){Require(obj,"reload owner object absent");void* value=nullptr;il2cpp_field_get_value(obj,Field(il2cpp_object_get_class(obj),name,type),&value);return value;}
@@ -598,7 +705,12 @@ bool InheritsClass(void* klass,const char* ns,const char* name){
   auto n=il2cpp_class_get_name(klass),space=il2cpp_class_get_namespace(klass);if(n&&space&&!strcmp(n,name)&&!strcmp(space,ns))return true;
  }return false;
 }
-bool Inherits(void* object,const char* ns,const char* name){return InheritsClass(object?il2cpp_object_get_class(object):nullptr,ns,name);}
+bool Inherits(void* object,const char* ns,const char* name){
+ if(!object)return false;
+ void* klass=il2cpp_object_get_class(object);
+ if(api.gameObjectClass&&klass==api.gameObjectClass&&name&&ns&&!strcmp(name,"GameObject")&&!strcmp(ns,"UnityEngine"))return true;
+ return InheritsClass(klass,ns,name);
+}
 Ref RawAssetFromHandle(void* handle){
  auto boxed=Ref::Make(il2cpp_value_box(api.handleClass,handle),false);uint32_t alignment=0;
  auto size=il2cpp_class_value_size(api.handleUntrackedClass,&alignment);Require(size>0,"untracked resource handle size differs");
@@ -701,12 +813,36 @@ void MainModelInternal(void* self,bool isSyncLoadSlow,void* callback,void* info)
 #if defined(EIEM_DIAGNOSTICS)
 void ProbeModelMaterials(void* root,const char* phase);
 #endif
+void ReadPartConfigSummary(void* part,std::string& outPath,bool& outPersistent){
+ static void* cachedCfgClass=nullptr;
+ static int32_t cachedCfgSize=0;
+ static size_t cachedPathOff=SIZE_MAX,cachedPersistOff=SIZE_MAX;
+ auto f=Field(il2cpp_object_get_class(part),"m_cfg","Beyond.Gameplay.View.BaseModelViewPartData");
+ auto c=il2cpp_class_from_type(il2cpp_field_get_type(f));
+ if(c!=cachedCfgClass){
+  uint32_t alignment=0;const int32_t sz=il2cpp_class_value_size(c,&alignment);
+  Require(sz>0,"model part config size differs");
+  auto pf=Field(c,"modelPath","System.String");
+  auto bf=Field(c,"usePersistentPool","System.Boolean");
+  const size_t pOff=il2cpp_field_get_offset(pf),bOff=il2cpp_field_get_offset(bf);
+  constexpr size_t hdr=2*sizeof(void*);
+  Require(pOff>=hdr&&(pOff-hdr)+sizeof(void*)<=size_t(sz)&&bOff>=hdr&&(bOff-hdr)+1<=size_t(sz),"model part config layout differs");
+  cachedCfgSize=sz;cachedPathOff=pOff-hdr;cachedPersistOff=bOff-hdr;cachedCfgClass=c;
+ }
+ unsigned char stackBuf[256];
+ Bytes heapBuf;
+ unsigned char* dst=size_t(cachedCfgSize)<=sizeof(stackBuf)?stackBuf:(heapBuf.resize(size_t(cachedCfgSize)),heapBuf.data());
+ il2cpp_field_get_value(part,f,dst);
+ void* pathObj=nullptr;std::memcpy(&pathObj,dst+cachedPathOff,sizeof(pathObj));
+ outPath=pathObj?String(pathObj):std::string{};
+ outPersistent=dst[cachedPersistOff]!=0;
+}
 void RecordPartFinished(void* self){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::WorldRegister);
  try{if(!RuntimeShapes::Main())return;auto root=ReadObject(self,"m_model","UnityEngine.GameObject");if(!RuntimeShapes::Alive(root)){liveParts.erase(self);return;}
-  auto cfg=PartConfig(self);auto path=String(ReadObject(cfg.Get(),"modelPath","System.String"));
-  unsigned char persistent=0;il2cpp_field_get_value(cfg.Get(),Field(il2cpp_object_get_class(cfg.Get()),"usePersistentPool","System.Boolean"),&persistent);
-  auto& live=liveParts[self];live.part=Ref::Make(self,true);live.root=Ref::Make(root,true);live.path=path;live.persistent=persistent!=0;
+  std::string path;bool persistent=false;
+  ReadPartConfigSummary(self,path,persistent);
+  auto& live=liveParts[self];live.part=Ref::Make(self,true);live.root=Ref::Make(root,true);live.path=path;live.persistent=persistent;
   ++ownerRevision;
   RuntimeShapes::RegisterModel(root);
 #if defined(EIEM_DIAGNOSTICS)
@@ -725,14 +861,20 @@ void BasePartFinished(void* self,void* info){
  if(!Inherits(self,"Beyond.Gameplay.View","ComplexModelViewPart"))RecordPartFinished(self);
 }
 std::vector<Ref> Components(void* root);
-thread_local unsigned partReleaseDepth=0;
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
+template<class Fn> void ForEachRenderer(void* root,const Fn& fn){
+ if(!RuntimeShapes::Alive(root)||!api.components||!rendererType.Get())return;
+ unsigned char inactive=1;void* args[]={rendererType.Get(),&inactive};
+ auto array=Ref::Make(Call(api.components,root,args),false);
+ for(auto item:ReferenceArray(array.Get()))if(RuntimeShapes::Alive(item))fn(item);
+}
+#endif
+thread_local std::set<void*> releasingParts;
 void ObservePartReleased(void* self,void* info,PartFinishedFn original){
- if(!RuntimeShapes::Main()){original(self,info);return;}
- bool outer=partReleaseDepth++==0;
- struct ReleaseDepthScope{~ReleaseDepthScope(){--partReleaseDepth;}} releaseDepth;
- if(!outer){original(self,info);return;}
+ if(!RuntimeShapes::Main()||!self){original(self,info);return;}
+ if(!releasingParts.insert(self).second){original(self,info);return;}
+ struct ReleasePartScope{void* key;~ReleasePartScope(){releasingParts.erase(key);}} releasePart{self};
  RuntimeMaterials::ReleaseScope materialRelease;
- std::vector<Ref> renderers;
  bool incoming=PartLoadScope::Contains(self);
  try{if(RuntimeShapes::Main())if(auto model=MainModelLoadScope::Owner(self)){
   RecordMainPartOwner(model,self);incoming=true;
@@ -740,15 +882,12 @@ void ObservePartReleased(void* self,void* info,PartFinishedFn original){
  void* releasedRoot=nullptr;
  try{
   releasedRoot=ReadObject(self,"m_model","UnityEngine.GameObject");
-  if(RuntimeShapes::Alive(releasedRoot)&&!RuntimeShapes::bound.empty())renderers=Components(releasedRoot);
  }catch(const std::exception& e){Log("[FULL-RELOAD-PART-GAP] releaseControlRegistration=%s",e.what());}
- try{if(releasedRoot)EffectDebug::OwnerReleasing(releasedRoot);}
- catch(const std::exception& e){Log("[EFFECT-NATIVE-CLEANUP-GAP] partRelease=%s",e.what());}
- if(releasedRoot){RuntimeStage::OwnerReleasing(releasedRoot);RuntimeAttachments::OwnerReleasing(releasedRoot);ForgetHelperModels(releasedRoot);}
+ // Unified 7-step owner teardown BEFORE original(self, info) so child props detach,
+ // effects/bones/cloth/surface clear, and MaterialSwitch/LazyMaterial slots restore
+ // cleanly before the game returns the model root to its pool.
+ if(releasedRoot)Entry::NotifyOwnerReleasing(releasedRoot,Entry::ReleaseKind::PartRelease);
  original(self,info);
- // ReleaseModel can return a still-alive root to the game's path pool.
- // It is no longer a live owner; native captures retain their own snapshots.
- for(const auto& renderer:renderers)RuntimeShapes::RetireRenderer(renderer.Get());
  auto live=liveParts.find(self);
  if(incoming&&live!=liveParts.end()){
   // LoadModel releases the old root before starting its replacement. Keep
@@ -760,8 +899,12 @@ void ObservePartReleased(void* self,void* info,PartFinishedFn original){
 void PartReleased(void* self,void* info){ObservePartReleased(self,info,originalPartReleased);}
 void ComplexPartReleased(void* self,void* info){ObservePartReleased(self,info,originalComplexPartReleased);}
 std::vector<Ref> Components(void* root);
+} } // namespace Entry::FullResourceReload
 #include "eiem_entry_ui_models.h"
+namespace Entry { namespace FullResourceReload {
+} } // namespace Entry::FullResourceReload
 #include "eiem_entry_ui_weapon_dependencies.h"
+namespace Entry { namespace FullResourceReload {
 bool RootContains(void* parentRoot,void* childRoot){
  if(parentRoot==childRoot)return true;if(!RuntimeShapes::Alive(parentRoot)||!RuntimeShapes::Alive(childRoot))return false;
  auto parent=Ref::Make(Call(api.goTransform,parentRoot),false),child=Ref::Make(Call(api.goTransform,childRoot),false);
@@ -772,17 +915,108 @@ void ForgetHelperModels(void* root){
  for(auto it=liveHelperModels.begin();it!=liveHelperModels.end();)if(!RuntimeShapes::Alive(it->second.root.Get())||RootContains(root,it->second.root.Get()))it=liveHelperModels.erase(it);else ++it;
 }
 void ReleaseHelperRoot(void* root){
+ if(!UnityApi::IsEngagedRoot(root))return;
  for(const auto& p:liveParts)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
  for(const auto& p:liveUIModels)if(RootContains(p.second.root.Get(),root))return;
  for(const auto& p:liveHelperModels)if(p.second.root.Get()==root)return;
- RuntimeStage::OwnerReleasing(root);EffectDebug::OwnerReleasing(root);RuntimeAttachments::OwnerReleasing(root);
- if(RuntimeShapes::Alive(root)&&!RuntimeShapes::bound.empty())for(const auto& r:Components(root))RuntimeShapes::RetireRenderer(r.Get());
+ for(const auto& p:liveControlledClones)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
+ for(const auto& p:liveMaterialClones)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
+ Entry::NotifyOwnerReleasing(root,Entry::ReleaseKind::HelperRelease);
 }
-void* CurrentRoot(const Owner& owner){return owner.uiModel?owner.uiLoadedRoot.Get():owner.viewPart?ReadObject(owner.component.Get(),"m_model","UnityEngine.GameObject"):Call(api.getModel,owner.component.Get());}
-void RemoveOwner(const Owner& owner){if(owner.uiModel){auto root=CurrentRoot(owner);if(root&&UIOwns(owner.component.Get(),root)){void* args[]={root};Call(api.uiUnload,owner.component.Get(),args);}owner.uiLoadedRoot={};return;}
+void* NpcCrowdRoot(void* npcCrowd) noexcept {
+ if(!npcCrowd||!api.npcCrowdAvatarField||!api.npcAvatarGetModel)return nullptr;
+ try{
+  void* avatar=nullptr;il2cpp_field_get_value(npcCrowd,api.npcCrowdAvatarField,&avatar);
+  if(!avatar)return nullptr;
+  return Call(api.npcAvatarGetModel,avatar);
+ }catch(...){return nullptr;}
+}
+void* NpcProxyManager() noexcept {
+ if(!api.world.field||!api.npcProxyMgr.field)return nullptr;
+ try{auto world=Ref::Make(ReadManager(api.world),false);return world.Get()?ReadBoundObject(api.npcProxyMgr,world.Get()):nullptr;}catch(...){return nullptr;}
+}
+void DiscardNpcProxyPool(const std::string& npcId) noexcept {
+ if(npcId.empty()||!api.gameInstancePlayer||!api.npcProxyPoolMgr.field||!api.npcProxyPoolRemove)return;
+ try{
+  auto player=Ref::Make(Call(api.gameInstancePlayer),false);if(!player.Get())return;
+  auto pool=Ref::Make(ReadBoundObject(api.npcProxyPoolMgr,player.Get()),false);if(!pool.Get())return;
+  auto idStr=Ref::Make(il2cpp_string_new(npcId.c_str()),false);void* args[]={idStr.Get()};
+  Call(api.npcProxyPoolRemove,pool.Get(),args);
+ }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-POOL-GAP] npcId=%s reason=%s",npcId.c_str(),e.what());}catch(...){}
+}
+void* CurrentRoot(const Owner& owner){
+ if(owner.npcCrowd){
+  if(owner.npcSpaceShipProxy&&!owner.npcId.empty()&&api.npcProxyGetByNpcId&&api.npcProxyGetEntity&&api.entityNpcCrowd){
+   if(auto mgr=Ref::Make(NpcProxyManager(),false);mgr.Get()){
+    auto idStr=Ref::Make(il2cpp_string_new(owner.npcId.c_str()),false);void* args[]={idStr.Get()};
+    auto proxy=Ref::Make(Call(api.npcProxyGetByNpcId,mgr.Get(),args),false);
+    if(proxy.Get()){
+     auto ent=Ref::Make(Call(api.npcProxyGetEntity,proxy.Get()),false);
+     if(ent.Get()){
+      auto crowd=Ref::Make(Call(api.entityNpcCrowd,ent.Get()),false);
+      if(crowd.Get())return NpcCrowdRoot(crowd.Get());
+     }
+    }
+   }
+   return nullptr;
+  }
+  return NpcCrowdRoot(owner.component.Get());
+ }
+ return owner.uiModel?owner.uiLoadedRoot.Get():owner.viewPart?ReadObject(owner.component.Get(),"m_model","UnityEngine.GameObject"):Call(api.getModel,owner.component.Get());
+}
+bool CanReloadNpcOwner(const Owner& owner) noexcept {
+ if(!owner.npcCrowd)return true;
+ if(owner.npcSpaceShipProxy){
+  return !owner.npcId.empty()&&api.npcProxySpaceShipDeactive&&api.npcProxySpaceShipActive&&
+         api.npcNullableBoolSize>0&&NpcProxyManager()!=nullptr;
+ }
+ return owner.component.Get()!=nullptr&&api.npcCrowdOnRelease&&api.npcCrowdOnPreInit&&api.npcCrowdInitSelf;
+}
+void RemoveOwner(const Owner& owner){
+ if(owner.npcCrowd){
+  Require(CanReloadNpcOwner(owner),"reload NPC lifecycle unavailable before release");
+  if(auto oldRoot=owner.root.Get();RuntimeShapes::Alive(oldRoot))
+   Entry::NotifyOwnerReleasing(oldRoot,Entry::ReleaseKind::HelperRelease);
+  if(owner.npcSpaceShipProxy&&!owner.npcId.empty()&&api.npcProxySpaceShipDeactive){
+   auto mgr=Ref::Make(NpcProxyManager(),false);Require(mgr.Get(),"reload NpcProxyMgr unavailable");
+   auto idStr=Ref::Make(il2cpp_string_new(owner.npcId.c_str()),false);void* args[]={idStr.Get()};
+   Call(api.npcProxySpaceShipDeactive,mgr.Get(),args);
+   DiscardNpcProxyPool(owner.npcId);
+   return;
+  }
+  Require(api.npcCrowdOnRelease&&owner.component.Get(),"reload NPCCrowdEntityComponent.OnRelease unavailable");
+  Call(api.npcCrowdOnRelease,owner.component.Get());
+  DiscardNpcProxyPool(owner.npcId);
+  return;
+ }
+ if(owner.uiModel){auto root=CurrentRoot(owner);if(root&&UIOwns(owner.component.Get(),root)){void* args[]={root};Call(api.uiUnload,owner.component.Get(),args);}owner.uiLoadedRoot={};return;}
  auto component=owner.component.Get();auto method=owner.viewPart?il2cpp_object_get_virtual_method(component,api.partRelease):api.remove;
- Require(method,"reload actual model part release override unavailable");Call(method,component);}
-void LoadOwner(const Owner& owner){if(owner.uiModel){FinishUIModel(owner);}else if(owner.viewPart){
+ Require(method,"reload actual model part release override unavailable");Call(method,component);
+}
+void LoadOwner(const Owner& owner){
+ if(owner.npcCrowd){
+  if(owner.npcSpaceShipProxy&&!owner.npcId.empty()&&api.npcProxySpaceShipActive){
+   auto mgr=Ref::Make(NpcProxyManager(),false);Require(mgr.Get(),"reload NpcProxyMgr unavailable");
+   Require(api.npcNullableBoolSize>0,"reload Nullable<Boolean> ABI unavailable");
+   auto idStr=Ref::Make(il2cpp_string_new(owner.npcId.c_str()),false);
+   Bytes maxPot(api.npcNullableBoolSize,0);
+   if(owner.npcMaxPotentialNullable.size()==api.npcNullableBoolSize)
+    std::memcpy(maxPot.data(),owner.npcMaxPotentialNullable.data(),api.npcNullableBoolSize);
+   void* args[]={idStr.Get(),maxPot.data()};
+   Call(api.npcProxySpaceShipActive,mgr.Get(),args);
+   return;
+  }
+  Require(api.npcCrowdOnPreInit&&api.npcCrowdInitSelf&&owner.component.Get(),"reload NPCCrowdEntityComponent lifecycle unavailable");
+  Call(api.npcCrowdOnPreInit,owner.component.Get());
+  unsigned char isAsync=0;void* initArgs[]={&isAsync};
+  Call(api.npcCrowdInitSelf,owner.component.Get(),initArgs);
+  if(api.npcCrowdAvatarField&&api.npcAvatarStart){
+   void* avatar=nullptr;il2cpp_field_get_value(owner.component.Get(),api.npcCrowdAvatarField,&avatar);
+   if(avatar){void* startArgs[]={owner.component.Get()};Call(api.npcAvatarStart,avatar,startArgs);}
+  }
+  return;
+ }
+ if(owner.uiModel){FinishUIModel(owner);}else if(owner.viewPart){
  Require(owner.config.Get(),"display part config snapshot absent");void* args[]={il2cpp_object_unbox(owner.config.Get())};Call(api.partSetup,owner.component.Get(),args);
  Require(RuntimeShapes::Scalar<unsigned char>(api.partLoad,owner.component.Get())!=0,"display part synchronous load failed");
  }else Call(api.loadModel,owner.component.Get());}
@@ -838,22 +1072,6 @@ void ProbeModelMaterials(void* root,const char* phase){
  }
 }
 #endif
-std::map<std::string,std::pair<unsigned,int>> MeshProfile(void* root) {
- std::map<std::string,std::pair<unsigned,int>> profile,authored;
- size_t ordinal=0;
- for(const auto& rendererRef:Components(root)){auto renderer=rendererRef.Get();auto meshRef=Ref::Make(RuntimeShapes::SourceMesh(renderer),false);auto mesh=meshRef.Get();
-  // Public traversal order and native instance IDs also cover vanilla owners.
-  // Names cannot establish identity when adding the first or removing a Mod.
-  profile.emplace("renderer/"+std::to_string(ordinal++),std::make_pair(1u,RuntimeShapes::Alive(mesh)?Id(mesh):0));
-  if(RuntimeShapes::Alive(mesh)){auto marker=String(Call(RuntimeShapes::api.name,mesh));if(RuntimeControls::specs.count(marker)){
-   auto& value=authored[marker];++value.first;auto id=Id(mesh);Require(!value.second||value.second==id,"reload source Mesh marker aliases two native Meshes");value.second=id;
-  }}
- }
- // Authored provenance scopes rollback to the model assets already controlled
- // by EFF, excluding mounted game attachments. A vanilla owner has no such
- // provenance and uses its full public Mesh profile after consumers rebind.
- return authored.empty()?profile:authored;
-}
 struct BoneHierarchy {
  Ref root;std::map<void*,Ref> nodes;std::map<void*,void*> parents;std::map<void*,std::string> names;
  explicit BoneHierarchy(void* gameObject):root(Ref::Make(Call(api.goTransform,gameObject),false)){
@@ -874,21 +1092,6 @@ struct BoneHierarchy {
  std::string Relative(const std::vector<void*>& chain,void* anchor){auto at=std::find(chain.begin(),chain.end(),anchor);
   Require(at!=chain.end(),"reload bone is outside candidate skeleton anchor");std::string path;
   while(at!=chain.begin()){--at;if(!path.empty())path+='/';path+=Name(*at);}return path;
- }
- void Verify(void* renderer,const std::vector<void*>& bones,void* rootBone,const EiemResourceReloadPlan::Part& part){
-  Require(bones.size()==part.bones.size()&&!bones.empty(),"reload native bone slot coverage differs");
-  Require(std::set<void*>(bones.begin(),bones.end()).size()==bones.size(),"reload duplicate bone slot differs: "+part.id);
-  auto owner=Ref::Make(Call(RuntimeShapes::api.transform,renderer),false);auto ownerChain=Chain(owner.Get()),rootChain=Chain(rootBone);
-  std::vector<std::vector<void*>> chains;for(auto bone:bones)chains.push_back(Chain(bone));
-  size_t matches=0;std::string mismatch;
-  for(auto anchor:rootChain){if(std::find(ownerChain.begin(),ownerChain.end(),anchor)==ownerChain.end())continue;
-   bool correct=true;for(size_t i=0;i<chains.size();++i){
-    if(std::find(chains[i].begin(),chains[i].end(),anchor)==chains[i].end()){correct=false;break;}
-    auto actual=Relative(chains[i],anchor);if(actual!=part.bones[i]){correct=false;
-     if(mismatch.empty())mismatch=" slot="+std::to_string(i)+" expected="+part.bones[i]+" actual="+actual;break;}
-   }if(correct)++matches;
-  }
-  Require(matches==1,"reload per-Mesh bone paths require one unique owning hierarchy anchor: "+part.id+mismatch);
  }
 };
 // The offline descriptor is an address map, not just a list of marker names.
@@ -921,163 +1124,63 @@ struct AssemblyTree {
   return values[address.component];
  }
 };
-void VerifyAssemblyPrefab(void* gameObject,const EiemResourceReloadPlan::Root& expected){
- AssemblyTree tree(gameObject);size_t checked=0;
- for(const auto& source:expected.Assembly().sources){
-  Require(RuntimeShapes::Alive(tree.Renderer(source.renderer)),"reload assembly native Renderer anchor absent");
-  for(const auto& target:source.targets){auto renderer=tree.Renderer(target.renderer);
-   Require(RuntimeShapes::Alive(renderer),"reload assembly target Renderer absent");
-   auto mesh=RuntimeShapes::SourceMesh(renderer);
-   if(!target.marker.empty())Require(RuntimeShapes::Alive(mesh)&&String(Call(RuntimeShapes::api.name,mesh))==target.marker,"reload assembly target Mesh marker differs: "+target.marker);
-   if(RuntimeShapes::RendererKind(renderer)==23){Require(target.Bones().empty()&&!target.hasRoot&&!target.hasSkin,"reload static assembly contains skinning bindings");}
-   else {auto actual=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
-   auto bones=ReferenceArray(actual.Get(),target.Bones().size());
-   for(size_t i=0;i<bones.size();++i)Require(bones[i]==tree.At(target.Bones()[i]),"reload assembly bone slot address differs: "+target.marker+"/"+std::to_string(i));
-   auto check=[&](void* method,const std::string& path,bool present,const char* name){auto value=Call(method,renderer);
-    Require(value==(present?tree.At(path):nullptr),std::string("reload assembly ")+name+" address differs: "+target.marker);
-   };
-   check(RuntimeShapes::api.rootBone,target.root,target.hasRoot,"rootBone");
-   if(RuntimeShapes::api.skinningRoot)check(RuntimeShapes::api.skinningRoot,target.skin,target.hasSkin,"skinningRoot");
-   }
-   ++checked;
-  }
- }
- Log("[FULL-RELOAD-ASSEMBLY] prefabId=%d nativeSources=%zu targetRenderers=%zu addressAndBoneSlotsVerified=1",Id(gameObject),expected.Assembly().sources.size(),checked);
+bool EnterSourceReadScope() noexcept {
+ bool prev=readingSource;
+ readingSource=true;
+ return prev;
 }
-struct VerifyWalk {
- Ref root;const Plan& plan;const EiemResourceReloadPlan::Root& expectedRoot;bool live;
- std::map<std::string,unsigned> found;std::set<int> materialChecks;std::vector<Ref> renderers;BoneHierarchy hierarchy;size_t cursor=0,checked=0,textureChecks=0;
- VerifyWalk(void* value,const Plan& p,const EiemResourceReloadPlan::Root& expected,bool isLive=false):root(Ref::Make(value,false)),plan(p),expectedRoot(expected),live(isLive),renderers(Components(value)),hierarchy(value){}
- bool Step(){
- if(cursor==renderers.size()){
-  Require((checked>0 || plan.composed&&expectedRoot.markers.empty())&&found==expectedRoot.markers,"reload native prefab Renderer coverage differs from serialized root");
-  if(!expectedRoot.Assembly().sources.empty())VerifyAssemblyPrefab(root.Get(),expectedRoot);
-  else Log("[FULL-RELOAD-ASSEMBLY] markerCoverageVerified=1 perMeshBonesVerified=1 serializedAddressMapAvailable=0");
-  Log("[FULL-RELOAD-PREFAB] prefab=%p nativeId=%d renderers=%zu authored=%zu textureProperties=%zu perMeshBonesVerified=1 nativeShapesPreserved=1",root.Get(),Id(root.Get()),renderers.size(),checked,textureChecks);return true;
- }
- auto renderer=renderers.at(cursor++).Get();auto meshRef=Ref::Make(RuntimeShapes::SourceMesh(renderer),false);auto mesh=meshRef.Get();if(!RuntimeShapes::Alive(mesh))return false;
-  auto marker=String(Call(RuntimeShapes::api.name,mesh));auto spec=plan.parts.find(marker);if(spec==plan.parts.end())return false;
-  const auto& p=spec->second;++found[marker];++checked;
-  Require(RuntimeShapes::Scalar<int>(RuntimeShapes::api.vertexCount,mesh)==int(p.vertices),"reload native vertex count differs: "+p.id);
-  Require(RuntimeShapes::Scalar<int>(RuntimeShapes::api.shapeCount,mesh)==int(p.shapes.size()),"reload native shape count differs: "+p.id);
-  for(size_t i=0;i<p.shapes.size();++i){int index=int(i);void* args[]={&index};Require(String(Call(RuntimeShapes::api.shapeName,mesh,args))==p.shapes[i],"reload shape channel order differs");}
-  if(RuntimeShapes::RendererKind(renderer)==23){
-    Require(p.bones.empty()&&p.shapes.empty(),"reload static part contains skinning/shape bindings");
-    auto bindposes=Ref::Make(Call(RuntimeShapes::api.bindPoses,mesh),false);size_t count=0;
-    Require(ArrayLength(bindposes.Get(),&count)&&count==0,"reload static Mesh contains bindposes");
-  }else {auto array=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);auto bones=ReferenceArray(array.Get(),p.bones.size());
-  auto bindposes=Call(RuntimeShapes::api.bindPoses,mesh);size_t count=0;Require(ArrayLength(bindposes,&count)&&count==bones.size(),"reload bone/bindpose counts differ");
-  auto rootBone=Ref::Make(Call(RuntimeShapes::api.rootBone,renderer),false);Require(RuntimeShapes::Alive(rootBone.Get()),"reload root bone absent");
-  // New artifacts describe the actual prefab binding resolved offline from
-  // its native Mesh hashes. Author paths can differ in other consumers of
-  // that Mesh. VerifyAssemblyPrefab checks the exact Transform in every slot.
-  if(expectedRoot.Assembly().sources.empty())hierarchy.Verify(renderer,bones,rootBone.Get(),p);
-  else Require(std::set<void*>(bones.begin(),bones.end()).size()==bones.size(),"reload duplicate bone slot differs: "+p.id);
-  }
-  auto mats=Ref::Make(Call(api.materials,renderer),false);auto material=ReferenceArray(mats.Get(),1).front();const auto& expected=plan.materials.at(p.material);
-  auto materialName=RuntimeShapes::Alive(material)?String(Call(RuntimeShapes::api.name,material)):"";
-  Require(RuntimeShapes::Alive(material)&&(materialName==expected.name||(live&&materialName==expected.name+" (Instance)")),"reload Material absent or wrong");
-  if(materialChecks.insert(Id(material)).second){auto shader=MaterialShader(material,api.shaderSupported?"candidate":nullptr);Require(shader.valid,"reload Material Shader unavailable/unsupported: "+p.id+" shader="+shader.name+" supported="+std::to_string(shader.supported)+" passes="+std::to_string(shader.passes));}
-  for(const auto& slot:expected.slots){auto property=Ref::Make(il2cpp_string_new(slot.property.c_str()),false);void* args[]={property.Get()};auto tex=Call(api.texture,material,args);
-   if(!slot.nonnull){Require(!RuntimeShapes::Alive(tex),"reload null Texture override differs");continue;}
-   Require(RuntimeShapes::Alive(tex),"reload shared/custom Texture missing: "+p.id+"/"+slot.property);
-   if(slot.local){Require(String(Call(RuntimeShapes::api.name,tex))==slot.texture.name,"reload original/custom Texture selection differs: "+p.id+"/"+slot.property);
-    Require(RuntimeShapes::Scalar<int>(api.width,tex)==slot.texture.width&&RuntimeShapes::Scalar<int>(api.height,tex)==slot.texture.height&&RuntimeShapes::Scalar<int>(api.mips,tex)==slot.texture.mips,"reload native Texture dimensions/mips differ");}
-   ++textureChecks;
-  }
- return false;
- }
-};
-void VerifyPrefab(void* root,const Plan& plan,const EiemResourceReloadPlan::Root& expectedRoot,bool live=false){
- VerifyWalk walk(root,plan,expectedRoot,live);while(!walk.Step()){}
+void LeaveSourceReadScope(bool previous) noexcept {
+ readingSource=previous;
 }
+#ifndef EIEM_FULL_RELOAD_API_DEFINED
 struct SourceReadScope {bool previous=readingSource;SourceReadScope(){readingSource=true;}~SourceReadScope(){readingSource=previous;}};
-Lease LeaseObserved(const std::string& path,void* source){
- auto it=sourceLeases.find(path);if(it!=sourceLeases.end()&&RuntimeShapes::Alive(it->second.source.Get()))return it->second;
- // This is a lease of the prefab the game has just returned, not a request
- // for unvisited roots. Its existing ResourceManager cache owns dependencies.
- SourceReadScope scope;Lease l;l.pathHash=Path(path);void* args[]={Self(l.pathHash,api.pathClass),prefabType.Get(),api.rootCategory.Data(),api.priority.Data()};
- l.handle=Ref::Make(Call(api.load,nullptr,args),false);Require(l.handle.Get(),"observed prefab dependency lease null");
- l.done=RuntimeShapes::Scalar<unsigned char>(api.done,Self(l.handle,api.handleClass))!=0;l.source=Ref::Make(source,false);l.shared=true;sourceLeases[path]=l;return l;
-}
-void PruneRoutes(Routes& next){
- next.erase(std::remove_if(next.begin(),next.end(),[](const auto& r){return !RuntimeShapes::Alive(r.source.Get())||Id(r.source.Get())!=r.sourceId;}),next.end());
-}
-void RetargetRoutes(Routes& next,const std::string& assetPath,void* source,const Ref& candidate){
- auto path=NormalizeAssetPath(assetPath);auto candidateId=Id(candidate.Get());std::map<void*,Ref> cached;
- for(auto& route:next)if(route.path==path){
-  // A game cache can retain either an original AssetProxy or a prefab we
-  // returned in an earlier generation. Both must follow this exact root.
-  if(route.candidate.Get()!=candidate.Get()&&RuntimeShapes::Alive(route.candidate.Get())&&Id(route.candidate.Get())==route.candidateId)cached.emplace(route.candidate.Get(),route.candidate);
-  route.candidate=candidate;route.candidateId=candidateId;
- }
- auto add=[&](void* object){
-  if(object==candidate.Get())return;
-  auto id=Id(object);auto found=std::find_if(next.begin(),next.end(),[&](const auto& r){return r.source.Get()==object;});
-  Require(found==next.end()||found->path==path,"one prefab source is registered for different resource paths");
-  // Historical sources are weak: routing must not keep every old Mesh and
-  // Texture alive. The game/source leases own sources; this generation owns
-  // only the current candidate.
-  Route route{Ref::Make(object,true),candidate,id,candidateId,path};
-  if(found==next.end())next.push_back(std::move(route));else *found=std::move(route);
- };
- add(source);for(const auto& old:cached)add(old.first);
-}
-void RouteObserved(Attempt& a,size_t index,void* source){
- auto& asset=a.assets.at(index);Require(RuntimeShapes::Alive(source)&&RuntimeShapes::Alive(asset.prefab.Get()),"observed prefab source/candidate retired");
- if(source==asset.prefab.Get())return;
- auto current=std::atomic_load(&routes);auto found=std::find_if(current->begin(),current->end(),[&](const auto& r){return r.source.Get()==source;});
- if(found!=current->end()&&found->sourceId==Id(source)&&found->candidate.Get()==asset.prefab.Get()&&found->candidateId==Id(asset.prefab.Get()))return;
- auto next=std::make_shared<Routes>(*current);PruneRoutes(*next);RetargetRoutes(*next,a.prepared->plan->roots.at(index).path,source,asset.prefab);
- StoreRoutes(std::shared_ptr<const Routes>(next));++ownerRevision;
-}
-void EnsureObservedBundles(Attempt& a,size_t root);
-void* CandidateForObserved(Attempt& a,size_t index,void* source){
- const auto& expected=a.prepared->plan->roots.at(index);auto& asset=a.assets.at(index);
- if(!RuntimeShapes::Alive(asset.prefab.Get())){
-  auto lease=LeaseObserved(expected.path,source);a.leases.at(index)=lease;
-  EnsureObservedBundles(a,index);
-  auto label=Ref::Make(il2cpp_string_new(expected.path.c_str()),false);void* args[]={label.Get(),prefabType.Get()};
-  auto candidate=Ref::Make(Call(api.assetSync,a.bundles.at(expected.input).object.Get(),args),false);
-  Require(RuntimeShapes::Alive(candidate.Get()),"observed candidate prefab absent");VerifyPrefab(candidate.Get(),*a.prepared->plan,expected);
-  asset.prefab=std::move(candidate);asset.done=true;
-  Log("[FULL-RELOAD-LAZY-PREFAB] path=%s existingGameRequest=1 offlineTarget=1",expected.path.c_str());
- }
- RouteObserved(a,index,source);return asset.prefab.Get();
-}
+#endif
 void* RouteProxySource(void* source){
  if(source==proxyOriginalSource&&EffectDebug::IsReplacementPrefab(proxySource)&&RuntimeShapes::Alive(proxySource))return proxySource;
- if(source!=proxySource)return source;
- if(EffectDebug::IsReplacementPrefab(source))return source;
- auto current=std::atomic_load(&activeNative);if(!current||current->phase!=Phase::Passed)return source;
- auto root=current->prepared->rootHashes.find(proxyPathHash);if(root==current->prepared->rootHashes.end())return source;
- return CandidateForObserved(*current,root->second,source);
+ return source;
 }
 void ProxyPreload(void* self,bool asynchronous,void* info){
  // The game's prefab proxy reads its AssetProxy directly; IL2CPP may inline
  // FAssetProxyHandle.Get. Scope the actual sync/async instantiate entry too.
- struct Scope {bool prior=proxyContext;uint64_t hash=proxyPathHash;void* source=proxySource,*original=proxyOriginalSource;std::string path=proxyLogicalPath;Ref held,originalHeld,uiCandidate=proxyUIOverride;~Scope(){proxyContext=prior;proxyPathHash=hash;proxySource=source;proxyOriginalSource=original;proxyLogicalPath=std::move(path);proxyUIOverride=uiCandidate;}}scope;
- proxyContext=false;proxyUIOverride={};proxyLogicalPath.clear();proxyOriginalSource=nullptr;
+ struct Scope {bool prior=proxyContext;uint64_t hash=proxyPathHash;void* source=proxySource,*original=proxyOriginalSource;std::string path=proxyLogicalPath;Ref held,originalHeld;~Scope(){proxyContext=prior;proxyPathHash=hash;proxySource=source;proxyOriginalSource=original;proxyLogicalPath=std::move(path);}}scope;
+ proxyContext=false;proxyLogicalPath.clear();proxyOriginalSource=nullptr;
  try{auto asset=Call(api.proxyAsset,self);if(Inherits(asset,"","AssetProxy")){// Read the game's unmodified source here. Calling the hooked method returns
    // the replacement and loses the original identity needed by this proxy's
    // create-before-initialize route.
    auto source=originalProxyGet?originalProxyGet(asset):Call(api.proxyGet,asset);
-   if(Inherits(source,"UnityEngine","GameObject")&&RuntimeShapes::Alive(source)){auto path=ProxyLogicalPath(asset);
+   const bool isGo=source&&(api.gameObjectClass?(il2cpp_object_get_class(source)==api.gameObjectClass):Inherits(source,"UnityEngine","GameObject"));
+   if(isGo&&RuntimeShapes::Alive(source)){
+    const bool needRepl=EffectDebug::HasReplacements();
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-      DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+    const bool needObs=DemandLoadingProbe::HasObservedMeshTargets();
+#else
+    const bool needObs=false;
 #endif
-     if(!path.empty()){
-     auto before=source;source=EffectDebug::RouteReplacement(path,source);proxyOriginalSource=before;if(before!=source)scope.originalHeld=Ref::Make(before,false);
+    const bool controlled=ControlledCloneSource(source);
+    void* rawPathStr=nullptr;
+    if(auto getter=ProxyPathGetter(asset))rawPathStr=Call(getter,asset,nullptr);
+    if(!needRepl&&!needObs&&!controlled&&rawPathStr&&!IsTrackedModelPrefabPathUtf16(rawPathStr)){
+     // Unmatched non-model prefab (props, terrain, UI icons, decals, VFX):
+     // skip UTF-8 conversion, weak GCHandles, RememberPrefabProxy, and Clone interception!
+    }else{
+     auto path=rawPathStr?String(rawPathStr):ProxyLogicalPath(asset);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+     if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+#endif
+     if(needRepl&&!path.empty()){
+      auto before=source;source=EffectDebug::RouteReplacement(path,source);proxyOriginalSource=before;if(before!=source)scope.originalHeld=Ref::Make(before,false);
      }
      scope.held=Ref::Make(source,false);proxySource=source;proxyLogicalPath=path;proxyPathHash=RuntimeShapes::Scalar<uint64_t>(api.proxyHash,asset);
      RememberPrefabProxy(proxyPathHash,self,source);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
-    PrefabAdaptationProbe::ObserveProxy(source,proxyPathHash,asset);
+     PrefabAdaptationProbe::ObserveProxy(source,proxyPathHash,asset);
 #endif
 #if defined(EIEM_MESH_TARGET_PROBE)
-    MeshTargetProbe::ObserveProxy(source,proxyPathHash,asset);
+     MeshTargetProbe::ObserveProxy(source,proxyPathHash,asset);
 #endif
-    proxyContext=true;proxyUIOverride=CandidateUIProxy(self,proxyPathHash);}}}
+     proxyContext=true;
+    }
+   }}}
  catch(const std::exception& e){proxyContext=false;Log("[FULL-RELOAD-PROXY-GAP] reason=%s gameFlowPreserved=1",e.what());}
  originalProxyPreload(self,asynchronous,info);
 }
@@ -1089,148 +1192,27 @@ void* ResourceGet(void* self,void* info){
 #if defined(EIEM_MESH_TARGET_PROBE)
  MeshTargetProbe::ObserveHandle(self,source);
 #endif
+ if(api.gameObjectClass?(il2cpp_object_get_class(source)!=api.gameObjectClass):!Inherits(source,"UnityEngine","GameObject"))return source;
+ const bool controlled=ControlledCloneSource(source);
+ const bool needRepl=EffectDebug::HasReplacements();
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ const bool needObs=DemandLoadingProbe::HasObservedMeshTargets();
+#else
+ const bool needObs=false;
+#endif
+ if(!controlled&&!needRepl&&!needObs)return source;
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::Prefab);
  try{
-  // Exact resource path comes from the game's existing handle. Check GameObject type FIRST so
-  // Texture/Audio/Material/Config fetches pay zero IL2CPP handlePath calls or string allocations.
-  if(!Inherits(source,"UnityEngine","GameObject"))return source;
   auto path=NormalizeAssetPath(String(Call(api.handlePath,self)));
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+  if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
 #endif
-  auto current=std::atomic_load(&activeNative);
-  auto rules=std::atomic_load(&resourceRules);const Plan* plan=current?current->prepared->plan.get():rules?rules->plan.get():nullptr;
-  const bool planned=plan&&FindRoot(*plan,path);
-  Ref raw;if(planned||ControlledCloneSource(source)){
-    raw=RawAssetFromHandle(self);if(raw.Get())RememberRawPrefab(path,raw.Get(),source);
+  if(controlled){
+    Ref raw=RawAssetFromHandle(self);
+    if(raw.Get())RememberRawPrefab(path,raw.Get(),source);
   }
-  source=EffectDebug::RouteReplacement(path,source);
-  if(!planned)return source;
-  performance.hit=true;
-  // The same handle also returns already-instantiated GameObjects. Route
-  // raw AssetProxy prefabs only; an instance handle must keep its instance.
-  if(!raw.Get())return source;
-  auto observed=observedPrefabs.find(path);if(observed==observedPrefabs.end()||observed->second.Get()!=source){observedPrefabs[path]=Ref::Make(source,true);++ownerRevision;}
-  if(rebuilding)return Routed(source,"resource-handle");
-  if(!current||current->phase!=Phase::Passed)return source;
-  auto expected=FindRoot(*current->prepared->plan,path);return CandidateForObserved(*current,size_t(expected-current->prepared->plan->roots.data()),source);
+  return needRepl?EffectDebug::RouteReplacement(path,source):source;
  }catch(const std::exception& e){Log("[FULL-RELOAD-RESOURCE-GAP] reason=%s gameResourcePreserved=1",e.what());return source;}
-}
-// Disk worker: prepares and validates candidates without any Unity calls.
-bool AuthorMatches(const Package& package){
- if(!std::filesystem::is_regular_file(package.root/"mod.ini"))return false;
- auto ini=EiemDirectory::Read(package.root/"mod.ini");
- if(Sha(ini.data(),ini.size())!=package.iniHash)return false;
- for(const auto& resource:package.resources){auto path=package.root/std::filesystem::u8path(resource.first);if(!std::filesystem::is_regular_file(path))return false;auto bytes=EiemDirectory::Read(path);
-  if(bytes.size()!=resource.second->bytes.size()||EiemResourceReloadPlan::Hash(bytes)!=EiemResourceReloadPlan::Hash(resource.second->bytes))return false;
- }return true;
-}
-bool AuthorMatches(const std::vector<Package>& packages){
- if(!InstalledAuthorsMatch(packages))return false;
- for(const auto& p:packages)if(!AuthorMatches(p))return false;return true;
-}
-std::map<std::filesystem::path,InputFileStamp> AuthorFiles(const Package& package){
- std::map<std::filesystem::path,InputFileStamp> files;files.emplace(package.root/"mod.ini",FileStamp(package.root/"mod.ini"));
- for(const auto& resource:package.resources){auto path=package.root/std::filesystem::u8path(resource.first);files.emplace(path,FileStamp(path));}return files;
-}
-std::map<std::filesystem::path,InputFileStamp> AuthorFiles(const std::vector<Package>& packages){
- std::map<std::filesystem::path,InputFileStamp> result;for(const auto& p:packages){auto files=AuthorFiles(p);result.merge(files);}return result;
-}
-bool AuthorFilesUnchanged(const std::map<std::filesystem::path,InputFileStamp>& files){for(const auto& file:files)if(!std::filesystem::is_regular_file(file.first)||!SameStamp(FileStamp(file.first),file.second))return false;return true;}
-bool AuthorFilesUnchanged(const Prepared& p){return (!p.graph||InstalledAuthorsMatch(*p.graph))&&AuthorFilesUnchanged(p.authorFiles);}
-RuntimeControls::State CompiledControls(const std::shared_ptr<const std::vector<Package>>& graph,const Plan& plan,const EiemGlobalConfig& config){
- Require(bool(graph),"offline control graph unavailable");RuntimeControls::State state;state.graph=graph;
- std::map<std::string,std::pair<const Package*,std::string>> owners;
- for(const auto& package:*graph){
-  auto validateKey=[&](const EiemKeyChord& key){Require(!key.vk||(key.vk!=config.reload.vk&&key.vk!=config.gui.vk),"Mod shortcut overlaps a global shortcut: "+package.id);};for(const auto& key:package.bindings)validateKey(key.key);for(const auto& clip:package.shapeAnimations)validateKey(clip.second.key);if(package.program)for(const auto& event:package.program->events){validateKey(event.key);state.held[package.id+"/"+event.id]=RuntimeControls::Down(event.key);}
-  state.variables[package.id]=package.defaults;state.keys[package.id]=package.bindings;
-  RuntimeControls::InitPackageStageDefaults(state,package);
-  state.keySwitchEnabled[package.id]=RuntimeControls::keySettings.Preview(package);
-  if(!package.customGui.script.empty())state.customGuiEnabled[package.id]=RuntimeControls::keySettings.Preview(package,true);
-  RuntimeControls::PrepareAnimations(state,package);
-  for(const auto& part:package.parts)Require(owners.emplace(plan.composed?EiemComposedPackage::Name(package.id,part.first):part.first,std::make_pair(&package,part.first)).second,"compiled part owner collision");
- }
- // Provenance markers were already computed by the compiler. Do not hash the
- // same Mesh payload again for each LOD on every F10 control preparation.
- for(const auto& row:plan.parts){const auto& expected=row.second;auto owner=owners.at(expected.id);const auto& package=*owner.first;const auto& part=package.parts.at(owner.second);const auto& mesh=package.meshes.at(part.mesh);
-  Require(expected.marker==row.first&&expected.vertices==mesh.vertices&&expected.bones==mesh.bones&&expected.shapes==mesh.shapes&&(plan.composed||expected.material==part.material),"offline controls/part descriptor differs");
-  RuntimeControls::Spec spec{package.id,owner.second,expected.marker,mesh.resource,mesh.vertices,mesh.shapes,part.shapes,part.visible};
-  spec.material=part.material;spec.skeleton=mesh.skeleton;
-  Require(state.specs.emplace(spec.marker,std::move(spec)).second,"offline control provenance collision");
- }RuntimeControls::PreviewPreferences(state);RuntimeControls::PreparePanel(state);return state;
-}
-RuntimeControls::State CompiledRuntimeControls(const std::shared_ptr<const std::vector<Package>>& graph,
-    const Plan& plan,const EiemGlobalConfig& config,
-    const std::shared_ptr<const DemandLoadingProbe::InstalledGeneration>& demandGeneration){
- return CompiledControls(RuntimeControls::InstalledGraph(graph,DemandLoadingProbe::StandalonePackages(demandGeneration)),plan,config);
-}
-struct PackagePayload {
- std::map<const Resource*,uint64_t> resources;
- uint64_t effectArchiveViews=0;
-};
-PackagePayload Payload(const std::vector<Package>& graph){
- PackagePayload result;
- for(const auto& package:graph){
-  for(const auto& row:package.resources)result.resources.emplace(row.second.get(),uint64_t(row.second->bytes.size()));
-  for(const auto& row:package.effects)if(row.second.native)for(const auto& bundle:row.second.native->bundles)result.effectArchiveViews+=bundle.Size();
- }
- return result;
-}
-uint64_t PayloadBytes(const PackagePayload& payload){uint64_t total=0;for(const auto& row:payload.resources)total+=row.second;return total;}
-uint64_t SharedPayloadBytes(const PackagePayload& a,const PackagePayload& b){uint64_t total=0;for(const auto& row:a.resources)if(b.resources.count(row.first))total+=row.second;return total;}
-bool SameAuthorSnapshot(const Prepared& prepared,const EiemCompiledModSet::Set& set){
- if(prepared.authorFiles.size()!=set.files.size())return false;
- for(const auto& file:set.files){auto old=prepared.authorFiles.find(file.first);if(old==prepared.authorFiles.end()||!SameStamp(old->second,file.second))return false;}return true;
-}
-void PollCompiled(bool trigger){
- if(!enabled||!active)return;
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::ResourcePrepare);performance.hit=trigger;
- static std::string lastError,failedStamp;
- auto clock=trigger&&reloadClock.load()?reloadClock.load():NativeBundle::Clock();
- try{
-  auto stamp=EiemCompiledModSet::DirectoryStamp(gameDirectory/"plugin/mods");if(!trigger&&!failedStamp.empty()&&stamp==failedStamp)return;
-  if(!preparedCompiledSet||!EiemCompiledModSet::Unchanged(*preparedCompiledSet,gameDirectory/"plugin/mods"))preparedCompiledSet=EiemCompiledModSet::Read(gameDirectory,preparedCompiledSet);
-  if(!preparedCompiledSet)return;auto pointer=preparedCompiledSet->pointer;auto failed=std::atomic_load(&failedKey);bool retry=trigger&&failed&&*failed==pointer.key;
-  if(pointer!=lastPrepared||retry||!diskPrepared||!SameAuthorSnapshot(*diskPrepared,*preparedCompiledSet)){
-   bool refresh=diskPrepared&&pointer==diskPrepared->pointer&&!retry;
-   auto p=std::make_shared<Prepared>();p->pointer=pointer;p->base=generation.load();p->graph=std::make_shared<const std::vector<Package>>(preparedCompiledSet->manifest.packages);p->authorFiles=preparedCompiledSet->files;p->plan=std::make_shared<const Plan>(preparedCompiledSet->manifest.plan);
-   if(refresh)p->rules=diskPrepared->rules;else p->rules=EiemCompiledModSet::Context(preparedCompiledSet);p->ruleInputs=std::move(preparedCompiledSet->isolated);p->ruleViews=preparedCompiledSet->views;
-   if(retry)for(auto index:p->plan->closure)if(!p->ruleInputs.count(index)&&!p->ruleViews.count(index))p->ruleInputs.emplace(index,std::make_shared<const Bytes>(p->rules->Materialize(index,true)));
-   auto config=EiemEntrySettings::Read(gameDirectory);
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   p->demandGeneration=DemandLoadingProbe::PrepareInstalledGeneration(p->graph);
-#endif
-   p->controls=CompiledRuntimeControls(p->graph,*p->plan,config,p->demandGeneration);p->config=EiemEntrySettings::Prepare(config);Require(AuthorFilesUnchanged(*p),"Mod changed during compiled rule validation");
-   {std::lock_guard<std::mutex> lock(mutex);pending=p;}lastPrepared=pointer;diskPrepared=p;
-   auto publishedGraph=std::atomic_load(&published);auto oldPayload=publishedGraph?Payload(*publishedGraph):PackagePayload{};auto nextPayload=Payload(*p->graph);
-   auto oldBytes=PayloadBytes(oldPayload),nextBytes=PayloadBytes(nextPayload),sharedBytes=SharedPayloadBytes(oldPayload,nextPayload);
-   Log("[FULL-RELOAD-MEMORY] stage=prepared packageResourceBytes=%llu candidateResourceBytes=%llu sharedResourceBytes=%llu addedResourceBytes=%llu resources=%zu effectArchiveViewBytes=%llu cpuPayloadOnly=1",
-       (unsigned long long)oldBytes,(unsigned long long)nextBytes,(unsigned long long)sharedBytes,(unsigned long long)(nextBytes-sharedBytes),nextPayload.resources.size(),(unsigned long long)nextPayload.effectArchiveViews);
-   Log("[FULL-RELOAD-PREPARED] key=%s workerMs=%.6f compiledPerMod=1 authorCompilation=0 nativeSubmission=pendingUnityFrame",pointer.key.c_str(),NativeBundle::Ms(clock));
-  }
-  std::atomic_store(&latest,std::make_shared<const EiemOfflinePackage::Pointer>(pointer));
-  if(trigger){auto ticket=std::make_shared<Ticket>();ticket->pointer=pointer;ticket->clock=clock;auto config=EiemEntrySettings::Read(gameDirectory);
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   ticket->demandGeneration=diskPrepared->demandGeneration;
-#endif
-   ticket->controls=CompiledRuntimeControls(diskPrepared->graph,*diskPrepared->plan,config,
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-     diskPrepared->demandGeneration
-#else
-     {}
-#endif
-   );ticket->config=EiemEntrySettings::Prepare(config);std::atomic_store(&requested,std::shared_ptr<const Ticket>(ticket));Log("[FULL-RELOAD-REQUEST] key=%s compiledPerMod=1 authorCompilation=0",pointer.key.c_str());}
-  lastError.clear();failedStamp.clear();
- }catch(const std::exception& e){try{failedStamp=EiemCompiledModSet::DirectoryStamp(gameDirectory/"plugin/mods");}catch(...){failedStamp.clear();}std::atomic_store(&latest,std::shared_ptr<const EiemOfflinePackage::Pointer>{});std::atomic_store(&requested,std::shared_ptr<const Ticket>{});if(trigger||lastError!=e.what()){lastError=e.what();Log("[FULL-RELOAD-REJECT] phase=compiled-mod reason=%s previousGenerationRetained=%u",e.what(),generation.load());}}
-}
-void PollOffline(bool trigger=false,bool allowBuild=true){
- (void)allowBuild;PollCompiled(trigger);
-}
-
-void Prepare(){
- std::atomic_store(&latest,std::shared_ptr<const EiemOfflinePackage::Pointer>{});std::atomic_store(&requested,std::shared_ptr<const Ticket>{});
- try{PollOffline(true,true);}
- catch(const std::exception& e){Log("[FULL-RELOAD-REJECT] phase=static-compile reason=%s previousGenerationRetained=1",e.what());}
 }
 void Install(void** assemblies,size_t count){
  configured=true;
@@ -1295,6 +1277,13 @@ void Install(void** assemblies,size_t count){
   api.components=Method(go,"GetComponentsInChildren",{"System.Type","System.Boolean"},"UnityEngine.Component[]",false);api.goTransform=Method(go,"get_transform",{},"UnityEngine.Transform",false);
   auto component=FindClass("UnityEngine","Component",assemblies,count);
   api.componentGo=Method(component,"get_gameObject",{},"UnityEngine.GameObject",false);
+  try{
+   if(auto objMono=FindClass("Beyond.Gameplay.Core","ObjectMono",assemblies,count)){
+    auto parentM=Exact(component,"GetComponentInParent",{"System.Type"},"UnityEngine.Component",false);
+    auto entF=Field(objMono,"<entity>k__BackingField","Beyond.Gameplay.Core.Entity");
+    if(parentM&&entF){api.componentParent=parentM;api.objectMonoEntityField=entF;objectMonoType=Type(objMono);}
+   }
+  }catch(...){}
   auto material=FindClass("UnityEngine","Material",assemblies,count);
   api.materials=Method(renderer,"get_sharedMaterials",{},"UnityEngine.Material[]",false);api.texture=Method(material,"GetTexture",{"System.String"},"UnityEngine.Texture",false);api.shader=Method(material,"get_shader",{},"UnityEngine.Shader",false);
   api.shaderSupported=Exact(FindClass("UnityEngine","Shader",assemblies,count),"get_isSupported",{},"System.Boolean",false);
@@ -1306,8 +1295,62 @@ void Install(void** assemblies,size_t count){
   auto texture=FindClass("UnityEngine","Texture",assemblies,count);
   api.width=Method(texture,"get_width",{},"System.Int32",false);api.height=Method(texture,"get_height",{},"System.Int32",false);api.mips=Method(texture,"get_mipmapCount",{},"System.Int32",false);
   auto entity=FindClass("Beyond.Gameplay.Core","Entity",assemblies,count),model=FindClass("Beyond.Gameplay.View","BaseModelComponent",assemblies,count);
+  auto baseComp=FindClass("Beyond.Gameplay.Core","BaseComponent",assemblies,count);
   api.modelCom=Method(entity,"get_modelCom",{},"Beyond.Gameplay.View.ModelComponent",false);api.released=Method(entity,"get_markReleased",{},"System.Boolean",false);
-  api.modelEntity=Method(FindClass("Beyond.Gameplay.Core","BaseComponent",assemblies,count),"get_entity",{},"Beyond.Gameplay.Core.Entity",false);
+  api.entityIsHide=Exact(entity,"get_isHide",{},"System.Boolean",false);
+  api.compIsPaused=Exact(baseComp,"get_isPaused",{},"System.Boolean",false);
+  api.compIsHidden=Exact(baseComp,"get_isHidden",{},"System.Boolean",false);
+  api.modelEntity=Method(baseComp,"get_entity",{},"Beyond.Gameplay.Core.Entity",false);
+  try{
+   api.entityNpcCrowd=Exact(entity,"get_npcCrowd",{},"Beyond.NPC.NPCCrowdEntityComponent",false);
+   if(auto crowdCls=FindClass("Beyond.NPC","NPCCrowdEntityComponent",assemblies,count)){
+    api.npcCrowdId=Exact(crowdCls,"get_npcId",{},"System.String",false);
+    api.npcCrowdAvatarField=Field(crowdCls,"avatar","Beyond.NPC.Avatar.NPCAvatar");
+    api.npcCrowdOnRelease=Exact(crowdCls,"OnRelease",{},"System.Void",false);
+    api.npcCrowdOnPreInit=Exact(crowdCls,"OnPreInit",{},"System.Void",false);
+    api.npcCrowdInitSelf=Exact(crowdCls,"InitSelf",{"System.Boolean"},"System.Boolean",false);
+    if(!api.npcCrowdInitSelf)api.npcCrowdInitSelf=Exact(crowdCls,"InitSelf",{"System.Boolean"},"System.Void",false);
+   }
+  }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-BIND-GAP] group=crowd reason=%s",e.what());}catch(...){}
+  try{
+   if(auto avatarCls=FindClass("Beyond.NPC.Avatar","NPCAvatar",assemblies,count)){
+    api.npcAvatarGetModel=Exact(avatarCls,"GetModelGo",{},"UnityEngine.GameObject",false);
+    api.npcAvatarStart=Exact(avatarCls,"StartNPC",{"Beyond.NPC.NPCCrowdEntityComponent"},"System.Void",false);
+   }
+  }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-BIND-GAP] group=avatar reason=%s",e.what());}catch(...){}
+  try{
+   if(auto proxyMgrCls=FindClass("Beyond.Gameplay.Core","NpcProxyMgr",assemblies,count)){
+    api.npcProxyGetByNpcId=Exact(proxyMgrCls,"GetNpcProxyByNpcId",{"System.String"},"Beyond.Gameplay.Core.NpcProxy",false);
+    api.npcProxySpaceShipActive=Exact(proxyMgrCls,"OnSpaceShipProxyActive",{"System.String","System.Nullable<System.Boolean>"},"System.Void",false);
+    if(api.npcProxySpaceShipActive){
+     auto nbCls=il2cpp_class_from_type(il2cpp_method_get_param(api.npcProxySpaceShipActive,1));
+     uint32_t nbAlign=0;
+     if(nbCls){int sz=il2cpp_class_value_size(nbCls,&nbAlign);if(sz>0&&sz<=16)api.npcNullableBoolSize=size_t(sz);}
+    }
+    api.npcProxySpaceShipDeactive=Exact(proxyMgrCls,"OnSpaceShipProxyDeactive",{"System.String"},"System.Void",false);
+   }
+  }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-BIND-GAP] group=proxyMgr reason=%s",e.what());}catch(...){}
+  try{
+   if(auto proxyCls=FindClass("Beyond.Gameplay.Core","NpcProxy",assemblies,count)){
+    api.npcProxyIsSpaceShip=Exact(proxyCls,"IsSpaceShipProxy",{},"System.Boolean",false);
+    api.npcProxyGetEntity=Exact(proxyCls,"GetEntity",{},"Beyond.Gameplay.Core.Entity",false);
+    api.npcProxyMaxPotField=Field(proxyCls,"m_enableMaxPotentialOnCreate","System.Nullable<System.Boolean>");
+    if(api.npcProxyMaxPotField&&!api.npcNullableBoolSize){
+     auto nbCls=il2cpp_class_from_type(il2cpp_field_get_type(api.npcProxyMaxPotField));
+     uint32_t nbAlign=0;
+     if(nbCls){int sz=il2cpp_class_value_size(nbCls,&nbAlign);if(sz>0&&sz<=16)api.npcNullableBoolSize=size_t(sz);}
+    }
+   }
+  }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-BIND-GAP] group=proxy reason=%s",e.what());}catch(...){}
+  try{
+   if(auto poolCls=FindClass("Beyond.Gameplay.Core","NpcProxyPoolMgr",assemblies,count)){
+    api.npcProxyPoolRemove=Exact(poolCls,"RemoveProxyRes",{"System.String"},"System.Void",false);
+   }
+  }catch(const std::exception& e){Log("[FULL-RELOAD-NPC-BIND-GAP] group=pool reason=%s",e.what());}catch(...){}
+  Log("[FULL-RELOAD-NPC-API] crowd=%d spaceship=%d pool=%d nullableBytes=%zu",
+      int(api.npcCrowdOnRelease&&api.npcCrowdOnPreInit&&api.npcCrowdInitSelf),
+      int(api.npcProxyGetByNpcId&&api.npcProxyIsSpaceShip&&api.npcProxySpaceShipDeactive&&api.npcProxySpaceShipActive&&api.npcNullableBoolSize>0),
+      int(api.npcProxyPoolRemove!=nullptr),api.npcNullableBoolSize);
   api.delegateTarget=Method(FindClass("System","Delegate",assemblies,count),"get_Target",{},"System.Object",false);
   api.getModel=Method(model,"GetModelGo",{},"UnityEngine.GameObject",false);api.getPath=Method(model,"get_modelPath",{},"System.String",false);
   api.remove=Method(model,"RemoveMainPart",{},"System.Void",false);api.loadModel=Method(model,"LoadMainModelSync",{},"System.Void",false);
@@ -1319,6 +1362,8 @@ void Install(void** assemblies,size_t count){
   auto characterAnimation=FindClass("Beyond.Gameplay.View","CharacterAnimationComponent",assemblies,count);
   api.animationIdlePreload=Method(characterAnimation,"_PreloadSpIdlePerform",{},"System.Void",false);
   api.animationDashPreload=Method(characterAnimation,"_PreloadSpDashPerform",{},"System.Void",false);
+  const bool animSetupHooked=Entry::Install(characterAnimation,"OnAnimationSetup",{},"System.Boolean",false,(void*)CharacterAnimationSetupHook,(void**)&originalAnimationSetup);
+  Log("[FULL-RELOAD-ANIM-SETUP-HOOK] installed=%d",int(animSetupHooked));
 #if defined(EIEM_DIAGNOSTICS)
   // Read cached and actual parent ownership at the transaction boundary;
   // animation event detours may not observe the game's patched handlers.
@@ -1343,10 +1388,13 @@ void Install(void** assemblies,size_t count){
   api.componentLookup=Method(entity,"TryGetComponent",{"System.Type","Beyond.Gameplay.Core.BaseComponent&","System.Boolean"},"System.Boolean",false);
   characterAudioType=Type(audio);api.audioInvalidate=Method(audio,"InvalidateTransformReference",{},"System.Void",false);
   auto instance=FindClass("Beyond.Gameplay","GameInstance",assemblies,count);api.instance=Method(instance,"get_instance",{},"Beyond.Gameplay.GameInstance",true);
+  api.gameInstancePlayer=Exact(instance,"get_player",{},"Beyond.Gameplay.GamePlayer",true);
+  try{if(auto playerCls=FindClass("Beyond.Gameplay","GamePlayer",assemblies,count))api.npcProxyPoolMgr=BindObjectField(playerCls,"npcProxyPoolMgr","Beyond.Gameplay.Core.NpcProxyPoolMgr");}catch(...){}
   api.modelManager=BindObjectField(instance,"modelManager","Beyond.Gameplay.View.ModelManager");
   api.effectManager=BindObjectField(instance,"effectManager","Beyond.Gameplay.EffectManager");
   api.world=BindObjectField(instance,"m_world","Beyond.Gameplay.Core.GameWorld");
   auto world=FindClass("Beyond.Gameplay.Core","GameWorld",assemblies,count);
+  try{api.npcProxyMgr=BindObjectField(world,"npcProxyMgr","Beyond.Gameplay.Core.NpcProxyMgr");}catch(...){}
   api.performManager=BindObjectField(world,"charInteractPerformManager","Beyond.Gameplay.Core.CharInteractPerform.CharInteractPerformManager");
   auto perform=FindClass("Beyond.Gameplay.Core.CharInteractPerform","CharInteractPerformManager",assemblies,count);
   api.performExit=Method(perform,"ForceExitAllPerformOnEntity",{"Beyond.Gameplay.Core.Entity","System.String"},"System.Void",false);
@@ -1411,66 +1459,34 @@ void Install(void** assemblies,size_t count){
 }
 void Dispose(Lease& lease){if(lease.shared||lease.disposed||!lease.handle.Get())return;Require(lease.done,"reload lease disposed before completion");
  auto self=Self(lease.handle,api.handleClass);lease.disposed=true;Call(api.dispose,self);}
-void UnloadBundle(Bundle& bundle){
- if(bundle.unloadCalled)return;
- if(bundle.shared&&bundle.shared.use_count()>1){
-  // Retire this generation's lease without unloading the container another
-  // candidate/committed generation still needs, including its lazy assets.
-  bundle.shared.reset();bundle.object={};bundle.unloadCalled=true;return;
- }
- if(bundle.shared&&bundle.shared->unloadCalled){bundle.unloadCalled=true;return;}
- if(!RuntimeShapes::Alive(bundle.object.Get()))return;
- bundle.unloadCalled=true;if(bundle.shared)bundle.shared->unloadCalled=true;
- unsigned char destroyObjects=0;void* args[]={&destroyObjects};Call(NativeBundle::api.unload,bundle.object.Get(),args);
-}
-void Drain(Attempt& a){
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::ReloadDrain);
- if(a.prepared)a.prepared->ruleInputs.clear(); // Loaded streams retain their backing; unsent worker bytes have no native consumer.
- for(const auto& owner:a.owners)if(owner.uiRequest&&owner.uiRequest->submitted&&!owner.uiRequest->completed)return;
- // Never drop requests/file locks while native work can still use them.
- for(auto& l:a.leases)if(l.handle.Get()&&!l.done){if(!RuntimeShapes::Scalar<unsigned char>(api.done,Self(l.handle,api.handleClass)))return;l.done=true;}
- for(auto& b:a.bundles){auto& v=b.second;if(!v.done){if(!v.request.Get()){v.done=true;continue;}if(!RuntimeShapes::Scalar<unsigned char>(NativeBundle::api.done,v.request.Get()))return;
-   v.bytes={};v.object=Ref::Make(Call(NativeBundle::api.bundle,v.request.Get()),false);v.done=true;
-   // Without a successful ownership audit this Bundle is quarantined.
-  }}
- for(auto& v:a.assets)if(v.request.Get()&&!v.done){if(!RuntimeShapes::Scalar<unsigned char>(NativeBundle::api.done,v.request.Get()))return;v.done=true;}
- if(a.exposed){a.quarantined=true;a.phase=Phase::Drained;Log("[FULL-RELOAD-QUARANTINE] candidateWasExposed=1 nativeRequestsDrained=1 bundlesAndLeasesRetained=1");return;}
- bool owned=true;for(const auto& b:a.bundles)owned=owned&&(!b.second.object.Get()||b.second.owned);
- if(!owned){a.quarantined=true;a.phase=Phase::Drained;Log("[FULL-RELOAD-QUARANTINE] ownershipUnverified=1 nativeRequestsDrained=1 bundlesAndLeasesRetained=1");return;}
- for(auto& b:a.bundles)if(!b.second.unloadCalled&&RuntimeShapes::Alive(b.second.object.Get())){
-  try{UnloadBundle(b.second);}catch(...){a.quarantined=true;a.phase=Phase::Drained;Log("[FULL-RELOAD-QUARANTINE] unloadCallFailed=1 leasesRetained=1 repeatedUnloadRefused=1");throw;}
- }
- for(auto& l:a.leases)try{Dispose(l);}catch(...){a.quarantined=true;a.phase=Phase::Drained;Log("[FULL-RELOAD-QUARANTINE] leaseDisposeCallFailed=1 remainingLeasesRetained=1 repeatedDisposeRefused=1");throw;}
- a.phase=Phase::Drained;
- Log("[FULL-RELOAD-DRAINED] ownedBundleUnloadFalse=1 leasesDisposedOnce=1 oldGenerationRetained=1");
-}
-void RetireGeneration(Attempt& a){
- // Unload(false) is Unity's container retirement API, not a claim that all
- // skinning jobs finished. Never destroy Mesh/Material/Texture/capture objects.
- for(const auto& b:a.bundles)Require(b.second.done&&b.second.owned,"retirement requires completed owned Bundles");
- for(auto& b:a.bundles)if(!b.second.unloadCalled&&RuntimeShapes::Alive(b.second.object.Get())){
-  UnloadBundle(b.second);
- }
- for(auto& l:a.leases)Dispose(l);
- a.assets.clear();a.bundles.clear();a.leases.clear();a.owners.clear();a.verifier.reset();a.prepared.reset();
- for(auto it=bundleCache.begin();it!=bundleCache.end();)if(it->second.expired())it=bundleCache.erase(it);else ++it;
- Log("[FULL-RELOAD-RETIRED] bundleContainersUnloadedFalse=1 strongGenerationRefsReleased=1 sharedSourceLeases=%zu captureObjectsOwnedByNativeRelease=1",sourceLeases.size());
-}
-void RetireSuperseded(){
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::ReloadRetire);performance.hit=!retained.empty();
- auto currentRoutes=std::atomic_load(&routes);
- for(auto it=retained.begin();it!=retained.end();){auto& old=**it;
-  bool used=std::atomic_load(&activeNative).get()==&old;for(const auto& asset:old.assets)for(const auto& route:*currentRoutes)used=used||(asset.prefab.Get()&&route.candidate.Get()==asset.prefab.Get());
-  if(used||old.quarantined){++it;continue;}
-  try{RetireGeneration(old);it=retained.erase(it);}catch(const std::exception& e){old.quarantined=true;Log("[FULL-RELOAD-RETIRE-GAP] reason=%s retryUnloadRefused=1",e.what());++it;}
- }
-}
 void VerifyAnimation(const Owner& owner,void* root){
  if(!owner.animation.Get())return;
- Require(RuntimeShapes::Scalar<unsigned char>(api.animationValid,owner.animation.Get()),"reload animation component is not valid");
- auto animator=Ref::Make(Call(api.animationAnimator,owner.animation.Get()),false);Require(RuntimeShapes::Alive(animator.Get()),"reload Animator absent");
- auto transform=Ref::Make(Call(RuntimeShapes::api.transform,animator.Get()),false),rootTransform=Ref::Make(Call(api.goTransform,root),false);void* args[]={rootTransform.Get()};
- Require(transform.Get()==rootTransform.Get()||RuntimeShapes::Scalar<unsigned char>(api.isChild,transform.Get(),args),"reload Animator still bound outside the current model root");
+ const bool valid=RuntimeShapes::Scalar<unsigned char>(api.animationValid,owner.animation.Get())!=0;
+ auto animator=Ref::Make(Call(api.animationAnimator,owner.animation.Get()),false);
+ if(RuntimeShapes::Alive(animator.Get())){
+  auto transform=Ref::Make(Call(RuntimeShapes::api.transform,animator.Get()),false),rootTransform=Ref::Make(Call(api.goTransform,root),false);void* args[]={rootTransform.Get()};
+  Require(transform.Get()==rootTransform.Get()||RuntimeShapes::Scalar<unsigned char>(api.isChild,transform.Get(),args),"reload Animator still bound outside the current model root");
+  if(!valid){
+   Log("[FULL-RELOAD-ANIM-DEFERRED] path=%s rootActive=%d hasAnimator=1 reason=animator-bound-valid-deferred",
+     owner.path.c_str(),int(RuntimeShapes::ActiveInHierarchy(root)));
+  }
+  return;
+ }
+ // Off-field / reserve squad characters (e.g. inactive squadmates in the Hub/Spaceship)
+ // have BaseComponent.isPaused==true or Entity.isHide==true or an inactive root after
+ // LoadMainModelSync + ChangeAnimationConfig; ComplexAnimatorComponent.IsValid() returns
+ // false whenever get_isPaused() is true. Do not abort Follow/weapons/audio/RegisterModel!
+ const bool entityHidden=owner.entity.Get()&&api.entityIsHide&&RuntimeShapes::Scalar<unsigned char>(api.entityIsHide,owner.entity.Get())!=0;
+ const bool animPaused=api.compIsPaused&&RuntimeShapes::Scalar<unsigned char>(api.compIsPaused,owner.animation.Get())!=0;
+ const bool animHidden=api.compIsHidden&&RuntimeShapes::Scalar<unsigned char>(api.compIsHidden,owner.animation.Get())!=0;
+ const bool rootInactive=!RuntimeShapes::ActiveInHierarchy(root);
+ if(entityHidden||animPaused||animHidden||rootInactive){
+  Log("[FULL-RELOAD-ANIM-DEFERRED] path=%s valid=%d hasAnimator=0 entityHide=%d animPaused=%d animHidden=%d rootActive=%d",
+    owner.path.c_str(),int(valid),int(entityHidden),int(animPaused),int(animHidden),int(!rootInactive));
+  return;
+ }
+ Require(valid,"reload animation component is not valid");
+ Require(RuntimeShapes::Alive(animator.Get()),"reload Animator absent");
 }
 #if defined(EIEM_DIAGNOSTICS)
 struct AnimationLinks {Ref mono,object,entity,animation,parentObject,parentEntity;};
@@ -1522,7 +1538,7 @@ void TraceSkinStates(void* root,const std::string& path,const std::vector<Ref>& 
   }
  }catch(const std::exception& e){Log("[DEBUG-skin-state-GAP] phase=%s reason=%s reloadUnaffected=1",phase,e.what());}
 }
-#include "eiem_entry_perform_probe.h"
+#include "probes/eiem_entry_perform_probe.h"
 #endif
 void CaptureConsumers(Owner& owner){
  if(owner.viewPart)return;
@@ -1533,7 +1549,10 @@ void CaptureConsumers(Owner& owner){
  // The component can temporarily report invalid while its current model is
  // transitioning. Keep its data and validate the binding after the game has
  // applied ChangeAnimationConfig to the replacement root.
- if(owner.animation.Get()){owner.animationData=Ref::Make(Call(api.animationData,owner.animation.Get()),false);Require(owner.animationData.Get(),"reload animation data unavailable");}
+ if(owner.animation.Get()){
+  owner.animationData=Ref::Make(Call(api.animationData,owner.animation.Get()),false);
+  if(!owner.animationData.Get())owner.animation={};
+ }
  if(Inherits(owner.animation.Get(),"Beyond.Gameplay.View","CharacterAnimationComponent"))
   Require(api.animationIdlePreload&&api.animationDashPreload,"reload native character performance preloads unavailable");
 #if defined(EIEM_DIAGNOSTICS)
@@ -1577,19 +1596,41 @@ void ReloadConsumers(const Owner& owner,void* root){
  // follow AbilitySystem::_ApplyModeChange's audio and weapon ordering.
  // Reuse the game's lifecycle;
  // no Animator state, controller pointers, bones or jobs are edited here.
- if(owner.animation.Get()){unsigned char resume=1;void* args[]={owner.animationData.Get(),&resume};
-  Require(RuntimeShapes::Scalar<unsigned char>(api.animationChange,owner.animation.Get(),args),"game animation rebind failed");VerifyAnimation(owner,root);}
+ bool setupRanNow=!originalAnimationSetup;
+ if(owner.animation.Get()&&owner.animationData.Get()){
+  struct ChangeConfigScope{
+   void* prevAnim=activeChangeConfigAnim;
+   bool prevRan=animationSetupRanDuringChangeConfig;
+   explicit ChangeConfigScope(void* anim){activeChangeConfigAnim=anim;animationSetupRanDuringChangeConfig=false;}
+   ~ChangeConfigScope(){activeChangeConfigAnim=prevAnim;animationSetupRanDuringChangeConfig=prevRan;}
+  } changeScope(owner.animation.Get());
+  unsigned char resume=1;void* args[]={owner.animationData.Get(),&resume};
+  Require(RuntimeShapes::Scalar<unsigned char>(api.animationChange,owner.animation.Get(),args),"game animation rebind failed");
+  if(originalAnimationSetup)setupRanNow=animationSetupRanDuringChangeConfig;
+  VerifyAnimation(owner,root);
+ }
  // ChangeAnimationConfig invokes CharacterAnimationComponent.ReleaseInternal,
- // which clears born/custom perform preloads even when resuming animation.
- // SetupAnimation does not repeat OnStart. Restore the two configured native
- // preload lists from OnStart before gameplay can inherit its next temporary
- // object; their resource handles must outlive the outgoing perform's loader.
- // Do not replay all of OnStart (event subscriptions), pin assets ourselves,
- // or suppress Bundle unload. The game selects paths and owns these handles.
+ // which clears born/custom perform preloads and nulls CharacterAnimExtraData
+ // even when resuming animation. For paused/off-field squad members,
+ // ChangeAnimationConfig skips _SetupAnimation/OnAnimationSetup until OnResume,
+ // so _PreloadSpIdlePerform/_PreloadSpDashPerform would early-return as no-ops
+ // until OnAnimationSetup rebuilds CharacterAnimExtraData. Defer restoration to
+ // CharacterAnimationSetupHook when OnAnimationSetup did not run synchronously.
  if(!owner.viewPart&&Inherits(owner.animation.Get(),"Beyond.Gameplay.View","CharacterAnimationComponent")){
-  auto started=std::chrono::steady_clock::now();
-  Call(api.animationIdlePreload,owner.animation.Get());Call(api.animationDashPreload,owner.animation.Get());
-  Log("[FULL-RELOAD-PERFORM-PRELOAD] path=%s nativeConfiguredLists=1 elapsedMs=%.3f",owner.path.c_str(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+  void* anim=owner.animation.Get();
+  if(setupRanNow){
+   pendingPerformPreloads.erase(anim);
+   auto started=std::chrono::steady_clock::now();
+   Call(api.animationIdlePreload,anim);Call(api.animationDashPreload,anim);
+   Log("[FULL-RELOAD-PERFORM-PRELOAD] path=%s nativeConfiguredLists=1 elapsedMs=%.3f",owner.path.c_str(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+  }else{
+   for(auto it=pendingPerformPreloads.begin();it!=pendingPerformPreloads.end();){
+    if(!it->second.animation.Get())it=pendingPerformPreloads.erase(it);
+    else ++it;
+   }
+   pendingPerformPreloads[anim]={Ref::Make(anim,true),owner.path};
+   Log("[FULL-RELOAD-PERFORM-PRELOAD-DEFERRED] path=%s comp=%p reason=paused-awaiting-OnAnimationSetup",owner.path.c_str(),anim);
+  }
  }
 #if defined(EIEM_DIAGNOSTICS)
  TraceAnimationLinks(owner,root,"after-rebind");
@@ -1609,128 +1650,6 @@ void ReloadConsumers(const Owner& owner,void* root){
  }
  if(!owner.viewPart)Log("[FULL-RELOAD-CONSUMERS] path=%s animation=%d nativeConfigRebind=%d weapons=%d audio=%d",owner.path.c_str(),int(bool(owner.animation.Get())),int(bool(owner.animation.Get())),int(bool(owner.weapons.Get())),int(bool(owner.audio.Get())));
 }
-using AssetIdentity=std::map<std::string,std::pair<int,std::map<std::string,int>>>;
-AssetIdentity PrefabAssetIdentity(void* root,const Plan& plan){
- AssetIdentity identity;size_t ordinal=0;
- std::map<std::pair<void*,std::string>,std::map<std::string,int>> materialTextures;
- for(const auto& r:Components(root)){auto renderer=r.Get();auto key="renderer/"+std::to_string(ordinal++);auto mesh=Ref::Make(RuntimeShapes::SourceMesh(renderer),false);
-  if(!RuntimeShapes::Alive(mesh.Get())){identity.emplace(key,std::make_pair(0,std::map<std::string,int>{}));continue;}
-  auto marker=String(Call(RuntimeShapes::api.name,mesh.Get()));auto part=plan.parts.find(marker);
-  if(part==plan.parts.end()){
-   // Renderers outside the candidate's authored part table still need complete
-   // Material/Texture identity checks. Enumerate their public properties.
-   std::map<std::string,int> textures;auto materials=Ref::Make(Call(api.materials,renderer),false);size_t slot=0;
-   for(auto material:ReferenceArray(materials.Get())){auto prefix="material/"+std::to_string(slot++)+"/";
-    if(!RuntimeShapes::Alive(material)){textures.emplace(prefix+"null",0);continue;}
-    auto key=std::make_pair(material,std::string{});auto cached=materialTextures.find(key);
-    if(cached==materialTextures.end()){std::map<std::string,int> values;
-     auto shader=Call(api.shader,material);values.emplace("shader",RuntimeShapes::Alive(shader)?Id(shader):0);
-     auto ids=Ref::Make(Call(api.textureIds,material),false);size_t count=0;
-     Require(ArrayLength(ids.Get(),&count),"reload public Texture property ID array absent");
-     for(auto property:RuntimeShapes::Array<int32_t>(ids.Get(),count)){void* args[]={&property};auto texture=Call(api.textureById,material,args);
-      Require(values.emplace("textureId/"+std::to_string(property),RuntimeShapes::Alive(texture)?Id(texture):0).second,"reload duplicate public Texture property ID");}
-     cached=materialTextures.emplace(std::move(key),std::move(values)).first;
-    }
-    for(const auto& value:cached->second)textures.emplace(prefix+value.first,value.second);
-   }identity.emplace(key,std::make_pair(Id(mesh.Get()),std::move(textures)));continue;
-  }
-  auto materials=Ref::Make(Call(api.materials,renderer),false);auto material=ReferenceArray(materials.Get(),1).front();std::map<std::string,int> textures;
-  auto materialKey=std::make_pair(material,part->second.material);auto cached=materialTextures.find(materialKey);
-  if(cached==materialTextures.end()){std::map<std::string,int> values;
-   for(const auto& slot:plan.materials.at(part->second.material).slots){if(!slot.local)continue;auto property=Ref::Make(il2cpp_string_new(slot.property.c_str()),false);void* args[]={property.Get()};values.emplace(slot.property,slot.nonnull?Id(Call(api.texture,material,args)):0);}
-   cached=materialTextures.emplace(std::move(materialKey),std::move(values)).first;
-  }textures=cached->second;
-  identity.emplace(key,std::make_pair(Id(mesh.Get()),std::move(textures)));
- }return identity;
-}
-std::string RendererOwnershipError(const RuntimeShapes::Bound& binding,const Attempt& a){
- // Report only the rejected binding and its existing ownership records. This
- // must not discover scene Renderers or turn an unknown consumer into an owner.
- auto renderer=binding.renderer.Get();
- std::string reason="live Renderer has no recorded game model-part lifecycle; rendererId="+std::to_string(Id(renderer));
- reason+=" name="+String(Call(RuntimeShapes::api.name,renderer))+" marker="+binding.marker;
- reason+=" modelReady="+std::to_string(binding.modelReady)+" capturedOwners="+std::to_string(a.owners.size());
- std::set<void*> ancestors;
- for(auto transform=Call(RuntimeShapes::api.transform,renderer);RuntimeShapes::Alive(transform);transform=Call(api.parent,transform)){
-  if(!ancestors.insert(transform).second){reason+=" ancestorCycle=1";break;}
-  auto object=Call(api.componentGo,transform);
-  reason+=" ancestor="+String(Call(RuntimeShapes::api.name,transform))+"#"+std::to_string(Id(object));
- }
- auto under=[&](void* root){return RuntimeShapes::Alive(root)&&ancestors.count(Call(api.goTransform,root));};
- for(const auto& part:liveParts)if(under(part.second.root.Get()))reason+=" recordedPart="+part.second.path;
- for(const auto& ui:liveUIModels)if(under(ui.second.root.Get()))reason+=" recordedUI="+ui.second.path;
- for(const auto& lease:sourceLeases)if(under(lease.second.source.Get()))reason+=" sourcePrefabAsset="+lease.first;
- auto assets=[&](const Attempt& value,const char* kind){for(size_t i=0;i<value.assets.size();++i)if(under(value.assets[i].prefab.Get()))
-  reason+=std::string(" ")+kind+"="+value.prepared->plan->roots.at(i).path;};
- assets(a,"preparedPrefabAsset");auto activeAttempt=std::atomic_load(&activeNative);if(activeAttempt&&activeAttempt.get()!=&a)assets(*activeAttempt,"activePrefabAsset");
- return reason;
-}
-void DiscoverOwners(Attempt& a){
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::ReloadOwners);performance.hit=true;
- std::set<void*> seen,coveredRoots;
- auto world=[&](void* model,void* entity,void* expectedRoot=nullptr,void* expectedPart=nullptr){
-  Require(model&&entity&&Call(api.modelEntity,model)==entity&&Call(api.modelCom,entity)==model,"reload component/entity owner differs");
-  if(!seen.insert(model).second)return;
-  auto path=String(Call(api.getPath,model));auto root=Call(api.getModel,model);if(!RuntimeShapes::Alive(root))return;
-  if(!FindRoot(*a.prepared->plan,path)){Log("[FULL-RELOAD-OWNER-SKIP] modelPath=%s exactPrefabRootAbsent=1",path.c_str());return;}
-  Require(!RuntimeShapes::Scalar<unsigned char>(api.released,entity),"reload entity already released");
-  auto part=ReadObject(model,"m_mainPart","Beyond.Gameplay.View.ComplexModelViewPart");Require(part,"reload main model part missing");
-  Require((!expectedRoot||expectedRoot==root)&&(!expectedPart||expectedPart==part),"reload recorded model part/root owner differs");
-  Require(ReadObject(part,"m_model","UnityEngine.GameObject")==root,"reload main part/model root differs");
-  auto cfg=PartConfig(part);unsigned char persistent=0;il2cpp_field_get_value(cfg.Get(),Field(il2cpp_object_get_class(cfg.Get()),"usePersistentPool","System.Boolean"),&persistent);
-  Require(!persistent,"persistent model pool requires a separate verified invalidation entry");
-  Owner owner;owner.entity=Ref::Make(entity,false);owner.component=Ref::Make(model,false);owner.root=Ref::Make(root,false);owner.path=path;owner.pathHash=Path(path);owner.oldRootId=Id(root);owner.originalMeshes=MeshProfile(root);CaptureConsumers(owner);a.owners.push_back(std::move(owner));coveredRoots.insert(root);
- };
- // Game load callbacks record vanilla and authored instances alike, before
- // any Mod is added. Enumerate those model parts, never scene Renderers or
- // helper links from unrelated weapon/effect/capture consumers.
- for(auto it=liveParts.begin();it!=liveParts.end();){auto part=it->second.part.Get(),root=it->second.root.Get();
-  // An asynchronous creation may already be using the previous prefab.
-  // Keep the weak record, but never commit over an affected unfinished load;
-  // otherwise its old root could appear after the new generation publishes.
-  // Other paths are independent and do not block this transaction.
-  if(part&&!it->second.root.handle){auto cfg=PartConfig(part);auto path=String(ReadObject(cfg.Get(),"modelPath","System.String"));
-   Require(!FindRoot(*a.prepared->plan,path),"reload matching model part is still loading; retry F10 after it finishes");++it;continue;
-  }
-  if(!part||!RuntimeShapes::Alive(root)||ReadObject(part,"m_model","UnityEngine.GameObject")!=root){it=liveParts.erase(it);continue;}
-  auto& live=it++->second;if(coveredRoots.count(root)||!FindRoot(*a.prepared->plan,live.path))continue;
-  Require(live.ownerRecorded,"reload model part load ownership was not recorded; path="+live.path+
-          " partType="+std::string(il2cpp_class_get_name(il2cpp_object_get_class(part)))+
-          " rootId="+std::to_string(Id(root)));
-  Require(live.ownershipError.empty(),"reload model part ownership unavailable: "+live.ownershipError);
-  if(live.model.handle){auto model=live.model.Get();Require(model,"reload recorded model owner retired");
-   world(model,Call(api.modelEntity,model),root,part);continue;
-  }
-  Require(!live.persistent,"display persistent pool invalidation unavailable");
-  Owner owner;owner.viewPart=true;owner.component=Ref::Make(part,false);owner.root=Ref::Make(root,false);owner.path=live.path;owner.pathHash=Path(live.path);owner.oldRootId=Id(root);owner.originalMeshes=MeshProfile(root);owner.config=PartConfig(part);a.owners.push_back(std::move(owner));coveredRoots.insert(root);
- }
- // Every completed authored Renderer must belong to a captured game
- // lifecycle owner. No direct GameObject replacement behind a UI controller.
- for(const auto& request:pendingUIModels)Require(!FindRoot(*a.prepared->plan,request.second),"reload matching UI model is still loading; retry F10 after it finishes");
- for(auto it=liveUIModels.begin();it!=liveUIModels.end();){auto root=it->second.root.Get(),loader=it->second.loader.Get();
-  if(!loader||!RuntimeShapes::Alive(root)||!UIOwns(loader,root)){it=liveUIModels.erase(it);continue;}
-  const auto& live=it++->second;if(!FindRoot(*a.prepared->plan,live.path)||coveredRoots.count(root))continue;
-  Require(!live.parent.handle||RuntimeShapes::Alive(live.parent.Get()),"UI model parent retired");
-  Owner owner;owner.uiModel=true;owner.viewPart=true;owner.component=Ref::Make(loader,false);owner.root=Ref::Make(root,false);owner.uiLoadedRoot=owner.root;
-  owner.uiParent=live.parent;owner.uiCallback=live.callback;owner.path=live.path;owner.pathHash=Path(live.path);owner.oldRootId=Id(root);owner.originalMeshes=MeshProfile(root);
-  owner.uiPage=CaptureUIPage(loader,root);Require(BindUIPage(owner.uiPage),"UI page does not own its recorded model");
-  a.owners.push_back(std::move(owner));coveredRoots.insert(root);
- }
- for(const auto& binding:RuntimeShapes::bound){
-  // Material initialization also registers prepared/pool instances. Only
-  // model completion activates their controls; they are not live owners.
-  // Matching in-flight model parts and UI requests are guarded above.
-  if(!binding.second.modelReady)continue;
-  auto renderer=binding.second.renderer.Get();if(!RuntimeShapes::Alive(renderer))continue;auto transform=Call(RuntimeShapes::api.transform,renderer);bool covered=false;
-  for(auto root:coveredRoots){auto rt=Call(api.goTransform,root);void* args[]={rt};covered=covered||transform==rt||RuntimeShapes::Scalar<unsigned char>(api.isChild,transform,args);}
-  if(!covered){auto reason=std::string("live Renderer has no recorded game model-part lifecycle");
-   try{reason=RendererOwnershipError(binding.second,a);}catch(const std::exception& e){reason+="; ownershipDescriptionUnavailable="+std::string(e.what());}
-   throw std::runtime_error(reason);
-  }
- }
- auto worlds=std::count_if(a.owners.begin(),a.owners.end(),[](const auto& owner){return !owner.viewPart;});
- Log("[FULL-RELOAD-OWNERS] currentWorldOwners=%zu liveDisplayOwners=%zu recordedPartOwners=1 sceneRendererDiscovery=0 typedOwnerAndParentVerified=1",size_t(worlds),a.owners.size()-size_t(worlds));
-}
 void* ModelManager(){return ReadManager(api.modelManager);}
 void Follow(const Owner& owner){if(owner.viewPart)return;auto effects=Ref::Make(ReadManager(api.effectManager),false);Require(effects.Get(),"reload EffectManager unavailable");void* args[]={owner.entity.Get()};Call(api.follow,effects.Get(),args);}
 void DiscardPool(void* manager,uint64_t hash){
@@ -1742,376 +1661,5 @@ void DiscardPool(void* manager,uint64_t hash){
   EiemModelPoolDiscard::Discard({api.discard,api.discardHasUnloadImmediately},manager,pathValue.data(),
    [&](void* method,void* receiver,void** callArgs){Call(method,receiver,callArgs);});
 }
-void AbortUIStaging(Attempt& a){
- if(!a.uiStaged)return;
- // During the asynchronous wait public routes already belong to the old
- // generation. Preserve any additional game sources observed in that time.
- if(a.previousRoutes&&std::atomic_load(&routes)==a.nextRoutes)StoreRoutes(a.previousRoutes);
- CancelUIModels(a);a.uiStaged=false;
-}
-void CheckUIOwners(const Attempt& a){
- auto covered=[&](void* root){return std::any_of(a.owners.begin(),a.owners.end(),[&](const auto& owner){return owner.root.Get()==root;});};
- for(const auto& owner:a.owners){Require(RuntimeShapes::Alive(owner.root.Get())&&CurrentRoot(owner)==owner.root.Get(),"reload owner changed while UI creation was pending");
-  if(owner.uiModel)Require(UIOwns(owner.component.Get(),owner.root.Get())&&BindUIPage(owner.uiPage)&&(!owner.uiParent.handle||RuntimeShapes::Alive(owner.uiParent.Get())),"UI page released its displayed model while reload was pending");}
- for(const auto& live:liveParts){auto part=live.second.part.Get(),root=live.second.root.Get();if(!part)continue;
-  if(!live.second.root.handle){auto cfg=PartConfig(part);Require(!FindRoot(*a.prepared->plan,String(ReadObject(cfg.Get(),"modelPath","System.String"))),"matching model began loading while UI reload was pending");}
-  else if(RuntimeShapes::Alive(root)&&FindRoot(*a.prepared->plan,live.second.path))Require(covered(root),"matching model appeared while UI reload was pending");
- }
- for(const auto& live:liveUIModels)if(RuntimeShapes::Alive(live.second.root.Get())&&FindRoot(*a.prepared->plan,live.second.path))Require(covered(live.second.root.Get()),"matching UI model appeared while reload was pending");
- for(const auto& request:pendingUIModels)if(!uiReloadRequests.count(request.first))Require(!FindRoot(*a.prepared->plan,request.second),"matching UI page began loading while reload was pending");
-}
-void Rebuild(Attempt& a){
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::ReloadRebuild);performance.hit=true;
- auto rebuildStarted=NativeBundle::Clock();double ownerReleaseMs=0,discardPoolsMs=0,ownerLoadMs=0,publicationMs=0;
- if(a.uiStaged)try{
-  CheckUIOwners(a);bool waiting=false;
-  for(const auto& owner:a.owners)if(owner.uiModel){Require(owner.uiRequest&&!owner.uiRequest->cancelled,"game cancelled the UI reload request");Require(owner.uiRequest->error.empty(),owner.uiRequest->error);waiting=waiting||!owner.uiRequest->completed;}
-  if(waiting){a.phase=Phase::UIWait;Log("[FULL-RELOAD-REBUILD-COST] stage=ui-wait owners=%zu totalMs=%.6f",a.owners.size(),NativeBundle::Ms(rebuildStarted));return;}
- }catch(...){AbortUIStaging(a);throw;}
- Require(a.prepared->base==generation.load(),"reload publication generation is stale");
- // Only directory membership/file metadata is inspected here; native input
- // parsing and hashing remain on the disk worker. Never publish a set whose
- // authors were added/removed after F10's offline preflight.
- Require(AuthorFilesUnchanged(*a.prepared),"reload author set/files changed after preflight");
- auto previous=std::atomic_load(&routes);auto next=std::make_shared<Routes>(*previous);PruneRoutes(*next);
- for(const auto& route:*next)if(auto expected=FindRoot(*a.prepared->plan,route.path)){
-  auto index=size_t(expected-a.prepared->plan->roots.data());
-  Require(RuntimeShapes::Alive(a.assets.at(index).prefab.Get()),"matching cached prefab appeared after native preparation");
- }
- for(size_t i=0;i<a.assets.size();++i){auto source=a.leases[i].source.Get(),candidate=a.assets[i].prefab.Get();if(!candidate)continue;Require(Id(source)!=Id(candidate),"reload native prefab aliases original");
-  RetargetRoutes(*next,a.prepared->plan->roots.at(i).path,source,a.assets[i].prefab);
- }
- // Preallocate everything used after publication, and preserve live controls.
- RuntimeControls::MergeLive(a.prepared->controls);auto manager=Ref::Make(ModelManager(),false);Require(manager.Get(),"reload ModelManager unavailable");
- auto effectManager=Ref::Make(ReadManager(api.effectManager),false);
- Require(effectManager.Get(),"reload EffectManager unavailable");
- std::vector<Ref> poolPaths;for(const auto& root:a.prepared->plan->roots)poolPaths.push_back(Path(root.path));
- for(const auto& owner:a.owners){Require(CurrentRoot(owner)==owner.root.Get()&&Id(owner.root.Get())==owner.oldRootId&&(owner.viewPart||!RuntimeShapes::Scalar<unsigned char>(api.released,owner.entity.Get())),"reload owner changed after preflight");}
- a.previousRoutes=previous;a.nextRoutes=next;
- if(!a.uiStaged){
-  a.uiStaged=true;
-  // Source leases are already complete. Submit UI instantiation through the
-  // candidate route, then restore public routes while Unity finishes its job.
-  // The old UI instance and page callback are untouched during this wait.
-  auto before=rebuilding;rebuilding=&a;StoreRoutes(a.nextRoutes);
-  try{for(auto& owner:a.owners)if(owner.uiModel){auto expected=FindRoot(*a.prepared->plan,owner.path);Require(expected,"UI request has no prepared prefab root");auto index=size_t(expected-a.prepared->plan->roots.data());owner.uiRequest=LoadUIModel(owner.component.Get(),owner.path,owner.uiParent.Get(),nullptr,a.assets.at(index).prefab);}}
-  catch(...){rebuilding=before;AbortUIStaging(a);throw;}
-  rebuilding=before;StoreRoutes(previous);
- }
- try{
-  CheckUIOwners(a);
-  bool pendingUI=false;
-  for(const auto& owner:a.owners)if(owner.uiModel){
-   const auto& request=owner.uiRequest;Require(request&&!request->cancelled,"game cancelled the UI reload request");
-   Require(request->error.empty(),request->error);pendingUI=pendingUI||!request->completed;
-  }
-  if(pendingUI){a.phase=Phase::UIWait;Log("[FULL-RELOAD-UI-WAIT] oldModelsRetained=1 frameCanContinue=1");return;}
-  // Verify all new UI models before releasing any world or UI instance and
-  // before allowing a panel callback to change its model reference.
-  for(const auto& owner:a.owners)if(owner.uiModel){
-   auto root=owner.uiRequest->root.Get();Require(RuntimeShapes::Alive(root)&&Id(root)!=owner.oldRootId,"UI reload returned the displayed root");
-   const auto* expected=FindRoot(*a.prepared->plan,owner.path);Require(expected,"UI reload root disappeared");
-   VerifyPrefab(root,*a.prepared->plan,*expected,true);
-   auto index=size_t(expected-&a.prepared->plan->roots.front());
-   Require(PrefabAssetIdentity(root,*a.prepared->plan)==PrefabAssetIdentity(a.assets.at(index).prefab.Get(),*a.prepared->plan),"UI reload references old Mesh/Texture resources");
-  }
- }catch(...){AbortUIStaging(a);throw;}
- a.exposed=true;StoreRoutes(a.nextRoutes);
- struct Scope {bool paused=RuntimeShapes::registrationPaused;Scope(Attempt* a){rebuilding=a;RuntimeShapes::registrationPaused=true;}
-  void Resume(){rebuilding=nullptr;RuntimeShapes::registrationPaused=paused;}~Scope(){Resume();}}scope(&a);
- try{
-  // Release every live owner before invalidating any shared path pool. Also
-  // discard matched idle-only paths, so opening the UI later cannot reuse an
-  // old pooled root that escaped the currently visible owner enumeration.
-  auto stage=NativeBundle::Clock();for(size_t i=0;i<a.owners.size();++i){const auto& owner=a.owners[i];if(owner.uiModel)continue;a.mutated=i+1;ReleaseConsumers(owner);RemoveOwner(owner);}ownerReleaseMs=NativeBundle::Ms(stage);
-  stage=NativeBundle::Clock();for(const auto& path:poolPaths)DiscardPool(manager.Get(),path);discardPoolsMs=NativeBundle::Ms(stage);
-  stage=NativeBundle::Clock();
-  for(auto& owner:a.owners){
-   if(owner.uiModel)continue;
-   // This pair and follow-effect refresh are the audited game's own same-ID
-   // lifecycle, excluding SetModelId's same-ID early return. No field edits.
-   auto before=a.cloneCount;LoadOwner(owner);
-   auto root=CurrentRoot(owner);Require(RuntimeShapes::Alive(root)&&Id(root)!=owner.oldRootId,"reload model pool returned old root");
-   Require(a.cloneCount>before,"game-owned rebuild did not instantiate routed prefab");
-   const auto* expected=FindRoot(*a.prepared->plan,owner.path);Require(expected,"reload owner root disappeared after preflight");
-   VerifyPrefab(root,*a.prepared->plan,*expected,true);
-   auto index=size_t(expected-&a.prepared->plan->roots.front());
-   Require(PrefabAssetIdentity(root,*a.prepared->plan)==PrefabAssetIdentity(a.assets.at(index).prefab.Get(),*a.prepared->plan),"reload model references old Mesh/Texture resources");
-   ReloadConsumers(owner,root);Follow(owner);
-   Log("[FULL-RELOAD-MIGRATED] path=%s oldRootId=%d newRootId=%d candidateCloneObserved=1 gameOwnsInstance=1",owner.path.c_str(),owner.oldRootId,Id(root));
-  }
-  for(const auto& owner:a.owners)if(owner.uiModel){
-   LoadOwner(owner);
-   Log("[FULL-RELOAD-MIGRATED] path=%s oldRootId=%d newRootId=%d verifiedAsyncCandidate=1 gameOwnsInstance=1",owner.path.c_str(),owner.oldRootId,Id(CurrentRoot(owner)));
-  }
-  ownerLoadMs=NativeBundle::Ms(stage);
- }catch(...){
-  StoreRoutes(previous);bool restored=true;
-  CancelUIModels(a);a.uiStaged=false;
-  for(auto& owner:a.owners)if(owner.uiModel&&CurrentRoot(owner)!=owner.root.Get())try{
-   Require(UIOwns(owner.component.Get(),owner.root.Get())&&BindUIPage(owner.uiPage,owner.root.Get()),"reload rollback UI page did not retain its original instance");
-   RemoveOwner(owner);owner.uiLoadedRoot=owner.root;
-   RecordUIModel(owner.component.Get(),owner.root.Get(),owner.path,owner.uiParent.Get(),owner.uiCallback.Get());
-  }catch(const std::exception& e){restored=false;Log("[FULL-RELOAD-ROLLBACK-GAP] uiPage=%s rootsAndLeasesRetained=1",e.what());}
-  for(size_t i=0;i<a.mutated;++i)try{
-   auto& owner=a.owners[i];if(owner.uiModel)continue;ReleaseConsumers(owner);RemoveOwner(owner);DiscardPool(manager.Get(),owner.pathHash);LoadOwner(owner);
-   auto restoredRoot=CurrentRoot(owner);Require(RuntimeShapes::Alive(restoredRoot),"reload rollback original root missing");ReloadConsumers(owner,restoredRoot);Follow(owner);
-   Require(MeshProfile(restoredRoot)==owner.originalMeshes,"reload rollback original native Mesh identity/coverage differs");
-  }catch(const std::exception& e){restored=false;Log("[FULL-RELOAD-ROLLBACK-GAP] reason=%s rootsAndLeasesRetained=1",e.what());}
-  scope.Resume();
-  for(const auto& owner:a.owners)if(owner.uiModel)try{RuntimeShapes::RegisterModel(CurrentRoot(owner));}catch(const std::exception& e){restored=false;Log("[FULL-RELOAD-ROLLBACK-GAP] uiControlRegistration=%s",e.what());}
-  for(size_t i=0;i<a.mutated;++i)try{RuntimeShapes::RegisterModel(CurrentRoot(a.owners[i]));}catch(const std::exception& e){restored=false;Log("[FULL-RELOAD-ROLLBACK-GAP] controlRegistration=%s",e.what());}
-  Log("[FULL-RELOAD-ROLLBACK] previousRoutesRestored=1 previousControlsRetained=1 ownersRestored=%d",int(restored));throw;
- }
- auto stage=NativeBundle::Clock();auto graph=a.prepared->controls.graph;RuntimeControls::Swap(a.prepared->controls);std::atomic_store(&published,graph);settings.PublishPrepared(a.prepared->config);
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
- RuntimeAttachments::CommitResourceGeneration(a.prepared->demandGeneration);
-#endif
- RuntimeShapes::RetireAllRenderers();RuntimeShapes::cached.clear();
- // Installed original-namespace substitutions stay frozen. Future instances
- // receive generation prefabs through the exact native source route.
- auto current=a.prepared->base+1;RuntimeShapes::packageGeneration=current;RuntimeShapes::checkedGeneration=current;generation.store(current);
- scope.Resume();
- // Release the old UI root only after the game's page item accepted the new
- // root and the new controls were published. The page may have released
- // it itself; ask its actual ownership dictionary before unloading.
- for(const auto& owner:a.owners)if(owner.uiModel&&UIOwns(owner.component.Get(),owner.root.Get()))try{void* args[]={owner.root.Get()};Call(api.uiUnload,owner.component.Get(),args);}catch(const std::exception& e){Log("[FULL-RELOAD-UI-GAP] oldInstanceRelease=%s",e.what());}
- a.uiStaged=false;
- a.previousRoutes.reset();a.nextRoutes.reset();
- for(const auto& owner:a.owners)try{RuntimeShapes::RegisterModel(CurrentRoot(owner));}catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] modelCompletionRegistration=%s",e.what());}
- if(a.prepared->testAuthor)testAuthorCommitted=true;
- if(a.prepared->rules)std::atomic_store(&resourceRules,a.prepared->rules);
- if(attempt.get()==&a)std::atomic_store(&activeNative,attempt);
- publicationMs=NativeBundle::Ms(stage);
- auto loadedRoots=std::count_if(a.assets.begin(),a.assets.end(),[](const auto& asset){return bool(asset.prefab.Get());});
- a.phase=Phase::Passed;Log("[FULL-RELOAD-REBUILD-COST] stage=committed owners=%zu poolPaths=%zu ownerReleaseMs=%.6f discardPoolMs=%.6f ownerLoadVerifyMs=%.6f publicationMs=%.6f totalMs=%.6f",
-  a.owners.size(),poolPaths.size(),ownerReleaseMs,discardPoolsMs,ownerLoadMs,publicationMs,NativeBundle::Ms(rebuildStarted));
- Log("[FULL-RELOAD-COMMIT] generation=%u key=%s nativeRoots=%zu offlineRoots=%zu migrated=%zu meshParts=%zu rendererParts=%zu textures=%zu originalDependenciesLeased=1 nativeShapesPreserved=1 oldCaptureConsumersRetained=%zu gfx=0",current,a.prepared->plan->key.c_str(),size_t(loadedRoots),a.assets.size(),a.owners.size(),a.prepared->plan->meshParts,a.prepared->plan->rendererParts,a.prepared->plan->textures,RuntimeShapes::groups.size());
-}
-bool SelectObservedRoots(Attempt& a){
- if(a.selectionRevision==ownerRevision)return false;a.selectionRevision=ownerRevision;bool added=false;const auto& plan=*a.prepared->plan;
- std::set<std::string> routedPaths;for(const auto& route:*std::atomic_load(&routes))if(RuntimeShapes::Alive(route.source.Get())&&Id(route.source.Get())==route.sourceId)routedPaths.insert(route.path);
- for(size_t i=0;i<plan.roots.size();++i){auto observed=observedPrefabs.find(NormalizeAssetPath(plan.roots[i].path));
-  bool needed=routedPaths.count(NormalizeAssetPath(plan.roots[i].path))||(observed!=observedPrefabs.end()&&RuntimeShapes::Alive(observed->second.Get()));
-  for(const auto& part:liveParts)needed=needed||(RuntimeShapes::Alive(part.second.root.Get())&&SameAssetPath(part.second.path,plan.roots[i].path));
-  for(const auto& model:liveUIModels)needed=needed||(RuntimeShapes::Alive(model.second.root.Get())&&SameAssetPath(model.second.path,plan.roots[i].path));
-  if(needed&&a.selectedRoots.insert(i).second){a.leases[i].done=false;a.assets[i].done=false;added=true;}
- }return added;
-}
-void Begin(std::shared_ptr<Prepared> p){
- Require(p&&p->base==generation.load(),"reload prepared graph stale");
- auto value=std::make_shared<Attempt>();value->prepared=std::move(p);value->started=GetTickCount64();value->leases.resize(value->prepared->plan->roots.size());value->assets.resize(value->leases.size());
- value->prepared->rootHashes.clear();for(size_t i=0;i<value->prepared->plan->roots.size();++i){auto path=Path(value->prepared->plan->roots[i].path);uint64_t hash=0;il2cpp_field_get_value(path.Get(),api.pathHashField,&hash);
-  Require(value->prepared->rootHashes.emplace(hash,i).second,"offline prefab root path hash collision");}
- value->selectionRevision=~ownerRevision;SelectObservedRoots(*value);attempt=std::move(value);
- Log("[FULL-RELOAD-BEGIN] key=%s inputs=%zu closure=%zu directSharedCABs=%zu nativeSubmission=awaitShortcut",attempt->prepared->plan->key.c_str(),attempt->prepared->plan->inputs.size(),attempt->prepared->plan->closure.size(),attempt->prepared->plan->shared.size());
-}
-std::pair<std::string,std::string> BundleIdentity(const Plan& plan,size_t index){
- const auto& input=plan.inputs.at(index);auto view=plan.viewIdentities.find(index);
- // The isolated view identity includes its proven source content and all
- // relocated CAB/external names. Byte-backed inputs use the final byte hash.
- return {input.file,view==plan.viewIdentities.end()?input.hash:(view->second.empty()?std::string{}:"view:"+view->second)};
-}
-bool ReuseBundle(Attempt& a,size_t index,Bundle& b){
- auto identity=BundleIdentity(*a.prepared->plan,index);if(identity.first.empty()||identity.second.empty())return false;
- auto found=bundleCache.find(identity);if(found==bundleCache.end())return false;auto shared=found->second.lock();
- if(!shared||shared->unloadCalled||!RuntimeShapes::Alive(shared->object.Get())){bundleCache.erase(found);return false;}
- Require(Id(shared->object.Get())==shared->id,"shared reload Bundle native identity changed");
- b.object=shared->object;b.id=shared->id;b.shared=std::move(shared);b.done=b.owned=true;
- a.prepared->ruleInputs.erase(index);a.prepared->ruleViews.erase(index);
- Log("[FULL-RELOAD-BUNDLE-REUSE] file=%s nativeId=%d exactInputIdentity=1 newNativeLoad=0",identity.first.c_str(),b.id);return true;
-}
-void CheckBundle(Attempt& a,size_t index,Bundle& b){
- Require(RuntimeShapes::Alive(b.object.Get()),"reload candidate Bundle load failed: "+a.prepared->plan->inputs.at(index).file);b.id=Id(b.object.Get());
-#if defined(EIEM_DIAGNOSTICS)
- {std::lock_guard<std::mutex> lock(LoadingObservation::mutex);for(const auto& original:LoadingObservation::bundles)if(original.second.weak.Get()==original.first&&RuntimeShapes::Alive(original.first))Require(Id(original.first)!=b.id,"reload candidate Bundle aliases observed original");}
-#endif
- for(const auto& previous:a.bundles)if(previous.first!=index&&previous.second.done)Require(previous.second.id!=b.id,"reload two candidate inputs alias native Bundle");
- for(const auto& r:retained)for(const auto& old:r->bundles)if(old.second.done)Require(old.second.id!=b.id,"reload generation native Bundle cache collision");
- b.done=true;b.owned=true;
- auto identity=BundleIdentity(*a.prepared->plan,index);if(!identity.first.empty()&&!identity.second.empty()){
-  auto& cached=bundleCache[identity];auto live=cached.lock();Require(!live||live->unloadCalled||!RuntimeShapes::Alive(live->object.Get()),"reload bypassed an identical live Bundle lease");
-  b.shared=std::make_shared<SharedBundle>();b.shared->object=b.object;b.shared->id=b.id;cached=b.shared;
- }
- Log("[FULL-RELOAD-BUNDLE] file=%s nativeId=%d namespaceIsolated=1",a.prepared->plan->inputs[index].file.c_str(),b.id);
-}
-std::vector<size_t> RequiredBundles(const Plan& plan,const std::set<size_t>& roots){
- if(roots.empty())return {};
- Require(plan.inputDependencies.size()==plan.inputs.size(),"reload dependency index coverage differs");
- std::set<size_t> isolated(plan.closure.begin(),plan.closure.end()),selected;std::vector<size_t> pending;
- for(auto root:roots)pending.push_back(plan.roots.at(root).input);
- while(!pending.empty()){auto input=pending.back();pending.pop_back();
-  // Original dependencies retain game ownership and their original reference
-  // namespace. Do not traverse them into unrelated isolated candidates.
-  if(!isolated.count(input)||!selected.insert(input).second)continue;
-  for(auto dependency:plan.inputDependencies.at(input)){Require(dependency<plan.inputs.size(),"compiled input dependency extent differs");pending.push_back(dependency);}
- }
- return {selected.begin(),selected.end()};
-}
-void EnsureObservedBundles(Attempt& a,size_t root){
- for(auto input:RequiredBundles(*a.prepared->plan,{root})){auto& bundle=a.bundles[input];if(bundle.done)continue;
-  Require(!bundle.request.Get(),"observed root reached an incomplete candidate Bundle");
-  if(ReuseBundle(a,input,bundle))continue;
-  if(a.prepared->rules){auto view=a.prepared->ruleViews.find(input);if(view!=a.prepared->ruleViews.end())bundle.object=Ref::Make(NativeBundle::LoadView(view->second,0,false),false);
-   else bundle.object=Ref::Make(NativeBundle::LoadBytes(a.prepared->ruleInputs.at(input),0,false),false);
-  }else {auto bytes=std::make_shared<const EiemNativeInput::Bytes>(a.prepared->files.at(input)->BytesLocked());bundle.object=Ref::Make(NativeBundle::LoadBytes(bytes,0,false),false);}
-  CheckBundle(a,input,bundle);a.prepared->ruleInputs.erase(input);a.prepared->ruleViews.erase(input);
- }
-}
-void Step(Attempt& a){
- const auto& plan=*a.prepared->plan;Require(a.prepared->base==generation.load(),"reload active generation became stale");
- if(a.phase==Phase::Owners||a.phase==Phase::Rebuild||a.phase==Phase::UIWait){auto current=std::atomic_load(&latest);auto ticket=std::atomic_load(&requested);
-  Require(current&&*current==a.prepared->pointer&&(!ticket||ticket->clock<=a.requestClock),"reload candidate/request superseded before live mutation");
- }
- const auto start=NativeBundle::Clock();auto budget=[&]{return NativeBundle::Ms(start)<2.;};
- switch(a.phase){
- case Phase::AwaitRequest:return;
- case Phase::Leases:{
-  size_t completed=0;for(size_t i=0;i<a.leases.size()&&budget();++i){auto& l=a.leases[i];if(l.done){++completed;continue;}
-   if(!a.selectedRoots.count(i)){l.done=true;a.assets[i].done=true;++completed;continue;}
-   if(!l.handle.Get()){
-    auto existing=sourceLeases.find(plan.roots[i].path);
-    if(existing!=sourceLeases.end()&&existing->second.done&&RuntimeShapes::Alive(existing->second.source.Get())){l=existing->second;++completed;continue;}
-    l.pathHash=Path(plan.roots[i].path);void* args[]={Self(l.pathHash,api.pathClass),prefabType.Get(),api.rootCategory.Data(),api.priority.Data()};l.handle=Ref::Make(Call(api.load,nullptr,args),false);Require(l.handle.Get(),"reload resource lease handle null");}
-   if(!RuntimeShapes::Scalar<unsigned char>(api.done,Self(l.handle,api.handleClass)))continue;
-   l.done=true;Require(!RuntimeShapes::Scalar<unsigned char>(api.error,Self(l.handle,api.handleClass)),"reload original prefab game resource lease failed: "+plan.roots[i].path);
-   {SourceReadScope scope;l.source=Ref::Make(Call(api.get,Self(l.handle,api.handleClass)),false);}Require(RuntimeShapes::Alive(l.source.Get()),"reload source prefab missing after game lease");
-   l.shared=true;sourceLeases[plan.roots[i].path]=l;
-   Log("[FULL-RELOAD-LEASE] path=%s sourcePrefabId=%d gameTrackedHandle=1 retained=1",plan.roots[i].path.c_str(),Id(l.source.Get()));++completed;
-  }if(completed==a.leases.size()){a.cursor=0;a.phase=Phase::Bundles;}return;
- }
- case Phase::Bundles:{
-  if(a.bundleRootCount!=a.selectedRoots.size()){a.neededBundles=RequiredBundles(plan,a.selectedRoots);a.bundleRootCount=a.selectedRoots.size();}
-  const auto& needed=a.neededBundles;
-  // Multiple in-flight Bundle opens; Prefab asset loads begin only after the
-  // entire dependency closure is registered. No two-frame floor per Bundle.
-  size_t inFlight=0;for(const auto& row:a.bundles)if(row.second.request.Get()&&!row.second.done)++inFlight;
-  for(auto index:needed){if(!budget())break;auto& b=a.bundles[index];if(b.done)continue;
-   if(b.request.Get()&&RuntimeShapes::Scalar<unsigned char>(NativeBundle::api.done,b.request.Get())){
-    b.bytes={};b.object=Ref::Make(Call(NativeBundle::api.bundle,b.request.Get()),false);CheckBundle(a,index,b);--inFlight;
-   }
-  }
-  for(auto index:needed){if(!budget()||inFlight>=4)break;auto& b=a.bundles[index];if(b.done||b.request.Get())continue;
-   if(ReuseBundle(a,index,b))continue;
-   if(a.prepared->rules){auto view=a.prepared->ruleViews.find(index);if(view!=a.prepared->ruleViews.end())b.request=Ref::Make(NativeBundle::LoadView(view->second,0,true),false);else{auto bytes=a.prepared->ruleInputs.at(index);b.request=Ref::Make(NativeBundle::LoadBytes(bytes,0,true),false);}}
-   else{b.file=a.prepared->files.at(index);Require(bool(b.file),"reload candidate worker file lock lost");b.path=Ref::Make(il2cpp_string_new(plan.inputs[index].path.u8string().c_str()),false);
-    uint32_t crc=0;uint64_t offset=0;void* args[]={b.path.Get(),&crc,&offset};b.request=Ref::Make(Call(NativeBundle::api.load,nullptr,args),false);}
-   Require(b.request.Get(),"reload native bundle request null");a.prepared->ruleInputs.erase(index);a.prepared->ruleViews.erase(index);++inFlight;
-  }
-  bool complete=true;for(auto index:needed)complete=complete&&a.bundles.count(index)&&a.bundles.at(index).done;
-  if(complete){a.cursor=0;a.phase=Phase::Assets;}return;
- }
- case Phase::Assets:{
-  size_t completed=0;for(size_t i=0;i<a.assets.size()&&budget();++i){auto& asset=a.assets[i];if(asset.done){++completed;continue;}
-   if(!asset.request.Get()){asset.label=Ref::Make(il2cpp_string_new(plan.roots[i].path.c_str()),false);void* args[]={asset.label.Get(),prefabType.Get()};asset.request=Ref::Make(Call(NativeBundle::api.assetLoad,a.bundles.at(plan.roots[i].input).object.Get(),args),false);Require(asset.request.Get(),"reload candidate prefab request null");}
-   if(!RuntimeShapes::Scalar<unsigned char>(NativeBundle::api.done,asset.request.Get()))continue;
-   asset.prefab=Ref::Make(Call(NativeBundle::api.result,asset.request.Get()),false);asset.done=true;
-   Require(RuntimeShapes::Alive(asset.prefab.Get())&&Id(asset.prefab.Get())!=Id(a.leases[i].source.Get()),"reload candidate prefab missing or original cache reused");++completed;
-  }if(completed==a.assets.size()){a.cursor=0;a.phase=Phase::Verify;}return;
- }
- case Phase::Verify:{
-  while(a.cursor<a.assets.size()&&budget()){
-   if(!a.assets[a.cursor].prefab.Get()){++a.cursor;continue;}
-   if(!a.verifier)a.verifier=std::make_shared<VerifyWalk>(a.assets[a.cursor].prefab.Get(),plan,plan.roots.at(a.cursor));
-   if(a.verifier->Step()){a.verifier.reset();++a.cursor;}
-  }
-  if(a.cursor==a.assets.size()){a.cursor=0;a.phase=Phase::Ready;Log("[FULL-RELOAD-LOADED] key=%s nativeLoadMs=%llu oldModelVisible=1",plan.key.c_str(),(unsigned long long)(GetTickCount64()-a.nativeStarted));}
-  return;
- }
- case Phase::Owners:DiscoverOwners(a);a.phase=Phase::Rebuild;return;
- case Phase::Rebuild:case Phase::UIWait:Rebuild(a);return;
- default:return;
- }
-}
-void Frame(){
- if(!enabled||!RuntimeShapes::Main())return;
- EiemLoadPerformance::Scope performance(EiemLoadPerformance::Reload);
-#if defined(EIEM_DIAGNOSTICS)
- TracePerformanceFrame();
- TracePerformanceReleases();
-#endif
- NativeBundle::CollectMemory();
- RetireSuperseded();
- std::shared_ptr<Prepared> next;{std::lock_guard<std::mutex> lock(mutex);next=pending;}
- if(next){
-  if(attempt&&attempt->prepared->pointer==next->pointer&&attempt->phase!=Phase::Drained&&attempt->phase!=Phase::Reject){attempt->prepared->authorFiles=next->authorFiles;attempt->prepared->graph=next->graph;
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   attempt->prepared->demandGeneration=next->demandGeneration;
-#endif
-   next->ruleInputs.clear();std::lock_guard<std::mutex> lock(mutex);if(pending==next)pending.reset();}
-  else if(attempt&&attempt->phase!=Phase::Passed&&attempt->phase!=Phase::Drained){AbortUIStaging(*attempt);attempt->phase=Phase::Reject;}
-  else{if(attempt){if(attempt->exposed||attempt->quarantined)retained.push_back(std::move(attempt));else attempt.reset();}
-   {std::lock_guard<std::mutex> lock(mutex);if(pending==next)pending.reset();}
-   auto key=next->pointer.key;
-   try{next->base=generation.load();Begin(std::move(next));}catch(const std::exception& e){std::atomic_store(&failedKey,std::make_shared<const std::string>(key));Log("[FULL-RELOAD-REJECT] phase=begin reason=%s",e.what());}
-  }
- }
- if(!attempt)return;auto& a=*attempt;
- if(a.phase==Phase::Reject){try{Drain(a);}catch(const std::exception& e){Log("[FULL-RELOAD-DRAIN-GAP] reason=%s nativeRootsRetained=1",e.what());}return;}
- if(a.phase==Phase::Drained)return;
- auto ticket=std::atomic_load(&requested);auto current=std::atomic_load(&latest);
- if(a.phase==Phase::AwaitRequest&&current&&*current==a.prepared->pointer&&!std::atomic_load(&activeNative)){
-  auto installed=std::atomic_load(&resourceRules);
-  if(installed&&installed->plan&&!a.prepared->plan->key.empty()&&installed->plan->key==a.prepared->plan->key){
-   // Startup substitutions already publish this exact compiled resource set
-   // through the game's own loads, including future instances. Preparing a
-   // second namespace changes no resource and needlessly duplicates Bundles.
-   a.phase=Phase::Passed;a.prepared->ruleInputs.clear();a.prepared->ruleViews.clear();
-   Log("[FULL-RELOAD-ALREADY-PUBLISHED] key=%s origin=startup nativeLoads=0 modelsRebuilt=0",a.prepared->pointer.key.c_str());
-  }
- }
- if(a.phase!=Phase::Passed&&a.phase!=Phase::Reject&&a.phase!=Phase::Drained&&a.phase!=Phase::Owners&&a.phase!=Phase::Rebuild&&a.phase!=Phase::UIWait){
-  if(SelectObservedRoots(a)&&a.phase!=Phase::AwaitRequest){a.cursor=0;a.verifier.reset();a.phase=Phase::Leases;}
- }
- if(a.phase==Phase::AwaitRequest&&(!liveParts.empty()||!liveUIModels.empty())&&current&&*current==a.prepared->pointer){
-  bool complete=false;for(const auto& part:liveParts)complete=complete||RuntimeShapes::Alive(part.second.root.Get());
-  for(const auto& model:liveUIModels)complete=complete||RuntimeShapes::Alive(model.second.root.Get());
-  if(complete){a.nativeStarted=GetTickCount64();a.phase=Phase::Leases;
-   Log("[FULL-RELOAD-PREWARM] key=%s loadedRoots=%zu offlineRoots=%zu resourcesNotPublished=1",a.prepared->pointer.key.c_str(),a.selectedRoots.size(),a.prepared->plan->roots.size());}
- }
- if(ticket&&ticket->config&&ticket->pointer==a.prepared->pointer&&current&&*current==ticket->pointer&&a.phase==Phase::AwaitRequest){
-  a.requestClock=ticket->clock;a.nativeStarted=GetTickCount64();a.phase=Phase::Leases;
-  Log("[FULL-RELOAD-LOAD] key=%s reloadShortcutReceived=1 stableWorldGate=0",a.prepared->pointer.key.c_str());
- }
- if(ticket&&ticket->config&&ticket->pointer==a.prepared->pointer&&current&&*current==ticket->pointer&&(a.phase==Phase::Ready||a.phase==Phase::Passed)){
-  if(a.phase==Phase::Passed){
-   // The complete directory snapshot is current and these exact resources
-   // are already published. Recreating every model changes no asset and can
-   // restart animation/physics jobs. Only author controls/config need refresh.
-   if(!AuthorFilesUnchanged(*a.prepared)){
-    std::shared_ptr<const Ticket> expected=ticket;std::atomic_compare_exchange_strong(&requested,&expected,std::shared_ptr<const Ticket>{});
-    Log("[FULL-RELOAD-REJECT] phase=unchanged-preflight reason=Mod-files-changed previousGenerationRetained=%u",generation.load());return;
-   }
-   auto controls=ticket->controls;RuntimeControls::MergeLive(controls);RuntimeControls::Swap(controls);settings.PublishPrepared(ticket->config);
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-   RuntimeAttachments::CommitResourceGeneration(ticket->demandGeneration);
-#endif
-   a.prepared->graph=RuntimeControls::controlGraph;std::atomic_store(&published,a.prepared->graph);
-   std::shared_ptr<const Ticket> expected=ticket;std::atomic_compare_exchange_strong(&requested,&expected,std::shared_ptr<const Ticket>{});
-   Log("[FULL-RELOAD-UNCHANGED] key=%s controlsRefreshed=1 nativeLoads=0 modelsRebuilt=0 requestMs=%.6f",ticket->pointer.key.c_str(),NativeBundle::Ms(ticket->clock));return;
-  }
-  a.prepared->base=generation.load();a.prepared->controls=ticket->controls;a.prepared->config=ticket->config;
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  a.prepared->demandGeneration=ticket->demandGeneration;
-#endif
-  a.owners.clear();a.mutated=0;a.cloneCount=0;a.previousRoutes.reset();a.nextRoutes.reset();a.uiStaged=false;a.requestClock=ticket->clock;a.phase=Phase::Owners;
-  std::shared_ptr<const Ticket> expected=ticket;std::atomic_compare_exchange_strong(&requested,&expected,std::shared_ptr<const Ticket>{});
- }
- if(a.phase==Phase::Ready||a.phase==Phase::Passed)return;
- auto start=NativeBundle::Clock();
- try{
-  for(unsigned i=0;i<16&&NativeBundle::Ms(start)<2.;++i){auto phase=a.phase;auto operation=NativeBundle::Clock();Step(a);a.costs[int(phase)]+=NativeBundle::Ms(operation);
-   if(a.phase==Phase::Ready||a.phase==Phase::Passed||a.phase==phase)break;
-  }
-  if(a.phase==Phase::Passed&&a.requestClock){Log("[FULL-RELOAD-LATENCY] key=%s requestToCommitMs=%.6f frameMainMs=%.6f rulesMaterializedOnWorker=%d",a.prepared->plan->key.c_str(),NativeBundle::Ms(a.requestClock),NativeBundle::Ms(start),int(bool(a.prepared->rules)));
-   for(const auto& cost:a.costs)Log("[FULL-RELOAD-NATIVE-COST] phase=%d mainMs=%.6f",cost.first,cost.second);a.requestClock=0;}
- }catch(const std::exception& e){AbortUIStaging(a);a.error=e.what();
-  // A subsequent F10 can fail owner preflight on an already committed graph.
-  // Its routes, lazy templates and Bundle containers are still the active
-  // generation. Keep them reusable; rebuilding the same CABs would collide.
-  if(std::atomic_load(&activeNative).get()==&a){a.phase=Phase::Passed;a.requestClock=0;a.owners.clear();a.mutated=0;}
-  else{a.phase=Phase::Reject;std::atomic_store(&failedKey,std::make_shared<const std::string>(a.prepared->pointer.key));}
-  Log("[FULL-RELOAD-REJECT] phase=native reason=%s previousGenerationRetained=%u",e.what(),generation.load());}
- auto ms=NativeBundle::Ms(start);if(ms>4)Log("[FULL-RELOAD-FRAME] phase=%d mainMs=%.6f",int(a.phase),ms);
-}
 } // namespace FullResourceReload
+} // namespace Entry

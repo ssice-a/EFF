@@ -5,17 +5,23 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-// Pure camera animation math, hard-cut sampling, and stage/actor world pose
-// composition. No Unity, IL2CPP, or window dependencies.
+// Pure camera animation math, hard-cut sampling, native VMD 6-channel cubic Bezier
+// curve evaluation, and stage/actor world pose composition. No Unity, IL2CPP, or window dependencies.
 namespace EiemCameraAnimation {
 
 using Vec3 = std::array<float, 3>;
 using Quat = std::array<float, 4>;  // x, y, z, w
 using TransformSample = EiemAuthorBoneAnimation::TransformSample;
+
+enum class HeightScaleMode : uint8_t {
+  Uniform = 0,  // Scale local X/Y/Z (or polar target XYZ & distance) uniformly
+  YOnly = 1,    // Scale only vertical Y elevation (preserves multi-actor horizontal framing!)
+};
 
 struct Pose {
   Vec3 position{0.f, 0.f, 0.f};
@@ -24,21 +30,53 @@ struct Pose {
   float nearClip = 0.f;
   bool hasNear = false;
   bool cut = false;
+  uint32_t segmentIndex = 0;  // active keyframe/sample segment for cut-transition detection
+};
+
+// Native VMD polar-orbit + 6-channel cubic Bezier camera keyframe (bit-exact to MikuMikuDance).
+struct CurveKeyframe {
+  float frame = 0.f;                // VMD keyframe index (at CurveData::fps, normally 30fps)
+  Vec3 target{0.f, 0.f, 0.f};       // MMD target position (x, y, z) in MMD units
+  Vec3 rot{0.f, 0.f, 0.f};          // MMD Euler radians (rx, ry, rz)
+  float distance = -45.f;           // MMD camera distance along look axis (typically negative)
+  float fov = 30.f;                 // Vertical FOV in degrees [1..179]
+  std::array<uint8_t, 24> bezier{}; // 6 channels (X,Y,Z,Rot,Dist,Fov) x [x1,x2,y1,y2] in [0..127]
+  uint8_t flags = 0;                // bit 0: ortho, bit 1: hard_cut_to_next
+  bool operator==(const CurveKeyframe& o) const noexcept {
+    return frame == o.frame && target == o.target && rot == o.rot &&
+           distance == o.distance && fov == o.fov && bezier == o.bezier && flags == o.flags;
+  }
+};
+
+struct CurveData {
+  float fps = 30.f;
+  float scale = 0.08f;      // MMD units -> meters
+  float startFrame = 0.f;
+  float endFrame = 0.f;
+  std::vector<CurveKeyframe> keys;
+  bool operator==(const CurveData& o) const noexcept {
+    return fps == o.fps && scale == o.scale && startFrame == o.startFrame &&
+           endFrame == o.endFrame && keys == o.keys;
+  }
+  bool operator!=(const CurveData& o) const noexcept { return !(*this == o); }
 };
 
 struct Track {
   size_t transformChannel = SIZE_MAX;
   size_t fovChannel = SIZE_MAX;
   size_t nearChannel = SIZE_MAX;
+  bool isCurve = false;
   std::string space = "stage";  // "stage" (latched anchor at start) or "actor" (follow live)
-  float heightRef = 0.f;        // > 0 enables height-ratio scaling of local position
+  float heightRef = 0.f;        // > 0 enables height-ratio scaling of local position/target
+  HeightScaleMode heightScaleMode = HeightScaleMode::Uniform;
   std::vector<uint32_t> cutFrames;  // sorted 0-based sample indices where [i -> i+1] is a hard cut
   std::vector<TransformSample> transforms;
   std::vector<float> fovs;
   std::vector<float> nears;
+  std::optional<CurveData> curve;
 
   bool Valid() const noexcept {
-    return transformChannel != SIZE_MAX || !transforms.empty();
+    return isCurve || transformChannel != SIZE_MAX || !transforms.empty();
   }
   bool HasNear() const noexcept {
     return nearChannel != SIZE_MAX || !nears.empty();
@@ -93,6 +131,151 @@ inline bool ValidPose(const Pose& pose) noexcept {
          (!pose.hasNear || (Finite(pose.nearClip) && pose.nearClip > 0.f));
 }
 
+inline double SolveBezier(uint8_t x1b, uint8_t y1b, uint8_t x2b, uint8_t y2b, double phase) noexcept {
+  if (phase <= 0.0) return 0.0;
+  if (phase >= 1.0) return 1.0;
+  if (x1b == y1b && x2b == y2b) return phase;
+  const double x1 = double(x1b) / 127.0;
+  const double y1 = double(y1b) / 127.0;
+  const double x2 = double(x2b) / 127.0;
+  const double y2 = double(y2b) / 127.0;
+  double lo = 0.0, hi = 1.0;
+  for (int i = 0; i < 20; ++i) {
+    const double t = 0.5 * (lo + hi);
+    const double u = 1.0 - t;
+    const double bx = 3.0 * t * u * (u * x1 + t * x2) + t * t * t;
+    if (bx < phase) lo = t;
+    else hi = t;
+  }
+  const double t = 0.5 * (lo + hi);
+  const double u = 1.0 - t;
+  return 3.0 * t * u * (u * y1 + t * y2) + t * t * t;
+}
+
+inline void ValidateCurve(const CurveData& curve) {
+  if (!Finite(curve.fps) || curve.fps < 1.f || curve.fps > 1000.f)
+    throw std::runtime_error("camera curve fps invalid");
+  if (!Finite(curve.scale) || curve.scale <= 0.f || curve.scale > 10.f)
+    throw std::runtime_error("camera curve scale invalid");
+  if (!Finite(curve.startFrame) || !Finite(curve.endFrame) || curve.endFrame < curve.startFrame)
+    throw std::runtime_error("camera curve frame range invalid");
+  if (curve.keys.empty() || curve.keys.size() > 1000000)
+    throw std::runtime_error("camera curve keyframe count invalid");
+  for (size_t i = 0; i < curve.keys.size(); ++i) {
+    const auto& k = curve.keys[i];
+    if (!Finite(k.frame) || !FiniteVec3(k.target) || !FiniteVec3(k.rot) ||
+        !Finite(k.distance) || !Finite(k.fov) || k.fov < 1.f || k.fov > 179.f)
+      throw std::runtime_error("camera curve keyframe contains invalid values");
+    if (i > 0 && k.frame <= curve.keys[i - 1].frame)
+      throw std::runtime_error("camera curve keyframes must be strictly increasing");
+    for (uint8_t b : k.bezier) {
+      if (b > 127) throw std::runtime_error("camera curve bezier control point exceeds 127");
+    }
+  }
+}
+
+inline Pose SampleCurve(const CurveData& curve, double timeSec,
+                        float heightScale = 1.f,
+                        HeightScaleMode heightMode = HeightScaleMode::Uniform) {
+  if (curve.keys.empty() || !std::isfinite(timeSec) || !Finite(heightScale) || heightScale <= 0.f)
+    throw std::runtime_error("camera curve sample input invalid");
+  const double vmdFrame = double(curve.startFrame) + std::max(0.0, timeSec) * double(curve.fps);
+  const auto& keys = curve.keys;
+  Vec3 target{};
+  Vec3 rot{};
+  double dist = 0.0;
+  double fov = 30.0;
+  bool cut = false;
+  uint32_t segIdx = 0;
+
+  if (vmdFrame <= double(keys.front().frame) || keys.size() == 1) {
+    const auto& k = keys.front();
+    target = k.target;
+    rot = k.rot;
+    dist = k.distance;
+    fov = k.fov;
+    segIdx = 0;
+  } else if (vmdFrame >= double(keys.back().frame)) {
+    const auto& k = keys.back();
+    target = k.target;
+    rot = k.rot;
+    dist = k.distance;
+    fov = k.fov;
+    segIdx = uint32_t(keys.size() - 1);
+    if (keys.size() >= 2 && (keys[keys.size() - 2].flags & 2u) != 0) cut = true;
+  } else {
+    auto it = std::upper_bound(
+        keys.begin(), keys.end(), vmdFrame,
+        [](double f, const CurveKeyframe& k) { return f < double(k.frame); });
+    const size_t right = size_t(it - keys.begin());
+    const size_t left = right - 1;
+    const auto& k0 = keys[left];
+    const auto& k1 = keys[right];
+    const bool hardCut = (k0.flags & 2u) != 0;
+    segIdx = uint32_t(left);
+    // Mark `cut` on the post-cut landing segment (`left` immediately following a hard-cut interval)
+    // so TailLateTick resets projection/view matrices on the exact first frame of the new shot.
+    cut = (left > 0 && (keys[left - 1].flags & 2u) != 0);
+    if (hardCut || vmdFrame <= double(k0.frame)) {
+      target = k0.target;
+      rot = k0.rot;
+      dist = k0.distance;
+      fov = k0.fov;
+    } else {
+      const double phase = std::clamp((vmdFrame - double(k0.frame)) / (double(k1.frame) - double(k0.frame)), 0.0, 1.0);
+      const auto& bz = k1.bezier;  // VMD camera layout: 6 channels x [x1, x2, y1, y2]
+      const double tx = SolveBezier(bz[0], bz[2], bz[1], bz[3], phase);
+      const double ty = SolveBezier(bz[4], bz[6], bz[5], bz[7], phase);
+      const double tz = SolveBezier(bz[8], bz[10], bz[9], bz[11], phase);
+      const double tr = SolveBezier(bz[12], bz[14], bz[13], bz[15], phase);
+      const double td = SolveBezier(bz[16], bz[18], bz[17], bz[19], phase);
+      const double tf = SolveBezier(bz[20], bz[22], bz[21], bz[23], phase);
+      target = {
+          float(double(k0.target[0]) + (double(k1.target[0]) - double(k0.target[0])) * tx),
+          float(double(k0.target[1]) + (double(k1.target[1]) - double(k0.target[1])) * ty),
+          float(double(k0.target[2]) + (double(k1.target[2]) - double(k0.target[2])) * tz),
+      };
+      rot = {
+          float(double(k0.rot[0]) + (double(k1.rot[0]) - double(k0.rot[0])) * tr),
+          float(double(k0.rot[1]) + (double(k1.rot[1]) - double(k0.rot[1])) * tr),
+          float(double(k0.rot[2]) + (double(k1.rot[2]) - double(k0.rot[2])) * tr),
+      };
+      dist = double(k0.distance) + (double(k1.distance) - double(k0.distance)) * td;
+      fov = double(k0.fov) + (double(k1.fov) - double(k0.fov)) * tf;
+    }
+  }
+
+  // Exact algebraic MMD polar -> Unity LH stage-local transform:
+  //   R_u   = Ry(pi - ry) * Rx(-rx) * Rz(-rz)
+  //   eye_u = (-px*sx, +py*sy, -pz*sz)*s + R_u * (0, 0, +d*sd*s)
+  constexpr double kPi = 3.14159265358979323846;
+  const double hy = 0.5 * (kPi - double(rot[1]));
+  const double hx = 0.5 * (-double(rot[0]));
+  const double hz = 0.5 * (-double(rot[2]));
+  const Quat qy{0.f, float(std::sin(hy)), 0.f, float(std::cos(hy))};
+  const Quat qx{float(std::sin(hx)), 0.f, 0.f, float(std::cos(hx))};
+  const Quat qz{0.f, 0.f, float(std::sin(hz)), float(std::cos(hz))};
+  const Quat qU = NormalizeQuat(MultiplyQuat(MultiplyQuat(qy, qx), qz));
+
+  const double s = double(curve.scale);
+  const double sx = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
+  const double sy = double(heightScale);
+  const double sz = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
+  const double sd = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
+  const Vec3 tgtU{float(-double(target[0]) * s * sx),
+                  float(double(target[1]) * s * sy),
+                  float(-double(target[2]) * s * sz)};
+  const Vec3 offsetU = RotateVec3(qU, {0.f, 0.f, float(dist * s * sd)});
+
+  Pose result;
+  result.position = {tgtU[0] + offsetU[0], tgtU[1] + offsetU[1], tgtU[2] + offsetU[2]};
+  result.rotation = qU;
+  result.fov = float(std::clamp(fov, 1.0, 179.0));
+  result.cut = cut;
+  result.segmentIndex = segIdx;
+  return result;
+}
+
 inline void ValidateSamples(const std::vector<TransformSample>& transforms,
                             const std::vector<float>& fovs,
                             const std::vector<float>* nears,
@@ -132,7 +315,24 @@ inline Pose Sample(const std::vector<TransformSample>& transforms,
   if (nears && nears->size() != transforms.size())
     throw std::runtime_error("camera near-clip sample count differs");
 
-  const double position = std::clamp(phase, 0.0, 1.0) * double(transforms.size() - 1);
+  const double clampedPhase = std::clamp(phase, 0.0, 1.0);
+  if (clampedPhase >= 1.0 - 1e-9) {
+    const size_t last = transforms.size() - 1;
+    const auto& trs = transforms[last];
+    Pose result;
+    result.position = {trs[0], trs[1], trs[2]};
+    result.rotation = NormalizeQuat({trs[3], trs[4], trs[5], trs[6]});
+    result.fov = float(std::clamp(double(fovs[last]), 1.0, 179.0));
+    if (nears) {
+      result.nearClip = float(std::max(0.005, double((*nears)[last])));
+      result.hasNear = true;
+    }
+    result.cut = std::binary_search(cutFrames.begin(), cutFrames.end(), uint32_t(last - 1));
+    result.segmentIndex = uint32_t(last);
+    return result;
+  }
+
+  const double position = clampedPhase * double(transforms.size() - 1);
   const size_t left = std::min(size_t(position), transforms.size() - 2);
   const bool hardCut = std::binary_search(cutFrames.begin(), cutFrames.end(), uint32_t(left));
   const double amount = hardCut ? 0.0 : (position - double(left));
@@ -150,19 +350,24 @@ inline Pose Sample(const std::vector<TransformSample>& transforms,
     result.nearClip = float(std::max(0.005, nearVal));
     result.hasNear = true;
   }
-  result.cut = hardCut;
+  result.cut = left > 0 && std::binary_search(cutFrames.begin(), cutFrames.end(), uint32_t(left - 1));
+  result.segmentIndex = uint32_t(left);
   return result;
 }
 
 inline Pose ComposeWorldPose(const Pose& local, const Vec3& anchorPos, const Quat& anchorRot,
-                             float heightScale = 1.f) {
+                             float heightScale = 1.f,
+                             HeightScaleMode heightMode = HeightScaleMode::Uniform) {
   if (!ValidPose(local) || !FiniteVec3(anchorPos) || !ValidQuat(anchorRot) ||
       !Finite(heightScale) || heightScale <= 0.f)
     throw std::runtime_error("camera world pose composition received invalid inputs");
   const Quat normAnchor = NormalizeQuat(anchorRot);
-  const Vec3 scaled{local.position[0] * heightScale,
-                    local.position[1] * heightScale,
-                    local.position[2] * heightScale};
+  const float sx = (heightMode == HeightScaleMode::Uniform) ? heightScale : 1.f;
+  const float sy = heightScale;
+  const float sz = (heightMode == HeightScaleMode::Uniform) ? heightScale : 1.f;
+  const Vec3 scaled{local.position[0] * sx,
+                    local.position[1] * sy,
+                    local.position[2] * sz};
   const Vec3 rotated = RotateVec3(normAnchor, scaled);
   Pose world;
   world.position = {anchorPos[0] + rotated[0],
@@ -173,6 +378,7 @@ inline Pose ComposeWorldPose(const Pose& local, const Vec3& anchorPos, const Qua
   world.nearClip = local.nearClip;
   world.hasNear = local.hasNear;
   world.cut = local.cut;
+  world.segmentIndex = local.segmentIndex;
   if (!ValidPose(world))
     throw std::runtime_error("composed world camera pose overflowed");
   return world;

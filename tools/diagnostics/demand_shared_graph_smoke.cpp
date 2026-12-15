@@ -82,6 +82,21 @@ int main(){try{
       [&]{lookupOrder.push_back("path+asset");return true;});
   Require(namedAsset&&lookupOrder==std::vector<std::string>({"path+asset"}),
       "multi-object .asset resolved the container before the declared named subasset");
+  lookupOrder.clear();
+  auto singleNamedAsset=EiemLogicalAssetLookup::Find(
+      "assets/beyond/arts/entity/actor/girl/endminf/models/s_actor_endminf_body_01_lod0.asset",
+      "S_actor_endminf_body_01_lod0",
+      [&]{lookupOrder.push_back("path");return true;},
+      [&]{lookupOrder.push_back("path+asset");return true;});
+  Require(singleNamedAsset&&lookupOrder==std::vector<std::string>({"path"}),
+      "single-object .asset unnecessarily queried subasset lookup before path lookup");
+  lookupOrder.clear();
+  auto multiObjectAssetWithName=EiemLogicalAssetLookup::Find(
+      "assets/weapon/meshes.asset","SwordMesh",
+      [&]{lookupOrder.push_back("path");return true;},
+      [&]{lookupOrder.push_back("path+asset");return true;});
+  Require(multiObjectAssetWithName&&lookupOrder==std::vector<std::string>({"path+asset"}),
+      "multi-object .asset with distinct subasset name lost subasset-first order");
   auto bytes=std::make_shared<const EiemNativeInput::Bytes>(EiemNativeInput::Bytes{1,2,3});
   auto view=std::make_shared<const EiemInputSpanView::View>(std::vector<EiemInputSpanView::Span>{{SIZE_MAX,0,bytes->size(),bytes}},std::vector<size_t>{},EiemInputSpanView::ReadRange{});
   Graph graph;Input texture{100,1,"eff/texture.ab","CAB-texture",view,{}},material{101,1,"eff/material.ab","CAB-material",view,{100,3}};

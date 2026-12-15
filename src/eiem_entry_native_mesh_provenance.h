@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry { namespace DemandLoadingProbe {
 // Included after DependencyGroup. This is a read-only observer of a resource
 // the game has already returned, not an alternate resource loading path.
 std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
@@ -10,8 +11,11 @@ std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
   if(manifest->provenanceMisses.count(path))return {};
  }
  auto miss=[&]()->std::shared_ptr<const EiemDemandMeshProvenance::Prefab>{
-  std::lock_guard<std::mutex> lock(manifest->provenanceMutex);manifest->provenanceMisses.insert(path);return {};
+  std::lock_guard<std::mutex> lock(manifest->provenanceMutex);
+  if(manifest->provenanceMisses.size()<2048)manifest->provenanceMisses.insert(path);
+  return {};
  };
+ if(manifest->observedMeshBundles.empty())return {};
  Bytes info;bool exact=false;if(!LookupTarget(manifest->object.Get(),{path,""},info,exact))return miss();
  uint64_t root=0,rootAsset=0;std::memcpy(&root,info.data()+api.bundleOffset,sizeof(root));
  std::memcpy(&rootAsset,info.data()+api.assetOffset,sizeof(rootAsset));if(!root)return {};
@@ -27,22 +31,20 @@ std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
   prototype.emplace(StartupDependencies::NewListForManifest(manifest->object.Get()));group.prototype=prototype->Get();
   group.keys=group.Native(root);group.keys.push_back(root);
  };
- if(!manifest->unresolvedObservedMeshes){
-  queryDependencies();
-  if(std::none_of(group.keys.begin(),group.keys.end(),[&](uint64_t key){return manifest->observedMeshBundles.count(key)!=0;}))return miss();
- }
+ // Strict hit-only rule: never open unmatched prefab bundles on disk!
+ // Always require root or its native manifest dependencies to intersect observedMeshBundles.
+ queryDependencies();
+ if(std::none_of(group.keys.begin(),group.keys.end(),[&](uint64_t key){return manifest->observedMeshBundles.count(key)!=0;}))return miss();
  auto source=group.Open(root);
- // An unknown logical route warrants a dependency walk only when the exact
- // requested prefab has a possible renderer. Local names only exclude Meshes.
  auto renderers=EiemDemandMeshProvenance::ReadRendererMeshes(*source->reader,path,manifest->catalog->observedMeshTargets,rootAsset);
  if(renderers.empty()){source->file->VerifyStable();return miss();}
- if(manifest->unresolvedObservedMeshes)queryDependencies();
  EiemDemandTargetLookup::Inspection inspection;
  EiemLoadPerformance::Scope walkPerformance(EiemLoadPerformance::DemandPrefabProofWalk);
  // Use the same structural reachability as replacement discovery. A native
  // dependency edge to a Texture/Shader is not evidence of a Mesh container.
+ auto& planner=shared->Planner();
  auto complete=group.WalkMeshSources(group.MeshDiscoverySeeds(manifest->observedMeshBundles),[&](uint64_t key){
-  if(shared->observationChecked.count(key))return true;
+  if(planner.observationChecked.count(key))return true;
   auto source=group.Open(key);EiemDemandMeshProvenance::Meshes additions;
   for(const auto& identity:manifest->catalog->observedMeshTargets){
    auto binding=manifest->observedMeshBindings.find(identity);
@@ -65,15 +67,15 @@ std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
     additions[CanonicalSerializedAssetReference({asset.cab,asset.pathId})].insert(identity);
   }
   group.RememberMeshSources(key,inspection);source->file->VerifyStable();
-  for(const auto& row:additions)shared->observedMeshes[row.first].insert(row.second.begin(),row.second.end());
-  shared->observationChecked.insert(key);source->reader->DiscardDecodedCache();return true;
+  for(const auto& row:additions)planner.observedMeshes[row.first].insert(row.second.begin(),row.second.end());
+  planner.observationChecked.insert(key);source->reader->DiscardDecodedCache();return true;
  });
  walkPerformance.Pause();
  if(!complete)throw EiemDemandDependencySource::IncompleteSources("native Mesh source proof has unresolved structural references");
  auto proof=std::make_shared<EiemDemandMeshProvenance::Prefab>();proof->path=path;
  for(auto& renderer:renderers){
-  auto mesh=shared->observedMeshes.find(renderer.reference);
-  if(mesh!=shared->observedMeshes.end())proof->uses.push_back({std::move(renderer.renderer),mesh->second});
+  auto mesh=planner.observedMeshes.find(renderer.reference);
+  if(mesh!=planner.observedMeshes.end())proof->uses.push_back({std::move(renderer.renderer),mesh->second});
  }
  for(const auto& row:group.sources)row.second->file->VerifyStable();
  if(proof->uses.empty())return miss();
@@ -142,7 +144,7 @@ void ObserveNativeMeshSource(void* source,const std::string& requestedPath) noex
    catch(const std::exception& error){
     // A missing/unsupported native input must not repeat disk inspection on
     // every owner reconciliation. F10 installs a fresh manifest and retries.
-    {std::lock_guard<std::mutex> lock(state->provenanceMutex);state->provenanceMisses.insert(path);}
+    {std::lock_guard<std::mutex> lock(state->provenanceMutex);if(state->provenanceMisses.size()<2048)state->provenanceMisses.insert(path);}
     Log("[EFFECT-NATIVE-MESH-PROOF-GAP] scope=%llu path=%s reason=%s nameFallback=0 originalResourcePreserved=1 retryNextGeneration=1",(unsigned long long)state->serial,path.c_str(),error.what());continue;
    }
    BindNativeMeshProof(state,source,proof);
@@ -150,3 +152,4 @@ void ObserveNativeMeshSource(void* source,const std::string& requestedPath) noex
  }catch(const std::exception& error){Log("[EFFECT-NATIVE-MESH-PROOF-GAP] path=%s reason=%s nameFallback=0 originalResourcePreserved=1",path.c_str(),error.what());}
  catch(...){Log("[EFFECT-NATIVE-MESH-PROOF-GAP] path=%s reason=unknown nameFallback=0",path.c_str());}
 }
+} } // namespace Entry::DemandLoadingProbe

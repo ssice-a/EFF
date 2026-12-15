@@ -1,4 +1,4 @@
-#include "../../src/eiem_published_compiled_mod.h"
+#include "../../src/legacy/eiem_published_compiled_mod.h"
 #include <iostream>
 using namespace EiemCompiledMod;
 void AssemblyDictionaryRegression(){

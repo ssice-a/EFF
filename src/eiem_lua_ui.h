@@ -49,6 +49,7 @@ private:
     BeginTabBar, EndTabBar, BeginTabItem, EndTabItem, BeginCombo, EndCombo, Selectable,
     ProgressBar, Image, ImageButton, DrawListAddImage, GetWindowContentRect, TextWrapped, GetContentRegionAvail,
     Get, Set, Default, Invoke, Trigger, Play, Pause, Stop, AnimationState,
+    PlayAudio, StopAudio, StopChannel,
     GetMaterial, SetMaterial, TweenMaterial, ClearMaterial };
   static void *Allocate(void *ud, void *ptr, size_t oldSize, size_t newSize) {
     auto &self = *static_cast<EiemLuaUi *>(ud);
@@ -139,6 +140,29 @@ private:
       size_t size=0;const char* name=luaL_checklstring(L,1,&size);
       if(!size||size>256||strlen(name)!=size)return luaL_error(L,"Invalid Mod operation target");
       s.Queue(ops[op-Invoke],name);
+      return 0;
+    }
+    if(op==PlayAudio||op==StopAudio||op==StopChannel) {
+      size_t size=0;const char* name=luaL_checklstring(L,1,&size);
+      if(!size||size>256||strlen(name)!=size)return luaL_error(L,"Invalid audio target name");
+      if(s.requests.size()>=64)return luaL_error(L,"Too many Mod operations in one GUI frame");
+      if(op==PlayAudio) {
+        const double vol=luaL_optnumber(L,2,1.0);
+        const double pitch=luaL_optnumber(L,3,1.0);
+        if(!std::isfinite(vol)||vol<0.0||vol>2.0||!std::isfinite(pitch)||pitch<0.25||pitch>4.0)
+          return luaL_error(L,"Invalid play_audio volume (0..2) or pitch (0.25..4)");
+        s.requests.push_back({EiemCustomGui::Operation::PlayAudio,name,vol,pitch});
+      } else if(op==StopAudio) {
+        const double fade=luaL_optnumber(L,2,-1.0);
+        if(!std::isfinite(fade)||fade<-1.0||fade>30.0)
+          return luaL_error(L,"Invalid stop_audio fade duration");
+        s.requests.push_back({EiemCustomGui::Operation::StopAudio,name,0.0,fade});
+      } else {
+        const double fade=luaL_optnumber(L,2,0.0);
+        if(!std::isfinite(fade)||fade<0.0||fade>30.0)
+          return luaL_error(L,"Invalid stop_channel fade duration");
+        s.requests.push_back({EiemCustomGui::Operation::StopChannel,name,0.0,fade});
+      }
       return 0;
     }
     if(op==AnimationState) {
@@ -430,7 +454,7 @@ private:
     lua_pushinteger(L,Set); lua_pushcclosure(L,Dispatch,1); lua_setfield(L,-2,"set");
     lua_pushinteger(L,Default); lua_pushcclosure(L,Dispatch,1); lua_setfield(L,-2,"default");
     for(const auto& f: {std::make_pair("invoke",Invoke),{"trigger",Trigger},{"play",Play},{"pause",Pause},{"stop",Stop},
-                       {"animation_state",AnimationState}}){
+                       {"animation_state",AnimationState},{"play_audio",PlayAudio},{"stop_audio",StopAudio},{"stop_channel",StopChannel}}){
       lua_pushinteger(L,f.second);lua_pushcclosure(L,Dispatch,1);lua_setfield(L,-2,f.first);
     }
     for(int i=0;i<4;++i){

@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry { namespace DemandLoadingProbe {
 
 // Included inside DemandLoadingProbe. Game proxy references own the handoff;
 // this module never creates a replacement loader or destroys live objects.
@@ -12,7 +13,25 @@ size_t RetireBundleKey(uint64_t hash){
     std::vector<std::shared_ptr<SharedScope>> scopes;{std::lock_guard<std::mutex> lock(mutex);
       for(const auto& row:sharedScopes)scopes.push_back(row.second);}
     size_t retired=0;
-    for(const auto& lease:StartupDependencies::ProxiesForBundle(hash)){
+    auto leases=StartupDependencies::ProxiesForBundle(hash);
+    if(leases.empty()&&sharedApi.managerTryGetBundleProxy){
+      std::set<void*> seenProxies;
+      for(const auto& scope:scopes){
+        void* manifest=scope&&scope->manifest?scope->manifest->object.Get():nullptr;
+        if(!manifest)continue;
+        auto mgr=StartupDependencies::ManagerForManifest(manifest);
+        if(!mgr.Get())continue;
+        try{
+          void* args[]={&hash};
+          auto cached=Call(sharedApi.managerTryGetBundleProxy,mgr.Get(),args);
+          if(cached&&!RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,cached)&&
+             seenProxies.insert(cached).second){
+            leases.push_back({Ref::Make(cached,false),Ref::Make(manifest,false),hash});
+          }
+        }catch(...){}
+      }
+    }
+    for(const auto& lease:leases){
       auto proxy=lease.proxy.Get();if(!proxy||RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,proxy))continue;
       void* manager=nullptr;il2cpp_field_get_value(proxy,StartupDependencies::api.proxyManagerField,&manager);
       std::vector<Ref> ancestors;std::vector<uint64_t> queue{hash};std::set<uint64_t> visited{hash};
@@ -75,30 +94,4 @@ void RetireSyntheticForNativeVfs(uint64_t hash){
     if(found==nativeCabAliases.end())return;cab=found->second;}
   EiemDemandSharedGraph::Input retired;retired.cab=std::move(cab);RetirePreviousSharedInput(retired);
 }
-// Cache gate for F10. This uses only the current logical manifest and cached
-// proxies. Payload preparation remains at the game's actual load-tree entry.
-void RetireNativePrefabContainers(const std::string& path,uint64_t pathHash=0){
-  if((path.empty()&&!pathHash)||!sharedInputsEnabled)return;
-  std::vector<Ref> objects;{std::lock_guard<std::mutex> lock(mutex);for(const auto& row:manifests)
-    if(row.second->object.Get())objects.push_back(row.second->object);}
-  for(const auto& object:objects){
-    const auto root=PrefabBundle(object.Get(),path,pathHash);if(!root)continue;
-    auto state=Current(object.Get());auto scratch=StartupDependencies::NewListForManifest(object.Get());
-    StartupDependencies::originalAll(object.Get(),root,scratch.Get(),StartupDependencies::api.allInfo);
-    auto keys=StartupDependencies::ReadList(scratch.Get());keys.push_back(root);
-    std::set<uint64_t> affected;
-    for(auto key:keys){
-      bool relevant=state->bundles.count(key)!=0;
-      if(!relevant){auto deps=StartupDependencies::NewListForManifest(object.Get());
-        StartupDependencies::originalAll(object.Get(),key,deps.Get(),StartupDependencies::api.allInfo);
-        for(auto dependency:StartupDependencies::ReadList(deps.Get()))relevant|=state->bundles.count(dependency)!=0;}
-      if(relevant){affected.insert(key);RetireBundleKey(key);}
-    }
-    std::vector<std::shared_ptr<SharedScope>> oldScopes;{std::lock_guard<std::mutex> lock(mutex);
-      for(const auto& scope:sharedScopes)if(scope.second->manifest->object.Get()==object.Get()&&scope.first!=state->serial)oldScopes.push_back(scope.second);}
-    std::vector<EiemDemandSharedGraph::Input> previous;
-    for(const auto& scope:oldScopes){auto inputs=scope->graph.InputsForSources(affected);previous.insert(previous.end(),inputs.begin(),inputs.end());}
-    for(const auto& input:previous)RetireBundleKey(input.key);
-    for(auto input:previous){input.key=0;input.versionedRoot=false;RetirePreviousSharedInput(input);}
-  }
-}
+} } // namespace Entry::DemandLoadingProbe

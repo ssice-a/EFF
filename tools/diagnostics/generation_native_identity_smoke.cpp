@@ -3,7 +3,7 @@
 #undef main
 #include "../../src/eiem_native_generation_identity.h"
 #include "../../src/eiem_author_mesh_bundle.h"
-#include "../../src/eiem_vfs_catalog.h"
+#include "../../src/legacy/eiem_vfs_catalog.h"
 
 namespace G=EiemNativeGenerationIdentity;
 namespace R=EiemNativeRandomAccess;

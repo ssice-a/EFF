@@ -1,4 +1,4 @@
-#include "../../src/eiem_source_adaptation_jobs.h"
+#include "../../src/legacy/eiem_source_adaptation_jobs.h"
 #include <atomic>
 #include <iostream>
 using namespace EiemSourceAdaptationJobs;

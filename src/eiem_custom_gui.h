@@ -32,7 +32,7 @@ struct Declaration {
     return gui;
   }
 };
-enum class Operation { Set, Invoke, Trigger, Play, Pause, Stop, SetMaterial, TweenMaterial, ClearMaterial };
+enum class Operation { Set, Invoke, Trigger, Play, Pause, Stop, SetMaterial, TweenMaterial, ClearMaterial, PlayAudio, StopAudio, StopChannel };
 struct Request {
   Operation operation;
   std::string name;

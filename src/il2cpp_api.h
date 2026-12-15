@@ -9,7 +9,7 @@ void Log(const char *fmt, ...);
 
 #define D(ret, name, ...)                                                      \
   typedef ret (*t_##name)(__VA_ARGS__);                                        \
-  static t_##name name = nullptr
+  inline t_##name name = nullptr
 D(void *, il2cpp_domain_get);
 D(void *, il2cpp_thread_attach, void *);
 D(void, il2cpp_thread_detach, void *);
@@ -63,7 +63,7 @@ D(void *, il2cpp_gchandle_get_target, uint32_t);
 D(void, il2cpp_gchandle_free, uint32_t);
 #undef D
 
-static HMODULE hGA = nullptr;
+inline HMODULE hGA = nullptr;
 struct MInfo {
   void *mp;
 };
@@ -79,11 +79,12 @@ struct BoneWeight {
 struct Matrix4x4 { float m[16]; };
 struct Quaternion { float x, y, z, w; };
 
-static int ReadStrUtf8(void *s, char *b, int sz) {
+inline int ReadStrUtf8(void *s, char *b, int sz) {
   __try {
     if (!s) { b[0] = 0; return -1; }
     int32_t l = *(int32_t *)((char *)s + 16);
-    if (l <= 0 || l > 2048) { b[0] = 0; return -1; }
+    if (l == 0) { b[0] = 0; return 0; }
+    if (l < 0 || l > 2048) { b[0] = 0; return -1; }
     wchar_t *c = (wchar_t *)((char *)s + 20);
     int written = WideCharToMultiByte(CP_UTF8, 0, c, l, b, sz - 1, NULL, NULL);
     b[written] = 0;
@@ -94,7 +95,7 @@ static int ReadStrUtf8(void *s, char *b, int sz) {
   }
 }
 
-static bool Resolve() {
+inline bool Resolve() {
   hGA = GetModuleHandleW(L"GameAssembly.dll");
   if (!hGA)
     return false;
@@ -155,7 +156,7 @@ static bool Resolve() {
          il2cpp_method_get_name;
 }
 
-static void *FindClass(const char *ns, const char *n, void **a, size_t c) {
+inline void *FindClass(const char *ns, const char *n, void **a, size_t c) {
   for (size_t i = 0; i < c; i++) {
     void *img = il2cpp_assembly_get_image(a[i]);
     if (!img)

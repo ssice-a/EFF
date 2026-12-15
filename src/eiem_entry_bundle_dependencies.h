@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 // The game loads and retains the bundles. This hook adds only the new CAB
 // edges already proven by the author compiler; it never opens a resource.
@@ -14,6 +15,7 @@ struct Api {
  void *managerManifest=nullptr,*proxyManagerField=nullptr,*listItems=nullptr,*listSize=nullptr;
  void *scalarClass=nullptr,*poolField=nullptr,*poolClass=nullptr,*poolAllocate=nullptr,*listDispose=nullptr;
  void *proxyAssetBundle=nullptr,*proxyIsLoading=nullptr,*proxyIsUnloading=nullptr,*proxyIsUnloaded=nullptr,*proxyIsUnloadLocked=nullptr;
+ void *proxyLoadingOperationField=nullptr,*proxyHashField=nullptr;
  void *proxyGetRefCount=nullptr,*proxyUnloadSync=nullptr,*proxyUnloadAllLoadedObjects=nullptr;
  void *manifestData=nullptr,*bundles=nullptr,*mappedBase=nullptr,*mappedLength=nullptr,*mappedData=nullptr,*bundleClass=nullptr;
  size_t arraySize=0,arrayCount=0,arrayHead=0,bundleSize=0,bundleNameOffset=0,bundleKeyOffset=0;
@@ -24,10 +26,17 @@ struct BundleProxyLease {Ref proxy,manifest;uint64_t hash=0;};
 struct Index {Ref manifest,data;uintptr_t address=0;int64_t length=0;bool ready=false;std::weak_ptr<const Names> graph;Keys keys;std::set<std::pair<uint64_t,bool>> logged;};
 std::mutex mutex;std::map<void*,Snapshot> snapshots;std::map<std::pair<void*,const Names*>,std::shared_ptr<Index>> indexes;
 std::map<std::pair<void*,uint64_t>,void*> snapshotKeys;
+struct ManagerBinding {Ref manifest,manager;};
+std::map<void*,ManagerBinding> manifestManagers;
+Ref latestManager;
+std::atomic<void*> lastSeenManager{nullptr};
+std::atomic<void*> lastSeenManifest{nullptr};
 struct PoolBinding {Ref manifest,pool;};
 std::mutex poolMutex;std::map<void*,PoolBinding> manifestPools;
+std::atomic<void*> capturedPoolManifest{nullptr};
 std::atomic<unsigned> poolCaptureGaps{0};
 std::atomic<bool> enabled{false};
+std::atomic<bool> hasNonEmptyGraph{false};
 std::string TypeName(const void* type){auto value=il2cpp_type_get_name((void*)type);Require(value,"dependency API type name absent");std::string name=value;il2cpp_free((void*)value);return name;}
 void* Field(void* klass,const char* name){
  for(;klass;klass=il2cpp_class_get_parent(klass)){void* iterator=nullptr;while(auto field=il2cpp_class_get_fields(klass,&iterator)){auto label=il2cpp_field_get_name(field);if(label&&!strcmp(label,name))return field;}}
@@ -137,17 +146,23 @@ Scratch NewList(void* prototype=nullptr){
 }
 void RememberListPool(void* manifest,void* prototype) noexcept {
  if(!api.poolAllocate||!manifest||!prototype)return;
+ if(capturedPoolManifest.load(std::memory_order_acquire)==manifest)return;
  try{
   {std::lock_guard<std::mutex> lock(poolMutex);auto found=manifestPools.find(manifest);
-   if(found!=manifestPools.end()&&found->second.manifest.Get()==manifest&&found->second.pool.Get())return;
+   if(found!=manifestPools.end()&&found->second.manifest.Get()==manifest&&found->second.pool.Get()){
+    capturedPoolManifest.store(manifest,std::memory_order_release);return;
+   }
    if(found!=manifestPools.end())manifestPools.erase(found);}
   void* pool=nullptr;il2cpp_field_get_value(prototype,api.poolField,&pool);
   Require(pool&&il2cpp_object_get_class(pool)==api.poolClass,"game dependency list pool type differs");
   PoolBinding binding{Ref::Make(manifest,true),Ref::Make(pool,false)};
   {std::lock_guard<std::mutex> lock(poolMutex);auto found=manifestPools.find(manifest);
-   if(found!=manifestPools.end()&&found->second.manifest.Get()==manifest&&found->second.pool.Get())return;
+   if(found!=manifestPools.end()&&found->second.manifest.Get()==manifest&&found->second.pool.Get()){
+    capturedPoolManifest.store(manifest,std::memory_order_release);return;
+   }
    for(auto it=manifestPools.begin();it!=manifestPools.end();)if(!it->second.manifest.Get())it=manifestPools.erase(it);else ++it;
-   manifestPools.insert_or_assign(manifest,std::move(binding));}
+   manifestPools.insert_or_assign(manifest,std::move(binding));
+   capturedPoolManifest.store(manifest,std::memory_order_release);}
   Log("[STARTUP-DEPENDENCY-POOL-CAPTURED] manifest=%p pool=%p source=game-query-list",manifest,pool);
  }catch(const std::exception& e){auto count=++poolCaptureGaps;if(count<=8)Log("[STARTUP-DEPENDENCY-GAP] lifecycle=capture-pool reason=%s",e.what());}
   catch(...){auto count=++poolCaptureGaps;if(count<=8)Log("[STARTUP-DEPENDENCY-GAP] lifecycle=capture-pool reason=unknown");}
@@ -162,6 +177,9 @@ Scratch NewListForManifest(void* manifest){
  auto value=Ref::Make(Call(api.poolAllocate,pool.Get()),false);
  Require(value.Get()&&il2cpp_object_get_class(value.Get())==api.listClass,"native dependency pool returned a different list type");
  return Scratch(std::move(value),true);
+}
+bool CanNewHeapList() noexcept {
+ return api.listHeapCtor||api.listHeapCapacityCtor;
 }
 Scratch NewHeapList(){
  Require(api.listHeapCtor||api.listHeapCapacityCtor,"dependency query scratch-list constructor absent");
@@ -181,7 +199,7 @@ void VerifyListApi(void* prototype=nullptr){
  Require(ReadList(list.Get())==values,"game dependency list key round trip differs");
 }
 std::atomic<bool> listVerified{false};
-std::shared_ptr<const Names> CurrentGraph(){auto rules=std::atomic_load(&resourceRules);return rules?rules->addedDependencies:nullptr;}
+std::shared_ptr<const Names> CurrentGraph(){return {};}
 void ForgetSnapshotKey(void* proxy,const Snapshot& snapshot){
  auto key=snapshotKeys.find({snapshot.manifest.Get(),snapshot.hash});
  if(key!=snapshotKeys.end()&&key->second==proxy)snapshotKeys.erase(key);
@@ -198,8 +216,81 @@ void PruneProxySnapshots(){
 }
 void RecordInit(void* proxy,uint64_t hash,void* manager){
  auto manifest=Call(api.managerManifest,manager);Require(manifest,"game dependency manifest absent");
- Snapshot snapshot{Ref::Make(proxy,true),Ref::Make(manifest,true),hash,CurrentGraph()};
+ auto graph=CurrentGraph();
+ if(graph&&!graph->empty())hasNonEmptyGraph.store(true,std::memory_order_release);
+ Snapshot snapshot{Ref::Make(proxy,true),Ref::Make(manifest,true),hash,std::move(graph)};
  std::lock_guard<std::mutex> lock(mutex);auto old=snapshots.find(proxy);if(old!=snapshots.end())ForgetSnapshotKey(proxy,old->second);snapshotKeys[{manifest,hash}]=proxy;snapshots[proxy]=std::move(snapshot);
+}
+void RecordManifestManagerPair(void* manager,void* manifest) {
+ if(!manager||!manifest)return;
+ if(lastSeenManager.load(std::memory_order_acquire)==manager&&
+    lastSeenManifest.load(std::memory_order_acquire)==manifest)return;
+ {
+  std::lock_guard<std::mutex> lock(mutex);
+  for(auto it=manifestManagers.begin();it!=manifestManagers.end();){
+   void* mObj=it->second.manifest.Get();
+   void* mgrObj=it->second.manager.Get();
+   if(!mObj||!mgrObj||(mgrObj==manager&&it->first!=manifest))it=manifestManagers.erase(it);
+   else ++it;
+  }
+  manifestManagers[manifest]={Ref::Make(manifest,true),Ref::Make(manager,true)};
+  latestManager=Ref::Make(manager,true);
+ }
+ lastSeenManager.store(manager,std::memory_order_release);
+ lastSeenManifest.store(manifest,std::memory_order_release);
+}
+void RecordManifestManager(void* manager) {
+ if(!manager||lastSeenManager.load(std::memory_order_acquire)==manager)return;
+ auto manifest=Call(api.managerManifest,manager);if(!manifest)return;
+ RecordManifestManagerPair(manager,manifest);
+}
+Ref ManagerForManifest(void* targetManifest) noexcept {
+ if(!targetManifest)return {};
+ std::vector<Ref> candidates;
+ {
+  std::lock_guard<std::mutex> lock(mutex);
+  if(auto it=manifestManagers.find(targetManifest);it!=manifestManagers.end()&&it->second.manifest.Get()==targetManifest){
+   if(void* mgr=it->second.manager.Get())return Ref::Make(mgr,false);
+  }
+  for(const auto& row:snapshots){
+   if(row.second.manifest.Get()!=targetManifest||!row.second.proxy.Get())continue;
+   void* value=nullptr;
+   il2cpp_field_get_value(row.second.proxy.Get(),api.proxyManagerField,&value);
+   if(value)return Ref::Make(value,false);
+  }
+  std::set<void*> seen;
+  if(void* mgr=latestManager.Get();mgr&&seen.insert(mgr).second)candidates.push_back(Ref::Make(mgr,false));
+  for(const auto& row:manifestManagers){
+   if(void* mgr=row.second.manager.Get();mgr&&seen.insert(mgr).second)candidates.push_back(Ref::Make(mgr,false));
+  }
+ }
+ // Singleton BundleManager can transition from startup manifest to post-login manifest
+ // on the same manager pointer. Resolve live manifest outside lock once on cache miss.
+ if(api.managerManifest){
+  for(const auto& cand:candidates){
+   void* mgr=cand.Get();
+   if(!mgr)continue;
+   try{
+    if(Call(api.managerManifest,mgr)==targetManifest){
+     RecordManifestManagerPair(mgr,targetManifest);
+     return Ref::Make(mgr,false);
+    }
+   }catch(...){}
+  }
+ }
+ return {};
+}
+bool ProxyMatchesHash(void* proxy,uint64_t hash) noexcept {
+ if(!proxy)return false;
+ if(api.proxyHashField){
+  uint64_t actual=0;
+  il2cpp_field_get_value(proxy,api.proxyHashField,&actual);
+  if(actual!=hash)return false;
+  try{return !api.proxyIsUnloaded||!RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloaded,proxy);}catch(...){return false;}
+ }
+ std::lock_guard<std::mutex> lock(mutex);
+ auto it=snapshots.find(proxy);
+ return it!=snapshots.end()&&it->second.proxy.Get()==proxy&&it->second.hash==hash;
 }
 std::vector<BundleProxyLease> ProxiesForBundle(uint64_t hash){
  std::vector<BundleProxyLease> result;std::lock_guard<std::mutex> lock(mutex);
@@ -208,14 +299,30 @@ std::vector<BundleProxyLease> ProxiesForBundle(uint64_t hash){
  return result;
 }
 struct BundleRetainedError:std::runtime_error {using std::runtime_error::runtime_error;};
-bool RetireIdleProxy(void* proxy) {
- if(!proxy||RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloaded,proxy))return false;
- if(RuntimeShapes::Scalar<uint8_t>(api.proxyIsLoading,proxy)||
-    RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloading,proxy)||
-    RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloadLocked,proxy)||
-    RuntimeShapes::Scalar<int>(api.proxyGetRefCount,proxy)!=0)return false;
- unsigned char previous=0,preserve=0;il2cpp_field_get_value(proxy,api.proxyUnloadAllLoadedObjects,&previous);
- il2cpp_field_set_value(proxy,api.proxyUnloadAllLoadedObjects,&preserve);
+bool IsProxyIdle(void* proxy) noexcept {
+ try{
+  if(!proxy||RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloaded,proxy))return false;
+  if(api.proxyLoadingOperationField){
+   int32_t opId=0;
+   il2cpp_field_get_value(proxy,api.proxyLoadingOperationField,&opId);
+   if(opId!=0)return false;
+  }
+  if(RuntimeShapes::Scalar<uint8_t>(api.proxyIsLoading,proxy)||
+     RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloading,proxy)||
+     RuntimeShapes::Scalar<uint8_t>(api.proxyIsUnloadLocked,proxy)||
+     RuntimeShapes::Scalar<int>(api.proxyGetRefCount,proxy)!=0)return false;
+  return true;
+ }catch(...){return false;}
+}
+#if defined(EIEM_SPLIT_TU_BUILD)
+bool RetireIdleProxy(void* proxy,bool unloadAllLoadedObjects) {
+#else
+bool RetireIdleProxy(void* proxy,bool unloadAllLoadedObjects=false) {
+#endif
+ if(!IsProxyIdle(proxy))return false;
+ unsigned char previous=0,desired=unloadAllLoadedObjects?1:0;
+ il2cpp_field_get_value(proxy,api.proxyUnloadAllLoadedObjects,&previous);
+ il2cpp_field_set_value(proxy,api.proxyUnloadAllLoadedObjects,&desired);
  try{Call(api.proxyUnloadSync,proxy);}catch(...){
    il2cpp_field_set_value(proxy,api.proxyUnloadAllLoadedObjects,&previous);throw;}
  il2cpp_field_set_value(proxy,api.proxyUnloadAllLoadedObjects,&previous);
@@ -223,22 +330,54 @@ bool RetireIdleProxy(void* proxy) {
 }
 void Init(void* self,uint64_t hash,void* manager,void* info){
 #if defined(EIEM_DEMAND_LOADING_PROBE)
- if(enabled)try{auto manifest=Call(api.managerManifest,manager);if(manifest)DemandLoadingProbe::BundleRequest(manifest,hash,"proxy-init-enter");}catch(const std::exception& e){Log("[DEMAND-PROBE-GAP] phase=proxy-init reason=%s",e.what());}
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ const bool sharedMode=DemandLoadingProbe::sharedInputsEnabled.load(std::memory_order_acquire);
+#else
+ const bool sharedMode=false;
+#endif
+ if(enabled&&!sharedMode)try{auto manifest=Call(api.managerManifest,manager);if(manifest)DemandLoadingProbe::BundleRequest(manifest,hash,"proxy-init-enter");}catch(const std::exception& e){Log("[DEMAND-PROBE-GAP] phase=proxy-init reason=%s",e.what());}
 #endif
  originalInit(self,hash,manager,info);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
  DemandLoadingProbe::ForgetNativeDependencySelection(self);
 #endif
  if(!enabled)return;
- try{RecordInit(self,hash,manager);}catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] lifecycle=init reason=%s",e.what());}
+ try{
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  if(DemandLoadingProbe::sharedInputsEnabled.load(std::memory_order_acquire)){
+   // Format 3 shared-input mode: capture (manifest -> manager) once instead of
+   // allocating 2 weak GCHandles & map nodes for every unmatched game BundleProxy!
+   RecordManifestManager(manager);
+   return;
+  }
+#endif
+  RecordInit(self,hash,manager);
+ }catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] lifecycle=init reason=%s",e.what());}
 }
 void Clear(void* self,void* info){
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+ uint64_t preHash=0;void* preManager=nullptr;
+ const bool sharedMode=DemandLoadingProbe::sharedInputsEnabled.load(std::memory_order_acquire);
+ if(sharedMode&&self&&api.proxyHashField&&api.proxyManagerField){
+  il2cpp_field_get_value(self,api.proxyHashField,&preHash);
+  il2cpp_field_get_value(self,api.proxyManagerField,&preManager);
+ }
+#endif
  // The game's ClearAll may release its dependencies. Keep the snapshot until
  // that release completes, then permit the pooled proxy's next Init to bind
  // the current Mod graph.
  originalClear(self,info);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
  DemandLoadingProbe::ForgetNativeDependencySelection(self);
+ if(sharedMode){
+  if(preHash&&preManager&&DemandLoadingProbe::MayBeTrackedClearKey(preHash)){
+   try{
+    if(auto manifest=Call(api.managerManifest,preManager))
+     DemandLoadingProbe::Retire(manifest,preHash);
+   }catch(const std::exception& e){Log("[DEMAND-PROBE-GAP] phase=proxy-clear reason=%s",e.what());}
+  }
+  return;
+ }
 #endif
 #if defined(EIEM_MESH_TARGET_PROBE) || defined(EIEM_DEMAND_LOADING_PROBE)
  // Publish the lifecycle observation outside the snapshot registry lock.
@@ -275,8 +414,12 @@ std::shared_ptr<Index> GetIndex(void* manifest,const std::shared_ptr<const Names
 }
 bool Augment(void* manifest,uint64_t hash,void* list,bool direct,bool originalResult){
  if(!enabled)return originalResult;
- EiemLoadPerformance::Scope performance(direct?EiemLoadPerformance::DependencyDirect:EiemLoadPerformance::DependencyAll);
  if(!listVerified){VerifyListApi(list);listVerified=true;Log("[STARTUP-DEPENDENCY-LIST-READY] pooled=%d inheritedAppend=1 keyRoundTrip=1",int(api.poolAllocate!=nullptr));}
+ if(!hasNonEmptyGraph.load(std::memory_order_acquire)){
+  auto cg=CurrentGraph();
+  if(!cg||cg->empty())return originalResult;
+ }
+ EiemLoadPerformance::Scope performance(direct?EiemLoadPerformance::DependencyDirect:EiemLoadPerformance::DependencyAll);
  auto graph=GraphFor(manifest,hash);if(!graph||graph->empty())return originalResult;
  auto index=GetIndex(manifest,graph);if(!index||(direct&&!index->keys.count(hash)))return originalResult;auto before=ReadList(list);
  auto edges=[&](uint64_t key){auto own=GraphFor(manifest,key);auto resolved=own==graph?index:GetIndex(manifest,own);if(!resolved)return std::vector<uint64_t>{};auto found=resolved->keys.find(key);return found==resolved->keys.end()?std::vector<uint64_t>{}:found->second;};
@@ -289,7 +432,7 @@ bool Augment(void* manifest,uint64_t hash,void* list,bool direct,bool originalRe
  return originalResult||!added.empty();
 }
 #if defined(EIEM_CATALOG_SURVEY)
-#include "eiem_entry_catalog_survey.h"
+#include "probes/eiem_entry_catalog_survey.h"
 #endif
 bool All(void* self,uint64_t hash,void* list,void* info){
 #if defined(EIEM_DEMAND_LOADING_PROBE)
@@ -311,6 +454,7 @@ bool All(void* self,uint64_t hash,void* list,void* info){
 #if defined(EIEM_CATALOG_SURVEY)
  CatalogSurvey::Observe(self,list);
 #endif
+ if(!hasNonEmptyGraph.load(std::memory_order_acquire))return result;
  try{return Augment(self,hash,list,false,result);}catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] query=all reason=%s originalPreserved=1",e.what());return result;}
 }
 bool Direct(void* self,uint64_t hash,void* list,void* info){
@@ -333,6 +477,7 @@ bool Direct(void* self,uint64_t hash,void* list,void* info){
 #if defined(EIEM_CATALOG_SURVEY)
  CatalogSurvey::Observe(self,list);
 #endif
+ if(!hasNonEmptyGraph.load(std::memory_order_acquire))return result;
  try{return Augment(self,hash,list,true,result);}catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] query=direct reason=%s originalPreserved=1",e.what());return result;}
 }
 void Install(void** assemblies,size_t count){
@@ -369,6 +514,8 @@ void Install(void** assemblies,size_t count){
   api.proxyGetRefCount=Exact(proxy,"GetBundleRefCount",{},"System.Int32",false);
   api.proxyUnloadSync=Exact(proxy,"UnloadSync",{},"System.Void",false);
   api.proxyUnloadAllLoadedObjects=Field(proxy,"m_unloadAllLoadedObjects");
+  try { api.proxyLoadingOperationField=Field(proxy,"<loadingOperationID>k__BackingField"); } catch(...) { api.proxyLoadingOperationField=nullptr; }
+  try { api.proxyHashField=Field(proxy,"<hashName>k__BackingField"); } catch(...) { api.proxyHashField=nullptr; }
   Require(api.proxyAssetBundle&&api.proxyIsLoading&&api.proxyIsUnloading&&api.proxyIsUnloaded&&
     api.proxyIsUnloadLocked&&api.proxyGetRefCount&&api.proxyUnloadSync&&api.proxyUnloadAllLoadedObjects,
     "game BundleProxy reload lifecycle API absent");
@@ -385,3 +532,4 @@ void Install(void** assemblies,size_t count){
  }catch(const std::exception& e){Log("[STARTUP-DEPENDENCY-GAP] phase=bind reason=%s",e.what());}
 }
 } // namespace StartupDependencies
+} // namespace Entry

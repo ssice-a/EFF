@@ -2,6 +2,7 @@
 #include "eiem_demand_dependency_scope.h"
 #include "eiem_demand_material_build.h"
 #include "eiem_demand_texture_build.h"
+namespace Entry { namespace DemandLoadingProbe {
 namespace EiemNativeGenerationIdentity=::EiemNativeGenerationIdentity;
 // Included inside DemandLoadingProbe after the current-manifest resolver.
 // Only real load-tree entry points permit preparation; proxy/catalog creation
@@ -103,31 +104,51 @@ struct SharedScope {
   std::map<uint64_t,std::vector<RetainedDependency>> retainedDependencies;
   std::map<uint64_t,std::shared_ptr<const SharedDependencySelection>> dependencySelections;
   std::map<uint64_t,std::chrono::steady_clock::time_point> dependencyWaits;
-  std::map<std::string,uint64_t> cabKeys;
-  std::set<uint64_t> inspectedBundleDirectories;
+  // Heavy per-generation planning/discovery caches detached into an evictable
+  // sub-object so superseded generations pinned by a lingering native BundleProxy
+  // immediately release discovery/VFS maps in PruneSharedLocked().
+  struct CachedVfsEntry { std::string name; std::string physical; uint64_t offset=0,length=0; };
+  struct ActiveScopePlanner {
+    static constexpr size_t kMaxCacheEntries = 8192;
+    std::map<std::string,uint64_t> cabKeys;
+    std::set<uint64_t> inspectedBundleDirectories;
+    std::unordered_map<uint64_t,CachedVfsEntry> vfsEntries;
+    std::set<uint64_t> targetDiscoveryChecked;
+    std::set<uint64_t> targetDiscoveryBudgetFailures;
+    // A present proof records the root's actual Mesh pointers, or is empty for
+    // a terminal root. A miss without proof is retried on any new logical binding.
+    std::map<uint64_t,std::optional<std::set<NativeReference>>> targetDiscoveryMisses;
+    // Intrinsic serialized links only: no Reader, decoded payload or Mod
+    // decision survives the request. Shared by replacement and attach proof.
+    std::map<uint64_t,std::set<std::string>> meshSourceLinks;
+    std::map<uint64_t,std::exception_ptr> preparationFailures;
+    std::map<size_t,std::vector<Binding>> discoveredTargets;
+    std::map<Identity,NativeMeshRoutes::Addresses> discoveredRestorations;
+    std::set<std::pair<uint64_t,Identity>> meshCandidateMisses;
+    EiemDemandMeshProvenance::Meshes observedMeshes;
+    std::set<uint64_t> observationChecked;
+  };
+  std::unique_ptr<ActiveScopePlanner> planner=std::make_unique<ActiveScopePlanner>();
+  ActiveScopePlanner& Planner(){if(!planner)planner=std::make_unique<ActiveScopePlanner>();return *planner;}
+  void ReleasePlanner() noexcept {planner.reset();dependencyExpansions.Clear();}
   EiemNativeGenerationIdentity::Names generationNames;
-  std::set<uint64_t> targetDiscoveryChecked;
-  std::set<uint64_t> targetDiscoveryBudgetFailures;
-  // A present proof records the root's actual Mesh pointers, or is empty for
-  // a terminal root. A miss without proof is retried on any new logical binding.
-  std::map<uint64_t,std::optional<std::set<NativeReference>>> targetDiscoveryMisses;
-  // Intrinsic serialized links only: no Reader, decoded payload or Mod
-  // decision survives the request. Shared by replacement and attach proof.
-  std::map<uint64_t,std::set<std::string>> meshSourceLinks;
-  std::map<uint64_t,std::exception_ptr> preparationFailures;
-  std::map<size_t,std::vector<Binding>> discoveredTargets;
-  std::map<Identity,NativeMeshRoutes::Addresses> discoveredRestorations;
-  std::set<std::pair<uint64_t,Identity>> meshCandidateMisses;
   std::map<uint64_t,uint64_t> vfsRoutes;
   std::map<Identity,LogicalDependencyBinding> logicalDependencies;
-  EiemDemandMeshProvenance::Meshes observedMeshes;
-  std::set<uint64_t> observationChecked;
   std::map<std::string,EiemNativeStandaloneInput::Input> materialVariants;
   std::atomic<unsigned> activePreparations{0},waitingPreparations{0};
   std::atomic<uint64_t> activeRoot{0},activeKey{0};
   std::atomic<const char*> activePhase{nullptr};
   std::atomic<ULONGLONG> preparationStarted{0},watchdogReported{0};
-  explicit SharedScope(std::shared_ptr<Manifest> value):serial(value->serial),manifest(std::move(value)),bundleNamespace(serial){}
+  explicit SharedScope(std::shared_ptr<Manifest> value):serial(value->serial),manifest(std::move(value)),bundleNamespace(serial){
+    if(manifest&&manifest->meshRoutes){
+      std::lock_guard<std::mutex> lock(manifest->meshRoutes->mutex);
+      auto& p=Planner();
+      for(const auto& [bkey,cabs]:manifest->meshRoutes->bundleCabs){
+        p.inspectedBundleDirectories.insert(bkey);
+        for(const auto& cab:cabs)p.cabKeys.emplace(cab,bkey);
+      }
+    }
+  }
 };
 struct SharedLoadRouteContext {
   void* manifest=nullptr;
@@ -147,19 +168,21 @@ struct SharedTreeMetadataContext {
 // Inspection outcomes belong to the shared manifest, not a particular root
 // request: several character/UI roots may reach the same native input.
 template<class Inspect>bool InspectTargetInput(SharedScope& shared,uint64_t key,Inspect&& inspect){
- if(shared.targetDiscoveryChecked.count(key)||shared.targetDiscoveryBudgetFailures.count(key)||shared.preparationFailures.count(key))return false;
- try{inspect();shared.targetDiscoveryChecked.insert(key);return true;}
+ auto& p=shared.Planner();
+ if(p.targetDiscoveryChecked.count(key)||p.targetDiscoveryBudgetFailures.count(key)||p.preparationFailures.count(key))return false;
+ try{inspect();if(p.targetDiscoveryChecked.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)p.targetDiscoveryChecked.insert(key);return true;}
  catch(const R::InspectionBudgetExceeded& error){
-  shared.targetDiscoveryBudgetFailures.insert(key);
+  p.targetDiscoveryBudgetFailures.insert(key);
   Log("[DEMAND-TARGET-DISCOVERY-GAP] bundle=%016llX reason=%s originalInputPreserved=1 failureCachedForManifest=1",key,error.what());
  }
  catch(const std::exception& error){Log("[DEMAND-TARGET-DISCOVERY-GAP] bundle=%016llX reason=%s originalInputPreserved=1",key,error.what());}
  return false;
 }
 void InvalidateTargetDiscoveryMisses(SharedScope& shared,const NativeMeshAddress& address){
+ auto& p=shared.Planner();
  const auto mesh=CanonicalSerializedAssetReference({address.cab,address.object});
- for(auto it=shared.targetDiscoveryMisses.begin();it!=shared.targetDiscoveryMisses.end();){
-  if(!it->second||it->second->count(mesh))it=shared.targetDiscoveryMisses.erase(it);
+ for(auto it=p.targetDiscoveryMisses.begin();it!=p.targetDiscoveryMisses.end();){
+  if(!it->second||it->second->count(mesh))it=p.targetDiscoveryMisses.erase(it);
   else ++it;
  }
 }
@@ -170,7 +193,7 @@ bool RememberPreparationFailure(SharedScope& shared,uint64_t key,std::exception_
  catch(const R::InspectionBudgetExceeded&){}
  catch(const EiemNativeViewWriter::UnsupportedStorageFlags&){}
  catch(...){return false;}
- shared.preparationFailures.emplace(key,failure);return true;
+ shared.Planner().preparationFailures.emplace(key,failure);return true;
 }
 thread_local SharedLoadRouteContext* activeSharedLoadRoute=nullptr;
 thread_local SharedTreeMetadataContext* activeSharedTreeMetadata=nullptr;
@@ -200,7 +223,12 @@ void PruneSharedLocked(){
     std::lock_guard<std::mutex> lifetime(shared->lifetimeMutex);
     bool nativeLease=false;for(const auto& row:requests)nativeLease|=row.second.generation==shared->manifest&&row.second.weak.Get();
     for(const auto& row:bundles)nativeLease|=row.second.generation==shared->manifest&&row.second.weak.Get();
-    if(nativeLease||!shared->activeAuthorProxies.empty()||!shared->effectRoots.empty()){++it;continue;}
+    if(nativeLease||!shared->activeAuthorProxies.empty()||!shared->effectRoots.empty()){
+      // Superseded scope pinned only by a lingering native lease: immediately
+      // release heavy discovery/VFS planning caches while keeping active Views intact.
+      if(shared->planner)shared->ReleasePlanner();
+      ++it;continue;
+    }
     {std::lock_guard<std::mutex> routes(sharedVfsRouteIndexMutex);
       for(auto route=sharedVfsRouteIndex.begin();route!=sharedVfsRouteIndex.end();){
         auto owner=route->second.owner.lock();
@@ -239,15 +267,60 @@ std::shared_ptr<Manifest> ManifestForScope(uint64_t serial){
   std::lock_guard<std::mutex> lock(mutex);auto found=scopes.find(serial);return found==scopes.end()?nullptr:found->second.lock();
 }
 std::shared_ptr<Manifest> FallbackManifestForMaterialSwitch(const std::string& mod,const std::string& material){
-  std::lock_guard<std::mutex> lock(mutex);
-  for(const auto& row:manifests){
-    auto& candidate=row.second;
-    if(!candidate||!candidate->object.Get()||!candidate->catalog)continue;
+  auto hasMaterial=[&](const std::shared_ptr<Manifest>& candidate){
+    if(!candidate||!candidate->object.Get()||!candidate->catalog)return false;
     auto author=candidate->catalog->authors.find(mod);
-    if(author==candidate->catalog->authors.end()||!author->second||!author->second->catalog)continue;
-    if(author->second->catalog->HasResource(material))return candidate;
+    return author!=candidate->catalog->authors.end()&&author->second&&author->second->catalog&&
+           author->second->catalog->HasResource(material);
+  };
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  auto latest=std::atomic_load(&installedGeneration);
+#endif
+  void* refreshTarget=nullptr;
+  uint64_t refreshSerial=0;
+  std::shared_ptr<Manifest> bestLatest;
+  uint64_t bestLatestSerial=0;
+  std::shared_ptr<Manifest> fallback;
+  uint64_t bestFallbackSerial=0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    for(const auto& row:manifests){
+      auto& candidate=row.second;
+      if(!candidate||!candidate->object.Get())continue;
+      if(!refreshTarget||candidate->serial>=refreshSerial){
+        refreshTarget=candidate->object.Get();
+        refreshSerial=candidate->serial;
+      }
+      if(hasMaterial(candidate)){
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+        if(!latest||candidate->catalog==latest){
+          if(!bestLatest||candidate->serial>=bestLatestSerial){
+            bestLatest=candidate;
+            bestLatestSerial=candidate->serial;
+          }
+        }else if(!fallback||candidate->serial>=bestFallbackSerial){
+          fallback=candidate;
+          bestFallbackSerial=candidate->serial;
+        }
+#else
+        if(!bestLatest||candidate->serial>=bestLatestSerial){
+          bestLatest=candidate;
+          bestLatestSerial=candidate->serial;
+        }
+#endif
+      }
+    }
   }
-  return {};
+  if(bestLatest)return bestLatest;
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  if(refreshTarget&&latest){
+    try {
+      auto refreshed=Current(refreshTarget);
+      if(hasMaterial(refreshed))return refreshed;
+    }catch(...){}
+  }
+#endif
+  return fallback;
 }
 bool SharedInputByVfsHash(uint64_t hash,std::shared_ptr<SharedScope>& owner,EiemDemandSharedGraph::Input& input){
   uint64_t key=0;{std::lock_guard<std::mutex> lock(sharedVfsRouteIndexMutex);auto found=sharedVfsRouteIndex.find(hash);
@@ -268,10 +341,12 @@ bool SharedSyntheticPath(void* path)noexcept{
     constexpr size_t bareCount=sizeof(barePrefix)/sizeof(barePrefix[0])-1;
     if(length<int32_t(bareCount))return false;
     auto chars=reinterpret_cast<const wchar_t*>(static_cast<const char*>(path)+20);
-    bool full=length>=int32_t(fullCount),bare=true;
-    for(size_t i=0;i<bareCount;++i){auto value=chars[i];if(value>=L'A'&&value<=L'Z')value+=L'a'-L'A';if(value!=barePrefix[i])bare=false;}
-    if(bare)return true;if(!full)return false;
-    for(size_t i=0;i<fullCount;++i){auto value=chars[i];if(value>=L'A'&&value<=L'Z')value+=L'a'-L'A';if(value!=fullPrefix[i])return false;}
+    auto fold=[](wchar_t v) noexcept -> wchar_t {return (v>=L'A'&&v<=L'Z')?wchar_t(v+(L'a'-L'A')):v;};
+    if(fold(chars[0])==L'e'&&fold(chars[1])==L'f'&&fold(chars[2])==L'f'&&chars[3]==L'/')return true;
+    if(length<int32_t(fullCount))return false;
+    // Reject standard game "Data/Bundles/Windows/<hash>" on char 21 before comparing chars 0..20!
+    if(fold(chars[21])!=L'e'||fold(chars[22])!=L'f'||fold(chars[23])!=L'f'||chars[24]!=L'/')return false;
+    for(size_t i=0;i<21;++i){if(fold(chars[i])!=fullPrefix[i])return false;}
     return true;
   }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
@@ -412,12 +487,13 @@ bool PublishedRootAlias(const SharedScope& shared,uint64_t source,uint64_t& alia
   alias=candidate;return true;
 }
 bool SharedInput(void* manifest,uint64_t hash,EiemDemandSharedGraph::Input& input){
-  EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandLookup);
-  if(!sharedInputsEnabled)return false;
+  if(!sharedInputsEnabled.load(std::memory_order_acquire))return false;
   auto* route=activeSharedTreeMetadata;
   if(route&&route->manifest==manifest&&route->source==hash&&route->shared&&
       route->shared->manifest->object.Get()==manifest&&route->shared->graph.Find(route->alias,input)&&
-      input.NativeMetadataKey()==route->source)return performance.hit=true;
+      input.NativeMetadataKey()==route->source)return true;
+  if(!sharedKeyFilter.MayContain(hash))return false;
+  EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandLookup);
   auto shared=ExistingShared(manifest,hash);return performance.hit=shared&&shared->graph.Find(hash,input);
 }
 void* SharedName(void* manifest,uint64_t hash,void* info){EiemDemandSharedGraph::Input input;
@@ -440,8 +516,10 @@ uint8_t SharedCategory(void* manifest,uint64_t hash,void* info){EiemDemandShared
   if(!SharedInput(manifest,hash,input))return originalSharedCategory(manifest,hash,info);
   ++sharedCategoryQueries;return originalSharedCategory(manifest,input.categorySource,info);
 }
-std::vector<uint64_t> NativeDependencies(void* manifest,uint64_t hash,void* prototype,bool& complete){
-  auto list=prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest);
+std::vector<uint64_t> NativeDependencies(void* manifest,uint64_t hash,void* prototype,bool& complete,bool useHeapList=false){
+  auto list=(useHeapList&&StartupDependencies::CanNewHeapList())
+      ?StartupDependencies::NewHeapList()
+      :(prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest));
   complete=StartupDependencies::originalAll(manifest,hash,list.Get(),StartupDependencies::api.allInfo);
   auto result=StartupDependencies::ReadList(list.Get());result.erase(std::remove(result.begin(),result.end(),hash),result.end());return result;
 }
@@ -502,7 +580,9 @@ uint64_t SharedVfsPathHash(const std::string& value){
 uint64_t SharedVfsHash(const std::string& name){
   return SharedVfsPathHash("Data/Bundles/Windows/"+name);
 }
+} } // namespace Entry::DemandLoadingProbe
 #include "eiem_entry_demand_bundle_handoff.h"
+namespace Entry { namespace DemandLoadingProbe {
 const std::string& SharedInputFileIdentity(const EiemDemandSharedGraph::Input& input){
   return input.generationIsolated?input.name:input.cab;
 }
@@ -561,7 +641,8 @@ void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,b
     Log("[DEMAND-SHARED-GAP] phase=submit route=%s key=%016llX reason=%s",boundary,input.key,e.what());return nullptr;}
 }
 bool SharedVfsLoad(uint64_t vfsHash,uint32_t crc,bool asynchronous,void*& result)noexcept{
-  result=nullptr;if(!sharedInputsEnabled)return false;
+  result=nullptr;if(!sharedInputsEnabled.load(std::memory_order_acquire))return false;
+  if(!activeSharedLoadRoute&&!vfsHashFilter.MayContain(vfsHash)&&!nativeCabAliasesPresent.load(std::memory_order_relaxed))return false;
   try{std::shared_ptr<SharedScope> shared;EiemDemandSharedGraph::Input input;
     if(activeSharedLoadRoute&&activeSharedLoadRoute->shared&&activeSharedLoadRoute->input.key){
       uint64_t route=0;{std::lock_guard<std::mutex> lock(activeSharedLoadRoute->shared->vfsRouteMutex);
@@ -581,7 +662,9 @@ bool SharedVfsLoad(uint64_t vfsHash,uint32_t crc,bool asynchronous,void*& result
    catch(...){++gaps;Log("[DEMAND-SHARED-GAP] phase=vfs-route hash=%016llX reason=unknown originalFallbackBlocked=1",vfsHash);return true;}
 }
 uint8_t SharedVfsGetFileInfo(void* self,void* path,void* info,void* methodInfo){
-  auto found=originalSharedVfsQuery(self,path,info,methodInfo);if(!sharedInputsEnabled||!path||!info)return found;
+  auto found=originalSharedVfsQuery(self,path,info,methodInfo);
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!path||!info||!vfsHashFilter.HasAny()||
+     (found&&!settings.DetailedDiagnostics()))return found;
   if(!SharedSyntheticPath(path))return found;
   try{auto name=Q::Name(String(path));const std::string prefix="data/bundles/windows/";auto at=name.find(prefix);
     if(at!=std::string::npos)name.erase(0,at+prefix.size());
@@ -737,17 +820,24 @@ void SharedRetainBundleRef(void* dependency,void* parent,void* info){
       }
       if(scope->parent!=parent)continue;
       if(!scope->owner)break;
-      SharedScope::RetainedDependency retained{Ref::Make(dependency,true),key};
       std::lock_guard<std::mutex> lock(scope->owner->lifetimeMutex);
-      scope->owner->retainedDependencies[scope->key].push_back(std::move(retained));
+      auto& list=scope->owner->retainedDependencies[scope->key];
+      const bool alreadyRetained=std::any_of(list.begin(),list.end(),[&](const auto& item){
+        return item.key==key&&item.proxy.Get()==dependency;
+      });
+      if(!alreadyRetained)list.push_back(SharedScope::RetainedDependency{Ref::Make(dependency,true),key});
       break;
     }
   }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=retain-dependency reason=%s",e.what());}
 }
 void SharedUnloadDependencies(void* manager,void* proxy,void* info){
-  if(!sharedInputsEnabled||!proxy){originalSharedUnloadDependencies(manager,proxy,info);return;}
-  auto manifest=Call(StartupDependencies::api.managerManifest,manager);uint64_t hash=0;
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!proxy){originalSharedUnloadDependencies(manager,proxy,info);return;}
+  uint64_t hash=0;
   il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  if(!sharedKeyFilter.MayContain(hash)&&!hasNativeDependencyBindings.load(std::memory_order_acquire)){
+    originalSharedUnloadDependencies(manager,proxy,info);return;
+  }
+  auto manifest=Call(StartupDependencies::api.managerManifest,manager);
   EiemDemandSharedGraph::Input input;
   auto shared=ExistingShared(manifest,hash);
   if(!shared||!shared->graph.Find(hash,input)){
@@ -828,10 +918,15 @@ bool SharedDependencies(void* manifest,uint64_t hash,void* list,bool direct,bool
   return true;
 }
 bool AppendSharedDependencies(void* manifest,uint64_t hash,void* list,bool direct,bool result) noexcept {
+  if(!EiemDemandDependencyScope::MayAugment(sharedInputsEnabled,sharedRequestDepth)||!edgeSourceFilter.HasAny())return result;
+  if(direct&&!edgeSourceFilter.MayContain(hash)){++sharedQueueFastRejects;return result;}
+  if(!direct&&!edgeSourceFilter.MayContain(hash)&&
+     !ScanListInPlace(list,[](uint64_t dep){return edgeSourceFilter.MayContain(dep);})){
+    ++sharedQueueFastRejects;return result;
+  }
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandDependencies);
-  if(!EiemDemandDependencyScope::MayAugment(sharedInputsEnabled,sharedRequestDepth))return result;
   ++sharedQueueCalls;
-  try{auto shared=ExistingShared(manifest,hash);if(!shared)return result;
+  try{auto shared=ExistingShared(manifest,hash);if(!shared||!shared->graph.HasAnyEdges())return result;
     if(direct&&!shared->graph.HasRootExpansion(hash)){++sharedQueueFastRejects;return result;}
     auto before=StartupDependencies::ReadList(list);std::vector<uint64_t> added;
     auto revision=shared->graph.Revision();
@@ -854,13 +949,19 @@ bool AppendSharedDependencies(void* manifest,uint64_t hash,void* list,bool direc
 bool SharedReverse(void* manifest,uint64_t hash,void* list,void* info){
   EiemDemandSharedGraph::Input input;bool own=SharedInput(manifest,hash,input);const auto graphKey=own?input.key:hash;
   auto result=own?true:originalSharedReverse(manifest,hash,list,info);
-  try{auto shared=ExistingShared(manifest,graphKey);if(!shared)return result;
+  if(!reverseTargetFilter.MayContain(graphKey))return result;
+  try{auto shared=ExistingShared(manifest,graphKey);if(!shared||!shared->graph.HasAnyReverse())return result;
+    auto added=shared->graph.Reverse(graphKey);if(added.empty())return result;
     auto before=StartupDependencies::ReadList(list);std::set<uint64_t> present(before.begin(),before.end());
-    auto added=shared->graph.Reverse(graphKey);for(auto key:added)if(present.insert(key).second)StartupDependencies::Append(list,key);
+    for(auto key:added)if(present.insert(key).second)StartupDependencies::Append(list,key);
     return result||!added.empty();
   }catch(const std::exception& e){++gaps;Log("[DEMAND-SHARED-GAP] phase=reverse reason=%s",e.what());return result;}
 }
 void* LoadSharedInput(void* path,void* info,bool asynchronous){
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||
+     (!SharedSyntheticPath(path)&&!nativeCabAliasesPresent.load(std::memory_order_relaxed))){
+    return (asynchronous?originalSharedLoadAsync:originalSharedLoad)(path,info);
+  }
   ++sharedLoadAttempts;
   auto name=Q::Name(String(path));const std::string prefix="data/bundles/windows/";
   auto at=name.find(prefix);if(at!=std::string::npos)name.erase(0,at+prefix.size());
@@ -883,6 +984,7 @@ void* SharedLoadAsync(void* path,void* info){return LoadSharedInput(path,info,tr
 bool SharedTreeInput(void* manager,void* proxy,uint64_t& key,EiemDemandSharedGraph::Input& input,
     std::shared_ptr<SharedScope>* owner=nullptr,void** manifestOut=nullptr)noexcept{
   try{if(!proxy)return false;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&key);
+    if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(key))return false;
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);
     if(manifestOut)*manifestOut=manifest;
     auto* route=activeSharedTreeMetadata;
@@ -891,21 +993,26 @@ bool SharedTreeInput(void* manager,void* proxy,uint64_t& key,EiemDemandSharedGra
       key=route->alias;if(owner)*owner=route->shared;if(manifestOut)*manifestOut=manifest;return true;}
     auto own=sharedInputsEnabled?ExistingShared(manifest,key):nullptr;
     if(own&&own->graph.Find(key,input)){if(owner)*owner=std::move(own);if(manifestOut)*manifestOut=manifest;return true;}
-    std::vector<std::shared_ptr<SharedScope>> active;{std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
-    for(const auto& scope:active)if(scope->graph.Find(key,input)){auto sequence=++sharedTreeScopeMisses;
-      if(sequence<=64)Log("[DEMAND-SHARED-TREE-SCOPE-MISS] key=%016llX name=%s managerManifest=%p graphScopeMismatch=1",
-        key,input.name.c_str(),manifest);return false;}
+    if(settings.DetailedDiagnostics()){
+      std::vector<std::shared_ptr<SharedScope>> active;{std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
+      for(const auto& scope:active)if(scope->graph.Find(key,input)){auto sequence=++sharedTreeScopeMisses;
+        if(sequence<=64)Log("[DEMAND-SHARED-TREE-SCOPE-MISS] key=%016llX name=%s managerManifest=%p graphScopeMismatch=1",
+          key,input.name.c_str(),manifest);return false;}
+    }
     return false;
   }catch(...){return false;}
 }
 void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
-  if(!sharedTreeRawArmed||sharedTreeRawObservations.load(std::memory_order_relaxed)>=96)return;unsigned sequence=0;
+  if(!settings.DetailedDiagnostics()||!sharedTreeRawArmed||!sharedKeyFilter.HasAny()||
+     sharedTreeRawObservations.load(std::memory_order_relaxed)>=96)return;
+  unsigned sequence=0;
   try{const char* ns="?";const char* type="?";uint64_t key=0;bool proxyType=false,matched=false;void* manifest=nullptr;
     if(main){auto klass=il2cpp_object_get_class(main);if(klass){ns=il2cpp_class_get_namespace(klass);type=il2cpp_class_get_name(klass);
       proxyType=type&&!strcmp(type,"BundleProxy");if(proxyType)il2cpp_field_get_value(main,sharedApi.proxyHashField,&key);}}
+    if(!proxyType||(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(key)))return;
     manifest=Call(StartupDependencies::api.managerManifest,manager);EiemDemandSharedGraph::Input input;
-    matched=proxyType&&SharedInput(manifest,key,input);bool knownElsewhere=matched;
-    if(proxyType&&!knownElsewhere){std::vector<std::shared_ptr<SharedScope>> active;
+    matched=SharedInput(manifest,key,input);bool knownElsewhere=matched;
+    if(!knownElsewhere){std::vector<std::shared_ptr<SharedScope>> active;
       {std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
       for(const auto& scope:active)if(scope->graph.Find(key,input)){knownElsewhere=true;break;}}
     if(!knownElsewhere)return;sequence=++sharedTreeRawObservations;if(sequence>96)return;
@@ -915,13 +1022,18 @@ void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
    catch(...){Log("[DEMAND-SHARED-TREE-RAW-GAP] method=%s call=%u reason=unknown",method,sequence);}
 }
 void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* info){
-  if(!sharedInputsEnabled)return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
+  if(!sharedInputsEnabled.load(std::memory_order_acquire))return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
+  if(!SharedDependencyRetainScope::current&&!aliasSourceFilter.MayContain(hash)&&
+     !sharedKeyFilter.MayContain(hash)&&(!sharedRequestDepth||!candidateOrTargetFilter.MayContain(hash))){
+    return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
+  }
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandProxySelect);
   void* manifest=nullptr;uint64_t selected=hash;bool pinned=false;
   std::shared_ptr<SharedScope> current,treeOwner;
   const SharedDependencyRetainScope* ownerScope=nullptr;
   bool inNativeTree=false;
   try{manifest=Call(StartupDependencies::api.managerManifest,manager);
+    if(manifest)StartupDependencies::RecordManifestManagerPair(manager,manifest);
     if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->manifest==manifest){
       pinned=tree->Select(hash,selected);
       for(auto scope=tree;scope&&scope->manifest==manifest;scope=scope->previous){
@@ -930,16 +1042,12 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
       inNativeTree=!treeOwner;
       if(treeOwner)current=ExistingShared(manifest);
     }
-    // Some game paths select a cached BundleProxy before querying dependencies.
-    // A real request may also discover dependency-only targets whose logical
-    // identity is absent from the public manifest. Negative groups are cached.
-    // Never redirect an unmatched native dependency of an isolated consumer to
-    // a carrier whose scoped CAB was not written into that consumer's externals.
     const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
     EiemDemandSharedGraph::Input published;
-    if(!pinned&&!aliasDisallowed&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
+    if(!pinned&&!aliasDisallowed&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&
+       candidateOrTargetFilter.MayContain(hash)&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
       auto verdict=CachedCandidate(state,hash);
-      if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target||!state->unresolved.empty()||!state->unresolvedRestorations.empty()){
+      if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target){
         PrepareDependencyGroup(state,hash,nullptr);
       }
     }
@@ -951,14 +1059,17 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   // GetOrCreate result with an uninitialised nullptr. Resolve a previously
   // committed generation alias even if another preparation attempt failed.
   bool aliased=false;
-  try{current=treeOwner?treeOwner:ExistingShared(manifest);
-    const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
+  try{
     if(pinned)aliased=selected!=hash;
-    else if(!aliasDisallowed&&current&&PublishedRootAlias(*current,hash,selected)){
-      EiemDemandSharedGraph::Input candidateInput;
-      if(inNativeTree&&current->graph.Find(selected,candidateInput)&&candidateInput.generationIsolated&&candidateInput.carrierOnly){
-        selected=hash;
-      }else aliased=true;
+    else if(aliasSourceFilter.MayContain(hash)){
+      current=treeOwner?treeOwner:ExistingShared(manifest);
+      const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
+      if(!aliasDisallowed&&current&&PublishedRootAlias(*current,hash,selected)){
+        EiemDemandSharedGraph::Input candidateInput;
+        if(inNativeTree&&current->graph.Find(selected,candidateInput)&&candidateInput.generationIsolated&&candidateInput.carrierOnly){
+          selected=hash;
+        }else aliased=true;
+      }
     }
   }
   catch(const std::exception& e){auto sequence=++sharedProxyObservations;if(sequence<=32)
@@ -967,6 +1078,7 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   // retain the game's own semantics rather than masquerading as EFF success.
   performance.Pause();auto result=originalSharedProxyLookup(manager,selected,cancelRecycle,info);performance.Resume();
   performance.hit=aliased;
+  if(!aliased&&!sharedKeyFilter.MayContain(hash))return result;
   try{EiemDemandSharedGraph::Input input;
     if(aliased){
       if(result){
@@ -990,11 +1102,13 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
           hash,input.name.c_str(),result,sequence);
       return result;
     }
-    bool knownElsewhere=false;std::vector<std::shared_ptr<SharedScope>> active;
-    {std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
-    for(const auto& scope:active)if(scope->graph.Find(hash,input)){knownElsewhere=true;break;}
-    if(knownElsewhere){auto sequence=++sharedProxyObservations;if(sequence<=128)
-      Log("[DEMAND-SHARED-PROXY-GAP] key=%016llX name=%s proxy=%p reason=manifest-scope-mismatch",hash,input.name.c_str(),result);}
+    if(settings.DetailedDiagnostics()&&sharedProxyObservations.load(std::memory_order_relaxed)<128){
+      bool knownElsewhere=false;std::vector<std::shared_ptr<SharedScope>> active;
+      {std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
+      for(const auto& scope:active)if(scope->graph.Find(hash,input)){knownElsewhere=true;break;}
+      if(knownElsewhere){auto sequence=++sharedProxyObservations;if(sequence<=128)
+        Log("[DEMAND-SHARED-PROXY-GAP] key=%016llX name=%s proxy=%p reason=manifest-scope-mismatch",hash,input.name.c_str(),result);}
+    }
   }catch(const std::exception& e){auto sequence=++sharedProxyObservations;if(sequence<=32)
     Log("[DEMAND-SHARED-PROXY-GAP] key=%016llX proxy=%p reason=%s",hash,result,e.what());}
   return result;
@@ -1056,9 +1170,12 @@ bool SharedDependenciesReady(void* proxy,void* info){
     NativeDependencyQueryScope query(nativeManifest,nativeKey,*nativeBinding);
     return originalSharedDependencyReady(proxy,info);
   }
-  auto result=originalSharedDependencyReady(proxy,info);if(!sharedInputsEnabled)return result;
+  auto result=originalSharedDependencyReady(proxy,info);
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!proxy||!sharedKeyFilter.HasAny())return result;
+  uint64_t hash=0;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(hash))return result;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandReady);
-  try{uint64_t hash=0;void* manager=nullptr;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  try{void* manager=nullptr;
     il2cpp_field_get_value(proxy,StartupDependencies::api.proxyManagerField,&manager);
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);
     EiemDemandSharedGraph::Input input;if(!SharedInput(manifest,hash,input))return result;hash=input.key;
@@ -1077,9 +1194,12 @@ bool SharedDependenciesReady(void* proxy,void* info){
   return result;
 }
 bool SharedProxyInput(void* proxy,uint64_t& hash,EiemDemandSharedGraph::Input& input,std::shared_ptr<SharedScope>* owner=nullptr,void** manifestOut=nullptr)noexcept{
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!proxy||(!activeSharedTreeMetadata&&!sharedKeyFilter.HasAny()))return false;
+  il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(hash))return false;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandProxyIdentity);
-  try{if(!proxy)return false;void* manager=nullptr;il2cpp_field_get_value(proxy,StartupDependencies::api.proxyManagerField,&manager);
-    if(!manager)return false;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  try{void* manager=nullptr;il2cpp_field_get_value(proxy,StartupDependencies::api.proxyManagerField,&manager);
+    if(!manager)return false;
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);auto* route=activeSharedTreeMetadata;
     if(route&&route->manifest==manifest&&route->proxy==proxy&&route->source==hash&&route->shared&&
         route->shared->graph.Find(route->alias,input)&&input.NativeMetadataKey()==route->source){
@@ -1107,15 +1227,26 @@ void LogSharedProxyState(const char* method,const char* phase,uint64_t hash,cons
    catch(...){Log("[DEMAND-PROXY-LOAD-GAP] method=%s phase=%s reason=unknown",method,phase);}
 }
 void SharedOperationUpdate(void* manager,void* operation,void* info){
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!operation||(!activeSharedTreeMetadata&&!sharedKeyFilter.HasAny())){
+    originalSharedOperationUpdate(manager,operation,info);return;
+  }
+  uint64_t hash=0,operationHash=0;void* proxy=nullptr,*manifest=nullptr;
+  memcpy(&proxy,static_cast<const uint8_t*>(operation)+sharedApi.operationBundleProxyOffset,sizeof(proxy));
+  if(!proxy){originalSharedOperationUpdate(manager,operation,info);return;}
+  il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(hash)){
+    originalSharedOperationUpdate(manager,operation,info);return;
+  }
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandOperation);
-  uint64_t hash=0,operationHash=0;void* proxy=nullptr,*manifest=nullptr;EiemDemandSharedGraph::Input input;
+  EiemDemandSharedGraph::Input input;
   std::shared_ptr<SharedScope> owner;bool authored=false;
-  try{if(operation){memcpy(&proxy,static_cast<const uint8_t*>(operation)+sharedApi.operationBundleProxyOffset,sizeof(proxy));
-      if(proxy){il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);manifest=Call(StartupDependencies::api.managerManifest,manager);
-        memcpy(&operationHash,static_cast<const uint8_t*>(operation)+sharedApi.operationBundleHashNameOffset,sizeof(operationHash));
-        authored=SharedInput(manifest,hash,input)&&
-          (operationHash==input.NativeMetadataKey()||operationHash==input.categorySource||operationHash==input.key);
-        if(authored)owner=ExistingShared(manifest,input.key);}}}
+  try{
+    manifest=Call(StartupDependencies::api.managerManifest,manager);
+    memcpy(&operationHash,static_cast<const uint8_t*>(operation)+sharedApi.operationBundleHashNameOffset,sizeof(operationHash));
+    authored=SharedInput(manifest,hash,input)&&
+      (operationHash==input.NativeMetadataKey()||operationHash==input.categorySource||operationHash==input.key);
+    if(authored)owner=ExistingShared(manifest,input.key);
+  }
   catch(const std::exception& e){Log("[DEMAND-SHARED-OPERATION-GAP] phase=identify reason=%s",e.what());}
   if(authored){auto sequence=++sharedOperationUpdateCalls;if(sequence<=96){
       Log("[DEMAND-SHARED-OPERATION] phase=before sequence=%llu operation=%p proxy=%p bundleHashName=%016llX proxyKey=%016llX name=%s",
@@ -1140,7 +1271,7 @@ void SharedOperationUpdate(void* manager,void* operation,void* info){
 }
 void SharedForcePriorityAssetBundle(void* manager,void* assetProxy,int64_t bundleHashName,void* info){
   uint64_t selected=uint64_t(bundleHashName);bool aliased=false;
-  if(sharedInputsEnabled){
+  if(sharedInputsEnabled.load(std::memory_order_acquire)&&aliasSourceFilter.MayContain(uint64_t(bundleHashName))){
     try{auto manifest=Call(StartupDependencies::api.managerManifest,manager);auto shared=ExistingShared(manifest);
       aliased=shared&&PublishedRootAlias(*shared,uint64_t(bundleHashName),selected);
     }catch(const std::exception& error){auto sequence=++sharedPriorityObservations;if(sequence<=16)
@@ -1270,6 +1401,10 @@ void SharedProxyLoadImmediate(void* proxy,void* info){
   MarkSharedProxyActive(owner,hash);
   if(report)LogSharedProxyState("_LoadImmediate","after",hash,input,proxy);
 }
+// Sync _LoadBundleProxySync queries TryGetBundleDirectDeps (hooked by SharedDependencies),
+// which already supplies synthetic edges and calls TreeSync + RetainBundleRef exactly once.
+// Do NOT pre-queue synthetic edges here (doing so caused 2x retain / 2x release on shared
+// vanilla shader bundles such as vfxbasev2.shader!).
 void TreeSync(void* self,void* pack,void* main,int32_t depth,void* info){SharedRequestScope scope(EiemDemandDependencyScope::Boundary::BundleTree);ObserveTreeEntry("sync",self,main);uint64_t key=0;void* manifest=nullptr;std::shared_ptr<SharedScope> owner;EiemDemandSharedGraph::Input input;
   bool shared=SharedTreeInput(self,main,key,input,&owner,&manifest);auto ordinal=shared?++sharedLoadTreeMatches:0;if(shared&&ordinal<=128)
     Log("[DEMAND-SHARED-TREE-BEGIN] key=%016llX name=%s async=0 depth=%d",key,input.name.c_str(),depth);
@@ -1282,7 +1417,7 @@ void Tree(void* self,void* pack,void* main,int32_t group,int32_t depth,bool asyn
 std::atomic<unsigned> sharedAsyncDependenciesQueued{0};
 void QueueSharedAsyncDependencies(void* manager,void* pack,void* parent,int32_t group,int32_t depth,
     bool asynchronous,int32_t priority,void* manifest,const SharedScope& owner,
-    const EiemDemandSharedGraph::Input& input){
+    const EiemDemandSharedGraph::Input& input,void* treeInfo){
   if(depth>=99)return;
   // Read the published edges, including dependencies attached to a reused
   // input by a later request group.
@@ -1312,7 +1447,7 @@ void QueueSharedAsyncDependencies(void* manager,void* pack,void* parent,int32_t 
     if(!original.insert(key).second)continue;
     auto dependency=Ref::Make(SharedGetOrCreate(manager,key,true,sharedApi.proxyLookupInfo),false);
     Require(dependency.Get()&&dependency.Get()!=parent,"matched PFB dependency has no distinct game BundleProxy");
-    Tree(manager,pack,dependency.Get(),group,depth+1,asynchronous,priority,nullptr);
+    Tree(manager,pack,dependency.Get(),group,depth+1,asynchronous,priority,treeInfo);
     void* args[]={parent};Call(sharedApi.proxyRetainBundleRef,dependency.Get(),args);
     ++queued;
   }
@@ -1323,13 +1458,15 @@ void Tree(void* self,void* pack,void* main,int32_t group,int32_t depth,bool asyn
   bool shared=SharedTreeInput(self,main,key,input,&owner,&manifest);auto ordinal=shared?++sharedLoadTreeMatches:0;if(shared&&ordinal<=128)
     Log("[DEMAND-SHARED-TREE-BEGIN] key=%016llX name=%s async=%d group=%d depth=%d",key,input.name.c_str(),int(asynchronous),group,depth);
   SharedDependencyRetainScope retains(main,owner,key,manifest);
-  if(shared&&owner)try{QueueSharedAsyncDependencies(self,pack,main,group,depth,asynchronous,priority,manifest,*owner,input);}
+  if(shared&&owner)try{QueueSharedAsyncDependencies(self,pack,main,group,depth,asynchronous,priority,manifest,*owner,input,info);}
   catch(const std::exception& error){++gaps;Log("[DEMAND-SHARED-GAP] phase=async-tree-edges key=%016llX reason=%s",key,error.what());}
   SharedTreeMetadataScope metadata(manifest,main,owner,input);
   originalTree(self,pack,main,group,depth,asynchronous,priority,info);
   retains.Publish();
   if(shared&&ordinal<=128)Log("[DEMAND-SHARED-TREE-END] key=%016llX name=%s async=%d",key,input.name.c_str(),int(asynchronous));}
+} } // namespace Entry::DemandLoadingProbe
 #include "eiem_entry_demand_prefab_cache.h"
+namespace Entry { namespace DemandLoadingProbe {
 void* AssetTree(void* self,void* asset,int32_t group,bool asynchronous,int32_t priority,void* info){SharedRequestScope scope(EiemDemandDependencyScope::Boundary::AssetTree);
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandAssetTree);
   auto request=DemandLoadingProbe::PrefabAssetRequest(self,asset);
@@ -1369,16 +1506,16 @@ void ReportBoundTextureMips(int frame) noexcept {
      !FullResourceReload::api.textureIds||!FullResourceReload::api.textureById||
      RuntimeShapes::bound.empty())return;
   try {
-    // Inspect one existing binding per sample. The diagnostic never calls
-    // LoadAsset or requests a mip level and keeps no scene objects alive.
+    // Inspect one existing binding per sample using portable unordered_map traversal.
     static void* previous=nullptr;
-    auto it=RuntimeShapes::bound.upper_bound(previous);
+    auto it=previous?RuntimeShapes::bound.find(previous):RuntimeShapes::bound.end();
+    if(it!=RuntimeShapes::bound.end())++it;
     if(it==RuntimeShapes::bound.end())it=RuntimeShapes::bound.begin();
     previous=it->first;
     const auto& binding=it->second;
     auto renderer=binding.renderer.Get();
     if(!RuntimeShapes::Alive(renderer))return;
-    auto material=Ref::Make(RuntimeMaterials::CurrentSlot(renderer),false);
+    auto material=Ref::Make(RendererCompositor::UnwrappedBaseMaterial(renderer),false);
     if(!RuntimeShapes::Alive(material.Get()))return;
     auto ids=Ref::Make(Call(FullResourceReload::api.textureIds,material.Get()),false);
     size_t count=0;
@@ -1494,7 +1631,7 @@ void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const ui
     it=shared->materialVariants.erase(it);++materialCacheEvictions;}else ++it;
   for(auto it=shared->logicalDependencies.begin();it!=shared->logicalDependencies.end();)if(!liveLogicalDependencies.count(it->first)){
     it=shared->logicalDependencies.erase(it);++logicalCacheEvictions;}else ++it;
-  if(roots.empty()){shared->cabKeys.clear();shared->inspectedBundleDirectories.clear();}
+  if(roots.empty()&&shared->planner){shared->planner->cabKeys.clear();shared->planner->inspectedBundleDirectories.clear();}
   std::vector<std::shared_ptr<EiemDemandAuthorResources::Catalog>> catalogs;
   // The generation's Catalogs are shared by all native scopes. Trim only
   // unleased assets even when another target of the same Mod remains alive.
@@ -1584,8 +1721,20 @@ void QueueSharedRetire(const std::shared_ptr<SharedScope>& shared,uint64_t hash)
   sharedRetirementsPending.store(true,std::memory_order_release);
 }
 void ObserveSharedRetire(void* manifest,uint64_t hash) noexcept {
-  if(!sharedInputsEnabled)return;
-  try{if(auto shared=ExistingShared(manifest,hash))QueueSharedRetire(shared,hash);
+  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!MayBeTrackedClearKey(hash))return;
+  try{
+    auto shared=ExistingShared(manifest,hash);
+    if(!shared)return;
+    bool tracked=shared->graph.Contains(hash);
+    if(!tracked){
+      uint64_t alias=0;
+      if(PublishedRootAlias(*shared,hash,alias))tracked=true;
+    }
+    if(!tracked){
+      std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
+      tracked=shared->activeAuthorProxies.count(hash)!=0;
+    }
+    if(tracked)QueueSharedRetire(shared,hash);
   }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=retire-observation reason=%s",e.what());}
    catch(...){Log("[DEMAND-LIFETIME-GAP] phase=retire-observation reason=unknown");}
 }
@@ -1608,12 +1757,21 @@ void Watchdog() noexcept {
   }catch(const std::exception& e){Log("[DEMAND-SHARED-WATCHDOG-GAP] reason=%s",e.what());}
    catch(...){Log("[DEMAND-SHARED-WATCHDOG-GAP] reason=unknown");}
 }
-struct GroupSource {
-  uint64_t key=0,offset=0,length=0;std::string name,physical;
-  std::shared_ptr<R::File> file;std::unique_ptr<R::Reader> reader;
-};
 struct DependencyGroup {
   std::shared_ptr<Manifest> manifest;std::shared_ptr<SharedScope> shared;void* prototype=nullptr;uint64_t root=0,consumer=0;
+  bool poolSources=false;
+  ~DependencyGroup() noexcept {
+    // Release cabs first so GroupSource refcounts drop to 1 before returning to pooledSources!
+    cabs.clear();
+    if(poolSources&&manifest&&manifest->meshRoutes){
+      try{
+        auto& routes=*manifest->meshRoutes;
+        for(auto& [k,src]:sources){
+          if(src&&src.use_count()==1)routes.ReturnSource(std::move(src));
+        }
+      }catch(...){}
+    }
+  }
   const char* phase="group-initialization";
   uint64_t openingKey=0;std::string openingName;
   std::unique_lock<std::mutex>* scopeTransaction=nullptr;
@@ -1641,12 +1799,13 @@ struct DependencyGroup {
   std::set<Identity> usedLogicalDependencies;
   size_t headerReads=0,materials=0;
   std::optional<uint64_t> metadataLeaf;
+  bool useHeapList=false;
   void Stage(const char* value,uint64_t key=0){phase=value;if(shared){shared->activePhase.store(value,std::memory_order_relaxed);if(key)shared->activeKey.store(key,std::memory_order_relaxed);}}
   const std::vector<uint64_t>& Native(uint64_t key){
     auto found=native.find(key);if(found!=native.end())return found->second;
     std::vector<uint64_t> dependencies;
     if(!shared->graph.Native(key,dependencies)){
-      bool complete=false;dependencies=NativeDependencies(manifest->object.Get(),key,prototype,complete);
+      bool complete=false;dependencies=NativeDependencies(manifest->object.Get(),key,prototype,complete,useHeapList);
       if(!complete)incompleteNative.insert(key);
     }
     return native.emplace(key,std::move(dependencies)).first->second;
@@ -1655,7 +1814,9 @@ struct DependencyGroup {
     static const std::vector<uint64_t> empty;
     if(!key||!StartupDependencies::originalDirect)return empty;
     auto found=directNative.find(key);if(found!=directNative.end())return found->second;
-    auto list=prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest->object.Get());
+    auto list=(useHeapList&&StartupDependencies::CanNewHeapList())
+        ?StartupDependencies::NewHeapList()
+        :(prototype?StartupDependencies::NewList(prototype):StartupDependencies::NewListForManifest(manifest->object.Get()));
     if(!StartupDependencies::originalDirect(manifest->object.Get(),key,list.Get(),StartupDependencies::api.directInfo))return empty;
     return directNative.emplace(key,StartupDependencies::ReadList(list.Get())).first->second;
   }
@@ -1685,18 +1846,51 @@ struct DependencyGroup {
   }
   std::shared_ptr<GroupSource> Open(uint64_t key){auto prior=sources.find(key);if(prior!=sources.end())return prior->second;
     EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandOpen);
-    openingKey=key;openingName.clear();auto failure=shared->preparationFailures.find(key);if(failure!=shared->preparationFailures.end())std::rethrow_exception(failure->second);auto source=std::make_shared<GroupSource>();source->key=key;
-    Stage("open-bundle-name",key);void* args[]={&key};source->name=String(Call(StartupDependencies::api.bundleName,manifest->object.Get(),args));openingName=source->name;
-    Stage("open-vfs-singleton");auto vfs=Call(sharedApi.vfsInstance);Require(vfs,"shared native VFS singleton absent");
-    auto label=Ref::Make(il2cpp_string_new(("Data/Bundles/Windows/"+source->name).c_str()),false);Bytes info(sharedApi.infoSize);void* query[]={label.Get(),info.data()};
-    Stage("query-vfs-entry");Require(RuntimeShapes::Scalar<unsigned char>(sharedApi.vfsQuery,vfs,query),"requested native dependency has no VFS entry: "+source->name);
-    Stage("read-vfs-range");
-    memcpy(&source->offset,info.data()+sharedApi.offset,sharedApi.offsetWidth);memcpy(&source->length,info.data()+sharedApi.length,sharedApi.lengthWidth);
-    Require(source->length&&source->length<=SIZE_MAX&&source->offset<=INT64_MAX,"requested native dependency VFS range differs");
-    using StringGetter=void*(*)(void*,void*);using BoolGetter=unsigned char(*)(void*,void*);
-    Stage("check-vfs-encryption");Require(!((BoolGetter)((MInfo*)sharedApi.vfsEncrypted)->mp)(info.data(),sharedApi.vfsEncrypted),"encrypted VFS dependency requires the game's decoded input boundary");
-    Stage("resolve-vfs-physical-path");
-    source->physical=String(((StringGetter)((MInfo*)sharedApi.vfsPhysical)->mp)(info.data(),sharedApi.vfsPhysical));
+    auto& planner=shared->Planner();
+    openingKey=key;openingName.clear();auto failure=planner.preparationFailures.find(key);if(failure!=planner.preparationFailures.end())std::rethrow_exception(failure->second);
+    if(auto pooled=manifest&&manifest->meshRoutes?manifest->meshRoutes->AcquireSource(key):nullptr){
+      openingName=pooled->name;
+      for(size_t i=0;i<pooled->reader->directory.members.size();++i){
+        const auto& member=pooled->reader->directory.members[i];
+        if(member.flags&4){
+          cabs.emplace(member.name,std::make_pair(pooled,i));
+          planner.cabKeys.emplace(member.name,key);
+        }
+      }
+      planner.inspectedBundleDirectories.insert(key);
+      sources.emplace(key,pooled);return pooled;
+    }
+    auto source=std::make_shared<GroupSource>();source->key=key;
+    NativeMeshRoutes::CachedVfsEntry sharedVfs{};
+    if(auto vfsIt=planner.vfsEntries.find(key);vfsIt!=planner.vfsEntries.end()){
+      source->name=vfsIt->second.name;openingName=source->name;
+      source->physical=vfsIt->second.physical;
+      source->offset=vfsIt->second.offset;
+      source->length=vfsIt->second.length;
+    }else if(manifest->meshRoutes&&manifest->meshRoutes->ReadVfs(key,sharedVfs)){
+      source->name=sharedVfs.name;openingName=source->name;
+      source->physical=sharedVfs.physical;
+      source->offset=sharedVfs.offset;
+      source->length=sharedVfs.length;
+      if(planner.vfsEntries.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+        planner.vfsEntries.emplace(key,SharedScope::CachedVfsEntry{source->name,source->physical,source->offset,source->length});
+    }else{
+      Stage("open-bundle-name",key);void* args[]={&key};source->name=String(Call(StartupDependencies::api.bundleName,manifest->object.Get(),args));openingName=source->name;
+      Stage("open-vfs-singleton");auto vfs=Call(sharedApi.vfsInstance);Require(vfs,"shared native VFS singleton absent");
+      auto label=Ref::Make(il2cpp_string_new(("Data/Bundles/Windows/"+source->name).c_str()),false);Bytes info(sharedApi.infoSize);void* query[]={label.Get(),info.data()};
+      Stage("query-vfs-entry");Require(RuntimeShapes::Scalar<unsigned char>(sharedApi.vfsQuery,vfs,query),"requested native dependency has no VFS entry: "+source->name);
+      Stage("read-vfs-range");
+      memcpy(&source->offset,info.data()+sharedApi.offset,sharedApi.offsetWidth);memcpy(&source->length,info.data()+sharedApi.length,sharedApi.lengthWidth);
+      Require(source->length&&source->length<=SIZE_MAX&&source->offset<=INT64_MAX,"requested native dependency VFS range differs");
+      using StringGetter=void*(*)(void*,void*);using BoolGetter=unsigned char(*)(void*,void*);
+      Stage("check-vfs-encryption");Require(!((BoolGetter)((MInfo*)sharedApi.vfsEncrypted)->mp)(info.data(),sharedApi.vfsEncrypted),"encrypted VFS dependency requires the game's decoded input boundary");
+      Stage("resolve-vfs-physical-path");
+      source->physical=String(((StringGetter)((MInfo*)sharedApi.vfsPhysical)->mp)(info.data(),sharedApi.vfsPhysical));
+      if(planner.vfsEntries.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+        planner.vfsEntries.emplace(key,SharedScope::CachedVfsEntry{source->name,source->physical,source->offset,source->length});
+      if(manifest->meshRoutes)
+        manifest->meshRoutes->RememberVfs(key,NativeMeshRoutes::CachedVfsEntry{source->name,source->physical,source->offset,source->length});
+    }
     Stage("open-vfs-file");source->file=std::make_shared<R::File>(std::filesystem::u8path(source->physical),source->offset);Require(source->length<=source->file->Size(),"native dependency exceeds VFS backing file");
     Stage("parse-native-directory");R::Limits limits;limits.blockBytes=8*1024*1024;limits.metadataBytes=8*1024*1024;limits.fieldBytes=4*1024*1024;limits.cacheBytes=1024*1024;limits.readBytes=32*1024*1024;
     auto file=source->file;
@@ -1709,25 +1903,25 @@ struct DependencyGroup {
         key,source->name.c_str(),error.what());
       throw;
     }
-    const bool firstInspection=!shared->inspectedBundleDirectories.count(key);
+    const bool firstInspection=!planner.inspectedBundleDirectories.count(key);
     if(firstInspection)source->file->VerifyStable();
     // Validate the entire directory before publishing a candidate's CABs.
     Stage("index-native-cabs");
     for(const auto& member:source->reader->directory.members)if(member.flags&4){
       auto local=cabs.find(member.name);
       Require(local==cabs.end()||local->second.first->key==key,"native CAB belongs to multiple requested bundles");
-      auto prior=shared->cabKeys.find(member.name);
-      Require(prior==shared->cabKeys.end()||prior->second==key,"native CAB changed requested bundle within one manifest generation");
+      auto prior=planner.cabKeys.find(member.name);
+      Require(prior==planner.cabKeys.end()||prior->second==key,"native CAB changed requested bundle within one manifest generation");
     }
     Stage("register-native-cabs");
     for(size_t i=0;i<source->reader->directory.members.size();++i){const auto& member=source->reader->directory.members[i];if(!(member.flags&4))continue;
-      cabs.emplace(member.name,std::make_pair(source,i));shared->cabKeys.emplace(member.name,key);}
-    if(firstInspection){
-      std::lock_guard<std::mutex> lock(manifest->meshRoutes->mutex);
-      for(const auto& member:source->reader->directory.members)if((member.flags&4)&&manifest->meshRoutes->cabHints.size()<4096)
-        manifest->meshRoutes->cabHints.try_emplace(member.name,key);
+      cabs.emplace(member.name,std::make_pair(source,i));planner.cabKeys.emplace(member.name,key);}
+    if(firstInspection&&manifest->meshRoutes){
+      std::vector<std::string> memberCabs;
+      for(const auto& member:source->reader->directory.members)if(member.flags&4)memberCabs.push_back(member.name);
+      manifest->meshRoutes->RememberBundleCabs(key,memberCabs);
     }
-    shared->inspectedBundleDirectories.insert(key);
+    planner.inspectedBundleDirectories.insert(key);
     Stage("cache-vfs-input");sources.emplace(key,source);++headerReads;return source;
   }
   std::pair<std::shared_ptr<GroupSource>,size_t> DependencySource(const std::string& cab,uint64_t sourceBundle=0){Stage("resolve-native-dependency-source");
@@ -1745,7 +1939,8 @@ struct DependencyGroup {
       auto known=manifest->meshRoutes->cabHints.find(cab);
       if(known!=manifest->meshRoutes->cabHints.end())hint=known->second;
     }
-    auto found=EiemDemandDependencySource::Resolve(cab,candidates,cabs,shared->cabKeys,shared->inspectedBundleDirectories,
+    auto& planner=shared->Planner();
+    auto found=EiemDemandDependencySource::Resolve(cab,candidates,cabs,planner.cabKeys,planner.inspectedBundleDirectories,
       [&]()->const auto&{return DirectNative(sourceBundle);},[&](uint64_t key){
       Stage("open-dependency-source-candidate",key);Open(key);Stage("lookup-dependency-source-cab",key);},hint);
     if(found!=cabs.end()){Native(found->second.first->key);Stage("native-dependency-source-ready");return found->second;}
@@ -1754,8 +1949,9 @@ struct DependencyGroup {
   uint64_t DependencyKey(const std::string& cab,uint64_t sourceBundle=0){
     auto local=cabs.find(cab);
     if(local!=cabs.end()){auto key=local->second.first->key;Native(key);return key;}
-    auto known=shared->cabKeys.find(cab);
-    if(known!=shared->cabKeys.end()){
+    auto& planner=shared->Planner();
+    auto known=planner.cabKeys.find(cab);
+    if(known!=planner.cabKeys.end()){
       const auto key=known->second;
       auto contains=[key](const auto& values){return std::find(values.begin(),values.end(),key)!=values.end();};
       if(contains(keys)||std::any_of(native.begin(),native.end(),[&](const auto& row){return contains(row.second);})){
@@ -1768,9 +1964,10 @@ struct DependencyGroup {
     std::vector<uint64_t> result{root};for(auto key:keys)if(key!=root&&routed.count(key))result.push_back(key);return result;
   }
   void RememberMeshSources(uint64_t key,EiemDemandTargetLookup::Inspection& inspection){
-    if(shared->meshSourceLinks.count(key))return;
+    auto& planner=shared->Planner();
+    if(planner.meshSourceLinks.count(key))return;
     auto source=Open(key);auto links=inspection.MeshSources(*source->reader);source->file->VerifyStable();
-    shared->meshSourceLinks.emplace(key,std::move(links));
+    planner.meshSourceLinks.emplace(key,std::move(links));
   }
   NativeMeshRoutes::Addresses FindTarget(EiemDemandTargetLookup::Inspection& inspection,uint64_t key,const Identity& identity){
     auto source=Open(key);std::set<uint64_t> carriers{key};
@@ -1788,15 +1985,16 @@ struct DependencyGroup {
   NativeMeshRoutes::Addresses ConfirmTarget(EiemDemandTargetLookup::Inspection& inspection,uint64_t candidate,const Identity& identity){
     auto addresses=manifest->meshRoutes->Read(identity,candidate);
     if(!addresses.empty()||!candidate||std::find(keys.begin(),keys.end(),candidate)==keys.end())return addresses;
-    if(shared->meshCandidateMisses.count({candidate,identity})||shared->targetDiscoveryBudgetFailures.count(candidate)||
-       shared->preparationFailures.count(candidate))return {};
+    auto& planner=shared->Planner();
+    if(planner.meshCandidateMisses.count({candidate,identity})||planner.targetDiscoveryBudgetFailures.count(candidate)||
+       planner.preparationFailures.count(candidate))return {};
     try{
       addresses=FindTarget(inspection,candidate,identity);
       if(!addresses.empty())manifest->meshRoutes->Remember(identity,candidate,addresses);
-      else shared->meshCandidateMisses.emplace(candidate,identity);
+      else if(planner.meshCandidateMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)planner.meshCandidateMisses.emplace(candidate,identity);
       return addresses;
     }catch(const R::InspectionBudgetExceeded& error){
-      shared->targetDiscoveryBudgetFailures.insert(candidate);
+      planner.targetDiscoveryBudgetFailures.insert(candidate);
       Log("[DEMAND-TARGET-DISCOVERY-GAP] bundle=%016llX reason=%s originalInputPreserved=1 failureCachedForManifest=1",candidate,error.what());
     }catch(const std::exception& error){
       Log("[DEMAND-TARGET-CANDIDATE-GAP] bundle=%016llX reason=%s retryable=1",candidate,error.what());
@@ -1805,10 +2003,11 @@ struct DependencyGroup {
   }
   template<class Visit>bool WalkMeshSources(std::vector<uint64_t> pending,Visit&& visit){
     bool complete=true;std::set<uint64_t> visited;
+    auto& planner=shared->Planner();
     for(size_t i=0;i<pending.size();++i){const auto key=pending[i];if(!visited.insert(key).second)continue;
       if(!visit(key))complete=false;
-      auto links=shared->meshSourceLinks.find(key);
-      if(links==shared->meshSourceLinks.end()){complete=false;continue;}
+      auto links=planner.meshSourceLinks.find(key);
+      if(links==planner.meshSourceLinks.end()){complete=false;continue;}
       for(const auto& cab:links->second)try{
         auto dependency=DependencyKey(cab,key);
         if(std::find(keys.begin(),keys.end(),dependency)==keys.end())keys.push_back(dependency);
@@ -1840,7 +2039,7 @@ struct DependencyGroup {
     auto byPathAndAsset=[&](){std::fill(info.begin(),info.end(),static_cast<unsigned char>(0));
       auto path=Ref::Make(il2cpp_string_new(identity.path.c_str()),false),name=Ref::Make(il2cpp_string_new(identity.asset.c_str()),false);
       void* args[]={path.Get(),info.data(),name.Get()};return RuntimeShapes::Scalar<unsigned char>(api.subLookup,manifest->object.Get(),args)!=0;};
-    bool found=EiemLogicalAssetLookup::Find(identity.path,byPath,byPathAndAsset);
+    bool found=EiemLogicalAssetLookup::Find(identity.path,identity.asset,byPath,byPathAndAsset);
     if(!found&&!sourcePrefab.empty()){lookupPath=sourcePrefab;found=byPath();}
     Require(found,"declared game dependency logical path is absent: "+identity.path);
     if(schedulingPack.empty())schedulingPack=info;
@@ -1918,7 +2117,30 @@ struct DependencyGroup {
     auto& reader=*source->second.first->reader;const auto& layout=targetInspection.Layout(reader,reader.directory.members.at(source->second.second));
     auto file=source->second.first->file;auto extent=size_t(source->second.first->length);
     auto lease=[file,extent](size_t at,unsigned char* output,size_t size){Require(at<=extent&&size<=extent-at,"current Texture source range exceeds Bundle");file->ReadAt(at,output,size);};
-    return EiemDemandTextureBuild::Build(texture,reader,source->second.second,layout,binding.reference.second,std::move(lease));
+    auto built=EiemDemandTextureBuild::Build(texture,reader,source->second.second,layout,binding.reference.second,std::move(lease));
+    if(built&&built->input&&!built->contentHash.empty()){
+      EiemDemandSharedGraph::Input prior;
+      const auto sharedName=shared->bundleNamespace.ResourceName(Q::Name(built->cab));
+      if(shared->graph.Find(Key(sharedName),prior)&&prior.texture&&prior.texture->input&&
+         prior.texture->cab==built->cab&&prior.texture->id==built->id&&
+         prior.texture->contentHash==built->contentHash&&
+         prior.texture->input->Size()==built->input->Size()){
+        // Reuse the already-published canonical View across characters/slots/Mods,
+        // closing this consumer's duplicate DDS snapshot handle while keeping its
+        // own logical `source` metadata intact for dependency retention.
+        auto sharedTex=std::make_shared<EiemDemandAuthorResources::Texture>(texture);
+        sharedTex->cab=prior.texture->cab;
+        sharedTex->id=prior.texture->id;
+        sharedTex->name=built->name;
+        sharedTex->input=prior.texture->input;
+        sharedTex->contentHash=prior.texture->contentHash;
+        sharedTex->nativeMipStreaming=prior.texture->nativeMipStreaming;
+        sharedTex->metadataReadBytes=built->metadataReadBytes;
+        sharedTex->dds.reset();
+        return sharedTex;
+      }
+    }
+    return built;
   }
   bool MatchMaterialSlot(const NativeReference& slot,const std::set<Identity>& allowed){
     if(!EiemDemandTargetLookup::Inspection::GameBundleSource(slot.first))return false;
@@ -1966,6 +2188,11 @@ struct DependencyGroup {
       EiemRuntimeAuthorDirectory::NativeDependency declaration;
       declaration.logical=logical;declaration.classId=21;
       const auto current=ResolveLogicalDependency(declaration,sourcePrefab,false);
+      std::string cachedMatShader;
+      if(manifest->meshRoutes&&manifest->meshRoutes->ReadMaterialShaderName(current.bundle,current.reference.second,cachedMatShader)){
+        if(cachedMatShader.empty()||dissolveShaders.count(cachedMatShader))return true;
+        continue;
+      }
       auto [source,index]=DependencySource(current.reference.first,current.bundle);
       const auto& member=source->reader->directory.members.at(index);
       const auto& layout=targetInspection.Layout(*source->reader,member);
@@ -1974,40 +2201,44 @@ struct DependencyGroup {
       const auto ref=NullableReference(type,fields.at("m_Shader"),layout,member.name);
       if(!ref.second)return true;
       auto [shader,shaderIndex]=DependencySource(ref.first,source->key);
-      const auto& shaderMember=shader->reader->directory.members.at(shaderIndex);
-      const auto& shaderLayout=targetInspection.Layout(*shader->reader,shaderMember);
-      const auto& shaderObject=shaderLayout.objects.at(ref.second);
-      const auto& shaderType=shaderLayout.types.at(shaderObject.type);
-      if(shaderType.classId!=48)return true;
-      auto& reader=*shader->reader;
-      const auto start=AddSize(shaderMember.offset,shaderObject.offset);
-      R::Reader::Cursor cursor{reader,start,AddSize(start,shaderObject.size),start};
       std::string name;
-      auto readName=[&]{
-        auto size=cursor.Count();auto offset=cursor.position;cursor.Skip(size);
-        auto bytes=reader.ReadAt(offset,size,4096);
-        name.assign(bytes.begin(),bytes.end());
-      };
-      for(auto field:shaderType.nodes.front().children){
-        const auto& node=shaderType.nodes.at(field);
-        if(node.name=="m_ParsedForm"){
-          name.clear();
-          for(auto child:node.children){
-            if(shaderType.nodes.at(child).name=="m_Name"){readName();break;}
-            R::Reader::Skip(shaderType,child,cursor);
+      if(!manifest->meshRoutes||!manifest->meshRoutes->ReadShaderName(shader->key,ref.second,name)){
+        const auto& shaderMember=shader->reader->directory.members.at(shaderIndex);
+        const auto& shaderLayout=targetInspection.Layout(*shader->reader,shaderMember);
+        const auto& shaderObject=shaderLayout.objects.at(ref.second);
+        const auto& shaderType=shaderLayout.types.at(shaderObject.type);
+        if(shaderType.classId!=48)return true;
+        auto& reader=*shader->reader;
+        const auto start=AddSize(shaderMember.offset,shaderObject.offset);
+        R::Reader::Cursor cursor{reader,start,AddSize(start,shaderObject.size),start};
+        auto readName=[&]{
+          auto size=cursor.Count();auto offset=cursor.position;cursor.Skip(size);
+          auto bytes=reader.ReadAt(offset,size,4096);
+          name.assign(bytes.begin(),bytes.end());
+        };
+        for(auto field:shaderType.nodes.front().children){
+          const auto& node=shaderType.nodes.at(field);
+          if(node.name=="m_ParsedForm"){
+            name.clear();
+            for(auto child:node.children){
+              if(shaderType.nodes.at(child).name=="m_Name"){readName();break;}
+              R::Reader::Skip(shaderType,child,cursor);
+            }
+            break;
           }
-          break;
+          if(node.name=="m_Name"){
+            readName();cursor.Skip((size_t(0)-(cursor.position-start))&3);
+          }else R::Reader::Skip(shaderType,field,cursor);
         }
-        if(node.name=="m_Name"){
-          readName();cursor.Skip((size_t(0)-(cursor.position-start))&3);
-        }else R::Reader::Skip(shaderType,field,cursor);
+        if(manifest->meshRoutes&&!name.empty())manifest->meshRoutes->RememberShaderName(shader->key,ref.second,name);
       }
+      if(manifest->meshRoutes&&!name.empty())manifest->meshRoutes->RememberMaterialShaderName(current.bundle,current.reference.second,name);
       if(name.empty()||dissolveShaders.count(name))return true;
     }catch(const std::exception&){return true;}
     return false;
   }
   EiemNativeStandaloneInput::Input MaterialInput(const EiemDemandAuthorResources::Material& material,
-      const NativeReference& shadowSlot={},bool scoped=false){
+      const NativeReference& shadowSlot={},bool scoped=false,bool clampShadowQueue=false){
     // Resolve the declared source Material in the current game's manifest,
     // then edit that serialized object before the game's normal creation.
     EiemRuntimeAuthorDirectory::NativeDependency logical;logical.logical=material.declaration.source;logical.classId=21;
@@ -2043,6 +2274,15 @@ struct DependencyGroup {
       const auto slotInfo=inspect(original,originalIndex,shadowSlot);
       if(donorInfo.first.second&&donorInfo.first==slotInfo.first)
         shadowQueue=M::LegacyShadowQueue(queued,donorInfo.second,slotInfo.second);
+      if(shadowQueue)cacheKey+="\nshadow.queue="+std::to_string(*shadowQueue);
+    }else if(clampShadowQueue&&(queued<0||queued>M::geometryLastQueue)){
+      Open(binding.bundle);
+      auto [donor,index]=DependencySource(binding.reference.first,binding.bundle);
+      auto& reader=*donor->reader;const auto& member=reader.directory.members.at(index);
+      const auto& layout=targetInspection.Layout(reader,member);
+      auto fields=reader.Fields(member,layout,binding.reference.second,{"m_CustomRenderQueue"});
+      const int32_t donorQueue=int32_t(Integer(fields.at("m_CustomRenderQueue")));
+      shadowQueue=M::LegacyShadowQueue(queued,donorQueue,-1);
       if(shadowQueue)cacheKey+="\nshadow.queue="+std::to_string(*shadowQueue);
     }
     usedMaterials.insert(cacheKey);
@@ -2086,8 +2326,9 @@ struct DependencyGroup {
     // Reuse the whole published declaration, not just its payload pointer.
     EiemDemandSharedGraph::Input prior;
     if(shared->graph.Find(input.key,prior)){
+      const auto priorSrc=prior.SourceView();
       Require(prior.versionedRoot&&prior.name==input.name&&prior.cab==input.cab&&prior.observationScope==input.observationScope&&
-        (prior.sourceView?prior.sourceView:prior.view)==input.view,
+        (priorSrc==input.view||prior.view==input.view),
         "cached native root declaration differs from its published view");
       Require(edgesForRoot==edges.end()||input.dependencies==prior.dependencies,
         "cached native root authored dependencies changed within one manifest generation");
@@ -2104,7 +2345,7 @@ struct DependencyGroup {
     for(const auto& row:result.inputs)authored.emplace(row.first,Input(row.first,row.second.view));
     for(const auto& row:result.inputs){Stage("build-native-material-dependency-edges");auto& output=authored.at(row.first);
       EiemDemandSharedGraph::Input published;
-      if(shared->graph.Find(output.key,published)&&published.sourceView==row.second.view){
+      if(shared->graph.Find(output.key,published)&&published.sourceViewWeak.lock()==row.second.view){
         output.dependencies=published.dependencies;
         for(auto key:output.dependencies){EiemDemandSharedGraph::Input dependency;if(!shared->graph.Find(key,dependency))Native(key);}
         continue;
@@ -2132,18 +2373,28 @@ struct DependencyGroup {
     if(!record.token)return false;
     // The carrier can be revisited before this group's views are published.
     if(pendingTokens.count(record.token))return true;
-    std::lock_guard<std::mutex> lock(mutex);auto found=preparedInputs.find(record.token);
-    if(found!=preparedInputs.end()&&found->second->ready){
-        if(found->second->blocked&&found->second->failure)std::rethrow_exception(found->second->failure);
-        Require(!found->second->blocked,"requested native dependency has a failed preparation");
-        usedMods.insert(found->second->usedMods.begin(),found->second->usedMods.end());usedMaterials.insert(found->second->usedMaterials.begin(),found->second->usedMaterials.end());
-        usedLogicalDependencies.insert(found->second->usedLogicalDependencies.begin(),found->second->usedLogicalDependencies.end());
-        if(verdict==Q::Candidate::Target||verdict==Q::Candidate::Yes)
-          EiemDemandSharedGraph::ReusePreparedRootView(prepared,record.token,found->second->ready,
-            found->second->blocked,found->second->view);
-        return true;
+    std::shared_ptr<const EiemInputSpanView::View> reusableView;
+    {
+      std::lock_guard<std::mutex> lock(mutex);auto found=preparedInputs.find(record.token);
+      if(found==preparedInputs.end()||!found->second->ready)return false;
+      if(found->second->blocked&&found->second->failure)std::rethrow_exception(found->second->failure);
+      Require(!found->second->blocked,"requested native dependency has a failed preparation");
+      if(verdict==Q::Candidate::Target||verdict==Q::Candidate::Yes){
+        reusableView=found->second->view?found->second->view:found->second->weakView.lock();
+        if(!reusableView){
+          uint64_t alias=0;EiemDemandSharedGraph::Input committed;
+          if(shared->bundleNamespace.Alias(record.bundle,alias)&&shared->graph.Find(alias,committed))
+            reusableView=committed.SourceView();
+        }
+        if(!reusableView)return false;
+      }
+      usedMods.insert(found->second->usedMods.begin(),found->second->usedMods.end());
+      usedMaterials.insert(found->second->usedMaterials.begin(),found->second->usedMaterials.end());
+      usedLogicalDependencies.insert(found->second->usedLogicalDependencies.begin(),found->second->usedLogicalDependencies.end());
     }
-    return false;
+    if(verdict==Q::Candidate::Target||verdict==Q::Candidate::Yes)
+      EiemDemandSharedGraph::ReusePreparedRootView(prepared,record.token,true,false,reusableView);
+    return true;
   }
   Q::Record Prepare(uint64_t key,Q::Candidate verdict){
     auto previous=registry.Find(manifest->serial,key);
@@ -2186,12 +2437,18 @@ void CommitDependencyInputs(DependencyGroup& group){
     std::vector<EiemDemandSharedGraph::Input*> unpublished;
     auto generationNames=shared->generationNames;
     for(auto& input:group.inputs){
-      auto source=input.sourceView?input.sourceView:input.view;
+      auto source=input.SourceView();
       if(input.versionedRoot)versionedRoots.push_back(source);
       EiemDemandSharedGraph::Input prior;
       if(shared->graph.Find(input.key,prior)){
-        auto previous=prior.sourceView?prior.sourceView:prior.view;
-        Require((source==previous||EiemInputSpanView::SameBytes(*source,*previous))&&
+        auto previous=prior.SourceView();
+        const bool sameContentAddressedTexture=input.texture&&prior.texture&&
+          !input.texture->contentHash.empty()&&
+          input.texture->cab==prior.texture->cab&&input.texture->id==prior.texture->id&&
+          input.texture->contentHash==prior.texture->contentHash&&
+          source->Size()==previous->Size();
+        Require((source==previous||input.view==prior.view||sameContentAddressedTexture||
+                 EiemInputSpanView::SameBytes(*source,*previous))&&
           input.dependencies==prior.dependencies,"cached native generation input changed");
         const bool promoteConsumer=prior.carrierOnly&&!input.carrierOnly;
         input=std::move(prior);
@@ -2212,6 +2469,16 @@ void CommitDependencyInputs(DependencyGroup& group){
     for(const auto& input:group.inputs)groupByKey.emplace(input.key,&input);
     const auto scriptPreloads=unpublished.empty()?EiemNativeGenerationIdentity::ScriptPreloads{}:
       EiemNativeGenerationIdentity::CollectScriptPreloads(versionedRoots);
+    struct IsolateJob {
+      EiemDemandSharedGraph::Input* input=nullptr;
+      EiemNativeGenerationIdentity::View unisolated;
+      EiemNativeGenerationIdentity::Names localNames;
+      std::set<uint64_t> isolatedSources;
+      EiemNativeGenerationIdentity::View result;
+      std::exception_ptr error;
+    };
+    std::vector<IsolateJob> isolateJobs;
+    isolateJobs.reserve(unpublished.size());
     for(auto* pending:unpublished){
       auto& input=*pending;
       if(!input.versionedRoot){
@@ -2222,8 +2489,7 @@ void CommitDependencyInputs(DependencyGroup& group){
       // input's reachable graph dependencies. Unmatched native Bundles (such as
       // a shared FBX carrying unmodified LOD0 eyes for a UIModel while a
       // postmodel modifies its LOD1-3 meshes) must keep their original CAB.
-      EiemNativeGenerationIdentity::Names localNames;
-      std::set<uint64_t> isolatedSources;
+      IsolateJob job;job.input=pending;
       std::set<uint64_t> visited;
       std::vector<uint64_t> work{input.key};
       for(size_t wi=0;wi<work.size();++wi){
@@ -2235,11 +2501,11 @@ void CommitDependencyInputs(DependencyGroup& group){
         else if(shared->graph.Find(curKey,liveNode))node=&liveNode;
         if(node){
           for(const auto& row:node->memberNames){
-            auto inserted=localNames.emplace(row);
+            auto inserted=job.localNames.emplace(row);
             Require(inserted.second||inserted.first->second==row.second,"local native generation member mapping changed");
           }
           if(input.versionedRoot&&node->versionedRoot&&node->key!=input.key&&node->categorySource)
-            isolatedSources.insert(node->categorySource);
+            job.isolatedSources.insert(node->categorySource);
           work.insert(work.end(),node->dependencies.begin(),node->dependencies.end());
         }
         if(auto edgeIt=group.edges.find(curKey);edgeIt!=group.edges.end())
@@ -2247,12 +2513,40 @@ void CommitDependencyInputs(DependencyGroup& group){
         auto graphEdges=shared->graph.Edges(curKey);
         work.insert(work.end(),graphEdges.begin(),graphEdges.end());
       }
-      for(const auto& row:group.privateMembers)localNames.insert_or_assign(row.first,row.second);
-      const EiemNativeGenerationIdentity::PathNames isolatedPaths(localNames);
-      input.sourceView=input.view;
-      input.view=EiemNativeGenerationIdentity::Isolate(input.sourceView,isolatedPaths,input.name,scriptPreloads);
-      input.generationIsolated=true;
-      input.isolatedNativeSources=std::move(isolatedSources);
+      for(const auto& row:group.privateMembers)job.localNames.insert_or_assign(row.first,row.second);
+      job.unisolated=std::move(input.view);
+      isolateJobs.push_back(std::move(job));
+    }
+    auto runIsolate=[&](size_t idx){
+      auto& job=isolateJobs[idx];
+      try{
+        const EiemNativeGenerationIdentity::PathNames isolatedPaths(job.localNames);
+        job.result=EiemNativeGenerationIdentity::Isolate(job.unisolated,isolatedPaths,job.input->name,scriptPreloads);
+      }catch(...){job.error=std::current_exception();}
+    };
+    if(isolateJobs.size()>=2){
+      const size_t workers=(std::min)(size_t(4),isolateJobs.size());
+      std::atomic<size_t> nextIdx{0};
+      std::vector<std::thread> threads;
+      threads.reserve(workers-1);
+      for(size_t w=1;w<workers;++w){
+        threads.emplace_back([&]{for(;;){const size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);if(i>=isolateJobs.size())break;runIsolate(i);}});
+      }
+      for(;;){const size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);if(i>=isolateJobs.size())break;runIsolate(i);}
+      for(auto& th:threads)th.join();
+    }else if(isolateJobs.size()==1){
+      runIsolate(0);
+    }
+    for(auto& job:isolateJobs){
+      if(job.error){
+        // Restore moved views before rethrowing so failure recovery stays clean.
+        for(auto& j:isolateJobs)if(!j.input->view&&j.unisolated)j.input->view=std::move(j.unisolated);
+        std::rethrow_exception(job.error);
+      }
+      job.input->sourceViewWeak=job.unisolated;
+      job.input->view=std::move(job.result);
+      job.input->generationIsolated=true;
+      job.input->isolatedNativeSources=std::move(job.isolatedSources);
     }
     group.Stage("commit-shared-graph");
     std::map<uint64_t,uint64_t> stagedVfsRoutes;
@@ -2273,6 +2567,22 @@ void CommitDependencyInputs(DependencyGroup& group){
     for(const auto& row:stagedRouteIndex){auto prior=sharedVfsRouteIndex.find(row.first);
       if(prior!=sharedVfsRouteIndex.end())Require(prior->second.owner.lock()==shared&&prior->second.key==row.second.key,
         "author VFS path hash collision across manifests");}
+    // Register lock-free Bloom filters BEFORE publishing into shared->graph / sharedVfsRouteIndex
+    // so concurrent hooks can never miss a published synthetic/edge/VFS key.
+    for(const auto& input:group.inputs){
+      sharedKeyFilter.Add(input.key);
+      if(!input.dependencies.empty()){
+        edgeSourceFilter.Add(input.key);
+        for(auto dep:input.dependencies)reverseTargetFilter.Add(dep);
+      }
+    }
+    for(const auto& row:group.edges){
+      if(!row.second.empty()){
+        edgeSourceFilter.Add(row.first);
+        for(auto dep:row.second)reverseTargetFilter.Add(dep);
+      }
+    }
+    for(const auto& row:stagedVfsRoutes)vfsHashFilter.Add(row.first);
     if(group.incompleteNative.empty())shared->graph.Commit(group.inputs,group.edges,group.native);
     else{
       // Keep a synthetic input's inherited edges, but never reuse a failed
@@ -2329,7 +2639,9 @@ struct EffectResourceLease {
  }
 };
 using EffectLease=std::shared_ptr<EffectResourceLease>;
+} } // namespace Entry::DemandLoadingProbe
 #include "eiem_entry_demand_material_switch.h"
+namespace Entry { namespace DemandLoadingProbe {
 EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
     const std::vector<std::shared_ptr<const EiemInputSpanView::View>>& sourceViews,const std::string& contextPath={}){
  Require((effect.unifiedResources||!effect.authorResources.empty())&&sourceViews.size()==effect.bundles.size(),"effect author resource preparation is incomplete");
@@ -2337,7 +2649,7 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
  auto author=std::find_if(state->catalog->authors.begin(),state->catalog->authors.end(),[&](const auto& row){return row.second->catalog->Root().u8string()==effect.authorRoot;});
  Require(author!=state->catalog->authors.end(),"effect author Catalog does not belong to the installed generation");
  auto prototype=StartupDependencies::NewListForManifest(state->object.Get());DependencyGroup group;
- group.manifest=state;group.shared=shared;group.prototype=prototype.Get();group.usedMods.insert(author->first);
+ group.manifest=state;group.shared=shared;group.prototype=prototype.Get();group.poolSources=true;group.usedMods.insert(author->first);
  const auto bundlePrefix="effect/"+effect.key+"/";
  auto privateIdentity=effect.authorRoot+"\n"+effect.key;auto privateHash=Sha(reinterpret_cast<const unsigned char*>(privateIdentity.data()),privateIdentity.size());uint64_t privateScope=0;
  memcpy(&privateScope,privateHash.data(),8);if(!privateScope)privateScope=1;
@@ -2385,6 +2697,22 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
   auto binding=group.ResolveLogicalDependency(logical,resource.sourcePrefab);gameResources.emplace(&resource,binding.reference);
   group.edges[group.consumer].push_back(binding.bundle);
  }
+ // Pin the original native effect Prefab bundle (and its transitive VFX Shader/Material bundles)
+ // whenever effect.prefab exists in the current manifest so unrelocated native VFX PPtrs never turn pink!
+ if(!effect.prefab.empty()){
+  Bytes prefabPack(api.packSize);
+  auto prefabPath=FullResourceReload::Path(effect.prefab);uint64_t prefabHash=0;
+  il2cpp_field_get_value(prefabPath.Get(),FullResourceReload::api.pathHashField,&prefabHash);
+  void* pLookupArgs[]={&prefabHash,prefabPack.data()};
+  if(RuntimeShapes::Scalar<unsigned char>(api.lookup,state->object.Get(),pLookupArgs)){
+   uint64_t prefabBundle=0;
+   memcpy(&prefabBundle,prefabPack.data()+api.bundleOffset,8);
+   if(prefabBundle){
+    group.edges[group.consumer].push_back(prefabBundle);
+    if(!group.root){pack=std::move(prefabPack);group.schedulingPack=pack;group.root=prefabBundle;}
+   }
+  }
+ }
  if(!group.root&&!group.schedulingPack.empty()){pack=group.schedulingPack;memcpy(&group.root,pack.data()+api.bundleOffset,8);}
  Require(group.root,"effect has neither a current consumer nor a logical game resource scheduling context");
  for(auto& input:group.inputs)input.categorySource=group.root;
@@ -2405,8 +2733,7 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
  group.edges.clear();for(const auto& source:group.sources)source.second->file->VerifyStable();
  // Find the already observed game manager for this exact manifest. No scene
  // traversal and no duplicate Material/Texture native loading is necessary.
- Ref manager;{std::lock_guard<std::mutex> lock(StartupDependencies::mutex);for(const auto& row:StartupDependencies::snapshots)
-  if(row.second.manifest.Get()==state->object.Get()&&row.second.proxy.Get()){void* value=nullptr;il2cpp_field_get_value(row.second.proxy.Get(),StartupDependencies::api.proxyManagerField,&value);if(value){manager=Ref::Make(value,false);break;}}}
+ Ref manager=StartupDependencies::ManagerForManifest(state->object.Get());
  Require(manager.Get()&&sharedApi.proxyLookupInfo&&sharedApi.treeSyncInfo&&sharedApi.proxyRetainBundleRef&&sharedApi.proxyReleaseBundleRef,
   "effect shared game Bundle manager is unavailable");
  // Allocate owner bookkeeping before graph publication. A failed preparation
@@ -2441,7 +2768,9 @@ void* EffectResourceBundle(const EffectLease& lease,size_t index){
  Require(lease&&!lease->released&&index<lease->proxies.size(),"effect shared resource lease is incomplete");
  void* result=nullptr;il2cpp_field_get_value(lease->proxies[index].Get(),sharedApi.proxyAssetBundleField,&result);Require(RuntimeShapes::Alive(result),"effect shared native Bundle has retired");return result;
 }
+} } // namespace Entry::DemandLoadingProbe
 #include "eiem_entry_native_mesh_provenance.h"
+namespace Entry { namespace DemandLoadingProbe {
 bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t hash,void* prototype){
   // Includes lock acquisition and already-prepared lookups, which prepareMs
   // deliberately excludes. Native proxy/tree bodies are measured separately.
@@ -2463,11 +2792,12 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   auto prior=shared->preparedGroups.find(hash);if(prior!=shared->preparedGroups.end()&&registry.Get(prior->second).token)return true;
   uint64_t alias=0;
   if(shared->bundleNamespace.Alias(hash,alias)&&shared->graph.Find(alias,published))return true;
-  if(shared->targetDiscoveryMisses.count(hash)||shared->preparationFailures.count(hash))return false;
+  auto& planner=shared->Planner();
+  if(planner.targetDiscoveryMisses.count(hash)||planner.preparationFailures.count(hash))return false;
   auto begin=std::chrono::steady_clock::now();DependencyGroup group;group.manifest=manifest;group.shared=shared;group.prototype=prototype;group.root=hash;
   sample.Outcome("failed");
   EiemLoadPerformance::Scope discovery(EiemLoadPerformance::DemandDiscovery);
-  const bool canDiscover=!manifest->unresolved.empty()||!manifest->unresolvedRestorations.empty();
+  const bool canDiscover=manifest->HasUnresolvedTargets();
   std::vector<uint64_t> native;
   try{group.Stage("read-native-dependencies",hash);native=group.Native(hash);}
   catch(const std::exception& e){Log("[DEMAND-SHARED-GAP] phase=group bundle=%016llX stage=%s reason=%s",hash,group.phase,e.what());throw;}
@@ -2475,9 +2805,10 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   auto& targetInspection=group.targetInspection;
   bool discoveryComplete=true;
   if(canDiscover){
+    const auto unresolvedTargets=manifest->SnapshotUnresolvedTargets();
     auto rememberTarget=[&](size_t index,const NativeMeshAddress& address){
       const auto& target=manifest->catalog->targets.at(index);
-      auto& discovered=shared->discoveredTargets[index];
+      auto& discovered=planner.discoveredTargets[index];
       auto duplicate=std::find_if(discovered.begin(),discovered.end(),[&](const auto& row){
         return row.bundle==address.bundle&&row.cab==address.cab&&row.object==address.object;});
       if(duplicate!=discovered.end())return;
@@ -2487,7 +2818,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
         target.source.path.c_str(),target.source.asset.c_str(),address.bundle);
     };
     auto rememberRestoration=[&](const Identity& identity,const NativeMeshAddress& address){
-      auto& addresses=shared->discoveredRestorations[identity];
+      auto& addresses=planner.discoveredRestorations[identity];
       if(std::none_of(addresses.begin(),addresses.end(),[&](const auto& known){
           return known.bundle==address.bundle&&known.cab==address.cab&&known.object==address.object;})){
         addresses.push_back(address);
@@ -2504,7 +2835,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
       for(const auto& address:addresses)
         if(std::find(group.keys.begin(),group.keys.end(),address.bundle)==group.keys.end())group.keys.push_back(address.bundle);
     };
-    for(auto index:manifest->unresolved){
+    for(auto index:unresolvedTargets){
       const auto& identity=manifest->catalog->targets.at(index).source;
       auto route=std::lower_bound(manifest->bindings.begin(),manifest->bindings.end(),index,
         [](const Binding& binding,size_t target){return binding.target<target;});
@@ -2537,7 +2868,8 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
           source->file->VerifyStable();
           // This only rules out preparation for the root request. A PFB can
           // still reach this input through its own structural references.
-          shared->targetDiscoveryMisses.try_emplace(hash,std::set<NativeReference>{});
+          if(planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+            planner.targetDiscoveryMisses.try_emplace(hash,std::set<NativeReference>{});
           sample.Outcome("no-mesh-route");return false;
         }
       }catch(const std::runtime_error&){
@@ -2553,7 +2885,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
             for(const auto& address:group.FindTarget(targetInspection,key,*identity))rememberRestoration(*identity,address);
           group.RememberMeshSources(key,targetInspection);
           group.sources.at(key)->reader->DiscardDecodedCache();
-        });return shared->targetDiscoveryChecked.count(key)!=0;
+        });return planner.targetDiscoveryChecked.count(key)!=0;
       });
     }
   }
@@ -2573,10 +2905,17 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   for(const auto& binding:manifest->bindings){
     if(!requestBundles.count(binding.bundle))continue;
     const auto& identity=manifest->catalog->targets.at(binding.target).source;
-    for(const auto& address:group.ConfirmTarget(targetInspection,binding.bundle,identity))
-      rememberBinding(binding.target,address);
+    const auto confirmed=group.ConfirmTarget(targetInspection,binding.bundle,identity);
+    if(!confirmed.empty()){
+      for(const auto& address:confirmed)rememberBinding(binding.target,address);
+    }else if(!binding.asset&&planner.meshCandidateMisses.count({binding.bundle,identity})){
+      manifest->PromoteUnresolvedTarget(binding.target);
+      discoveryComplete=false;
+      Log("[DEMAND-TARGET-HINT-STALE] scope=%llu target=%s#%s bundle=%016llX",
+        manifest->serial,identity.path.c_str(),identity.asset.c_str(),binding.bundle);
+    }
   }
-  for(const auto& row:shared->discoveredTargets)for(const auto& binding:row.second)
+  for(const auto& row:planner.discoveredTargets)for(const auto& binding:row.second)
     if(requestBundles.count(binding.bundle))
       rememberBinding(row.first,{binding.bundle,binding.cab,binding.object});
   auto rememberRestoration=[&](const NativeMeshAddress& address){
@@ -2587,7 +2926,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     if(!requestBundles.count(row.second))continue;
     for(const auto& address:group.ConfirmTarget(targetInspection,row.second,row.first))rememberRestoration(address);
   }
-  for(const auto& row:shared->discoveredRestorations)for(const auto& address:row.second)
+  for(const auto& row:planner.discoveredRestorations)for(const auto& address:row.second)
     if(requestBundles.count(address.bundle))rememberRestoration(address);
   std::set<NativeReference> candidates;
   for(const auto& row:carriers)candidates.insert(row.first);
@@ -2619,9 +2958,11 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     catch(const std::runtime_error&){discoveryComplete=false;}
   }
   if(!matchedRenderers){
-    if(discoveryComplete)shared->targetDiscoveryMisses.try_emplace(hash,std::move(meshReferences));
+    if(discoveryComplete&&planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+      planner.targetDiscoveryMisses.try_emplace(hash,std::move(meshReferences));
     sample.Outcome("unrelated");return false;
   }
+  group.poolSources=true;
   auto routing=std::make_shared<Manifest>();routing->object=manifest->object;routing->serial=manifest->serial;
   routing->catalog=manifest->catalog;routing->meshRoutes=manifest->meshRoutes;
   for(auto key:matchedCarriers){
@@ -2694,9 +3035,9 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     {std::lock_guard<std::mutex> lock(mutex);for(const auto& inspection:inspections)inspected.insert(inspection);}
     CommitDependencyInputs(group);
     EiemLoadPerformance::Scope publishPerformance(EiemLoadPerformance::DemandPublish);
-    for(const auto& row:rootAliases)shared->bundleNamespace.BindRoot(row.first,row.second);
+    for(const auto& row:rootAliases){aliasSourceFilter.Add(row.first);shared->bundleNamespace.BindRoot(row.first,row.second);}
     group.Stage("publish-prepared-inputs");
-    for(auto& row:group.prepared)if(group.pendingTokens.count(row.first))PublishPrepared(row.first,std::move(row.second));
+    for(auto& row:group.prepared)if(group.pendingTokens.count(row.first))PublishPreparedShared(row.first,row.second);
     Log("[DEMAND-SHARED-GROUP] scope=%llu bundle=%016llX nativeDependencies=%zu openedHeaders=%zu preparedInputs=%zu sharedInputs=%zu completeMaterials=%zu prepareMs=%.3f wholeGameScan=0 nativeObjectsCreatedByEff=0",
       manifest->serial,hash,native.size(),group.headerReads,group.prepared.size(),shared->graph.Size(),group.materials,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
     sample.Outcome("prepared");
@@ -2865,3 +3206,4 @@ void InstallSharedInputs(void** assemblies,size_t count){
   InstallPrefabCache(assemblies,count);
   sharedInputsEnabled=true;Log("[DEMAND-SHARED-READY] gameDependencyQueue=1 gameProxyLifecycle=1 vfsNativeLoadRouting=1 vfsFileInfoAlias=1 asyncRequestPreserved=1 temporaryTreeProxyKeyRoute=1 operationBundleKeyAlias=1 proxyHashRestored=1 wholeGameScan=0 proxyLoadStateProbe=1 requestScope=load-tree");
 }
+} } // namespace Entry::DemandLoadingProbe

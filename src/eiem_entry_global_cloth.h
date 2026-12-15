@@ -1,7 +1,11 @@
 #pragma once
+namespace Entry {
 
 namespace RuntimeGlobalBonePoses {
 void RefreshRootCloth(void* rootGo) noexcept;
+}
+namespace RuntimeCharacterSurface {
+bool IsAllowedCharacterOrNpcHelper(void* hlp) noexcept;
 }
 
 namespace RuntimeGlobalCloth {
@@ -13,6 +17,7 @@ namespace Models=FullResourceReload;
 
 struct Profile {
   const EiemControlProgram::GlobalCloth* rule=nullptr;
+  std::string package;
   EiemControlProgram::ClothProfile settings,previewSettings;
   float blend=0;
   size_t order=0;
@@ -23,40 +28,66 @@ std::map<std::string,size_t> paths;
 std::map<std::string,std::vector<Suffix>> suffixes;
 size_t activeProfiles=0;
 
+#ifndef EIEM_GLOBAL_CLOTH_TYPES_DEFINED
+enum class OwnerKind { Helper, Standalone, Performance, World, Preview, Timeline };
+#endif
 struct Target {
   std::vector<size_t> profiles;
-  Ref bone,parent,animator,object,root;
+  Ref bone,parent,animator,object,root,animComp;
   bool preview=false;
+  OwnerKind ownerKind=OwnerKind::Standalone;
   std::shared_ptr<const std::vector<Ref>> companionSkins;
 };
-enum class OwnerKind { Standalone, Performance, World, Preview, Timeline };
+#ifndef EIEM_GLOBAL_CLOTH_TYPES_DEFINED
 struct ModelSource {
   Ref root,owner;
   std::string path;
   OwnerKind kind=OwnerKind::Standalone;
 };
+#endif
 struct Root {
   ModelSource source;
   Ref animator;
   std::vector<Target> targets;
   bool awaitingAnimator=false;
 };
+struct TeamKey {
+  void* animator=nullptr;
+  std::string packageId,ruleId;
+  bool preview=false;
+  bool companion=false;
+  bool operator<(const TeamKey& o) const noexcept {
+    return std::tie(animator,packageId,ruleId,preview,companion)<std::tie(o.animator,o.packageId,o.ruleId,o.preview,o.companion);
+  }
+};
 struct Binding {
-  Target target;
+  std::vector<Target> targets;
+  std::vector<void*> boneKeys;
+  Ref animator,object,root,animComp;
+  bool preview=false;
+  OwnerKind ownerKind=OwnerKind::Standalone;
+  const Profile* activeProfile=nullptr;
   Ref host,component;
   EiemControlProgram::ClothProfile settings;
   float blend=0;
-  bool destroying=false,failed=false,ready=false;
+  bool destroying=false,failed=false,ready=false,forceNormalMode=false,registeredInCharAnim=false;
   int pendingTeam=0;
+  unsigned waitFrames=0;
+  int waitStartFrame=-1;
+  unsigned failCount=0;
+  int retryAfterFrame=-1;
 };
 std::map<void*,Root> roots;
 std::map<void*,ModelSource> performance;
 std::map<void*,Ref> timelineActors;
-std::map<void*,Binding> bindings;
-std::vector<void*> previewRotationBones;
+std::map<void*,Target> matchedBones;
+std::map<TeamKey,Binding> bindings;
+std::unordered_map<void*,Binding*> boneToBinding;
+std::vector<std::pair<void*,Binding*>> previewRotationBones;
 uint64_t controls=~uint64_t(0),values=~uint64_t(0);
 uint64_t owners=~uint64_t(0),clones=~uint64_t(0),companionVisibility=~uint64_t(0);
 uint64_t timelineRevision=0,seenTimelineRevision=~uint64_t(0),seenStageSpawnRevision=~uint64_t(0);
+uint64_t seenNpcOverlayRevision=~uint64_t(0);
 void* findTransform=nullptr;
 bool pending=false,pendingOwners=false;
 
@@ -72,6 +103,8 @@ struct AngleLimitFields {
 };
 struct InertiaFields {
   void *constraint=nullptr,*world=nullptr,*local=nullptr,*worldSmoothing=nullptr;
+  void *teleportMode=nullptr,*teleportDistance=nullptr,*teleportRotation=nullptr;
+  int32_t teleportResetValue=1;
 };
 struct MotionLimitFields {
   void *constraint=nullptr,*enabled=nullptr,*distance=nullptr;
@@ -86,7 +119,14 @@ struct Api {
   void *restoration=nullptr,*restorationEnabled=nullptr,*restorationStiffness=nullptr;
   void *poseRatio=nullptr,*simulate=nullptr,*blend=nullptr;
   void *team=nullptr,*teamManager=nullptr,*teamAnimators=nullptr,*tryGetTeamAnimator=nullptr;
+  void *getBoneManager=nullptr,*getClothManager=nullptr,*completeMasterJob=nullptr,*boneFlagArrayField=nullptr;
+  size_t flagBufOff=0,flagLenOff=0;
+  uint8_t flagWorldRotWrite=0x02,flagLocalPosRotWrite=0x04,flagRestore=0x08;
+  bool rootStripReady=false;
+  void *charAnimBoneCloths=nullptr,*boneClothsAdd=nullptr,*boneClothsContains=nullptr,*boneClothsRemove=nullptr;
   void *getComponent=nullptr,*previewAnimator=nullptr,*performRoot=nullptr,*performAnimator=nullptr;
+  void *helperType=nullptr;
+  uint32_t characterType=0,mixedType=0;
   Ref previewType;
   AngleLimitFields angleLimit;
   InertiaFields inertia;
@@ -98,16 +138,21 @@ PerformInitFn originalPerformInit=nullptr;
 
 void PerformInit(void* self,void* path,void* info) {
   originalPerformInit(self,path,info);
-  if(!api.performRoot||!RuntimeShapes::enabled||!RuntimeShapes::Main()||
-     RuntimeControls::globalCloths.empty())return;
+  if(!api.performRoot||!RuntimeShapes::enabled||!RuntimeShapes::Main())return;
+  if(RuntimeControls::globalCloths.empty()&&!RuntimeControls::renderRules.hasGlobalRendererRules)return;
   try {
+    if(performance.size()>=64){
+      for(auto it=performance.begin();it!=performance.end();)
+        if(!it->second.owner.Get()||!Alive(it->second.root.Get()))it=performance.erase(it);
+        else ++it;
+    }
     auto logical=Models::NormalizeAssetPath(String(path));
-    if(EiemCharacterMods::Character(logical).empty())return;
     void* root=nullptr;
     il2cpp_field_get_value(self,api.performRoot,&root);
     if(!Alive(root))return;
     performance.insert_or_assign(root,ModelSource{Ref::Make(root,true),Ref::Make(self,true),
                                                std::move(logical),OwnerKind::Performance});
+    UnityApi::MarkEngagedObject(root);
     ++Models::ownerRevision;
   }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] performance=%s",error.what());}
 }
@@ -203,6 +248,19 @@ void Bind(void** assemblies,size_t count) noexcept {
       inertia.world=Models::Field(constraint,"worldInertia","System.Single");
       inertia.local=Models::Field(constraint,"localInertia","System.Single");
       inertia.worldSmoothing=Models::Field(constraint,"movementInertiaSmoothing","System.Single");
+      try {
+        inertia.teleportMode=Models::Field(constraint,"teleportMode",nullptr);
+        inertia.teleportDistance=Models::Field(constraint,"teleportDistance","System.Single");
+        inertia.teleportRotation=Models::Field(constraint,"teleportRotation","System.Single");
+        auto tmType=il2cpp_field_get_type(inertia.teleportMode);
+        auto tmClass=tmType?il2cpp_class_from_type(tmType):nullptr;
+        if(tmClass){
+          try {
+            auto resetVal=Models::Enum(tmClass,"Reset");
+            if(resetVal.width==4)inertia.teleportResetValue=int32_t(resetVal.bits);
+          }catch(...){ inertia.teleportResetValue=1; }
+        }
+      }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] teleport metadata=%s",error.what());}
       next.inertia=inertia;
     }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] inertia metadata=%s",error.what());}
     try {
@@ -224,15 +282,95 @@ void Bind(void** assemblies,size_t count) noexcept {
         next.performAnimator=animator;
       }
     }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] performance metadata=%s",error.what());}
+    try {
+      const auto hlpCls=find("Beyond.Gameplay.View","EntityRenderHelper");
+      const auto rhType=find("Beyond.Rendering","RenderHelperType");
+      const auto chEnum=Models::Enum(rhType,"Character"),mxEnum=Models::Enum(rhType,"Mix");
+      if(chEnum.width==4&&mxEnum.width==4){
+        next.helperType=Models::Method(hlpCls,"GetRenderHelperType",{"System.Boolean"},"Beyond.Rendering.RenderHelperType",false);
+        next.characterType=uint32_t(chEnum.bits);
+        next.mixedType=uint32_t(mxEnum.bits);
+      }
+    }catch(...){}
+    try {
+      auto magica=find("BeyondDynamicBone","MagicaManager");
+      auto boneMgr=find("BeyondDynamicBone","DynamicBoneTransformManager");
+      auto clothMgr=find("BeyondDynamicBone","ClothManager");
+      if(magica&&boneMgr&&clothMgr){
+        next.getBoneManager=Models::Method(magica,"get_Bone",{},"BeyondDynamicBone.DynamicBoneTransformManager",true);
+        next.getClothManager=Models::Method(magica,"get_Cloth",{},"BeyondDynamicBone.ClothManager",true);
+        next.completeMasterJob=Exact(clothMgr,"CompleteMasterJob",{},"System.Void",false);
+        next.boneFlagArrayField=Models::Field(boneMgr,"flagArray",nullptr);
+        auto readFlagByte=[&](const char* name,uint8_t fallback) noexcept -> uint8_t {
+          try {
+            auto f=Models::Field(boneMgr,name,nullptr,true);
+            if(!f||!il2cpp_field_static_get_value)return fallback;
+            auto fc=il2cpp_class_from_type(il2cpp_field_get_type(f));
+            uint32_t align=0;
+            const size_t sz=fc?il2cpp_class_value_size(fc,&align):0;
+            if(sz==1){uint8_t v=0;il2cpp_field_static_get_value(f,&v);return v;}
+            if(sz==4){int32_t v=0;il2cpp_field_static_get_value(f,&v);return uint8_t(v);}
+          }catch(...){}
+          return fallback;
+        };
+        next.flagWorldRotWrite=readFlagByte("Flag_WorldRotWrite",0x02);
+        next.flagLocalPosRotWrite=readFlagByte("Flag_LocalPosRotWrite",0x04);
+        next.flagRestore=readFlagByte("Flag_Restore",0x08);
+        auto faClass=il2cpp_class_from_type(il2cpp_field_get_type(next.boneFlagArrayField));
+        if(faClass){
+          auto naField=Models::Field(faClass,"nativeArray",nullptr);
+          const size_t naOff=il2cpp_field_get_offset(naField);
+          auto naClass=il2cpp_class_from_type(il2cpp_field_get_type(naField));
+          if(naClass){
+            constexpr size_t hdr=2*sizeof(void*);
+            auto bufF=Models::Field(naClass,"m_Buffer",nullptr);
+            auto lenF=Models::Field(naClass,"m_Length","System.Int32");
+            const size_t bRaw=il2cpp_field_get_offset(bufF);
+            const size_t lRaw=il2cpp_field_get_offset(lenF);
+            if(bRaw>=hdr&&lRaw>=hdr){
+              next.flagBufOff=naOff+(bRaw-hdr);
+              next.flagLenOff=naOff+(lRaw-hdr);
+              next.rootStripReady=(next.getBoneManager&&next.getClothManager&&next.completeMasterJob&&
+                                   next.boneFlagArrayField&&next.flagWorldRotWrite!=0&&next.flagRestore!=0);
+            }
+          }
+        }
+      }
+      Log("[GLOBAL-CLOTH-STRIP-META] ready=%d bufOff=0x%zx lenOff=0x%zx flags=(rot=0x%02x local=0x%02x restore=0x%02x)",
+          int(next.rootStripReady),next.flagBufOff,next.flagLenOff,
+          unsigned(next.flagWorldRotWrite),unsigned(next.flagLocalPosRotWrite),unsigned(next.flagRestore));
+    }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] root strip metadata=%s",error.what());}
+    try {
+      auto charAnim=find("Beyond.Gameplay.View","CharacterAnimationComponent");
+      if(charAnim){
+        next.charAnimBoneCloths=Models::Field(charAnim,"m_boneCloths",nullptr);
+        auto listClass=il2cpp_class_from_type(il2cpp_field_get_type(next.charAnimBoneCloths));
+        if(listClass){
+          void* it=nullptr;
+          while(auto m=il2cpp_class_get_methods(listClass,&it)){
+            const char* mn=il2cpp_method_get_name(m);
+            if(!mn||il2cpp_method_get_param_count(m)!=1)continue;
+            if(!std::strcmp(mn,"Add")&&!next.boneClothsAdd)next.boneClothsAdd=m;
+            else if(!std::strcmp(mn,"Contains")&&!next.boneClothsContains)next.boneClothsContains=m;
+            else if(!std::strcmp(mn,"Remove")&&!next.boneClothsRemove)next.boneClothsRemove=m;
+          }
+        }
+      }
+    }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] charAnim m_boneCloths=%s",error.what());}
     api=std::move(next);
   }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] metadata=%s",error.what());}
 }
 
-void InvalidateAnimationCloth(const Target& target) {
-  auto animator=target.animator.Get();
+void RebuildBoneIndex() noexcept {
+  boneToBinding.clear();
+  for(auto& [key,binding]:bindings){
+    for(void* b:binding.boneKeys)boneToBinding[b]=&binding;
+  }
+}
+
+void InvalidateAnimationCloth(void* animator) {
+  if(!animator)return;
   RuntimeStage::InvalidateClothForAnimator(animator);
-  if(auto rootGo=target.root.Get();Alive(rootGo))RuntimeGlobalBonePoses::RefreshRootCloth(rootGo);
-  else if(auto obj=target.object.Get();Alive(obj))RuntimeGlobalBonePoses::RefreshRootCloth(obj);
   auto group=RuntimeGameBones::rigs.find(animator);
   if(group==RuntimeGameBones::rigs.end()||group->second.animator.Get()!=animator)return;
   for(auto& [package,rig]:group->second.packages){
@@ -248,7 +386,92 @@ void Active(void* object,unsigned char enabled) {
   Call(api.setActive,object,args);
 }
 
+void RegisterWithCharAnim(Binding& binding) noexcept {
+  if(binding.registeredInCharAnim||!api.charAnimBoneCloths||!api.boneClothsAdd||!api.boneClothsContains)return;
+  auto anim=binding.animComp.Get();
+  auto comp=binding.component.Get();
+  if(!anim||!Alive(comp)||!Alive(binding.animator.Get()))return;
+  try {
+    if(Models::api.animationValid&&!Scalar<unsigned char>(Models::api.animationValid,anim))return;
+    void* list=nullptr;
+    il2cpp_field_get_value(anim,api.charAnimBoneCloths,&list);
+    if(!list)return;
+    void* args[]={comp};
+    if(!Scalar<unsigned char>(api.boneClothsContains,list,args)){
+      Call(api.boneClothsAdd,list,args);
+      binding.registeredInCharAnim=true;
+    }
+  }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] register m_boneCloths=%s",error.what());}
+  catch(...){}
+}
+
+void UnregisterFromCharAnim(Binding& binding) noexcept {
+  if(!binding.registeredInCharAnim)return;
+  binding.registeredInCharAnim=false;
+  if(!api.charAnimBoneCloths||!api.boneClothsRemove)return;
+  auto anim=binding.animComp.Get();
+  auto comp=binding.component.Get();
+  if(!anim||!comp)return;
+  try {
+    void* list=nullptr;
+    il2cpp_field_get_value(anim,api.charAnimBoneCloths,&list);
+    if(!list)return;
+    void* args[]={comp};
+    Call(api.boneClothsRemove,list,args);
+  }catch(...){}
+}
+
+// Proxy_BoneClothApplayTransformFlagJob marks the fixed rootBone (e.g. Bip001_Spine2)
+// with Flag_WorldRotWrite | Flag_Restore. Because Endfield runs UseAnimatorTransform=0,
+// RestoreTransformJob and WriteTransformJob would overwrite Bip001_Spine2 every frame
+// and snap the entire upper body to the mid-animation pose captured when Start() ran.
+// Stripping those two bits from non-moving entries in this team's proxyTransformChunk
+// makes Bip001_Spine2 strictly read-only while leaving moving breast bones untouched.
+void StripFixedRootWriteFlags(int32_t team,const char* ruleId) noexcept {
+  if(team<=0||!api.rootStripReady||!GameAnimationCloth::api.hasTdProxyChunk)return;
+  try {
+    auto clothMgr=Call(api.getClothManager,nullptr);
+    if(clothMgr)Call(api.completeMasterJob,clothMgr);
+    auto* td=static_cast<unsigned char*>(GameAnimationCloth::GetTeamDataPtrById(team));
+    if(!td)return;
+    int32_t startIndex=0,dataLength=0;
+    std::memcpy(&startIndex,td+GameAnimationCloth::api.tdProxyStartOff,sizeof(startIndex));
+    std::memcpy(&dataLength,td+GameAnimationCloth::api.tdProxyLenOff,sizeof(dataLength));
+    if(startIndex<0||dataLength<=0||dataLength>256)return;
+    auto boneMgr=Call(api.getBoneManager,nullptr);
+    if(!boneMgr)return;
+    void* flagArrObj=nullptr;
+    il2cpp_field_get_value(boneMgr,api.boneFlagArrayField,&flagArrObj);
+    if(!flagArrObj)return;
+    uint8_t* buf=nullptr;
+    int32_t len=0;
+    if(!CopyRaw(static_cast<const char*>(flagArrObj)+api.flagBufOff,&buf,sizeof(buf)))return;
+    if(!CopyRaw(static_cast<const char*>(flagArrObj)+api.flagLenOff,&len,sizeof(len)))return;
+    if(!buf||len<=0||startIndex+dataLength>len)return;
+    const uint8_t stripMask=uint8_t(api.flagWorldRotWrite|api.flagRestore);
+    int stripped=0;
+    for(int32_t i=startIndex;i<startIndex+dataLength;++i){
+      const uint8_t f=buf[i];
+      if((f&api.flagWorldRotWrite)&&!(f&api.flagLocalPosRotWrite)){
+        buf[i]=uint8_t(f&~stripMask);
+        ++stripped;
+      }
+    }
+    Log("[GLOBAL-CLOTH-ROOT-STRIP] rule=%s team=%d chunk=(%d,%d) stripped=%d",
+        ruleId?ruleId:"",team,startIndex,dataLength,stripped);
+  }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] root strip=%s",error.what());}
+  catch(...){}
+}
+
+void CompleteMasterJob() noexcept {
+  if(!api.getClothManager||!api.completeMasterJob)return;
+  try {
+    if(auto clothMgr=Call(api.getClothManager,nullptr))Call(api.completeMasterJob,clothMgr);
+  }catch(...){}
+}
+
 void Retire(Binding& binding) {
+  UnregisterFromCharAnim(binding);
   const auto host=binding.host.Get();
   if(binding.destroying||!Alive(host))return;
   // Invalidate the animation view only after the host is inactive. Unity
@@ -257,15 +480,61 @@ void Retire(Binding& binding) {
   void* args[]={host};
   Call(RuntimeShapes::api.destroy,nullptr,args);
   binding.destroying=true;
-  InvalidateAnimationCloth(binding.target);
+  InvalidateAnimationCloth(binding.animator.Get());
 }
 
 void Reset(Binding& binding) {
+  UnregisterFromCharAnim(binding);
+  if(auto comp=binding.component.Get()){
+    GameAnimationCloth::UnregisterGlobalClothComponent(comp);
+    PhysicsRuntime::UnregisterAuthoredComponent(comp);
+  }
   binding.host={};
   binding.component={};
   binding.destroying=false;
   binding.ready=false;
   binding.pendingTeam=0;
+  binding.waitFrames=0;
+  binding.waitStartFrame=-1;
+}
+
+void OwnerReleasing(void* rootGo) noexcept {
+  if(!rootGo||!RuntimeShapes::Main())return;
+  if(roots.empty()&&performance.empty()&&bindings.empty())return;
+  roots.erase(rootGo);
+  performance.erase(rootGo);
+  auto containsSafe=[&](void* child) noexcept -> bool {
+    if(!child)return false;
+    if(child==rootGo)return true;
+    try { return Models::RootContains(rootGo,child); } catch(...){ return false; }
+  };
+  for(auto it=roots.begin();it!=roots.end();){
+    void* r=it->second.source.root.Get();
+    if(!r||containsSafe(r))it=roots.erase(it);
+    else ++it;
+  }
+  for(auto it=performance.begin();it!=performance.end();){
+    void* r=it->second.root.Get();
+    if(!r||containsSafe(r))it=performance.erase(it);
+    else ++it;
+  }
+  for(auto it=matchedBones.begin();it!=matchedBones.end();){
+    auto bRoot=it->second.root.Get();
+    if(!Alive(bRoot)||containsSafe(bRoot))it=matchedBones.erase(it);
+    else ++it;
+  }
+  for(auto& [key,binding]:bindings){
+    auto bRoot=binding.root.Get();
+    if(!Alive(bRoot)||containsSafe(bRoot)){
+      try { Retire(binding); } catch(...){}
+      if(!Alive(binding.host.Get()))Reset(binding);
+      binding.targets.clear();
+      binding.boneKeys.clear();
+      binding.activeProfile=nullptr;
+      pending=true;
+    }
+  }
+  RebuildBoneIndex();
 }
 
 template<class T> void Set(void* object,void* field,T value) {
@@ -324,45 +593,85 @@ void WriteSettings(void* data,const EiemControlProgram::ClothProfile& configurat
   if(inertia.worldSmoothing)Set(inertiaData.Get(),api.inertia.worldSmoothing,*inertia.worldSmoothing);
 }
 
-void AppendChildren(void* parent,void* keep,const Ref& list) {
+void AppendChildrenExcept(void* parent,const std::set<void*>& keep,const Ref& list) {
   const auto count=Scalar<int>(Models::api.childCount,parent);
   for(int i=0;i<count;++i){
     void* index[]={&i};
     auto child=Call(Models::api.getChild,parent,index);
-    if(child&&child!=keep){void* args[]={child};Call(api.listAdd,list.Get(),args);}
+    if(child&&!keep.count(child)){void* args[]={child};Call(api.listAdd,list.Get(),args);}
   }
 }
 
-const EiemControlProgram::ClothProfile& Settings(const Target& target,const Profile& profile) {
-  return target.preview?profile.previewSettings:profile.settings;
+const EiemControlProgram::ClothProfile& Settings(const Binding& binding,const Profile& profile) {
+  return binding.preview?profile.previewSettings:profile.settings;
 }
 
 void Start(Binding& binding,const Profile& profile) {
   using GameAnimationCloth::api;
   auto& native=RuntimeGlobalCloth::api;
-  auto bone=binding.target.bone.Get(),parent=binding.target.parent.Get();
-  auto animator=binding.target.animator.Get(),object=binding.target.object.Get();
-  Require(Alive(bone)&&Alive(parent)&&Alive(animator)&&Alive(object)&&Call(Models::api.parent,bone)==parent,
-          "native cloth target retired or reparented");
+  auto animator=binding.animator.Get(),object=binding.object.Get();
+  Require(Alive(animator)&&Alive(object)&&!binding.targets.empty(),
+          "native cloth team retired or empty");
+  std::vector<void*> uniqueParents;
+  std::set<void*> keepSet;
+  std::vector<void*> liveBones;
+  liveBones.reserve(binding.targets.size());
+  for(const auto& target:binding.targets){
+    auto bone=target.bone.Get(),parent=target.parent.Get();
+    Require(Alive(bone)&&Alive(parent)&&Call(Models::api.parent,bone)==parent,
+            "native cloth target retired or reparented");
+    liveBones.push_back(bone);
+    keepSet.insert(bone);
+    if(std::find(uniqueParents.begin(),uniqueParents.end(),parent)==uniqueParents.end()){
+      uniqueParents.push_back(parent);
+    }
+  }
+  for(void* p:uniqueParents)keepSet.insert(p);
   auto data=Ref::Make(il2cpp_object_new(native.dataClass),false);
   Require(data.Get(),"cannot allocate native cloth configuration");
   Call(native.dataCtor,data.Get());
   auto rootList=ReadConfigObject(data.Get(),api.roots);
   auto ignoreList=ReadConfigObject(data.Get(),api.ignored);
   Require(rootList.Get()!=ignoreList.Get(),"native cloth root and exclusion lists are shared");
-  void* rootArgs[]={parent};
-  Call(native.listAdd,rootList.Get(),rootArgs);
-  // Native BoneCloth expands each root into its whole subtree. Explicitly
-  // exclude siblings and the target's children to give it one output bone.
-  AppendChildren(parent,bone,ignoreList);
-  AppendChildren(bone,nullptr,ignoreList);
+  // Merge sibling bones sharing the same (animator, rule) into ONE native BeyondBoneCloth
+  // team (e.g. L+R Breast under Spine2 -> 1 team instead of 2, halving MagicaCloth2 team count).
+  for(void* parent:uniqueParents){
+    void* rootArgs[]={parent};
+    Call(native.listAdd,rootList.Get(),rootArgs);
+    AppendChildrenExcept(parent,keepSet,ignoreList);
+  }
+  const std::set<void*> noChildren;
+  for(void* bone:liveBones){
+    AppendChildrenExcept(bone,noChildren,ignoreList);
+  }
   Set(data.Get(),native.type,int32_t(1));        // BoneCloth
   Set(data.Get(),native.connection,int32_t(0));  // Line
-  const bool spawnedStage=RuntimeStage::IsAnimatorSpawned(animator);
-  Set(data.Get(),native.mode,int32_t(spawnedStage?0:10));       // Normal for spawned stand-ins, AnimatorLinkage for live rigs
+  const bool useNormalMode=binding.forceNormalMode||RuntimeStage::IsAnimatorSpawned(animator);
+  Set(data.Get(),native.mode,int32_t(useNormalMode?0:10));       // Normal for spawned stand-ins / fallback actors, AnimatorLinkage for live rigs
   Set(data.Get(),native.rootRotation,0.f);
-  const auto& settings=Settings(binding.target,profile);
+  const auto& settings=Settings(binding,profile);
   WriteSettings(data.Get(),settings);
+  // Enable native teleport reset, low-weight pose reset, and a safe max-distance
+  // clamp so open-world teleports, squad swaps, and skill blinks never stretch bones.
+  if(native.inertia.constraint&&native.inertia.teleportMode&&
+     native.inertia.teleportDistance&&native.inertia.teleportRotation){
+    try {
+      auto inertiaObj=ReadConfigObject(data.Get(),native.inertia.constraint);
+      Set(inertiaObj.Get(),native.inertia.teleportMode,native.inertia.teleportResetValue);
+      Set(inertiaObj.Get(),native.inertia.teleportDistance,0.5f);
+      Set(inertiaObj.Get(),native.inertia.teleportRotation,90.f);
+    }catch(...){}
+  }
+  if(api.resetWhenWeightLow)Set(data.Get(),api.resetWhenWeightLow,uint8_t(1));
+  if(!settings.maxDistance&&native.motionLimit.constraint&&
+     native.motionLimit.enabled&&native.motionLimit.distance){
+    try {
+      auto ml=ReadConfigObject(data.Get(),native.motionLimit.constraint);
+      auto md=ReadConfigObject(ml.Get(),native.motionLimit.distance);
+      Set(ml.Get(),native.motionLimit.enabled,uint8_t(1));
+      WriteCurveValue(md.Get(),0.06f);
+    }catch(...){}
+  }
   Set(data.Get(),native.simulate,1.f);
   // The native team can build with zero blend. Enable bone output once
   // TeamManager confirms this instance owns the team.
@@ -384,6 +693,8 @@ void Start(Binding& binding,const Profile& profile) {
   binding.component=Ref::Make(Call(native.add,host,add),false);
   auto component=binding.component.Get();
   Require(Alive(component),"native cloth AddComponent failed");
+  GameAnimationCloth::RegisterGlobalClothComponent(component);
+  PhysicsRuntime::RegisterAuthoredComponent(component);
   Call(native.disableAutoBuild,component);
   void* dataArgs[]={data.Get()};
   Call(native.setData,component,dataArgs);
@@ -391,21 +702,31 @@ void Start(Binding& binding,const Profile& profile) {
   Call(native.initProperties,component);
   Active(host,1);
   Require(Scalar<unsigned char>(native.build,component),"native cloth BuildAndRun rejected the chain");
+  RegisterWithCharAnim(binding);
   binding.settings=settings;
   binding.blend=0.f;
-  InvalidateAnimationCloth(binding.target);
-  Log("[GLOBAL-CLOTH-BUILD] rule=%s animator=%p bone=%p component=%p",
-      profile.rule->id.c_str(),animator,bone,component);
+  InvalidateAnimationCloth(animator);
+  Log("[GLOBAL-CLOTH-BUILD] rule=%s animator=%p bones=%zu component=%p",
+      profile.rule->id.c_str(),animator,liveBones.size(),component);
 }
 
-void RefreshProfiles() {
+void RefreshProfiles(bool stageActive,bool customAnimActive,bool storyActive) {
   std::fill(profiles.begin(),profiles.end(),Profile{});
   activeProfiles=0;
   for(size_t order=0;order<RuntimeControls::globalCloths.size();++order){
     const auto& [owner,rule]=RuntimeControls::globalCloths[order];
     try {
+      if(rule->requiresCustomAnimation&&!customAnimActive)continue;
       const auto& state=RuntimeControls::EffectiveValues(owner->id);
-      if(!rule->enabled->Evaluate(state))continue;
+      if(rule->usesRuntimeVars){
+        auto augmented=state;
+        augmented["runtime.stage_active"]=stageActive?1.0:0.0;
+        augmented["runtime.custom_animation"]=customAnimActive?1.0:0.0;
+        augmented["runtime.story_active"]=storyActive?1.0:0.0;
+        if(!rule->enabled->Evaluate(augmented))continue;
+      }else{
+        if(!rule->enabled->Evaluate(state))continue;
+      }
       const auto blend=rule->blend->Evaluate(state);
       Require(std::isfinite(blend)&&blend>=0&&blend<=1,"global cloth blend must be in [0, 1]");
       if(blend==0)continue;
@@ -419,7 +740,7 @@ void RefreshProfiles() {
       for(const auto& path:rule->paths){
         auto& profile=profiles[paths.at(path)];
         if(profile.rule)continue;
-        profile={rule,configuration,preview,float(blend),order};
+        profile={rule,owner?owner->id:std::string{},configuration,preview,float(blend),order};
         ++activeProfiles;
       }
     }catch(const std::exception& error){
@@ -549,6 +870,20 @@ void Discover(Root& owner,const Ref& animator) {
   if(!Alive(animatorRoot)||!Alive(object))return;
   owner.animator=Ref::Make(animator.Get(),true);
   const auto objectRef=Ref::Make(object,true);
+  Ref animCompRef;
+  if(owner.source.kind==OwnerKind::World){
+    try {
+      auto model=owner.source.owner.Get();
+      if(model&&Call(Models::api.getModel,model)==root){
+        auto entity=Call(Models::api.modelEntity,model);
+        if(entity&&!Scalar<unsigned char>(Models::api.released,entity)){
+          auto anim=Call(Models::api.animationCom,entity);
+          if(anim&&Models::Inherits(anim,"Beyond.Gameplay.View","CharacterAnimationComponent"))
+            animCompRef=Ref::Make(anim,true);
+        }
+      }
+    }catch(...){}
+  }
   Matches exact;
   for(const auto& [path,profile]:paths){
     if(path.compare(0,3,"**/")==0)continue;
@@ -596,7 +931,7 @@ void Discover(Root& owner,const Ref& animator) {
       if(!Alive(parent)||!GameAnimationCloth::Descendant(parent,animatorRoot))continue;
       for(auto profile:matches)++usage[profile];
       candidates.push_back({std::move(matches),Ref::Make(bone,true),Ref::Make(parent,true),
-                            owner.animator,objectRef,owner.source.root,preview,companions});
+                            owner.animator,objectRef,owner.source.root,animCompRef,preview,owner.source.kind,companions});
     }
     for(size_t i=first;i<candidates.size();++i){
       auto& matches=candidates[i].profiles;
@@ -609,16 +944,19 @@ void Discover(Root& owner,const Ref& animator) {
   for(const auto& [key,rig]:companionRigs)
     addCandidates(MatchSkinBones(rig.skins,transform,exact),rig.renderers);
   if(candidates.empty())return;
-  // A chain can start running after the model-ready callback. Skip its
-  // possible output bones even when the solver is currently idle.
+  // A chain can start running after the model-ready callback. Skip any bone
+  // that is moved by, is a root of, or parents a root of any non-GlobalCloth
+  // chain (e.g. Lizhiyan's breast bones parenting vanilla cape/ribbon chains).
   const auto chains=GameAnimationCloth::Collect(root,transform,[](void*){return true;},true);
   for(auto& target:candidates){
     if(target.profiles.empty())continue;
     const auto bone=target.bone.Get();
-    const auto own=bindings.find(bone);
+    const auto ownIt=boneToBinding.find(bone);
+    void* ownComp=(ownIt!=boneToBinding.end()&&ownIt->second)?ownIt->second->component.Get():nullptr;
     if(RuntimeBones::bones.count(bone)||std::any_of(chains.begin(),chains.end(),[&](const auto& chain){
-      return (own==bindings.end()||own->second.component.Get()!=chain.component.Get())&&
-        GameAnimationCloth::MayMove(chain,bone);
+      if(ownComp&&ownComp==chain.component.Get())return false;
+      if(!chain.isGlobalCloth)return GameAnimationCloth::ReadsPose(chain,bone);
+      return GameAnimationCloth::MayMove(chain,bone);
     }))continue;
     owner.targets.push_back(std::move(target));
   }
@@ -641,19 +979,60 @@ bool CompanionActive(const Target& target) {
   return false;
 }
 
-void Reconcile(bool lifecycleChanged) {
+void Reconcile(bool lifecycleChanged,bool overlayChanged=false) {
   std::map<void*,ModelSource> live;
   const auto add=[&](const Ref& ref,const std::string& path,OwnerKind kind,const Ref& owner=Ref{}){
     auto object=ref.Get();
     if(!Alive(object))return;
-    auto found=live.find(object);
-    if(found!=live.end()&&found->second.kind>=kind)return;
     auto logical=Models::NormalizeAssetPath(path);
-    if(!EiemCharacterMods::Character(logical).empty())
-      live.insert_or_assign(object,ModelSource{ref,owner,std::move(logical),kind});
+    auto found=live.find(object);
+    Ref effectiveOwner=owner;
+    if(found!=live.end()){
+      if(found->second.kind>=kind){
+        if(found->second.path.empty()&&!logical.empty())found->second.path=std::move(logical);
+        if(!found->second.owner.Get()&&owner.Get())found->second.owner=owner;
+        return;
+      }
+      if(logical.empty()&&!found->second.path.empty())logical=found->second.path;
+      if(!effectiveOwner.Get()&&found->second.owner.Get())effectiveOwner=found->second.owner;
+    }
+    live.insert_or_assign(object,ModelSource{ref,std::move(effectiveOwner),std::move(logical),kind});
   };
-  for(const auto& [key,clone]:Models::liveControlledClones)add(clone.root,clone.path,OwnerKind::Standalone);
-  for(const auto& [key,clone]:Models::liveMaterialClones)add(clone.root,clone.path,OwnerKind::Standalone);
+  const auto isExcludedClonePath=[](const std::string& p) noexcept -> bool {
+    if(p.empty())return false;
+    std::string lo=p;
+    for(char& c:lo)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+    return lo.find("abilityentity_")!=std::string::npos||
+           lo.find("/abilityentities/")!=std::string::npos||
+           lo.find("/effects/")!=std::string::npos||
+           lo.find("/fx/")!=std::string::npos||
+           lo.find("p_fx")!=std::string::npos||
+           lo.find("projectile")!=std::string::npos;
+  };
+  for(const auto& [key,clone]:Models::liveControlledClones)
+    if(!isExcludedClonePath(clone.path))add(clone.root,clone.path,OwnerKind::Standalone);
+  for(const auto& [key,clone]:Models::liveMaterialClones)
+    if(!isExcludedClonePath(clone.path))add(clone.root,clone.path,OwnerKind::Standalone);
+  for(const auto& [key,model]:Models::liveHelperModels){
+    auto hlp=model.helper.Get();
+    auto hRoot=model.root.Get();
+    if(!Alive(hlp)||!Alive(hRoot))continue;
+    if(!RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hlp))continue;
+    if(RuntimeShapes::api.name){
+      try {
+        const auto rootName=String(Call(RuntimeShapes::api.name,hRoot));
+        if(isExcludedClonePath(rootName))continue;
+      }catch(...){}
+    }
+    bool insidePartOrUi=false;
+    for(const auto& [pk,part]:Models::liveParts)
+      if(part.root.Get()&&Models::RootContains(part.root.Get(),hRoot)){insidePartOrUi=true;break;}
+    if(!insidePartOrUi){
+      for(const auto& [uk,ui]:Models::liveUIModels)
+        if(ui.root.Get()&&Models::RootContains(ui.root.Get(),hRoot)){insidePartOrUi=true;break;}
+    }
+    if(!insidePartOrUi)add(model.root,{},OwnerKind::Helper,model.helper);
+  }
   for(auto it=performance.begin();it!=performance.end();){
     auto& source=it->second;
     if(!source.owner.Get()||!Alive(source.root.Get()))it=performance.erase(it);
@@ -663,21 +1042,11 @@ void Reconcile(bool lifecycleChanged) {
     add(part.root,part.path,part.model.handle?OwnerKind::World:OwnerKind::Standalone,part.model);
   for(const auto& [key,model]:Models::liveUIModels)if(model.loader.Get())
     add(model.root,model.path,OwnerKind::Preview,model.loader);
-  for(const auto& [key,inst]:RuntimeStage::slots){
-    if(!inst.active||!inst.isSpawned||!Alive(inst.root.Get()))continue;
-    std::string stagePath;
-    if(inst.gameSpawn&&!inst.gameSpawn->logicalPath.empty())stagePath=inst.gameSpawn->logicalPath;
-    else if(!inst.metrics.code.empty())
-      stagePath="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0000_"+inst.metrics.code+"_postmodel.prefab";
-    else if(!inst.metrics.authorId.empty()){
-      std::string safeAuthor;
-      for(unsigned char ch:inst.metrics.authorId){
-        if(std::isalnum(ch))safeAuthor.push_back(char(std::tolower(ch)));
-      }
-      if(!safeAuthor.empty())
-        stagePath="assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0000_"+safeAuthor+"_postmodel.prefab";
-    }
-    if(!stagePath.empty())add(inst.root,stagePath,OwnerKind::Standalone,inst.animator);
+  {
+    struct StageClothCtx { decltype(add)& fn; } ctx{add};
+    RuntimeStage::ForEachSpawnedSlotClothSource([](void* p, const Ref& root, const Ref& animator, const std::string& stagePath) {
+      static_cast<StageClothCtx*>(p)->fn(root, stagePath, OwnerKind::Standalone, animator);
+    }, &ctx);
   }
   for(const auto& [key,reference]:timelineActors){
     auto animator=reference.Get();
@@ -694,14 +1063,18 @@ void Reconcile(bool lifecycleChanged) {
     const bool newSource=found==roots.end()||found->second.source.kind!=source.kind||
        found->second.source.root.Get()!=object||found->second.source.owner.Get()!=source.owner.Get()||
        found->second.source.path!=source.path;
-    if(newSource||lifecycleChanged||found->second.awaitingAnimator){
+    const bool recheckLifecycle=lifecycleChanged&&(source.kind!=OwnerKind::Helper||found->second.awaitingAnimator);
+    const bool recheckOverlay=overlayChanged&&(source.kind==OwnerKind::Standalone||source.kind==OwnerKind::Helper);
+    if(newSource||recheckLifecycle||recheckOverlay||found->second.awaitingAnimator){
       try {
         const auto animator=Ref::Make(InstanceAnimator(source),false);
-        if(newSource||found->second.animator.Get()!=animator.Get()){
+        if(newSource||recheckOverlay||found->second.animator.Get()!=animator.Get()){
           found=roots.insert_or_assign(object,Root{source}).first;
           Discover(found->second,animator);
+          if(!found->second.targets.empty())UnityApi::MarkEngagedObject(object);
         }
-        found->second.awaitingAnimator=!Alive(animator.Get())&&source.kind!=OwnerKind::Standalone;
+        found->second.awaitingAnimator=!Alive(animator.Get())&&
+            source.kind!=OwnerKind::Standalone&&source.kind!=OwnerKind::Helper;
       }catch(const std::exception& error){
         if(newSource)found=roots.insert_or_assign(object,Root{source}).first;
         found->second.awaitingAnimator=false;
@@ -715,38 +1088,121 @@ void Reconcile(bool lifecycleChanged) {
         if(!inserted){
           const bool currentCompanion=bool(match->second->companionSkins);
           const bool nextCompanion=bool(target.companionSkins);
-          if(currentCompanion!=nextCompanion?!nextCompanion:target.preview)match->second=&target;
+          if(currentCompanion!=nextCompanion?!nextCompanion:
+             (target.ownerKind!=match->second->ownerKind?target.ownerKind>match->second->ownerKind:target.preview))
+            match->second=&target;
         }
       }
   }
-  for(auto& [bone,binding]:bindings){
-    if(auto found=matched.find(bone);found!=matched.end()){
-      if(binding.target.bone.Get()!=bone||binding.target.animator.Get()!=found->second->animator.Get()||
-         binding.target.parent.Get()!=found->second->parent.Get()){
-        Retire(binding);
-        binding.failed=false;
-      }
-      binding.target=*found->second;
-      matched.erase(found);
-    }else binding.target.profiles.clear();
-  }
-  for(const auto& [bone,target]:matched)bindings.try_emplace(bone,Binding{*target});
+  matchedBones.clear();
+  for(const auto& [bone,target]:matched)matchedBones.emplace(bone,*target);
   for(auto it=roots.begin();it!=roots.end();)
     if(live.count(it->first))++it;else it=roots.erase(it);
 }
 
-bool Update(Binding& binding,const Profile* profile) {
+void SyncTeamsFromMatched(bool enabled) {
+  struct DesiredTeam {
+    std::vector<Target> targets;
+    std::vector<void*> boneKeys;
+    Ref animator,object,root,animComp;
+    bool preview=false;
+    OwnerKind ownerKind=OwnerKind::Standalone;
+    const Profile* profile=nullptr;
+  };
+  std::map<TeamKey,DesiredTeam> desired;
+  if(enabled){
+    for(const auto& [bone,target]:matchedBones){
+      if(target.bone.Get()!=bone||!Alive(bone)||!Alive(target.parent.Get())||
+         !Alive(target.animator.Get())||!Alive(target.object.Get())||RuntimeBones::bones.count(bone))continue;
+      const Profile* winner=nullptr;
+      for(auto index:target.profiles){
+        if(index>=profiles.size())continue;
+        const auto& candidate=profiles[index];
+        if(candidate.rule&&(!winner||candidate.order<winner->order))winner=&candidate;
+      }
+      if(!winner||!winner->rule)continue;
+      const TeamKey tkey{target.animator.Get(),winner->package,winner->rule->id,target.preview,bool(target.companionSkins)};
+      auto& grp=desired[tkey];
+      if(!grp.profile){
+        grp.animator=target.animator;
+        grp.object=target.object;
+        grp.root=target.root;
+        grp.animComp=target.animComp;
+        grp.preview=target.preview;
+        grp.ownerKind=target.ownerKind;
+        grp.profile=winner;
+      }
+      grp.targets.push_back(target);
+      grp.boneKeys.push_back(bone);
+    }
+  }
+  for(auto& [tkey,binding]:bindings){
+    auto found=desired.find(tkey);
+    if(found!=desired.end()){
+      auto& grp=found->second;
+      std::sort(grp.boneKeys.begin(),grp.boneKeys.end());
+      const bool topologyChanged=
+          binding.boneKeys!=grp.boneKeys||
+          binding.animator.Get()!=grp.animator.Get()||
+          binding.object.Get()!=grp.object.Get();
+      if(topologyChanged){
+        Retire(binding);
+        binding.failed=false;
+        binding.failCount=0;
+        binding.retryAfterFrame=-1;
+        binding.forceNormalMode=false;
+        binding.waitFrames=0;
+        binding.waitStartFrame=-1;
+      }
+      binding.targets=std::move(grp.targets);
+      binding.boneKeys=std::move(grp.boneKeys);
+      binding.animator=grp.animator;
+      binding.object=grp.object;
+      binding.root=grp.root;
+      if(grp.animComp.Get())binding.animComp=grp.animComp;
+      binding.preview=grp.preview;
+      binding.ownerKind=grp.ownerKind;
+      binding.activeProfile=grp.profile;
+      desired.erase(found);
+    }else{
+      binding.activeProfile=nullptr;
+    }
+  }
+  for(auto& [tkey,grp]:desired){
+    std::sort(grp.boneKeys.begin(),grp.boneKeys.end());
+    Binding b;
+    b.targets=std::move(grp.targets);
+    b.boneKeys=std::move(grp.boneKeys);
+    b.animator=grp.animator;
+    b.object=grp.object;
+    b.root=grp.root;
+    b.animComp=grp.animComp;
+    b.preview=grp.preview;
+    b.ownerKind=grp.ownerKind;
+    b.activeProfile=grp.profile;
+    UnityApi::MarkEngagedObject(b.root.Get());
+    UnityApi::MarkEngagedObject(b.object.Get());
+    bindings.emplace(tkey,std::move(b));
+  }
+  RebuildBoneIndex();
+}
+
+bool Update(Binding& binding,const Profile* profile,int& buildsRemaining) {
   if(binding.host.handle&&!Alive(binding.host.Get()))Reset(binding);
   if(binding.destroying)return true;
   if(binding.failed){
+    if(binding.failCount<3&&RuntimeShapes::lastFrame>=binding.retryAfterFrame){
+      binding.failed=false;
+    }else{
+      Retire(binding);
+      return binding.destroying||binding.failCount<3;
+    }
+  }
+  if(!profile||binding.targets.empty()){
     Retire(binding);
     return binding.destroying;
   }
-  if(!profile){
-    Retire(binding);
-    return binding.destroying;
-  }
-  const auto& settings=Settings(binding.target,*profile);
+  const auto& settings=Settings(binding,*profile);
   // Omitted overrides have to recover the native constructor defaults.
   if(binding.host.Get()&&
       (binding.settings.angleRestoration.has_value()!=settings.angleRestoration.has_value()||
@@ -756,9 +1212,11 @@ bool Update(Binding& binding,const Profile* profile) {
     Retire(binding);
     return binding.destroying;
   }
-  const auto animator=binding.target.animator.Get();
+  const auto animator=binding.animator.Get();
   if(!binding.ready&&!Scalar<unsigned char>(RuntimeGameBones::api.active,animator))return true;
   if(!binding.host.Get()){
+    if(buildsRemaining<=0)return true;
+    --buildsRemaining;
     Start(binding,*profile);
   }
   auto component=binding.component.Get();
@@ -767,7 +1225,7 @@ bool Update(Binding& binding,const Profile* profile) {
     if(!process.Get()||!Scalar<unsigned char>(GameAnimationCloth::api.running,process.Get()))return true;
     auto team=Scalar<int>(api.team,process.Get());
     if(team<=0)return true;
-    if(!RuntimeStage::IsAnimatorSpawned(animator)){
+    if(!binding.forceNormalMode&&!RuntimeStage::IsAnimatorSpawned(animator)){
       auto manager=Ref::Make(Call(api.teamManager),false);
       if(!manager.Get())return true;
       void* registry=nullptr;
@@ -781,16 +1239,39 @@ bool Update(Binding& binding,const Profile* profile) {
           Log("[GLOBAL-CLOTH-WAIT] rule=%s team=%d expectedAnimator=%d",
               profile->rule->id.c_str(),team,Models::Id(animator));
         }
+        const unsigned limit=(binding.ownerKind==OwnerKind::World||
+                              binding.ownerKind==OwnerKind::Preview)?45u:15u;
+        if(binding.waitStartFrame<0)binding.waitStartFrame=RuntimeShapes::lastFrame;
+        ++binding.waitFrames;
+        if(binding.waitFrames>=limit){
+          binding.forceNormalMode=true;
+          binding.waitFrames=0;
+          binding.waitStartFrame=-1;
+          Log("[GLOBAL-CLOTH-FALLBACK] rule=%s team=%d animator=%d kind=%d reason=unregistered -> Normal",
+              profile->rule->id.c_str(),team,Models::Id(animator),int(binding.ownerKind));
+          Retire(binding);
+        }
         return true;
       }
-      if(registeredAnimator!=animator)
-        throw std::runtime_error("native cloth team "+std::to_string(team)+" Animator mismatch: expected "+
-          std::to_string(Models::Id(animator))+", registered "+std::to_string(Models::Id(registeredAnimator)));
+      if(registeredAnimator!=animator){
+        binding.forceNormalMode=true;
+        binding.waitFrames=0;
+        binding.waitStartFrame=-1;
+        Log("[GLOBAL-CLOTH-FALLBACK] rule=%s team=%d expectedAnimator=%d registered=%d -> Normal",
+            profile->rule->id.c_str(),team,Models::Id(animator),Models::Id(registeredAnimator));
+        Retire(binding);
+        return true;
+      }
     }
+    StripFixedRootWriteFlags(team,profile->rule->id.c_str());
     binding.ready=true;
     binding.pendingTeam=0;
-    Log("[GLOBAL-CLOTH-READY] rule=%s component=%p team=%d animator=%d",
-        profile->rule->id.c_str(),component,team,Models::Id(animator));
+    binding.waitFrames=0;
+    binding.waitStartFrame=-1;
+    binding.failCount=0;
+    Log("[GLOBAL-CLOTH-READY] rule=%s component=%p team=%d animator=%d bones=%zu charAnim=%d",
+        profile->rule->id.c_str(),component,team,Models::Id(animator),binding.boneKeys.size(),
+        int(binding.registeredInCharAnim));
   }
   const bool settingsChanged=!(binding.settings==settings);
   const bool blendChanged=binding.blend!=profile->blend;
@@ -815,16 +1296,15 @@ bool Update(Binding& binding,const Profile* profile) {
 }
 
 bool CorrectsPreviewRotation(const Binding& binding) {
-  return binding.target.preview&&binding.ready&&
-         !binding.destroying&&!binding.failed&&binding.blend>0.f;
+  return binding.ready&&!binding.destroying&&!binding.failed&&binding.blend>0.f;
 }
 
 bool PreservesProjectedTwist(void* bone,void* animator,void* component) {
-  auto it=bindings.find(bone);
-  if(it==bindings.end())return false;
-  const auto& binding=it->second;
-  return CorrectsPreviewRotation(binding)&&binding.target.bone.Get()==bone&&
-         binding.target.animator.Get()==animator&&binding.component.Get()==component;
+  auto it=boneToBinding.find(bone);
+  if(it==boneToBinding.end()||!it->second)return false;
+  const auto& binding=*it->second;
+  return CorrectsPreviewRotation(binding)&&binding.animator.Get()==animator&&
+         binding.component.Get()==component;
 }
 
 void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
@@ -842,23 +1322,24 @@ void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
   } guard(correcting);
   struct Pose {
     void* bone;
+    Binding* binding;
     Ref component;
     EiemAuthorBoneAnimation::TransformSample animated;
   };
-  std::vector<Pose> poses;
+  static thread_local std::vector<Pose> poses;
+  poses.clear();
   try {
     poses.reserve(previewRotationBones.size());
-    for(auto bone:previewRotationBones){
+    for(const auto& [bone,bindingPtr]:previewRotationBones){
       if(auto projection=GameAnimationCloth::projection;projection&&projection->segmentInputs.count(bone))continue;
-      const auto it=bindings.find(bone);
-      if(it==bindings.end()||!CorrectsPreviewRotation(it->second))continue;
-      const auto& binding=it->second;
-      const auto animator=binding.target.animator.Get();
+      if(!bindingPtr||!CorrectsPreviewRotation(*bindingPtr))continue;
+      const auto& binding=*bindingPtr;
+      const auto animator=binding.animator.Get();
       const auto host=binding.host.Get();
-      if(binding.target.bone.Get()!=bone||!Alive(bone)||!Alive(animator)||
+      if(!Alive(bone)||!Alive(animator)||
          !Alive(binding.component.Get())||!Alive(host)||
-         !Scalar<unsigned char>(RuntimeShapes::api.activeInHierarchy,host))continue;
-      poses.push_back({bone,binding.component,RuntimeGameBones::ReadPose(bone)});
+         !RuntimeShapes::ActiveInHierarchy(host))continue;
+      poses.push_back({bone,bindingPtr,binding.component,RuntimeGameBones::ReadPose(bone)});
     }
   }catch(const std::exception& error){
     static unsigned failures=0;
@@ -866,10 +1347,9 @@ void UpdateNative(void* self,void* info,void (*update)(void*,void*)) {
   }
   update(self,info);
   for(const auto& pose:poses)try {
-    const auto it=bindings.find(pose.bone);
     const auto component=pose.component.Get();
-    if(it==bindings.end()||!CorrectsPreviewRotation(it->second)||
-       it->second.target.bone.Get()!=pose.bone||it->second.component.Get()!=component||
+    if(!pose.binding||!CorrectsPreviewRotation(*pose.binding)||
+       pose.binding->component.Get()!=component||
        !Alive(component)||!Alive(pose.bone))continue;
     auto solved=RuntimeGameBones::ReadPose(pose.bone);
     const EiemAuthorBoneAnimation::Rotation native{solved[3],solved[4],solved[5],solved[6]};
@@ -900,59 +1380,151 @@ void Frame() noexcept {
     if(controls!=RuntimeControls::revision){
       controls=RuntimeControls::revision;
       roots.clear();
-      for(auto& [bone,binding]:bindings){
-        binding.target.profiles.clear();
+      matchedBones.clear();
+      for(auto& [key,binding]:bindings){
+        binding.activeProfile=nullptr;
         binding.failed=false;
+        binding.failCount=0;
+        binding.retryAfterFrame=-1;
       }
       owners=values=~uint64_t(0);
       IndexPaths();
       refresh=true;
     }
-    if(values!=RuntimeControls::globalClothRevision){
+    static bool lastStageActive=false,lastCustomAnimActive=false,lastStoryActive=false;
+    const bool stageActive=RuntimeStage::HasAnyActiveStage();
+    const bool customAnimActive=stageActive||RuntimeGameBones::HasAnyCustomAnimated();
+    const bool storyActive=RuntimeControls::ProtectNativeAnimation();
+    const bool runtimeFlagsChanged=(stageActive!=lastStageActive||customAnimActive!=lastCustomAnimActive||storyActive!=lastStoryActive);
+    lastStageActive=stageActive;
+    lastCustomAnimActive=customAnimActive;
+    lastStoryActive=storyActive;
+    if(values!=RuntimeControls::globalClothRevision||runtimeFlagsChanged){
       values=RuntimeControls::globalClothRevision;
-      RefreshProfiles();
+      RefreshProfiles(stageActive,customAnimActive,storyActive);
       refresh=true;
     }
+    static uint64_t seenSceneRev=~uint64_t(0);
+    const uint64_t curSceneRev=RuntimeStage::SceneTransitionRevision();
+    const bool sceneChanged=(seenSceneRev!=curSceneRev);
+    seenSceneRev=curSceneRev;
+    // host is parented directly under the Animator GameObject, so Unity propagates
+    // hierarchy activation synchronously on frame 0 without manual SetActive polling.
+    if(sceneChanged&&(!bindings.empty()||!roots.empty()||!performance.empty())){
+      for(auto it=roots.begin();it!=roots.end();)
+        if(!Alive(it->second.source.root.Get()))it=roots.erase(it);else ++it;
+      for(auto it=performance.begin();it!=performance.end();)
+        if(!it->second.owner.Get()||!Alive(it->second.root.Get()))it=performance.erase(it);else ++it;
+      for(const auto& [k,b]:bindings){
+        if(!Alive(b.animator.Get())||!Alive(b.root.Get())||
+           (b.host.handle&&!Alive(b.host.Get()))){
+          refresh=true;
+          break;
+        }
+      }
+    }
+    const bool sceneLoading=RuntimeControls::nativeSceneLoading;
+    if(sceneLoading&&bindings.empty())return;
+    const uint64_t curNpcOverlayRev=RuntimeStage::NpcOverlayRevision();
+    const bool overlayChanged=seenNpcOverlayRevision!=curNpcOverlayRev;
     const bool lifecycleChanged=owners!=Models::ownerRevision||clones!=Models::materialCloneRevision||
                                 seenTimelineRevision!=timelineRevision||
-                                seenStageSpawnRevision!=RuntimeStage::spawnRevision;
+                                seenStageSpawnRevision!=RuntimeStage::spawnRevision||overlayChanged||sceneChanged;
     const bool companionChanged=companionVisibility!=RuntimeShapes::companionVisibilityRevision;
-    if(((enabled&&activeProfiles)||!bindings.empty())&&
+    if(!sceneLoading&&((enabled&&activeProfiles)||!bindings.empty())&&
        (lifecycleChanged||companionChanged||(enabled&&pendingOwners&&frame%8==0))){
-      Reconcile(lifecycleChanged);
+      Reconcile(lifecycleChanged,overlayChanged);
       owners=Models::ownerRevision;
       clones=Models::materialCloneRevision;
       seenTimelineRevision=timelineRevision;
       seenStageSpawnRevision=RuntimeStage::spawnRevision;
+      seenNpcOverlayRevision=curNpcOverlayRev;
       companionVisibility=RuntimeShapes::companionVisibilityRevision;
       refresh=true;
     }
-    if(!refresh&&(!pending||frame%8!=0))return;
+    if(refresh)SyncTeamsFromMatched(enabled);
+    bool urgentPending=false;
+    if(!refresh&&pending){
+      for(const auto& [k,b]:bindings){
+        if(b.destroying||(!b.ready&&!b.failed)){urgentPending=true;break;}
+      }
+    }
+    if(!refresh&&!urgentPending&&(!pending||frame%8!=0))return;
     pending=false;
     previewRotationBones.clear();
+    int buildsRemaining=sceneLoading?0:4;
+    bool erasedAny=false;
+    // Two-pass ordering (fixes P1-13 on F10 rule/package rename):
+    // Pass 1 retires disabled/orphaned bindings first and records bones still owned by destroying hosts.
+    // Pass 2 updates active bindings, deferring fresh builds whose bones overlap a retiring host until next frame.
+    std::unordered_set<void*> retiringBones;
     for(auto it=bindings.begin();it!=bindings.end();){
       auto& [key,binding]=*it;
-      const auto bone=binding.target.bone.Get();
-      const Profile* profile=nullptr;
-      if(enabled&&bone==key&&Alive(bone)&&Alive(binding.target.animator.Get())&&
-         Alive(binding.target.object.Get())&&!RuntimeBones::bones.count(bone)){
-        for(auto index:binding.target.profiles){
-          const auto& candidate=profiles.at(index);
-          if(candidate.rule&&(!profile||candidate.order<profile->order))profile=&candidate;
-        }
-      }
+      const Profile* profile=enabled?binding.activeProfile:nullptr;
+      if(profile&&(!Alive(binding.animator.Get())||!Alive(binding.object.Get())||binding.targets.empty()))
+        profile=nullptr;
+      if(profile){++it;continue;}
       try {
-        pending|=Update(binding,profile);
+        pending|=Update(binding,nullptr,buildsRemaining);
       }catch(const std::exception& error){
         binding.failed=true;
+        ++binding.failCount;
+        binding.retryAfterFrame=frame+60;
         pending=true;
-        Log("[GLOBAL-CLOTH-GAP] bone=%p reason=%s",bone,error.what());
+        Log("[GLOBAL-CLOTH-GAP] animator=%p attempt=%u reason=%s",binding.animator.Get(),binding.failCount,error.what());
       }
-      if(profile&&CorrectsPreviewRotation(binding))previewRotationBones.push_back(key);
-      if(!profile&&!binding.destroying&&!Alive(binding.host.Get())&&
-         (binding.target.profiles.empty()||bone!=key||!Alive(bone)))it=bindings.erase(it);
-      else ++it;
+      if(!binding.destroying&&!Alive(binding.host.Get())){
+        Reset(binding);
+        it=bindings.erase(it);
+        erasedAny=true;
+      }else{
+        for(void* b:binding.boneKeys)retiringBones.insert(b);
+        ++it;
+      }
     }
+    for(auto& [key,binding]:bindings){
+      const Profile* profile=enabled?binding.activeProfile:nullptr;
+      if(!profile||!Alive(binding.animator.Get())||!Alive(binding.object.Get())||binding.targets.empty())
+        continue;
+      if(!binding.ready&&!binding.host.handle&&!retiringBones.empty()){
+        bool overlapsRetiring=false;
+        for(void* b:binding.boneKeys){
+          if(retiringBones.count(b)){overlapsRetiring=true;break;}
+        }
+        if(overlapsRetiring){pending=true;continue;}
+      }
+      try {
+        pending|=Update(binding,profile,buildsRemaining);
+      }catch(const std::exception& error){
+        binding.failed=true;
+        ++binding.failCount;
+        binding.retryAfterFrame=frame+60;
+        pending=true;
+        Log("[GLOBAL-CLOTH-GAP] animator=%p attempt=%u reason=%s",binding.animator.Get(),binding.failCount,error.what());
+      }
+      if(binding.preview&&CorrectsPreviewRotation(binding)){
+        for(void* b:binding.boneKeys)previewRotationBones.emplace_back(b,&binding);
+      }
+    }
+    if(erasedAny)RebuildBoneIndex();
   }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] update=%s",error.what());}
 }
+void PruneDeadState() noexcept {
+  if(!RuntimeShapes::enabled||!RuntimeShapes::Main()||
+     (roots.empty()&&performance.empty()&&bindings.empty()))return;
+  try{
+    for(auto it=roots.begin();it!=roots.end();)
+      if(!Alive(it->second.source.root.Get()))it=roots.erase(it);else ++it;
+    for(auto it=performance.begin();it!=performance.end();)
+      if(!it->second.owner.Get()||!Alive(it->second.root.Get()))it=performance.erase(it);else ++it;
+    for(const auto& [k,b]:bindings){
+      if(!Alive(b.animator.Get())||!Alive(b.root.Get())||
+         (b.host.handle&&!Alive(b.host.Get()))){
+        pending=true;
+        break;
+      }
+    }
+  }catch(...){}
+}
 } // namespace RuntimeGlobalCloth
+} // namespace Entry

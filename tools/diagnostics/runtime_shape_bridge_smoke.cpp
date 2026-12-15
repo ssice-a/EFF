@@ -110,7 +110,7 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
   if (method==(void*)0x303) {++meshReads;return renderMeshes.count(self)?renderMeshes.at(self):controlledMesh;}
   if (method==(void*)0x306) return meshes.at(self).name.data();
   if (method==(void*)0x307) return &meshes.at(self).vertices;
-  if (method==(void*)0x308) {++enabledReads;enabledReadResult=RuntimeShapes::originalEnabledGetter?RuntimeShapes::GetEnabled(self):renderEnabled.at(self);return &enabledReadResult;}
+  if (method==(void*)0x308) {++enabledReads;enabledReadResult=RendererCompositor::originalGetEnabled?RendererCompositor::HookGetEnabled(self):renderEnabled.at(self);return &enabledReadResult;}
   if (method==(void*)0x309) return &meshes.at(self).shapes;
   if (method==(void*)0x319) return renderMaterials.at(self);
   if (method==(void*)0x318) return meshes.at(self).channels.at(*(int*)args[0]).data();
@@ -268,7 +268,7 @@ int32_t ValueSize(void* klass,uint32_t* alignment) {
 }
 uint32_t NewHandle(void* object,bool) {handles[++nextHandle]=object;return nextHandle;}
 void* HandleTarget(uint32_t handle) {Require(handles.count(handle)!=0,"fixture queried an expired managed handle");return handles.at(handle);}
-void FreeHandle(uint32_t handle) {handles.erase(handle);}
+void FreeHandle(uint32_t handle) {if(UnityApi::managedAlive.load(std::memory_order_relaxed))handles.erase(handle);}
 void* Unbox(void* object) { return object; }
 void SharedBonePoseRegression() {
   using namespace RuntimeBones;
@@ -278,6 +278,7 @@ void SharedBonePoseRegression() {
   il2cpp_gchandle_get_target=HandleTarget;
   il2cpp_gchandle_free=FreeHandle;
   il2cpp_object_unbox=Unbox;
+  UnityApi::objectAlive=(void*)0x901;
   RuntimeShapes::api.alive=(void*)0x901;
   methods.getRotation=(void*)0x902;
   methods.rotation=(void*)0x903;
@@ -300,8 +301,10 @@ void SharedBonePoseRegression() {
   rule.block.code.push_back({Instruction::Assign,{}, {},Expression("source.angle",{{"source.angle",0}},"fixture")});
   CompileBlock(rule.block,1,[](const std::string&){return 0u;});
   auto sample=std::make_shared<PoseSample>();
+  RuntimeControls::controlOwners.emplace("fixture",nullptr);
   for(auto target:{(void*)0x911,(void*)0x912}){
     auto& bone=bones[target];
+    bone.package="fixture";
     bone.transform=Ref::Make(target,false);
     bone.rest={0,0,0,0,0,0,1,1,1,1};
     bone.live.emplace();
@@ -312,6 +315,7 @@ void SharedBonePoseRegression() {
     live.inputs.resize(1);
     live.sample=sample;
     poseBones.emplace(target,&bone);
+    drivenByAnchor[nullptr].poseBones.emplace_back(target,&bone);
   }
   ApplyBonePoses(10);
   ApplyBonePoses(10);
@@ -321,8 +325,10 @@ void SharedBonePoseRegression() {
   RuntimeControls::panel.modsHidden=true;
   ApplyBonePoses(12);
   Require(reads==2&&writes==4,"disabling the Mod did not restore both target bones");
+  drivenByAnchor.clear();
   poseBones.clear();
   bones.clear();
+  RuntimeControls::controlOwners.erase("fixture");
   Require(handles.empty(),"pose fixture left managed handles alive");
 }
 void* Capture(void* self,void* root,int mask,void* info) {
@@ -345,17 +351,17 @@ void FrameTick(void* self,void* info) { ++frameTicks;lastSelf=self;lastInfo=info
 UINT downKey=0,downModifiers=0;
 bool KeyDown(const EiemKeyChord& key) {return key.vk==downKey && (downModifiers&key.modifiers)==key.modifiers;}
 std::map<std::string,std::shared_ptr<RuntimeShapes::SwitchMaterial>> switchRequests;
-std::shared_ptr<RuntimeShapes::SwitchMaterial> RequestSwitch(const RuntimeShapes::MaterialSwitchOwner&,
-    const std::string&,const std::string& material,bool){
+RuntimeShapes::SwitchMaterialLease RequestSwitch(const RuntimeShapes::MaterialSwitchOwner&,
+    const std::string&,const std::string& material,bool,bool){
   auto& request=switchRequests[material];
   if(!request||request->status==RuntimeShapes::SwitchMaterial::Failed)request=std::make_shared<RuntimeShapes::SwitchMaterial>();
-  return request;
+  return RuntimeShapes::SwitchMaterialLease(request);
 }
 void SetSwitchMaterial(void* renderer,void* material){renderMaterials.at(renderer)=material;}
 enum SwitchApi : uintptr_t {
   SwitchObject=0xB20,SwitchActive,SwitchSetActive,SwitchShader,SwitchName,SwitchKeyword,
   SwitchIndex,SwitchKeywordCount,SwitchHas,SwitchProperty,SwitchEmpty,SwitchClone,SwitchAssign,
-  SwitchMaterials,SwitchDestroy,SwitchReadSlot,SwitchReadGlobal,SwitchNoop
+  SwitchMaterials,SwitchDestroy,SwitchReadSlot,SwitchReadGlobal,SwitchCopyBlock,SwitchNoop
 };
 std::map<void*,unsigned char> switchActive;
 std::map<void*,float> switchBlocks, switchGlobalBlocks;
@@ -391,6 +397,7 @@ void* InvokeSwitch(void* method,void* self,void** args,void** exception){
   case SwitchDestroy:Require(switchCopies.erase(args[0])==1,"dissolve copy retired twice");return nullptr;
   case SwitchReadSlot:SwitchRead(self,args[0],0);return nullptr;
   case SwitchReadGlobal:switchBlocks[args[0]]=switchGlobalBlocks[self];return nullptr;
+  case SwitchCopyBlock:switchBlocks[self]=switchBlocks[args[0]];return nullptr;
   case SwitchNoop:return nullptr;
   default:return Invoke(method,self,args,exception);
   }
@@ -398,29 +405,32 @@ void* InvokeSwitch(void* method,void* self,void** args,void** exception){
 void MaterialSwitchRegression(){
   il2cpp_runtime_invoke=InvokeSwitch;il2cpp_object_unbox=Unbox;il2cpp_gchandle_new=NewHandle;
   il2cpp_gchandle_get_target=HandleTarget;il2cpp_gchandle_free=FreeHandle;RuntimeShapes::Ref::weakHandle=NewHandle;
+  UnityApi::objectMainThread=(void*)1;UnityApi::objectAlive=(void*)1;
+  UnityApi::mainThreadId.store(GetCurrentThreadId(),std::memory_order_release);
   RuntimeShapes::api.main=(void*)1;RuntimeShapes::api.alive=(void*)1;
-  RuntimeShapes::originalEnabledGetter=EnabledGetter;RuntimeShapes::originalEnabledSetter=Enabled;
+  RendererCompositor::originalGetEnabled=EnabledGetter;RendererCompositor::originalSetEnabled=Enabled;
+  RendererCompositor::visibilityHooksEnabled=true;
   RuntimeShapes::enabled=true;RuntimeShapes::Main();
-  RuntimeMaterials::enabled=true;RuntimeMaterials::api.sharedMaterial=(void*)0x319;
-  RuntimeMaterials::originalSetMaterial=SetSwitchMaterial;
-  RuntimeMaterials::originalSetMaterialArray=SetSwitchMaterial;
-  auto& m=RuntimeMaterials::api;
-  m.blockClass=(void*)0xB90;m.ctor=m.clear=m.copy=(void*)SwitchNoop;
-  m.getSlot=(void*)SwitchReadSlot;m.getGlobal=(void*)SwitchReadGlobal;
-  m.empty=(void*)SwitchEmpty;m.keywordOn=m.keywordOff=(void*)SwitchNoop;
-  m.keywordEnabled=(void*)SwitchKeyword;m.keywordIndex=(void*)SwitchIndex;m.keywordCount=(void*)SwitchKeywordCount;
-  m.shadowMode=(void*)SwitchIndex;m.has=(void*)SwitchHas;m.propertyId=(void*)SwitchProperty;
-  m.setFloat=m.materialFloat=m.copyMaterial=(void*)SwitchNoop;
-  m.clone=(void*)SwitchClone;m.setSharedMaterial=(void*)SwitchAssign;m.materials=(void*)SwitchMaterials;
-  m.setActive=(void*)SwitchSetActive;
-  RuntimeMaterials::originalSlot=SwitchWrite;RuntimeMaterials::originalGlobal=SwitchGlobal;
-  RuntimeMaterials::originalGetSlot=SwitchRead;
-  FullResourceReload::api.shader=(void*)SwitchShader;
-  RuntimeShapes::api.destroy=(void*)SwitchDestroy;
-  RuntimeShapes::api.name=(void*)SwitchName;
-  RuntimeShapes::api.rendererGameObject=(void*)SwitchObject;
-  RuntimeShapes::api.activeInHierarchy=(void*)SwitchActive;
-  RuntimeShapes::api.mesh=(void*)0x303;
+  RuntimeMaterials::enabled=true;UnityApi::rendererSharedMaterial=(void*)0x319;
+  RendererCompositor::originalSetMaterial=SetSwitchMaterial;
+  RendererCompositor::originalSetMaterialArray=SetSwitchMaterial;
+  RendererCompositor::materialHooksEnabled=true;
+  UnityApi::blockClass=(void*)0xB90;UnityApi::mpbCtor=UnityApi::mpbClear=(void*)SwitchNoop;UnityApi::mpbCopyFrom=(void*)SwitchCopyBlock;
+  UnityApi::rendererGetPropBlockSlot=(void*)SwitchReadSlot;UnityApi::rendererGetPropBlockGlobal=(void*)SwitchReadGlobal;
+  UnityApi::mpbIsEmpty=(void*)SwitchEmpty;UnityApi::matEnableKeyword=UnityApi::matDisableKeyword=(void*)SwitchNoop;
+  UnityApi::matIsKeywordEnabled=(void*)SwitchKeyword;UnityApi::localKwIndex=(void*)SwitchIndex;UnityApi::localKwCount=(void*)SwitchKeywordCount;
+  UnityApi::rendererShadowMode=(void*)SwitchIndex;UnityApi::matHasPropertyById=(void*)SwitchHas;UnityApi::matHasPropertyByName=(void*)SwitchHas;UnityApi::shaderPropertyToId=(void*)SwitchProperty;
+  UnityApi::mpbSetFloat=UnityApi::matSetFloat=UnityApi::matCopyProperties=(void*)SwitchNoop;
+  UnityApi::objectInstantiate=(void*)SwitchClone;UnityApi::rendererSetSharedMaterial=(void*)SwitchAssign;UnityApi::rendererSharedMaterials=(void*)SwitchMaterials;
+  UnityApi::goSetActive=(void*)SwitchSetActive;
+  RendererCompositor::originalSetSlot=SwitchWrite;RendererCompositor::originalSetGlobal=SwitchGlobal;
+  RendererCompositor::originalGetSlot=SwitchRead;RendererCompositor::blockHooksEnabled=true;
+  UnityApi::matShaderGet=(void*)SwitchShader;FullResourceReload::api.shader=(void*)SwitchShader;
+  UnityApi::objectDestroy=(void*)SwitchDestroy;RuntimeShapes::api.destroy=(void*)SwitchDestroy;
+  UnityApi::objectName=(void*)SwitchName;RuntimeShapes::api.name=(void*)SwitchName;
+  UnityApi::componentGo=(void*)SwitchObject;RuntimeShapes::api.rendererGameObject=(void*)SwitchObject;
+  UnityApi::goActiveInHierarchy=(void*)SwitchActive;RuntimeShapes::api.activeInHierarchy=(void*)SwitchActive;
+  UnityApi::smrSharedMeshGet=(void*)0x303;RuntimeShapes::api.mesh=(void*)0x303;
   il2cpp_object_new=[](void*)->void*{return reinterpret_cast<void*>(uintptr_t(0xD00)+ ++switchObjects);};
   il2cpp_string_new=[](const char*)->void*{return (void*)0xB81;};
   MotionNode((void*)0xB80,nullptr,L"outfit/test-shader");
@@ -489,12 +499,12 @@ void MaterialSwitchRegression(){
   Require(!renderEnabled.at(world)&&!renderEnabled.at(preview)&&switchRequests.size()==1&&
     RuntimeShapes::bound.at(world).materialSwitch->requested==RuntimeShapes::bound.at(preview).materialSwitch->requested,
     "cold model displayed a placeholder or requested hidden materials");
-  RuntimeShapes::SetEnabled(preview,false);
+  RendererCompositor::HookSetEnabled(preview,false);
   switchRequests.at("Material0")->status=RuntimeShapes::SwitchMaterial::Failed;
   apply();
   Require(renderEnabled.at(world)&&renderMaterials.at(world)==original&&!renderEnabled.at(preview),
     "asynchronous initial failure lost the native material fallback or ignored native disable");
-  RuntimeShapes::SetEnabled(preview,true);
+  RendererCompositor::HookSetEnabled(preview,true);
   for(auto renderer:{world,preview}){
     RuntimeShapes::RetireRenderer(renderer);
     RuntimeShapes::Bind(renderer,mesh,*spec,0,renderer==world?outgoing:nullptr);
@@ -506,7 +516,7 @@ void MaterialSwitchRegression(){
   renderEnabled[failedRequest]=1;renderMaterials[failedRequest]=original;renderMeshes[failedRequest]=mesh;
   switchActive[failedRequest]=1;
   RuntimeShapes::requestSwitchMaterial=[](const RuntimeShapes::MaterialSwitchOwner&,
-      const std::string&,const std::string&,bool)->std::shared_ptr<RuntimeShapes::SwitchMaterial>{
+      const std::string&,const std::string&,bool,bool)->RuntimeShapes::SwitchMaterialLease{
     throw std::runtime_error("test material request failure");
   };
   RuntimeShapes::Bind(failedRequest,mesh,*spec);
@@ -529,11 +539,11 @@ void MaterialSwitchRegression(){
   Require(renderMaterials.at(world)==mat0&&!renderEnabled.at(trim),"unhiding a material alias changed the independent Part");
   press();RuntimeMaterials::DissolveFrame(1);
   Require(renderEnabled.at(world)&&renderMaterials.at(world)==mat0,"shortcut did not cycle back from the unmatched option");
-  RuntimeMaterials::SetMaterial(world,override);
-  RuntimeShapes::SetEnabled(preview,false);
+  RendererCompositor::HookSetMaterial(world,override);
+  RendererCompositor::HookSetEnabled(preview,false);
   press();apply();
   Require(renderMaterials.at(world)==override&&renderMaterials.at(preview)==mat1&&!renderEnabled.at(preview),"switch overwrote a native override or native disable");
-  RuntimeMaterials::SetMaterial(world,original);apply();
+  RendererCompositor::HookSetMaterial(world,original);apply();
   RuntimeMaterials::DissolveFrame(1);
   Require(renderMaterials.at(world)==mat1,"restored native slot lost the queued switch");
   switchRequests.erase("Material2");press();switchRequests.at("Material2")->status=RuntimeShapes::SwitchMaterial::Failed;apply();
@@ -548,7 +558,7 @@ void MaterialSwitchRegression(){
   RuntimeControls::partTransitions.clear();ready("Material1",mat1);apply();
   auto& state=*RuntimeShapes::bound.at(world).materialSwitch;
   Require(RuntimeMaterials::dissolving.count(world)&&RuntimeMaterials::dissolving.count(outgoing)&&
-    renderEnabled.at(outgoing)&&switchActive.at(outgoing)&&state.outgoingMaterial==switchRequests.at("Material0"),
+    renderEnabled.at(outgoing)&&switchActive.at(outgoing)&&state.outgoingMaterial.ptr==switchRequests.at("Material0"),
     "the delayed switch did not start both dissolves and retain the outgoing lease");
   Require(switchGlobalBlocks.at(outgoing)==.7f&&switchBlocks.at(outgoing)==.3f,
     "outgoing draw lost the source renderer's property blocks");
@@ -556,24 +566,24 @@ void MaterialSwitchRegression(){
   Require(RuntimeMaterials::DissolveAmount(world).value_or(-1)>.49f&&
     RuntimeMaterials::DissolveAmount(outgoing).value_or(-1)>.49f,"the two fades did not advance together");
   press();ready("Material2",mat2);apply();
-  Require(state.displayed==switchRequests.at("Material2")&&state.outgoingMaterial==switchRequests.at("Material1"),
+  Require(state.displayed.ptr==switchRequests.at("Material2")&&state.outgoingMaterial.ptr==switchRequests.at("Material1"),
     "rapid switch queued more than the latest outgoing and incoming choices");
   RuntimeMaterials::DissolveFrame(1);
   Require(!state.outgoingMaterial&&!renderEnabled.at(outgoing)&&!switchActive.at(outgoing)&&
     renderMaterials.at(outgoing)==original&&renderMaterials.at(world)==mat2&&switchCopies.empty(),
     "finishing a fade retained an outgoing draw, lease or runtime material");
   press();Require(RuntimeMaterials::dissolving.count(outgoing),"hidden option did not fade the outgoing draw");
-  RuntimeShapes::SetEnabled(world,false);
+  RendererCompositor::HookSetEnabled(world,false);
   Require(!state.outgoingMaterial&&!renderEnabled.at(outgoing)&&!switchActive.at(outgoing),
     "native disable did not stop the outgoing draw");
-  RuntimeShapes::SetEnabled(world,true);
+  RendererCompositor::HookSetEnabled(world,true);
   press();RuntimeMaterials::DissolveFrame(1);press();RuntimeMaterials::DissolveFrame(1);press();
   Require(state.outgoingMaterial&&RuntimeMaterials::dissolving.count(world),"retirement fixture lacks an active fade");
   RuntimeShapes::RetireRenderer(world);RuntimeShapes::RetireRenderer(preview);RuntimeShapes::RetireRenderer(trim);
   Require(renderMaterials.at(world)==original&&renderMaterials.at(preview)==original&&
     renderMaterials.at(outgoing)==original&&!switchActive.at(outgoing)&&switchCopies.empty()&&RuntimeMaterials::dissolving.empty(),
     "retired renderer retained an authored material slot or transition");
-  switchRequests.clear();RuntimeShapes::retiredNativeIntents.clear();
+  switchRequests.clear();RendererCompositor::records.clear();UnityApi::internedStrings.clear();
 }
 void Init(void* self,void* roots,void*,void*,bool,void* info) { ++inits;lastSelf=self;lastRoot=roots;lastInfo=info; }
 void* Getter(void* self) { ++getters;lastSelf=self;return renderMeshes.count(self)?renderMeshes.at(self):controlledMesh?controlledMesh:(void*)0xCC00; }
@@ -692,8 +702,8 @@ void TimelineClothRegression(const char* worldPath) {
   ready=1;
   frame();
   Require(timelineActors.size()==2&&reads==2&&roots.size()==2&&bindings.size()==2&&
-          bindings.at((void*)0x440).target.animator.Get()==(void*)0x444&&
-          bindings.at((void*)BoneB).target.animator.Get()==(void*)AnimatorB,
+          boneToBinding.at((void*)0x440)->animator.Get()==(void*)0x444&&
+          boneToBinding.at((void*)BoneB)->animator.Get()==(void*)AnimatorB,
           "embedded actors did not bind independently to their own skin bones");
   frame();
   Require(reads==2,"steady Timeline playback repeated the output scan");
@@ -855,18 +865,21 @@ void GlobalClothRegression() {
   GameAnimationCloth::api={Ref::Make((void*)0x447,true),(void*)F::GetData,(void*)F::Process,
     (void*)F::Running,(void*)F::Apply,(void*)F::Roots,(void*)F::Excluded,
     (void*)F::ComponentSimulate,(void*)F::ComponentBlend};
-  api={(void*)0x4D0,(void*)F::Construct,(void*)F::SetActive,(void*)F::SetParent,(void*)F::AddComponent,
-       (void*)0x4D1,(void*)F::Configure,(void*)F::AddLink,(void*)F::SetData,
-       (void*)F::DisableAutoBuild,(void*)F::InitProperties,(void*)F::Build,(void*)F::SetParameterChange,
-       (void*)F::ClothType,(void*)F::Connection,(void*)F::Mode,(void*)F::RootRotation,
-       (void*)F::Gravity,(void*)F::DampingData,(void*)F::CurveValue,(void*)F::UsesCurve,
-       (void*)F::RestorationData,(void*)F::RestorationEnabled,(void*)F::StiffnessData,
-       (void*)F::PoseRatio,(void*)F::Simulate,(void*)F::Blend,(void*)F::Team,(void*)F::TeamManager,
-       (void*)F::TeamAnimators,(void*)F::TryGetTeamAnimator,(void*)F::GetComponent,
-       (void*)F::PreviewAnimator,nullptr,(void*)F::PerformAnimator,Ref::Make((void*)0x455,true),
-       {(void*)F::AngleLimitData,(void*)F::AngleLimitEnabled,(void*)F::LimitAngleData,(void*)F::AngleLimitStiffness},
-       {(void*)F::InertiaData,(void*)F::WorldInertia,(void*)F::LocalInertia,(void*)F::WorldInertiaSmoothing},
-       {(void*)F::MotionLimitData,(void*)F::MotionLimitEnabled,(void*)F::MaxDistanceData}};
+  UnityApi::objectMainThread=(void*)1;UnityApi::objectAlive=(void*)1;
+  UnityApi::mainThreadId.store(GetCurrentThreadId(),std::memory_order_release);
+  api={};
+  api.gameObject=(void*)0x4D0;api.ctor=(void*)F::Construct;api.setActive=(void*)F::SetActive;api.setParent=(void*)F::SetParent;api.add=(void*)F::AddComponent;
+  api.dataClass=(void*)0x4D1;api.dataCtor=(void*)F::Configure;api.listAdd=(void*)F::AddLink;api.setData=(void*)F::SetData;
+  api.disableAutoBuild=(void*)F::DisableAutoBuild;api.initProperties=(void*)F::InitProperties;api.build=(void*)F::Build;api.setParameterChange=(void*)F::SetParameterChange;
+  api.type=(void*)F::ClothType;api.connection=(void*)F::Connection;api.mode=(void*)F::Mode;api.rootRotation=(void*)F::RootRotation;
+  api.gravity=(void*)F::Gravity;api.damping=(void*)F::DampingData;api.curveValue=(void*)F::CurveValue;api.useCurve=(void*)F::UsesCurve;
+  api.restoration=(void*)F::RestorationData;api.restorationEnabled=(void*)F::RestorationEnabled;api.restorationStiffness=(void*)F::StiffnessData;
+  api.poseRatio=(void*)F::PoseRatio;api.simulate=(void*)F::Simulate;api.blend=(void*)F::Blend;api.team=(void*)F::Team;api.teamManager=(void*)F::TeamManager;
+  api.teamAnimators=(void*)F::TeamAnimators;api.tryGetTeamAnimator=(void*)F::TryGetTeamAnimator;api.getComponent=(void*)F::GetComponent;
+  api.previewAnimator=(void*)F::PreviewAnimator;api.performRoot=nullptr;api.performAnimator=(void*)F::PerformAnimator;api.previewType=Ref::Make((void*)0x455,true);
+  api.angleLimit={(void*)F::AngleLimitData,(void*)F::AngleLimitEnabled,(void*)F::LimitAngleData,(void*)F::AngleLimitStiffness};
+  api.inertia={(void*)F::InertiaData,(void*)F::WorldInertia,(void*)F::LocalInertia,(void*)F::WorldInertiaSmoothing};
+  api.motionLimit={(void*)F::MotionLimitData,(void*)F::MotionLimitEnabled,(void*)F::MaxDistanceData};
   motionSkins.header.count=2;
   boneArray.header.count=companionBoneArray.header.count=1;
   motionSkins.values[0]=(void*)0x448;
@@ -928,7 +941,7 @@ void GlobalClothRegression() {
   frame();
   Frame();
   Require(roots.size()==1&&bindings.size()==1&&clothFixture.builds==1&&!bindings.begin()->second.ready&&clothFixture.previewReads==1&&
-          clothFixture.damping==.04f&&clothFixture.stiffness==.22f&&bindings.begin()->second.target.profiles.size()==2,
+          clothFixture.damping==.04f&&clothFixture.stiffness==.22f&&bindings.begin()->second.targets.front().profiles.size()==2,
           "cloth failed to match native palette, deduplicate owners, or honor priority");
   Require(clothFixture.angleLimitEnabled&&!clothFixture.angleUsesCurve&&
           clothFixture.angleLimit==12&&clothFixture.angleLimitStiffness==.5f,
@@ -937,18 +950,18 @@ void GlobalClothRegression() {
           "preview did not receive its separate native inertia");
   Require(clothFixture.motionLimitEnabled&&!clothFixture.distanceUsesCurve&&clothFixture.maxDistance==.012f,
           "preview did not activate the native maximum distance constraint");
-  Require(roots.begin()->second.targets.size()==2&&!bindings.count((void*)0x45C),
+  Require(roots.begin()->second.targets.size()==2&&!boneToBinding.count((void*)0x45C),
           "hidden companion competed for the character bone or scheduled its own solver");
   clothFixture.animatorActive=false;
   companion.animationVisible=true;
   ++RuntimeShapes::companionVisibilityRevision;
   frame();
-  Require(bindings.count((void*)0x440)&&bindings.count((void*)0x45C)&&clothFixture.builds==1,
+  Require(boneToBinding.count((void*)0x440)&&boneToBinding.count((void*)0x45C)&&clothFixture.builds==1,
           "a playing companion did not resolve in its own skeleton");
   companion.animationVisible=false;
   ++RuntimeShapes::companionVisibilityRevision;
   frame();
-  Require(bindings.size()==1&&bindings.count((void*)0x440)&&clothFixture.destroys==0,
+  Require(bindings.size()==1&&boneToBinding.count((void*)0x440)&&clothFixture.destroys==0,
           "stopping the companion disturbed the character's solver");
   clothFixture.started=true;
   clothFixture.animatorActive=false;
@@ -966,7 +979,7 @@ void GlobalClothRegression() {
   frame();
   Require(bindings.begin()->second.ready&&clothFixture.updates==1&&clothFixture.blend==.75f,
           "native running team did not activate its verified output");
-  RuntimeShapes::visibilityThread=GetCurrentThreadId();
+  UnityApi::mainThreadId.store(GetCurrentThreadId(),std::memory_order_release);
   RuntimeGameBones::api.position=(void*)F::PosePosition;
   RuntimeGameBones::api.rotation=(void*)F::PoseRotation;
   RuntimeGameBones::api.scale=(void*)F::PoseScale;
@@ -1057,8 +1070,8 @@ void GlobalClothRegression() {
   boneArray.header.count=2;
   boneArray.values[1]=(void*)0x451;
   frame();
-  Require(bindings.size()==1&&bindings.begin()->second.target.profiles.size()==1&&clothFixture.damping==.4f&&
-          clothFixture.worldInertia==.12f&&!clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.3f,
+  Require(bindings.size()==1&&bindings.begin()->second.targets.front().profiles.size()==1&&clothFixture.damping==.4f&&
+          clothFixture.worldInertia==.12f&&clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.06f,
           "scene rules did not retain their own settings and unique exact selector");
 
   exactRule.settings.angleLimit={};
@@ -1103,10 +1116,8 @@ void GlobalClothRegression() {
   clothFixture.teamAnimator=(void*)0x499;
   ++FullResourceReload::ownerRevision;
   frame();
-  Require(binding.failed&&!binding.ready&&clothFixture.destroys==4,
-          "a team from a different instance was accepted");
-  frame();
-  Require(clothFixture.destroys==5,"mismatched team did not retire its host");
+  Require(binding.forceNormalMode&&!binding.ready&&clothFixture.destroys==5,
+          "mismatched team did not retire and fall back to Normal mode");
   TimelineClothRegression(logical);
 }
 
@@ -1190,7 +1201,9 @@ void FaceOverrideRegression() {
     ~Guard(){
       fx=nullptr;
       RuntimeGameBones::coreFaceOverrides.clear();
+      RuntimeGameBones::negCoreFaceCache.clear();
       RuntimeGameBones::previewFaceOverrides.clear();
+      UnityApi::internedStrings.clear();
       RuntimeGameBones::PreviewFace::requests.clear();
       RuntimeGameBones::PreviewFace::assetType={};
       GameFaceAnimation::presets.requests.clear();
@@ -1266,7 +1279,9 @@ void FaceOverrideRegression() {
   using M=FaceFixture::Method;
   using F=FaceFixture::Field;
   RuntimeShapes::enabled=true;
-  RuntimeShapes::visibilityThread=GetCurrentThreadId();
+  UnityApi::mainThreadId.store(GetCurrentThreadId(),std::memory_order_release);
+  UnityApi::objectAlive=(void*)M::Alive;
+  UnityApi::objectName=(void*)M::ObjName;
   RuntimeShapes::api.alive=(void*)M::Alive;
   RuntimeShapes::api.frame=(void*)M::Frame;
   RuntimeShapes::api.name=(void*)M::ObjName;
@@ -1419,6 +1434,7 @@ int main(int argc,char** argv) {
   using namespace Entry;
   const char* stage="capture callbacks";
   try {
+    struct ExitGuard { ~ExitGuard() { UnityApi::managedAlive.store(false, std::memory_order_release); } } exitGuard;
     if(argc==2&&std::string_view(argv[1])=="--material-switch"){
       stage="merged material switch";
       Test::MaterialSwitchRegression();
@@ -1465,20 +1481,27 @@ int main(int argc,char** argv) {
     RuntimeShapes::enabled=true; RuntimeShapes::api.main=nullptr;
     Require(RuntimeShapes::Capture(self,root,-7,info)==(void*)0x1040 && Test::captures==2,
             "failed main-thread API drops/repeats original capture");
-    il2cpp_runtime_invoke=Test::Invoke; il2cpp_object_unbox=Test::Unbox; RuntimeShapes::api.main=(void*)1;
-    Test::observeScope=true;
-    Require(RuntimeShapes::scope==nullptr,"capture TLS leaked before call");
+    il2cpp_runtime_invoke=Test::Invoke; il2cpp_object_unbox=Test::Unbox;
+    UnityApi::objectMainThread=(void*)1;UnityApi::objectAlive=(void*)1;
+    RuntimeShapes::api.main=(void*)1;RuntimeShapes::api.alive=(void*)1;
+    // Empty-bound idle fast path bypasses Capture scope allocation.
     Require(RuntimeShapes::Capture(self,root,-7,info)==(void*)0x1040 && Test::captures==3 &&
+            RuntimeShapes::scope==nullptr,"idle Capture created scope with no bound renderers");
+    Test::observeScope=true;
+    RuntimeShapes::bound[(void*)0xD00D]={};
+    Require(RuntimeShapes::scope==nullptr,"capture TLS leaked before call");
+    Require(RuntimeShapes::Capture(self,root,-7,info)==(void*)0x1040 && Test::captures==4 &&
             RuntimeShapes::scope==nullptr && RuntimeShapes::groups.empty(),"capture scope/return/empty ownership");
     RuntimeShapes::GetMesh(self);Require(Test::getters==2,"outside-capture getter called twice");
     { RuntimeShapes::CaptureScope outer;
       auto saved=RuntimeShapes::scope;
       RuntimeShapes::Capture(self,root,2,info);
-      Require(RuntimeShapes::scope==saved && Test::captures==4,"nested capture TLS restoration");
+      Require(RuntimeShapes::scope==saved && Test::captures==5,"nested capture TLS restoration");
       RuntimeShapes::building=true;
       Require(RuntimeShapes::GetMesh(self)==(void*)0xCC00 && Test::getters==3,"snapshot builder getter recursion");
       RuntimeShapes::building=false;
     }
+    RuntimeShapes::bound.erase((void*)0xD00D);
     RuntimeShapes::Release(self,root,info); RuntimeShapes::Reset(self,info);
     RuntimeShapes::Tick(self,info); // Missing frame API is caught after the native tick.
     RuntimeShapes::FrameTick(self,info);
@@ -1632,16 +1655,21 @@ int main(int argc,char** argv) {
     {
       const auto api=RuntimeShapes::api;const auto variables=RuntimeShapes::variables;
       const auto keys=RuntimeShapes::keys;const auto held=RuntimeShapes::held;
-      const auto bound=RuntimeShapes::bound;const auto specs=RuntimeShapes::specs;
+      const auto bound=RuntimeShapes::bound;const auto boundKeys=RuntimeShapes::boundKeys;const auto boundByPkg=RuntimeShapes::boundByPackage;const auto specs=RuntimeShapes::specs;
+      const auto shapeKeys=RuntimeShapes::shapeControlKeys;const auto shapeRev=RuntimeShapes::shapeControlAppliedRev;
       const auto animations=RuntimeControls::animations;
       const auto lastFrame=RuntimeShapes::lastFrame;
       const auto packageGeneration=RuntimeShapes::packageGeneration;
       const auto boundCount=RuntimeShapes::boundCount.load();
-      RuntimeShapes::bound.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
+      RuntimeShapes::bound.clear();RuntimeShapes::boundKeys.clear();RuntimeShapes::boundByPackage.clear();RuntimeShapes::shapeControlKeys.clear();RuntimeShapes::shapeControlAppliedRev.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
       RuntimeShapes::variables={{"fixture",{{"shape",.75}}}};
+      RuntimeControls::Changed("fixture");
       Package animationOwner;animationOwner.id="fixture";RuntimeControls::animations[animationOwner.id].Prepare(animationOwner);
       RuntimeShapes::specs["marker"]={"fixture","part","marker","",1,{"bend"},{{"bend","shape"}},{},{}};
-      RuntimeShapes::bound[self]={RuntimeShapes::Ref::Make(self,false),RuntimeShapes::Ref::Make(root,false),"marker",{{"bend",0}}};
+      {auto& sb=RuntimeShapes::bound[self];sb.renderer=RuntimeShapes::Ref::Make(self,false);sb.mesh=RuntimeShapes::Ref::Make(root,false);sb.marker="marker";sb.indices={{"bend",0}};sb.shapeCompatible=true;}
+      RuntimeShapes::boundKeys.push_back(self);
+      RuntimeShapes::boundByPackage["fixture"].push_back(self);
+      RuntimeShapes::shapeControlKeys.insert(self);
       RuntimeShapes::api.frame=(void*)0x301;RuntimeShapes::api.elapsed=(void*)0x302;
       RuntimeShapes::api.mesh=(void*)0x303;RuntimeShapes::api.getWeight=(void*)0x304;
       RuntimeShapes::api.setWeight=(void*)0x305;RuntimeShapes::api.alive=(void*)1;
@@ -1652,17 +1680,20 @@ int main(int argc,char** argv) {
       Require(Test::frameTicks==nativeTicks+1 && Test::lastSelf==self && Test::lastInfo==info &&
               Test::weightWrites==1 && Test::weight==75,"regular frame fails to apply/read back shape weight without Capture");
       RuntimeShapes::variables["fixture"]["shape"]=.25;
+      RuntimeControls::Changed("fixture");
       RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==1 && Test::weight==75,"same Unity frame updates controls twice");
       ++Test::frame;RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==2 && Test::weight==25,"next regular frame fails to update shape");
       RuntimeShapes::variables["fixture"]["shape"]=1e37;
+      RuntimeControls::Changed("fixture");
       ++Test::frame;RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==2 && Test::weight==25,"overflowing shape reached the native weight setter");
       RuntimeShapes::variables["fixture"]["shape"]=-.25;
+      RuntimeControls::Changed("fixture");
       ++Test::frame;RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==3 && Test::weight==-25,"valid negative weight did not recover after overflow");
-      RuntimeShapes::bound=bound;RuntimeShapes::specs=specs;RuntimeShapes::api=api;
+      RuntimeShapes::bound=bound;RuntimeShapes::boundKeys=boundKeys;RuntimeShapes::boundByPackage=boundByPkg;RuntimeShapes::shapeControlKeys=shapeKeys;RuntimeShapes::shapeControlAppliedRev=shapeRev;RuntimeShapes::specs=specs;RuntimeShapes::api=api;
       RuntimeShapes::variables=variables;RuntimeShapes::keys=keys;RuntimeShapes::held=held;
       RuntimeControls::animations=animations;
       RuntimeShapes::lastFrame=lastFrame;RuntimeShapes::packageGeneration=packageGeneration;
@@ -1671,42 +1702,56 @@ int main(int argc,char** argv) {
     }
     stage="idle visibility query budget";
     {
-      const auto api=RuntimeShapes::api;const auto bound=RuntimeShapes::bound;const auto specs=RuntimeShapes::specs;
+      const auto api=RuntimeShapes::api;const auto bound=RuntimeShapes::bound;const auto boundKeys=RuntimeShapes::boundKeys;const auto boundByPkg=RuntimeShapes::boundByPackage;const auto specs=RuntimeShapes::specs;
       const auto keys=RuntimeShapes::keys;const auto variables=RuntimeShapes::variables;const auto cached=RuntimeShapes::cached;auto lastFrame=RuntimeShapes::lastFrame;auto packageGeneration=RuntimeShapes::packageGeneration;
-      const auto revisions=RuntimeControls::stateRevisions;const auto version=RuntimeControls::valueRevision;
-      RuntimeShapes::bound.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
+      const auto revisions=RuntimeControls::stateRevisions;const auto shapeRevisions=RuntimeControls::shapeStateRevisions;
+      const auto version=RuntimeControls::valueRevision;const auto shapeVersion=RuntimeControls::shapeValueRevision;
+      const auto savedSetEn=RendererCompositor::originalSetEnabled;const auto savedGetEn=RendererCompositor::originalGetEnabled;const auto savedUnityGetEn=UnityApi::rendererEnabledGet;
+      RuntimeShapes::bound.clear();RuntimeShapes::boundKeys.clear();RuntimeShapes::boundByPackage.clear();RendererCompositor::records.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
       RuntimeShapes::variables={{"fixture",{{"idle",1}}},{"other",{{"idle",1}}}};
       RuntimeControls::stateRevisions={{"fixture",version},{"other",version}};
+      RuntimeControls::shapeStateRevisions={{"fixture",shapeVersion},{"other",shapeVersion}};
       RuntimeShapes::Spec spec;spec.marker="idle";spec.package="fixture";spec.visible=std::make_shared<EiemExpression>();spec.visible->op=EiemExpression::Number;spec.visible->number=1;RuntimeShapes::specs.emplace(spec.marker,spec);
       spec.marker="other";spec.package="other";RuntimeShapes::specs.emplace(spec.marker,spec);
       RuntimeShapes::api.frame=(void*)0x301;RuntimeShapes::api.elapsed=(void*)0x302;RuntimeShapes::api.mesh=(void*)0x303;RuntimeShapes::api.getEnabled=(void*)0x308;RuntimeShapes::api.alive=(void*)1;
+      UnityApi::rendererEnabledGet=(void*)0x308;UnityApi::objectAlive=(void*)1;
+      RendererCompositor::originalSetEnabled=Test::Enabled;RendererCompositor::originalGetEnabled=nullptr;
       RuntimeShapes::packageGeneration=generation.load();RuntimeShapes::lastFrame=-1;
       for(uintptr_t i=0;i<128;++i){auto renderer=(void*)(0x10000+i*16),mesh=(void*)(0x30000+i*16);Test::renderMeshes[renderer]=mesh;Test::renderEnabled[renderer]=1;
-        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker=i<64?"idle":"other";binding.modelReady=true;binding.nativeEnabled=true;binding.tracksNativeEnabled=true;binding.visibilityRevision=version;binding.visibilityCheckedRevision=version;RuntimeShapes::bound.emplace(renderer,std::move(binding));}
+        RuntimeShapes::Bound binding;binding.renderer=RuntimeShapes::Ref::Make(renderer,false);binding.mesh=RuntimeShapes::Ref::Make(mesh,false);binding.marker=i<64?"idle":"other";binding.modelReady=true;binding.nativeEnabled=true;binding.tracksNativeEnabled=true;binding.visibilityRevision=shapeVersion;binding.visibilityCheckedRevision=shapeVersion;RuntimeShapes::bound.emplace(renderer,std::move(binding));
+        RuntimeShapes::boundKeys.push_back(renderer);RuntimeShapes::boundByPackage[i<64?"fixture":"other"].push_back(renderer);}
       for(uintptr_t i=0;i<128;++i){auto mesh=(void*)(0x50000+i*16);RuntimeShapes::Cached value;value.mesh=RuntimeShapes::Ref::Make(mesh,true);RuntimeShapes::cached.emplace(mesh,std::move(value));}
+      RuntimeShapes::lastApplyControlRev=RuntimeControls::revision;RuntimeShapes::lastApplyValueRev=shapeVersion;
+      RuntimeShapes::lastApplyBoundRev=RuntimeShapes::boundRevision.load(std::memory_order_acquire);
+      RuntimeShapes::lastApplyCompanionRev=RuntimeShapes::companionVisibilityRevision;
       Test::cachedAliveReads=0;Test::getters=Test::enabledReads=0;for(int i=0;i<64;++i){++Test::frame;RuntimeShapes::Update();}
       Require(Test::cachedAliveReads==0,"idle frames inspect every captured source Mesh cache");
-      Require(Test::getters==128&&Test::enabledReads==0,"idle visibility query budget differs: meshes="+std::to_string(Test::getters)+" enabled="+std::to_string(Test::enabledReads));
+      Require(Test::getters==0&&Test::enabledReads==0,"idle visibility query budget differs: meshes="+std::to_string(Test::getters)+" enabled="+std::to_string(Test::enabledReads));
       RuntimeControls::Changed("fixture");++Test::frame;RuntimeShapes::Update();
-      Require(Test::enabledReads==64,"switch did not reach only the changed Mod's Renderers");
+      const auto fixtureReads=Test::enabledReads;
+      Require(RendererCompositor::records.size()==64&&fixtureReads>0,"switch did not reach only the changed Mod's Renderers");
       RuntimeControls::Changed("other");++Test::frame;RuntimeShapes::Update();
-      Require(Test::enabledReads==128,"switch did not reach the other Mod's Renderers");
-      RuntimeControls::stateRevisions=revisions;RuntimeControls::valueRevision=version;
-      RuntimeShapes::bound=bound;RuntimeShapes::cached=cached;RuntimeShapes::specs=specs;RuntimeShapes::keys=keys;RuntimeShapes::variables=variables;RuntimeShapes::api=api;RuntimeShapes::lastFrame=lastFrame;RuntimeShapes::packageGeneration=packageGeneration;RuntimeShapes::boundCount=unsigned(bound.size());Test::renderMeshes.clear();Test::renderEnabled.clear();
+      Require(RendererCompositor::records.size()==128&&Test::enabledReads==fixtureReads*2,"switch did not reach the other Mod's Renderers");
+      RuntimeControls::stateRevisions=revisions;RuntimeControls::shapeStateRevisions=shapeRevisions;RuntimeControls::valueRevision=version;RuntimeControls::shapeValueRevision=shapeVersion;
+      RendererCompositor::originalSetEnabled=savedSetEn;RendererCompositor::originalGetEnabled=savedGetEn;UnityApi::rendererEnabledGet=savedUnityGetEn;RendererCompositor::records.clear();
+      RuntimeShapes::bound=bound;RuntimeShapes::boundKeys=boundKeys;RuntimeShapes::boundByPackage=boundByPkg;RuntimeShapes::cached=cached;RuntimeShapes::specs=specs;RuntimeShapes::keys=keys;RuntimeShapes::variables=variables;RuntimeShapes::api=api;RuntimeShapes::lastFrame=lastFrame;RuntimeShapes::packageGeneration=packageGeneration;RuntimeShapes::boundCount=unsigned(bound.size());Test::renderMeshes.clear();Test::renderEnabled.clear();
       Require(Test::handles.empty(),"idle visibility test leaks managed handles");
     }
     stage="three-state switch across game snapshot and model reuse";
     {
       const auto api=RuntimeShapes::api;const auto specs=RuntimeShapes::specs;
       const auto variables=RuntimeShapes::variables;const auto bound=RuntimeShapes::bound;
-      const auto retired=RuntimeShapes::retiredNativeIntents;const auto setter=RuntimeShapes::originalEnabledSetter;
-      const auto getter=RuntimeShapes::originalEnabledGetter;const auto revision=RuntimeControls::valueRevision;
+      const auto setter=RendererCompositor::originalSetEnabled;
+      const auto getter=RendererCompositor::originalGetEnabled;const auto revision=RuntimeControls::valueRevision;
       const auto rendererMask=RuntimeShapes::originalRendererMask;
-      RuntimeShapes::bound.clear();RuntimeShapes::retiredNativeIntents.clear();RuntimeShapes::specs.clear();
+      RuntimeShapes::bound.clear();RendererCompositor::records.clear();RuntimeShapes::specs.clear();
       RuntimeShapes::variables={{"fixture",{{"$switch",0}}}};
       RuntimeShapes::api.mesh=(void*)0x303;RuntimeShapes::api.name=(void*)0x306;
       RuntimeShapes::api.getEnabled=(void*)0x308;RuntimeShapes::api.alive=(void*)1;
-      RuntimeShapes::originalEnabledSetter=Test::Enabled;RuntimeShapes::originalEnabledGetter=Test::EnabledGetter;
+      UnityApi::smrSharedMeshGet=(void*)0x303;UnityApi::objectName=(void*)0x306;
+      UnityApi::rendererEnabledGet=(void*)0x308;UnityApi::objectAlive=(void*)1;
+      RendererCompositor::originalSetEnabled=Test::Enabled;RendererCompositor::originalGetEnabled=Test::EnabledGetter;
+      RendererCompositor::visibilityHooksEnabled=true;
       RuntimeShapes::originalRendererMask=[](void* self,void*,int mask,void* info) {
         Require(self==Test::captureSelf&&info==Test::captureInfo,"capture mask changed native context");
         return mask!=0;
@@ -1733,15 +1778,15 @@ int main(int argc,char** argv) {
       state(1,0);state(1,1);
       // Snapshot outside any completion callback, disable for the ultimate,
       // then reuse the world model and replay the game's captured flags.
-      bool snapshot[2];for(int part=0;part<2;++part)snapshot[part]=RuntimeShapes::GetEnabled(renderers[0][part]);
-      for(int part=0;part<2;++part){auto renderer=renderers[0][part];RuntimeShapes::SetEnabled(renderer,false);RuntimeShapes::RetireRenderer(renderer);}
-      for(int part=0;part<2;++part){auto renderer=renderers[0][part];RuntimeShapes::RegisterRenderer(renderer,Test::renderMeshes.at(renderer),false);RuntimeShapes::SetEnabled(renderer,snapshot[part]);RuntimeShapes::RegisterRenderer(renderer,Test::renderMeshes.at(renderer),true);}
+      bool snapshot[2];for(int part=0;part<2;++part)snapshot[part]=RendererCompositor::HookGetEnabled(renderers[0][part]);
+      for(int part=0;part<2;++part){auto renderer=renderers[0][part];RendererCompositor::HookSetEnabled(renderer,false);RuntimeShapes::RetireRenderer(renderer);}
+      for(int part=0;part<2;++part){auto renderer=renderers[0][part];RuntimeShapes::RegisterRenderer(renderer,Test::renderMeshes.at(renderer),false);RendererCompositor::HookSetEnabled(renderer,snapshot[part]);RuntimeShapes::RegisterRenderer(renderer,Test::renderMeshes.at(renderer),true);}
       for(int value=0;value<3;++value){auto world=state(value,0),ui=state(value,1);
         Require(world==ui,"ultimate snapshot/replay collapsed the world switch while UI retained three combinations: state="+std::to_string(value)+" world="+std::to_string(world)+" UI="+std::to_string(ui));}
-      RuntimeShapes::SetEnabled(renderers[0][0],false);state(0,0);
-      Require(!Test::renderEnabled.at(renderers[0][0])&&!RuntimeShapes::GetEnabled(renderers[0][0]),"author switch overrode a genuine native disable");
-      RuntimeShapes::SetEnabled(renderers[0][0],true);state(1,0);
-      Require(!Test::renderEnabled.at(renderers[0][0])&&RuntimeShapes::GetEnabled(renderers[0][0]),"native enable bypassed the author's hidden state or lost its own intent");
+      RendererCompositor::HookSetEnabled(renderers[0][0],false);state(0,0);
+      Require(!Test::renderEnabled.at(renderers[0][0])&&!RendererCompositor::HookGetEnabled(renderers[0][0]),"author switch overrode a genuine native disable");
+      RendererCompositor::HookSetEnabled(renderers[0][0],true);state(1,0);
+      Require(!Test::renderEnabled.at(renderers[0][0])&&RendererCompositor::HookGetEnabled(renderers[0][0]),"native enable bypassed the author's hidden state or lost its own intent");
       // Native Capture selects a complete LOD only when every enabled,
       // active Renderer is visible and its skin matrices are ready. Reproduce
       // that caller sequence (GameAssembly Capture, 0x55a331e..0x55a339e): an
@@ -1752,13 +1797,13 @@ int main(int argc,char** argv) {
         std::vector<void*> selected;
         auto collect=[&](void* culled=nullptr) {
           selected.clear();
-          for(auto renderer:renderers[instance])if(RuntimeShapes::GetEnabled(renderer)) {
+          for(auto renderer:renderers[instance])if(RendererCompositor::HookGetEnabled(renderer)) {
             bool visible=Test::renderEnabled.at(renderer)!=0&&renderer!=culled;
             if(!visible)return;
             RuntimeShapes::Finished(renderer,true);
           }
           for(auto renderer:renderers[instance])
-            if(RuntimeShapes::PassRendererMask(self,renderer,Test::lastMask,info)&&RuntimeShapes::GetEnabled(renderer))
+            if(RuntimeShapes::PassRendererMask(self,renderer,Test::lastMask,info)&&RendererCompositor::HookGetEnabled(renderer))
               selected.push_back(renderer);
         };
         Test::captureWork=[&]{collect();};
@@ -1767,7 +1812,7 @@ int main(int argc,char** argv) {
                 "LOD capture changed native arguments/result or invocation count");
         Require(selected==std::vector<void*>{renderers[instance][1]},
                 "author-hidden garment rejected the whole visible afterimage LOD");
-        Require(RuntimeShapes::scope==nullptr&&RuntimeShapes::GetEnabled(renderers[instance][0]),
+        Require(RuntimeShapes::scope==nullptr&&RendererCompositor::HookGetEnabled(renderers[instance][0]),
                 "capture's actual visibility escaped into native model snapshot/replay");
         Test::captureWork=[&]{collect(renderers[instance][1]);};
         RuntimeShapes::Capture(self,root,-1,info);
@@ -1800,32 +1845,32 @@ int main(int argc,char** argv) {
       stage="three-state switch across game snapshot and model reuse";
       auto hidden=renderers[0][0],mesh=Test::renderMeshes.at(hidden);
       RuntimeShapes::RetireRenderer(hidden);
-      Require(RuntimeShapes::GetEnabled(hidden)&&!RuntimeShapes::ActualEnabled(hidden),"pooled author-hidden Renderer lost its native intent view");
-      RuntimeShapes::SetEnabled(hidden,false);Require(!RuntimeShapes::GetEnabled(hidden),"pooled Renderer lost a native disable");
-      RuntimeShapes::SetEnabled(hidden,true);RuntimeShapes::RegisterRenderer(hidden,mesh,true);state(1,0);
+      Require(RendererCompositor::HookGetEnabled(hidden)&&!RuntimeShapes::ActualEnabled(hidden),"pooled author-hidden Renderer lost its native intent view");
+      RendererCompositor::HookSetEnabled(hidden,false);Require(!RendererCompositor::HookGetEnabled(hidden),"pooled Renderer lost a native disable");
+      RendererCompositor::HookSetEnabled(hidden,true);RuntimeShapes::RegisterRenderer(hidden,mesh,true);state(1,0);
       state(0,0);state(1,0);
-      Require(!RuntimeShapes::ActualEnabled(hidden)&&RuntimeShapes::GetEnabled(hidden),"visibility readback contaminated native intent");
+      Require(!RuntimeShapes::ActualEnabled(hidden)&&RendererCompositor::HookGetEnabled(hidden),"visibility readback contaminated native intent");
       Test::renderMeshes[hidden]=(void*)0x73080;
-      Require(RuntimeShapes::GetEnabled(hidden),"Mesh handoff exposed the previous author's visibility");
-      RuntimeShapes::SetEnabled(hidden,false);
+      Require(RendererCompositor::HookGetEnabled(hidden),"Mesh handoff exposed the previous author's visibility");
+      RendererCompositor::HookSetEnabled(hidden,false);
       Test::Enabled(hidden,true);
-      Require(RuntimeShapes::GetEnabled(hidden),"stale Mesh binding shadowed the replacement's native flag");
-      RuntimeShapes::SetEnabled(hidden,false);
+      Require(RendererCompositor::HookGetEnabled(hidden),"stale Mesh binding shadowed the replacement's native flag");
+      RendererCompositor::HookSetEnabled(hidden,false);
       RuntimeShapes::RetireRenderer(hidden);
       Test::Enabled(hidden,true);
-      Require(RuntimeShapes::GetEnabled(hidden),"retired Mesh intent shadowed the replacement's native flag");
+      Require(RendererCompositor::HookGetEnabled(hidden),"retired Mesh intent shadowed the replacement's native flag");
       Test::renderMeshes[hidden]=mesh;
-      Require(!RuntimeShapes::GetEnabled(hidden),"returning Mesh lost the native disable");
+      Require(!RendererCompositor::HookGetEnabled(hidden),"returning Mesh lost the native disable");
       RuntimeShapes::RegisterRenderer(hidden,mesh,true);
-      RuntimeShapes::SetEnabled(hidden,true);
+      RendererCompositor::HookSetEnabled(hidden,true);
       state(1,0);
-      bool otherThread=true;std::thread reader([&]{otherThread=RuntimeShapes::GetEnabled(hidden);});reader.join();
+      bool otherThread=true;std::thread reader([&]{otherThread=RendererCompositor::HookGetEnabled(hidden);});reader.join();
       Require(!otherThread,"off-thread getter read main-thread-owned visibility bindings");
       auto unrelated=(void*)0x74000;Test::renderEnabled[unrelated]=0;
-      Require(!RuntimeShapes::GetEnabled(unrelated),"unbound getter changed actual native state");
-      RuntimeShapes::enabled=false;Require(!RuntimeShapes::GetEnabled(renderers[0][0]),"disabled runtime still virtualizes visibility");RuntimeShapes::enabled=true;
-      RuntimeShapes::bound=bound;RuntimeShapes::retiredNativeIntents=retired;RuntimeShapes::specs=specs;RuntimeShapes::variables=variables;
-      RuntimeShapes::api=api;RuntimeShapes::originalEnabledSetter=setter;RuntimeShapes::originalEnabledGetter=getter;
+      Require(!RendererCompositor::HookGetEnabled(unrelated),"unbound getter changed actual native state");
+      RuntimeShapes::enabled=false;Require(!RendererCompositor::HookGetEnabled(renderers[0][0]),"disabled runtime still virtualizes visibility");RuntimeShapes::enabled=true;
+      RuntimeShapes::bound=bound;RendererCompositor::records.clear();RuntimeShapes::specs=specs;RuntimeShapes::variables=variables;
+      RuntimeShapes::api=api;RendererCompositor::originalSetEnabled=setter;RendererCompositor::originalGetEnabled=getter;
       RuntimeShapes::originalRendererMask=rendererMask;
       RuntimeControls::valueRevision=revision;RuntimeShapes::boundCount=unsigned(bound.size());
       Test::renderMeshes.clear();Test::renderEnabled.clear();Test::meshes.clear();
@@ -1869,7 +1914,7 @@ int main(int argc,char** argv) {
       const auto savedApi=RuntimeShapes::api;const auto savedSpecs=RuntimeShapes::specs;
       const auto savedVariables=RuntimeShapes::variables;const auto savedKeys=RuntimeShapes::keys;
       const auto savedHeld=RuntimeShapes::held;const auto savedGraph=RuntimeShapes::controlGraph;
-      const auto savedSetter=RuntimeShapes::originalEnabledSetter;
+      const auto savedSetter=RendererCompositor::originalSetEnabled;
       RuntimeShapes::LoadControls(graph);
       for(const auto& rule:package.rules)if(!rule.second.skip)for(const auto& target:rule.second.targets)for(const auto& part:rule.second.parts){
         const auto& stable=RuntimeControls::specs.at(RuntimePartName(package,part,target.second));
@@ -1883,7 +1928,7 @@ int main(int argc,char** argv) {
       RuntimeShapes::api.shapeName=(void*)0x318;
       RuntimeShapes::api.getWeight=(void*)0x304;RuntimeShapes::api.setWeight=(void*)0x305;
       RuntimeShapes::api.rendererType=(void*)0x311;RuntimeShapes::api.alive=(void*)1;
-      RuntimeShapes::originalEnabledSetter=Test::Enabled;
+      RendererCompositor::originalSetEnabled=Test::Enabled;RendererCompositor::visibilityHooksEnabled=true;
       std::set<std::string> parts;std::map<std::string,void*> firstRenderer;
       Test::modelRenderers[0].header.count=Test::modelRenderers[1].header.count=0;uintptr_t identity=0x10000;
       for (const auto& row:RuntimeShapes::specs) {
@@ -1925,9 +1970,9 @@ int main(int argc,char** argv) {
         const auto& spec=RuntimeShapes::specs.at(binding.second.marker);
         RuntimeShapes::ApplyVisibility(binding.first,RuntimeShapes::bound.at(binding.first),spec);
         Require(Test::renderEnabled.at(binding.first),"a frame before model completion contaminated the native Renderer snapshot");
-        RuntimeShapes::SetEnabled(binding.first,false);
+        RendererCompositor::HookSetEnabled(binding.first,false);
         Require(!Test::renderEnabled.at(binding.first),"pending model lost a real native disable request");
-        RuntimeShapes::SetEnabled(binding.first,true);
+        RendererCompositor::HookSetEnabled(binding.first,true);
         Require(Test::renderEnabled.at(binding.first),"pending model filtered a native enable before baseline capture");
       }
       auto pendingControls=RuntimeControls::Prepare(graph,settings.Get());
@@ -1945,10 +1990,10 @@ int main(int argc,char** argv) {
       for(const auto& binding:RuntimeShapes::bound) {
         Require(binding.second.modelReady && binding.second.nativeEnabled==bool(nativeSnapshot.at(binding.first)),
                 "model completion did not capture the game's final native enabled state");
-        RuntimeShapes::SetEnabled(binding.first,nativeSnapshot.at(binding.first)!=0);
+        RendererCompositor::HookSetEnabled(binding.first,nativeSnapshot.at(binding.first)!=0);
       }
       Require(!Test::renderEnabled.at(pendingDisabled),"completed model overrode a real native disable");
-      RuntimeShapes::SetEnabled(pendingDisabled,true);
+      RendererCompositor::HookSetEnabled(pendingDisabled,true);
       // Repeated material init/model callbacks must preserve native intent,
       // rather than read an authored hidden flag back as native disabled.
       const auto completedFlags=Test::renderEnabled;
@@ -1966,9 +2011,9 @@ int main(int argc,char** argv) {
         Require(!RuntimeShapes::bound.at(Test::modelRenderers[1].values[i]).modelReady,"NPC material Init prematurely completed the model");
       const auto helperOriginal=RuntimeShapes::originalHelperInit;
       const auto helperField=RuntimeShapes::helperRenderersField;
-      const auto getterOriginal=RuntimeShapes::originalEnabledGetter;
+      const auto getterOriginal=RendererCompositor::originalGetEnabled;
       RuntimeShapes::originalHelperInit=Test::HelperInit;RuntimeShapes::helperRenderersField=(void*)3;
-      RuntimeShapes::originalEnabledGetter=Test::EnabledGetter;
+      RendererCompositor::originalGetEnabled=Test::EnabledGetter;
       const auto helperClass=il2cpp_object_get_class;
       const auto helperFields=il2cpp_class_get_fields;
       const auto helperFieldName=il2cpp_field_get_name;
@@ -2008,10 +2053,10 @@ int main(int argc,char** argv) {
         if(binding.nativeEnabled&&!Test::renderEnabled.at(renderer))authoredHidden=renderer;
       }
       Require(authoredHidden,"fixture must include an authored hidden part for native snapshot regression");
-      Require(RuntimeShapes::GetEnabled(authoredHidden),"game read captured author hiding instead of native intent");
+      Require(RendererCompositor::HookGetEnabled(authoredHidden),"game read captured author hiding instead of native intent");
       Require(!RuntimeShapes::ActualEnabled(authoredHidden),"DLL read did not observe the author's actual hidden state");
-      Require(!RuntimeShapes::GetEnabled(helperDisabled),"game read bypassed a genuine native disable");
-      RuntimeShapes::SetEnabled(helperDisabled,true);
+      Require(!RendererCompositor::HookGetEnabled(helperDisabled),"game read bypassed a genuine native disable");
+      RendererCompositor::HookSetEnabled(helperDisabled,true);
       const auto helperFlags=Test::renderEnabled;
       std::map<void*,bool> helperIntent;for(const auto& row:RuntimeShapes::bound)helperIntent[row.first]=row.second.nativeEnabled;
       completeHelper();
@@ -2027,7 +2072,7 @@ int main(int argc,char** argv) {
       il2cpp_object_get_class=helperClass;il2cpp_class_get_fields=helperFields;
       il2cpp_field_get_name=helperFieldName;il2cpp_field_get_value=helperFieldValue;
       il2cpp_class_get_name=helperClassName;il2cpp_class_get_namespace=helperNamespace;il2cpp_class_get_parent=helperParent;
-      RuntimeShapes::originalHelperInit=helperOriginal;RuntimeShapes::helperRenderersField=helperField;RuntimeShapes::originalEnabledGetter=getterOriginal;
+      RuntimeShapes::originalHelperInit=helperOriginal;RuntimeShapes::helperRenderersField=helperField;RendererCompositor::originalGetEnabled=getterOriginal;
       Require(RuntimeShapes::bound.size()==parts.size()*2,"later model control registration incomplete");
       // A target can carry visibility controls even when the authored shape
       // channel layout no longer matches the game's current Mesh. Shape
@@ -2096,16 +2141,16 @@ int main(int argc,char** argv) {
       }throw std::runtime_error("author visibility target absent from cycle");};
       switchVisible(false);
       Require(!Test::renderEnabled.at(renderer),"author key does not hide its declared part");
-      RuntimeShapes::SetEnabled(renderer,true);Require(!Test::renderEnabled.at(renderer),"native enable bypasses hidden author state");
-      RuntimeShapes::SetEnabled(renderer,false);switchVisible(true);
+      RendererCompositor::HookSetEnabled(renderer,true);Require(!Test::renderEnabled.at(renderer),"native enable bypasses hidden author state");
+      RendererCompositor::HookSetEnabled(renderer,false);switchVisible(true);
       Require(!Test::renderEnabled.at(renderer),"author switch re-enables native-disabled Renderer");
-      RuntimeShapes::SetEnabled(renderer,true);Require(Test::renderEnabled.at(renderer),"native enable not restored for visible author part");
+      RendererCompositor::HookSetEnabled(renderer,true);Require(Test::renderEnabled.at(renderer),"native enable not restored for visible author part");
       switchVisible(false);
       auto recycledMesh=Test::renderMeshes.at(renderer);
       auto nativeIntent=RuntimeShapes::bound.at(renderer).nativeEnabled;
       RuntimeShapes::RetireRenderer(renderer);
-      RuntimeShapes::SetEnabled(renderer,false);
-      RuntimeShapes::SetEnabled(renderer,nativeIntent);
+      RendererCompositor::HookSetEnabled(renderer,false);
+      RendererCompositor::HookSetEnabled(renderer,nativeIntent);
       RuntimeShapes::RegisterRenderer(renderer,recycledMesh,true);
       Require(RuntimeShapes::bound.at(renderer).nativeEnabled==nativeIntent,
               "reused Renderer lost its native enabled intent after model release");
@@ -2117,7 +2162,7 @@ int main(int argc,char** argv) {
       RuntimeShapes::RegisterRenderer(newRenderer,Test::renderMeshes.at(newRenderer));
       Require(!Test::renderEnabled.at(newRenderer),"new instance does not inherit current switch state");
       // Other native Renderer instances never enter the author filter.
-      auto unrelated=(void*)identity++;RuntimeShapes::SetEnabled(unrelated,true);
+      auto unrelated=(void*)identity++;RendererCompositor::HookSetEnabled(unrelated,true);
       Require(Test::renderEnabled.at(unrelated),"unrelated native Renderer modified");
       RuntimeShapes::preferences.Flush(Log,true);
       EiemEntryPreferences disk;auto restored=disk.Load(package);
@@ -2136,9 +2181,9 @@ int main(int argc,char** argv) {
         Require(restored.at(key)==RuntimeShapes::variables.at(package.id).at(key),"persisted state failed restart round-trip");
       bool rejected=false;try {EiemEntryPreferences::Validate(package,{{"$switch_83e2d51e4c704061",9}});}catch(...){rejected=true;}
       Require(rejected,"invalid persisted multi-state domain accepted");
-      RuntimeShapes::bound.clear();RuntimeShapes::retiredNativeIntents.clear();RuntimeShapes::api=savedApi;RuntimeShapes::specs=savedSpecs;
+      RuntimeShapes::bound.clear();RendererCompositor::records.clear();RuntimeShapes::api=savedApi;RuntimeShapes::specs=savedSpecs;
       RuntimeShapes::variables=savedVariables;RuntimeShapes::keys=savedKeys;RuntimeShapes::held=savedHeld;
-      RuntimeShapes::controlGraph=savedGraph;RuntimeShapes::originalEnabledSetter=savedSetter;RuntimeShapes::boundCount=0;
+      RuntimeShapes::controlGraph=savedGraph;RendererCompositor::originalSetEnabled=savedSetter;RuntimeShapes::boundCount=0;
       Test::renderMeshes.clear();Test::meshes.clear();Test::renderEnabled.clear();
       Require(Test::handles.empty(),"controlled Renderer lifecycle leaks managed handles");
       std::filesystem::remove(temp/"state.ini");std::filesystem::remove(temp/"mod.ini");

@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 // Temporary, opt-in readback at game-owned registration boundaries. No Mesh,
 // Renderer, Transform or animation state is written. Not a replacement path.
@@ -466,3 +467,4 @@ void InstallReadback(void **assemblies, size_t count) {
   Log("[DEBUG-skin-v10-READY] maxSamples=%u writes=0 nativeReplacementRoute=serialized-inputs", sampleLimit);
 }
 } // namespace SkinningObservation
+} // namespace Entry

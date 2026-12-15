@@ -2,6 +2,7 @@
 #include "eiem_shape_snapshot.h"
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_entry_controls.h"
+namespace Entry {
 namespace RuntimeMaterials {
 void Register(void*,void*,const RuntimeControls::Spec&);void Frame();void Forget(void*);void Suspend(void*);void Install(void**,size_t);
 void BeginDissolve(void*,void*,const RuntimeControls::Spec&,bool,bool);
@@ -10,38 +11,34 @@ bool BeginDissolve(void*,void*,const RuntimeControls::Spec&,float,bool,
 std::optional<bool> DissolveVisibility(void*) noexcept;
 std::optional<float> DissolveAmount(void*) noexcept;
 void RetireDissolve(void*) noexcept;
-bool IsSwitchSlot(void*,void*,void*);
-bool PrepareSwitchOutgoing(void*,void*,void*);
-void ClearSwitchOutgoing(void*,void*);
 bool CanRenderDissolve(void*);
-bool SwitchSlot(void*,void*);
-void* CurrentSlot(void*);
-struct ReleaseScope {
- ReleaseScope();~ReleaseScope();
- ReleaseScope(const ReleaseScope&)=delete;
- ReleaseScope& operator=(const ReleaseScope&)=delete;
-};
-struct HelperInitScope {
- explicit HelperInitScope(void* helper,void* renderersList) noexcept;~HelperInitScope() noexcept;
- HelperInitScope(const HelperInitScope&)=delete;
- HelperInitScope& operator=(const HelperInitScope&)=delete;
-};
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
+using ReleaseScope = RendererCompositor::ReleaseScope;
+#endif
+using HelperInitScope = RendererCompositor::HelperInitScope;
 }
-namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets();void ApplyBonePoses(int) noexcept;}
-namespace RuntimeGameBones {void Tail() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
-namespace RuntimeStage {void PinStagePlacement() noexcept;void OwnerReleasing(void* rootGo) noexcept;}
+#if !defined(EIEM_SPLIT_TU_BUILD)
+namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets(bool postPass=false);void ApplyBonePoses(int,bool postPass=false) noexcept;}
+namespace RuntimeGameBones {void Tail() noexcept;bool HasAnyRigs() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
+namespace RuntimeStage {void PinStagePlacement() noexcept;void OwnerReleasing(void* rootGo, bool skipSlots = false) noexcept;bool UpdateSceneTransitionState() noexcept;}
 namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);void OwnerReleasing(void*) noexcept;void Frame();}
 namespace RuntimeAnimations {void Frame(double,int,bool);}
 namespace RuntimeStory {void Refresh() noexcept;}
-namespace RuntimeCharacterSurface {void Frame() noexcept;}
+namespace RuntimeCharacterSurface {
+void Frame(int frame = 0, double dt = 0.0) noexcept;
+}
 namespace RuntimeGlobalCloth {void Frame() noexcept;}
-namespace RuntimeGlobalBonePoses {void Apply(int,bool=false) noexcept;}
+namespace RuntimeGlobalBonePoses {void Apply(int,bool=false,bool=false) noexcept;}
 namespace DemandLoadingProbe {struct Manifest;}
 namespace FullResourceReload {
 void HelperReady(void*);
 const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName,
-    uint64_t* materialScope=nullptr,void** outgoingRenderer=nullptr);
+    uint64_t* materialScope=nullptr,void** outgoingRenderer=nullptr,bool* isLazyMaterial=nullptr);
 }
+#else
+namespace RuntimeStory {void Refresh() noexcept;}
+namespace RuntimeCharacterSurface {void Frame(int frame = 0, double dt = 0.0) noexcept;}
+#endif
 #if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
 namespace MeshClothWriteback {void* OriginalMesh(void* renderer,void* attached) noexcept;}
 #endif
@@ -70,50 +67,98 @@ namespace ModAnimationProbe {
 namespace RuntimeShapes {
 using namespace EiemShapeSnapshot;
 using namespace RuntimeControls;
-std::atomic<bool> managedAlive{true};
-struct Ref {
-  std::shared_ptr<uint32_t> handle;
-  void* pinned = nullptr;
-  void* Get() const {
-    if (!managedAlive || !handle) return nullptr;
-    return pinned ? pinned : il2cpp_gchandle_get_target(*handle);
-  }
-  static Ref Make(void* object, bool weak) {
-    Ref r;
-    if (!object) return r;
-    auto h = weak ? weakHandle(object, false) : il2cpp_gchandle_new(object, false);
-    Require(h != 0, "runtime shape GC handle failed");
-    EiemLoadPerformance::Add(EiemLoadPerformance::Operation::HandleCreate);
-    r.handle = std::shared_ptr<uint32_t>(new uint32_t(h), [](uint32_t* p) {
-      if (managedAlive && il2cpp_gchandle_free) {il2cpp_gchandle_free(*p);EiemLoadPerformance::Add(EiemLoadPerformance::Operation::HandleFree);}
-      delete p;
-    });
-    if (!weak) r.pinned = object;
-    return r;
-  }
-  static inline uint32_t (*weakHandle)(void*, bool) = nullptr;
-};
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
+inline std::atomic<bool>& managedAlive = UnityApi::managedAlive;
+using Ref = UnityApi::Ref;
 struct SwitchMaterial {
   enum Status {Waiting,Ready,Failed};
   Status status=Waiting;
   Ref object;
+  std::atomic<uint32_t> activeHolders{0};
+  std::atomic<uint64_t> idleSeq{0};
+};
+extern std::atomic<uint64_t> switchLeaseReleaseRevision;
+// Explicit atomic holder lease for SwitchMaterial — eliminates cross-thread
+// shared_ptr::use_count() heuristics between disk worker and Unity main thread.
+struct SwitchMaterialLease {
+  std::shared_ptr<SwitchMaterial> ptr;
+  SwitchMaterialLease() noexcept = default;
+  SwitchMaterialLease(std::nullptr_t) noexcept {}
+  explicit SwitchMaterialLease(std::shared_ptr<SwitchMaterial> p) noexcept : ptr(std::move(p)) {
+    if (ptr) {
+      ptr->activeHolders.fetch_add(1, std::memory_order_acq_rel);
+      ptr->idleSeq.store(0, std::memory_order_relaxed);
+    }
+  }
+  SwitchMaterialLease(const SwitchMaterialLease& o) noexcept : ptr(o.ptr) {
+    if (ptr) {
+      ptr->activeHolders.fetch_add(1, std::memory_order_acq_rel);
+      ptr->idleSeq.store(0, std::memory_order_relaxed);
+    }
+  }
+  SwitchMaterialLease(SwitchMaterialLease&& o) noexcept : ptr(std::move(o.ptr)) {}
+  SwitchMaterialLease& operator=(std::nullptr_t) noexcept { reset(); return *this; }
+  SwitchMaterialLease& operator=(const SwitchMaterialLease& o) noexcept {
+    if (this != &o) {
+      if (o.ptr) {
+        o.ptr->activeHolders.fetch_add(1, std::memory_order_acq_rel);
+        o.ptr->idleSeq.store(0, std::memory_order_relaxed);
+      }
+      ReleaseRef();
+      ptr = o.ptr;
+    }
+    return *this;
+  }
+  SwitchMaterialLease& operator=(SwitchMaterialLease&& o) noexcept {
+    if (this != &o) {
+      ReleaseRef();
+      ptr = std::move(o.ptr);
+    }
+    return *this;
+  }
+  ~SwitchMaterialLease() { ReleaseRef(); }
+  void reset() noexcept {
+    ReleaseRef();
+    ptr.reset();
+  }
+  void ReleaseRef() noexcept {
+    if (ptr) {
+      if (ptr->activeHolders.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const uint64_t seq = switchLeaseReleaseRevision.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ptr->idleSeq.store(seq, std::memory_order_release);
+      }
+    }
+  }
+  explicit operator bool() const noexcept { return static_cast<bool>(ptr); }
+  SwitchMaterial* get() const noexcept { return ptr.get(); }
+  SwitchMaterial* operator->() const noexcept { return ptr.get(); }
+  SwitchMaterial& operator*() const noexcept { return *ptr; }
+  bool operator==(const SwitchMaterialLease& o) const noexcept { return ptr == o.ptr; }
+  bool operator!=(const SwitchMaterialLease& o) const noexcept { return ptr != o.ptr; }
+  bool operator==(std::nullptr_t) const noexcept { return !ptr; }
+  bool operator!=(std::nullptr_t) const noexcept { return static_cast<bool>(ptr); }
 };
 using MaterialSwitchOwner=std::shared_ptr<DemandLoadingProbe::Manifest>;
+using RequestSwitchMaterial=SwitchMaterialLease(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool);
+#endif
+std::atomic<uint64_t> switchLeaseReleaseRevision{0};
 MaterialSwitchOwner (*materialSwitchOwner)(uint64_t)=nullptr;
-using RequestSwitchMaterial=std::shared_ptr<SwitchMaterial>(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool);
 RequestSwitchMaterial requestSwitchMaterial=nullptr;
 struct Cached {
   Ref mesh;
   Geometry base;
   std::vector<Channel> channels;
+  size_t approxBytes = 0;
+  int lastUsedFrame = 0;
 };
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 struct ModelVisibility {
   std::vector<Ref> renderers;
   int sampledFrame = -2;
   bool visible = false;
 };
 struct Bound {
-  Ref renderer, mesh;
+  Ref renderer, mesh, trackedMeshRef;
   std::string marker;
   std::map<std::string,int> indices;
   bool nativeEnabled = true;
@@ -129,10 +174,14 @@ struct Bound {
   Ref filter;
   uint64_t visibilityRevision=~uint64_t(0);
   uint64_t visibilityCheckedRevision=~uint64_t(0);
+  uint64_t cachedSpecRevision=~uint64_t(0);
+  const Spec* cachedSpec=nullptr;
+  const uint64_t* cachedPkgStateRev=nullptr;
+  uint64_t cachedPkgStateRevCtrlRev=~uint64_t(0);
   bool shapeCompatible = true;
   std::shared_ptr<ModelVisibility> modelVisibility;
   struct MaterialSwitch {
-    std::shared_ptr<SwitchMaterial> displayed,requested,outgoingMaterial;
+    SwitchMaterialLease displayed,requested,outgoingMaterial;
     MaterialSwitchOwner owner;
     Ref original,outgoingRenderer,outgoingFallback;
     std::string selectedPart,displayedPart,outgoingPart,material;
@@ -141,13 +190,25 @@ struct Bound {
     uint64_t controlsRevision=0;
     bool waiting=false;
     bool slotBlocked=false,slotChanged=false;
+    ULONGLONG failedAt=0;
   };
   std::shared_ptr<MaterialSwitch> materialSwitch;
+  struct LazyMaterial {
+    MaterialSwitchOwner owner;
+    SwitchMaterialLease requested,displayed;
+    Ref original;
+    std::string material;
+    std::shared_ptr<const DissolveProfiles> pendingProfiles;
+    uint64_t pendingControlsRevision=0;
+    uint64_t failedStateRev=~uint64_t(0);
+    uint64_t failedControlsRev=~uint64_t(0);
+    bool pendingTarget=false,settled=false,prevWantVisible=false;
+    bool scoped=false,waiting=false,slotChanged=false,holdingForSibling=false;
+    ULONGLONG failedAt=0;
+  };
+  std::shared_ptr<LazyMaterial> lazyMaterial;
 };
-struct RetiredNativeIntent {
-  Ref renderer,mesh;
-  bool nativeEnabled=true,animationCompanion=false,authorSuppressed=false;
-};
+#endif
 struct Snapshot { Ref mesh; };
 struct CaptureScope {
   CaptureScope* previous = nullptr;
@@ -160,6 +221,7 @@ struct CaptureScope {
   ~CaptureScope();
 };
 struct Group { Ref owner, entity; std::vector<Snapshot> snapshots; };
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 struct Api {
   void *main = nullptr, *alive = nullptr, *name = nullptr, *mesh = nullptr, *vertices = nullptr;
   void *normals = nullptr, *tangents = nullptr, *readable = nullptr, *vertexCount = nullptr;
@@ -167,7 +229,8 @@ struct Api {
   void *getWeight = nullptr, *setWeight = nullptr, *instantiate = nullptr, *clear = nullptr;
   void *setChannel = nullptr, *recalculateBounds = nullptr, *destroy = nullptr;
   void *frame = nullptr, *elapsed = nullptr;
-  void *getEnabled = nullptr, *modelRenderers = nullptr, *rendererType = nullptr;
+  void *getEnabled = nullptr, *getShadowCastingMode = nullptr, *modelRenderers = nullptr, *rendererType = nullptr;
+  int (*getShadowCastingModeIcall)(void*) = nullptr;
   void* vec3Class = nullptr;
   void (*clearIcall)(void*) = nullptr;
   void *bindPoses = nullptr, *boneWeights = nullptr, *indices = nullptr;
@@ -190,18 +253,31 @@ struct Api {
   unsigned char (*activeInHierarchyIcall)(void*) = nullptr;
   void (*localToWorldIcall)(void*, Matrix4x4*) = nullptr;
   void (*worldToLocalIcall)(void*, Matrix4x4*) = nullptr;
-} api;
+};
+#endif
+Api api;
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> boundCount{0};
+std::atomic<uint64_t> boundRevision{0};
 unsigned packageGeneration = 0, checkedGeneration = 0;
 bool registrationPaused = false;
-thread_local bool visibilityWriting = false;
-std::atomic<DWORD> visibilityThread{0};
-using EnabledSetterFn = void (*)(void*,bool);
-EnabledSetterFn originalEnabledSetter = nullptr;
-std::map<void*,Bound> bound;
+std::unordered_map<void*,Bound> bound;
+std::vector<void*> boundKeys;
+std::unordered_map<void*,size_t> boundKeyIndex;
+std::unordered_map<std::string,std::vector<void*>> boundByPackage;
+std::unordered_map<void*,std::string> boundPackageOf;
+std::unordered_set<void*> shapeControlKeys;
+std::unordered_map<void*,uint64_t> shapeControlAppliedRev;
+std::unordered_set<void*> lazyActiveRenderers;
+std::unordered_set<void*> switchActiveRenderers;
+size_t lazyBoundCount = 0;
+uint64_t lastApplyControlRev = ~uint64_t(0);
+uint64_t lastApplyValueRev = ~uint64_t(0);
+uint64_t lastApplyBoundRev = ~uint64_t(0);
+uint64_t lastApplyCompanionRev = ~uint64_t(0);
+bool anyLazyInFlight = false;
+bool anySwitchInFlight = false;
 uint64_t companionVisibilityRevision=0;
-std::map<void*,RetiredNativeIntent> retiredNativeIntents;
 std::map<void*,Cached> cached;
 std::vector<Group> groups;
 thread_local CaptureScope* scope = nullptr;
@@ -222,8 +298,6 @@ TickFn originalTick = nullptr, originalReset = nullptr, originalFrameTick = null
 InitFn originalInit = nullptr;
 TickFn originalHelperInit = nullptr;
 void* helperRenderersField=nullptr;
-using EnabledGetterFn = bool (*)(void*);
-EnabledGetterFn originalEnabledGetter=nullptr;
 MeshGetterFn originalMeshGetter = nullptr;
 using ShapeCountFn = int (*)(void*);
 using FilterSetterFn = void (*)(void*,void*);
@@ -283,7 +357,11 @@ struct ObservationGuard {
   ~ObservationGuard() { observing=false; }
 };
 
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 void* Call(void* method, void* self = nullptr, void** arguments = nullptr) {
+#else
+void* Call(void* method, void* self, void** arguments) {
+#endif
   Require(method && il2cpp_runtime_invoke, "runtime shape method missing");
   EiemLoadPerformance::Add(EiemLoadPerformance::Operation::ManagedInvoke);
 #if defined(EIEM_LOAD_PERF)
@@ -295,40 +373,23 @@ void* Call(void* method, void* self = nullptr, void** arguments = nullptr) {
   Require(!exception, "runtime shape managed call failed");
   return value;
 }
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 template <class T> T Scalar(void* method, void* self = nullptr, void** arguments = nullptr) {
   auto boxed = Call(method,self,arguments);
   T result{};
   Require(boxed && CopyRaw(il2cpp_object_unbox(boxed),&result,sizeof(result)), "runtime shape scalar result");
   return result;
 }
+#endif
 bool ActualEnabled(void* renderer) {
   // DLL consumers need the rendered flag, never the game's native-intent view.
-  return originalEnabledGetter?originalEnabledGetter(renderer):Scalar<unsigned char>(api.getEnabled,renderer)!=0;
+  return RendererCompositor::ReadHardwareEnabled(renderer);
 }
 bool Main() {
-  const DWORD cachedTid = visibilityThread.load(std::memory_order_relaxed);
-  if (cachedTid != 0) return GetCurrentThreadId() == cachedTid;
-  bool main = Scalar<unsigned char>(api.main) != 0;
-  if (main) {
-    visibilityThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    EiemLoadPerformance::ObserveMainThread();
-  }
-  return main;
+  return UnityApi::Main();
 }
 bool Alive(void* object) {
-  if (!object) return false;
-  if (api.cachedPtrOffset) {
-    uintptr_t ptr = 0;
-    std::memcpy(&ptr, static_cast<const char*>(object) + api.cachedPtrOffset, sizeof(ptr));
-    return ptr != 0;
-  }
-  if (api.cachedPtrField) {
-    uintptr_t ptr = 0;
-    il2cpp_field_get_value(object, api.cachedPtrField, &ptr);
-    return ptr != 0;
-  }
-  void* arguments[] = {object};
-  return Scalar<unsigned char>(api.alive, nullptr, arguments) != 0;
+  return UnityApi::Alive(object);
 }
 int CurrentFrame() {
   return api.frameIcall ? api.frameIcall() : (api.frame ? Scalar<int>(api.frame) : lastFrame);
@@ -360,34 +421,11 @@ void WriteBlendShapeWeight(void* renderer, int index, float target) {
   void* writeArgs[] = {&index, &target};
   Call(api.setWeight, renderer, writeArgs);
 }
-std::optional<RetiredNativeIntent> TakeRetiredNativeIntent(void* renderer) {
-  auto found=retiredNativeIntents.find(renderer);
-  if(found==retiredNativeIntents.end())return std::nullopt;
-  auto intent=std::move(found->second);
-  retiredNativeIntents.erase(found);
-  if(intent.renderer.Get()!=renderer||!Alive(renderer))return std::nullopt;
-  return intent;
-}
 bool WriteEnabled(void* renderer,bool target) {
-  if(ActualEnabled(renderer)==target)return false;
-  struct Guard {bool old=visibilityWriting;Guard(){visibilityWriting=true;}~Guard(){visibilityWriting=old;}} guard;
-  originalEnabledSetter(renderer,target);
-  Require(ActualEnabled(renderer)==target,"runtime visibility readback mismatch");
-  return true;
+  return RendererCompositor::WriteHardwareEnabled(renderer,target);
 }
 void RestoreReusedVisibility(void* renderer,void* mesh) {
-  auto previous=retiredNativeIntents.find(renderer);
-  // A retired model can remain displayed while the game finishes its handoff.
-  // Restore the game's flag only once this Renderer leaves that Mesh.
-  if(previous==retiredNativeIntents.end()||previous->second.mesh.Get()==mesh)return;
-  auto intent=TakeRetiredNativeIntent(renderer);
-  if(intent&&intent->authorSuppressed&&WriteEnabled(renderer,true)){
-    static unsigned reported=0;
-    if(reported<32){
-      ++reported;
-      Log("[CONTROL-RUNTIME-VISIBILITY-RESTORE] renderer=%p mesh=%p nativeEnabled=1",renderer,mesh);
-    }
-  }
+  RendererCompositor::RestoreReusedVisibility(renderer,mesh);
 }
 void StopSwitchOutgoing(void* outgoing,Bound& binding) noexcept {
   auto& state=*binding.materialSwitch;
@@ -395,10 +433,7 @@ void StopSwitchOutgoing(void* outgoing,Bound& binding) noexcept {
   state.outgoingPart.clear();
   try{
     RuntimeMaterials::RetireDissolve(outgoing);
-    if(Alive(outgoing)){
-      WriteEnabled(outgoing,false);
-      RuntimeMaterials::ClearSwitchOutgoing(outgoing,state.outgoingFallback.Get());
-    }
+    RendererCompositor::ClearSwitchOutgoing(outgoing,state.outgoingFallback.Get());
   }catch(const std::exception& e){
     Log("[MATERIAL-SWITCH-GAP] clearOutgoing=%s",e.what());
   }
@@ -406,26 +441,53 @@ void StopSwitchOutgoing(void* outgoing,Bound& binding) noexcept {
 void RestoreSwitchSlot(void* renderer,Bound& binding) {
   auto& state=*binding.materialSwitch;
   RuntimeMaterials::RetireDissolve(renderer);
-  if(state.displayed&&RuntimeMaterials::CurrentSlot(renderer)==state.displayed->object.Get())
-    RuntimeMaterials::SwitchSlot(renderer,state.original.Get());
+  if(state.displayed&&Alive(renderer))
+    RendererCompositor::SetSwitchMaterial(renderer,state.original,{});
   state.displayed.reset();
   state.displayedPart.clear();
 }
+void RestoreLazySlot(void* renderer,Bound& binding) {
+  if(!binding.lazyMaterial)return;
+  auto& lm=*binding.lazyMaterial;
+  RuntimeMaterials::RetireDissolve(renderer);
+  if(lm.displayed&&Alive(renderer))
+    RendererCompositor::SetSwitchMaterial(renderer,lm.original,{});
+  lm.displayed.reset();
+  lm.requested.reset();
+  lm.waiting=false;
+  lm.slotChanged=false;
+  lm.holdingForSibling=false;
+}
 void SwitchSlotChanged(void* renderer) noexcept {
-  if(!boundCount.load(std::memory_order_relaxed)||GetCurrentThreadId()!=visibilityThread.load(std::memory_order_relaxed))return;
+  if(!boundCount.load(std::memory_order_relaxed)||!UnityApi::OnMainThreadFast())return;
   auto found=bound.find(renderer);
-  if(found!=bound.end()&&found->second.renderer.Get()==renderer&&found->second.materialSwitch){
+  if(found==bound.end()||found->second.renderer.Get()!=renderer)return;
+  if(found->second.lazyMaterial&&found->second.lazyMaterial->displayed){
+    found->second.lazyMaterial->slotChanged=true;
+    lazyActiveRenderers.insert(renderer);
+    anyLazyInFlight=true;
+  }
+  if(found->second.materialSwitch){
     auto& state=*found->second.materialSwitch;
-    if(state.slotBlocked||state.displayed)state.slotChanged=true;
+    if(state.slotBlocked||state.displayed){
+      state.slotChanged=true;
+      switchActiveRenderers.insert(renderer);
+      anySwitchInFlight=true;
+    }
     if(state.outgoingMaterial)try{
-      auto current=RuntimeMaterials::CurrentSlot(renderer);
+      auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
       auto displayed=state.displayed?state.displayed->object.Get():nullptr;
-      if(current!=displayed&&!RuntimeMaterials::IsSwitchSlot(renderer,displayed,current))
+      if(current!=displayed)
         StopSwitchOutgoing(state.outgoingRenderer.Get(),found->second);
     }catch(const std::exception& e){Log("[MATERIAL-SWITCH-GAP] nativeSlot=%s",e.what());}
   }
 }
-void RetireRenderer(void* renderer) {
+void OnExternalSlotChanged(void* renderer) noexcept { SwitchSlotChanged(renderer); }
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
+void RetireRenderer(void* renderer, bool keepRetiredVisIntent = true) {
+#else
+void RetireRenderer(void* renderer, bool keepRetiredVisIntent) {
+#endif
   auto found=bound.find(renderer);
   RuntimeMaterials::RetireDissolve(renderer);
 #if defined(EIEM_MOD_ANIMATION_PROBE)
@@ -433,27 +495,75 @@ void RetireRenderer(void* renderer) {
 #endif
   RuntimeBones::Forget(renderer);
   if(found==bound.end())return;
+  const bool tracksVis=found->second.tracksNativeEnabled && keepRetiredVisIntent;
   try {
     auto target=found->second.renderer.Get();
     if(auto state=found->second.materialSwitch;state&&state->outgoingMaterial)
       StopSwitchOutgoing(state->outgoingRenderer.Get(),found->second);
     if(target==renderer&&Alive(target)&&found->second.materialSwitch&&found->second.materialSwitch->displayed)
       RestoreSwitchSlot(renderer,found->second);
-    if(target==renderer&&Alive(target)&&found->second.tracksNativeEnabled)
-      retiredNativeIntents[renderer]=RetiredNativeIntent{found->second.renderer,Ref::Make(found->second.mesh.Get(),true),
-        found->second.nativeEnabled,found->second.animationCompanion,found->second.authorSuppressed};
+    if(target==renderer&&Alive(target)&&found->second.lazyMaterial&&found->second.lazyMaterial->displayed)
+      RestoreLazySlot(renderer,found->second);
+    RendererCompositor::ClearSwitchAndPartLayer(renderer,tracksVis);
   } catch(const std::exception& e) {Log("[CONTROL-RUNTIME-GAP] nativeIntentRetire=%s",e.what());}
   if(found->second.animationCompanion)++companionVisibilityRevision;
+  if(found->second.lazyMaterial&&lazyBoundCount>0)--lazyBoundCount;
+  lazyActiveRenderers.erase(renderer);
+  switchActiveRenderers.erase(renderer);
+  shapeControlKeys.erase(renderer);
+  shapeControlAppliedRev.erase(renderer);
+  if(auto pi=boundPackageOf.find(renderer);pi!=boundPackageOf.end()){
+    if(auto bpi=boundByPackage.find(pi->second);bpi!=boundByPackage.end()){
+      auto& vec=bpi->second;
+      for(size_t i=0;i<vec.size();++i){
+        if(vec[i]==renderer){vec[i]=vec.back();vec.pop_back();break;}
+      }
+      if(vec.empty())boundByPackage.erase(bpi);
+    }
+    boundPackageOf.erase(pi);
+  }
+  if(auto ki=boundKeyIndex.find(renderer);ki!=boundKeyIndex.end()){
+    const size_t idx=ki->second,last=boundKeys.size()-1;
+    if(idx!=last){void* moved=boundKeys[last];boundKeys[idx]=moved;boundKeyIndex[moved]=idx;}
+    boundKeys.pop_back();boundKeyIndex.erase(ki);
+  }
   bound.erase(found);
   boundCount.store(unsigned(bound.size()));
+  boundRevision.fetch_add(1,std::memory_order_release);
 }
 void RetireAllRenderers() {while(!bound.empty())RetireRenderer(bound.begin()->first);}
-void PruneCached(){
-  // Cached source geometry is consulted only by capture/model events. Its
-  // weak ownership is checked at those boundaries, not on every game frame.
-  for(auto it=cached.begin();it!=cached.end();)if(!Alive(it->second.mesh.Get()))it=cached.erase(it);else ++it;
-  for(auto it=retiredNativeIntents.begin();it!=retiredNativeIntents.end();)if(!Alive(it->second.renderer.Get()))it=retiredNativeIntents.erase(it);else ++it;
+void TelemetryCounts(size_t& outCached, size_t& outGroups, size_t& outLiveSnapshots) noexcept {
+  outCached = cached.size();
+  outGroups = groups.size();
+  outLiveSnapshots = liveSnapshots;
 }
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
+void PruneCached(void* protectMesh=nullptr){
+#else
+void PruneCached(void* protectMesh){
+#endif
+  // Cached source geometry is consulted only by capture/model events. Enforce both
+  // dead-ref cleanup and a bounded LRU budget so shaped outfits cannot bloat CPU RAM.
+  constexpr size_t kMaxCachedEntries=16;
+  constexpr size_t kMaxCachedBytes=128ull*1024ull*1024ull;
+  size_t totalBytes=0;
+  for(auto it=cached.begin();it!=cached.end();){
+    if(it->first!=protectMesh&&!Alive(it->second.mesh.Get()))it=cached.erase(it);
+    else{totalBytes+=it->second.approxBytes;++it;}
+  }
+  while(cached.size()>kMaxCachedEntries||totalBytes>kMaxCachedBytes){
+    auto oldest=cached.end();
+    for(auto it=cached.begin();it!=cached.end();++it){
+      if(it->first==protectMesh)continue;
+      if(oldest==cached.end()||it->second.lastUsedFrame<oldest->second.lastUsedFrame)oldest=it;
+    }
+    if(oldest==cached.end())break;
+    totalBytes=totalBytes>=oldest->second.approxBytes?totalBytes-oldest->second.approxBytes:0;
+    cached.erase(oldest);
+  }
+}
+void SweepDeadRuntimeState() noexcept;
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 template <class V> std::vector<V> Array(void* object, size_t expected) {
   size_t length = 0;
   Require(ArrayLength(object,&length) && length == expected, "runtime shape array size");
@@ -462,6 +572,7 @@ template <class V> std::vector<V> Array(void* object, size_t expected) {
   Require(!length || CopyRaw((char*)object+32,result.data(),length*sizeof(V)), "runtime shape array data");
   return result;
 }
+#endif
 void* VectorArray(size_t count) {
   auto value = il2cpp_array_new(api.vec3Class,count);
   Require(value != nullptr, "runtime shape delta array allocation");
@@ -514,14 +625,16 @@ void* SourceFilter(void* renderer) {
 void* SourceMesh(void* renderer) {
   auto kind=RendererKind(renderer);
   if(kind==23){auto filter=Ref::Make(SourceFilter(renderer),false);
-    return Alive(filter.Get())?Call(api.filterMesh,filter.Get()):nullptr;
+    if(!Alive(filter.Get()))return nullptr;
+    return UnityApi::meshFilterSharedMeshGetIcall?UnityApi::meshFilterSharedMeshGetIcall(filter.Get()):Call(api.filterMesh,filter.Get());
   }
   return kind==137?(originalMeshGetter?originalMeshGetter(renderer):Call(api.mesh,renderer)):nullptr;
 }
 void* SourceMeshFor(void* renderer,const Bound& binding) {
   if(binding.filter.handle){
     auto filter=binding.filter.Get();
-    return Alive(filter)?Call(api.filterMesh,filter):nullptr;
+    if(!Alive(filter))return nullptr;
+    return UnityApi::meshFilterSharedMeshGetIcall?UnityApi::meshFilterSharedMeshGetIcall(filter):Call(api.filterMesh,filter);
   }
   if(binding.rendererKind==137)return originalMeshGetter?originalMeshGetter(renderer):Call(api.mesh,renderer);
   return SourceMesh(renderer);
@@ -529,14 +642,31 @@ void* SourceMeshFor(void* renderer,const Bound& binding) {
 void* BindingMesh(void* renderer,void* attached) {
 #if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
   if(auto original=MeshClothWriteback::OriginalMesh(renderer,attached))return original;
+#else
+  (void)renderer;
 #endif
   return attached;
 }
+bool IsCaptureScopeActive() noexcept { return scope != nullptr; }
+bool IsVisibilityRuntimeEnabled() noexcept { return enabled.load(std::memory_order_relaxed); }
 bool OwnsMesh(void* renderer,void* attached,void* original) {
   return attached==original||(original&&BindingMesh(renderer,attached)==original);
 }
+bool OwnsMeshForCompositor(void* renderer,void* trackedMesh) {
+  if(!trackedMesh)return true;
+  auto it=bound.find(renderer);
+  void* src=(it!=bound.end()&&it->second.renderer.Get()==renderer)?SourceMeshFor(renderer,it->second):SourceMesh(renderer);
+  return OwnsMesh(renderer,src,trackedMesh);
+}
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 const Spec* Match(void* renderer,void* mesh,uint64_t* materialScope=nullptr,void** outgoingRenderer=nullptr,
-                  bool* isOutgoing=nullptr) {
+                  bool* isOutgoing=nullptr,bool* isLazyMaterial=nullptr) {
+#else
+const Spec* Match(void* renderer,void* mesh,uint64_t* materialScope,void** outgoingRenderer,
+                  bool* isOutgoing,bool* isLazyMaterial) {
+#endif
+  if(isLazyMaterial)*isLazyMaterial=false;
+  if(RuntimeControls::specs.empty()&&primaryMeshNames.empty())return nullptr;
   const Spec* meshSpec=nullptr;
   std::string meshName;
   if(mesh) {
@@ -551,35 +681,50 @@ const Spec* Match(void* renderer,void* mesh,uint64_t* materialScope=nullptr,void
         if(isOutgoing)*isOutgoing=true;
         return nullptr;
       }
+      size_t lazyBase=0;
+      uint64_t lazyScope=0;
+      const bool hasLazy=EiemMaterialSwitch::HasLazyMarker(marker,lazyBase,lazyScope);
       auto part=FindPartSpec(marker);
-      if(part&&(!meshSpec||(part->package==meshSpec->package&&part->meshResource==meshSpec->meshResource)))return part;
+      if(part&&(!meshSpec||(part->package==meshSpec->package&&part->meshResource==meshSpec->meshResource))){
+        if(hasLazy){
+          if(isLazyMaterial)*isLazyMaterial=true;
+          if(materialScope)*materialScope=lazyScope;
+        }
+        return part;
+      }
       if(!meshSpec&&primaryMeshNames.count(meshName))
-        return FullResourceReload::PrimaryRendererPart(owner.Get(),mesh,meshName,materialScope,outgoingRenderer);
+        return FullResourceReload::PrimaryRendererPart(owner.Get(),mesh,meshName,materialScope,outgoingRenderer,isLazyMaterial);
     }
   }
   return meshSpec;
 }
 const Spec* Match(void* mesh) {return Match(nullptr,mesh);}
-void Bind(void* renderer, void* mesh, const Spec& spec,uint64_t materialScope=0,void* outgoingRenderer=nullptr) {
+void Bind(void* renderer, void* mesh, const Spec& spec,uint64_t materialScope=0,void* outgoingRenderer=nullptr,bool isLazyMaterial=false) {
   auto existing = bound.find(renderer);
   if (existing != bound.end() && existing->second.renderer.Get() == renderer && existing->second.mesh.Get() == mesh) return;
-  if(existing!=bound.end()) {
-    if(existing->second.renderer.Get()==renderer)RetireRenderer(renderer);
-    else RetireRenderer(renderer);
-  }
+  if (existing != bound.end()) RetireRenderer(renderer);
   Require(Alive(renderer) && Alive(mesh), "runtime shape binding target is no longer alive");
+  UnityApi::MarkEngagedComponent(renderer);
   // A managed Mesh wrapper can be collected while its native Renderer still
   // uses the asset. Keep that wrapper until this Renderer binding retires;
   // native validity is still checked independently on the main thread.
-  Bound b{Ref::Make(renderer,true),Ref::Make(mesh,false),spec.marker,{}};
+  Bound b{Ref::Make(renderer,true),Ref::Make(mesh,false),Ref::Make(mesh,true),spec.marker,{}};
   if(spec.materialSwitch){
     b.materialSwitch=std::make_shared<Bound::MaterialSwitch>();
     if(materialSwitchOwner)b.materialSwitch->owner=materialSwitchOwner(materialScope);
-    if(auto current=RuntimeMaterials::CurrentSlot(renderer))
+    if(auto current=RendererCompositor::UnwrappedBaseMaterial(renderer))
       b.materialSwitch->original=Ref::Make(current,false);
     b.materialSwitch->outgoingRenderer=Ref::Make(outgoingRenderer,true);
-    if(auto fallback=RuntimeMaterials::CurrentSlot(outgoingRenderer))
+    if(auto fallback=RendererCompositor::UnwrappedBaseMaterial(outgoingRenderer))
       b.materialSwitch->outgoingFallback=Ref::Make(fallback,false);
+    b.authorVisible=false;
+  }else if(isLazyMaterial&&!spec.material.empty()){
+    b.lazyMaterial=std::make_shared<Bound::LazyMaterial>();
+    if(materialSwitchOwner)b.lazyMaterial->owner=materialSwitchOwner(materialScope);
+    if(auto current=RendererCompositor::UnwrappedBaseMaterial(renderer))
+      b.lazyMaterial->original=Ref::Make(current,false);
+    b.lazyMaterial->material=spec.material;
+    b.lazyMaterial->scoped=spec.scopedMaterial;
     b.authorVisible=false;
   }
   b.animationCompanion=spec.additive&&!spec.gameSkeleton.empty();
@@ -602,29 +747,67 @@ void Bind(void* renderer, void* mesh, const Spec& spec,uint64_t materialScope=0,
           spec.part.c_str(),spec.vertices,actualVertices,spec.channels.size(),actualShapes,rendererKind);
   }
   if(b.rendererKind==23)b.filter=Ref::Make(SourceFilter(renderer),false);
-  auto intent=TakeRetiredNativeIntent(renderer);
-  const bool restoredNativeIntent=intent&&(intent->mesh.Get()==mesh||intent->authorSuppressed);
+  bool restoredNativeVal=true,restoredSuppressedVal=false;
+  const bool restoredNativeIntent=RendererCompositor::TakeRetiredIntent(renderer,mesh,restoredNativeVal,restoredSuppressedVal);
   if (b.tracksNativeEnabled) {
     if(restoredNativeIntent){
-      b.nativeEnabled=intent->nativeEnabled;
-      b.authorSuppressed=intent->authorSuppressed;
+      b.nativeEnabled=restoredNativeVal;
+      b.authorSuppressed=restoredSuppressedVal;
       b.restoreNativeIntent=true;
     }
-    else b.nativeEnabled=ActualEnabled(renderer);
-  }else if(restoredNativeIntent&&intent->authorSuppressed)WriteEnabled(renderer,true);
-  bound[renderer] = std::move(b);
+    else b.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
+  }else if(restoredNativeIntent&&restoredSuppressedVal)WriteEnabled(renderer,true);
+  auto& stored=bound[renderer]=std::move(b);
+  if(boundKeyIndex.find(renderer)==boundKeyIndex.end()){
+    boundKeyIndex.emplace(renderer,boundKeys.size());
+    boundKeys.push_back(renderer);
+  }
+  if(auto prevPkg=boundPackageOf.find(renderer);prevPkg!=boundPackageOf.end()&&prevPkg->second!=spec.package){
+    if(auto bpi=boundByPackage.find(prevPkg->second);bpi!=boundByPackage.end()){
+      auto& vec=bpi->second;
+      for(size_t i=0;i<vec.size();++i){if(vec[i]==renderer){vec[i]=vec.back();vec.pop_back();break;}}
+      if(vec.empty())boundByPackage.erase(bpi);
+    }
+    prevPkg->second=spec.package;
+    boundByPackage[spec.package].push_back(renderer);
+  }else if(prevPkg==boundPackageOf.end()){
+    boundPackageOf.emplace(renderer,spec.package);
+    boundByPackage[spec.package].push_back(renderer);
+  }
+  if(stored.shapeCompatible&&!spec.controls.empty()){shapeControlKeys.insert(renderer);shapeControlAppliedRev.erase(renderer);}
+  else {shapeControlKeys.erase(renderer);shapeControlAppliedRev.erase(renderer);}
+  if(stored.lazyMaterial)++lazyBoundCount;
+  if(stored.tracksNativeEnabled||stored.materialSwitch||stored.lazyMaterial){
+    RendererCompositor::SwitchAndPartLayer l0;
+    l0.active=true;
+    l0.hasSwitchCapability=bool(stored.materialSwitch)||bool(stored.lazyMaterial);
+    if(stored.materialSwitch)l0.originalMaterial=stored.materialSwitch->original;
+    else if(stored.lazyMaterial)l0.originalMaterial=stored.lazyMaterial->original;
+    l0.tracksVisibility=stored.tracksNativeEnabled;
+    l0.preReadyBypass=!stored.modelReady&&!stored.animationCompanion&&!stored.materialSwitch&&!stored.lazyMaterial;
+    l0.authorVisible=stored.authorVisible;
+    l0.animationCompanion=stored.animationCompanion;
+    l0.animationVisible=stored.animationVisible;
+    l0.trackedMesh=Ref::Make(stored.mesh.Get(),true);
+    RendererCompositor::SetSwitchAndPartLayer(renderer,l0,stored.nativeEnabled);
+  }
   boundCount.store(unsigned(bound.size()));
+  boundRevision.fetch_add(1,std::memory_order_release);
   Log("[SHAPE-RUNTIME-BIND] renderer=%p mesh=%p part=%s vertices=%u channels=%zu shapeCompatible=%d nativeShapesRetained=1",
       renderer,mesh,spec.part.c_str(),spec.vertices,spec.channels.size(),int(bound.at(renderer).shapeCompatible));
 }
 Cached& Read(void* mesh, const Spec& spec) {
   auto existing = cached.find(mesh);
-  if (existing != cached.end() && existing->second.mesh.Get() == mesh) return existing->second;
+  if (existing != cached.end() && existing->second.mesh.Get() == mesh) {
+    existing->second.lastUsedFrame = lastFrame;
+    return existing->second;
+  }
   Require(Scalar<unsigned char>(api.readable,mesh), "runtime shape source not readable/cache limit");
-  Cached c; c.mesh = Ref::Make(mesh,true);
+  Cached c; c.mesh = Ref::Make(mesh,true); c.lastUsedFrame = lastFrame;
   c.base.positions = Array<Vec3>(Call(api.vertices,mesh),spec.vertices);
   c.base.normals = Array<Vec3>(Call(api.normals,mesh),spec.vertices);
   c.base.tangents = Array<Vec4>(Call(api.tangents,mesh),spec.vertices);
+  c.approxBytes = c.base.positions.size()*sizeof(Vec3) + c.base.normals.size()*sizeof(Vec3) + c.base.tangents.size()*sizeof(Vec4);
   for (size_t channelIndex=0;channelIndex<spec.channels.size();++channelIndex) {
     int index=int(channelIndex); void* indexArgs[] = {&index};
     int frames = Scalar<int>(api.frameCount,mesh,indexArgs);
@@ -642,12 +825,15 @@ Cached& Read(void* mesh, const Spec& spec) {
       frame.positions = Array<Vec3>(positions.Get(),spec.vertices);
       frame.normals = Array<Vec3>(normals.Get(),spec.vertices);
       frame.tangents = Array<Vec3>(tangents.Get(),spec.vertices);
+      c.approxBytes += (frame.positions.size()+frame.normals.size()+frame.tangents.size())*sizeof(Vec3);
       channel.frames.push_back(std::move(frame));
     }
     c.channels.push_back(std::move(channel));
   }
   Validate(c.base,c.channels);
-  return cached[mesh] = std::move(c);
+  auto& slot = (cached[mesh] = std::move(c));
+  PruneCached(mesh);
+  return slot;
 }
 void SetChannel(void* mesh, int channel, int dimension, const void* values, int length) {
   int format = 0, start = 0, flags = 0; // Float32; normal notifications/validation.
@@ -869,11 +1055,18 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
 }
 void* GetMesh(void* renderer) {
   auto mesh = originalMeshGetter(renderer);
-  if (!scope || !enabled || building || !renderer || packageGeneration != generation.load()) return mesh;
+  if (!scope || !enabled || building || !renderer || bound.empty() || packageGeneration != generation.load()) return mesh;
   try {
     if (!Main()) return mesh;
-    const auto* spec = Match(renderer,mesh);
-    if (!spec || spec->channels.empty()) return mesh; // Uncontrolled/shape-free consumers retain native capture.
+    auto bIt = bound.find(renderer);
+    if (bIt == bound.end() || bIt->second.renderer.Get() != renderer) return mesh;
+    const RuntimeControls::Spec* spec = nullptr;
+    if (bIt->second.cachedSpecRevision == RuntimeControls::revision && bIt->second.cachedSpec) {
+      spec = bIt->second.cachedSpec;
+    } else if (auto sIt = RuntimeControls::specs.find(bIt->second.marker); sIt != RuntimeControls::specs.end()) {
+      spec = &sIt->second;
+    }
+    if (!spec || spec->channels.empty() || !OwnsMesh(renderer, mesh, bIt->second.mesh.Get())) return mesh;
     struct Guard { Guard() { building=true; } ~Guard() { building=false; } } guard;
     return SnapshotFor(renderer,mesh,*spec);
   } catch (const std::exception& error) {
@@ -882,8 +1075,9 @@ void* GetMesh(void* renderer) {
   }
 }
 void* Capture(void* self, void* root, int mask, void* info) {
+  if (!enabled || bound.empty()) return originalCapture(self,root,mask,info);
   bool main=false;
-  try { main=enabled && Main(); } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] thread-check=%s",e.what()); }
+  try { main=Main(); } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] thread-check=%s",e.what()); }
   if (!main) return originalCapture(self,root,mask,info);
   CaptureScope capture;
   auto result = originalCapture(self,root,mask,info);
@@ -943,12 +1137,27 @@ void Reset(void* self, void* info) {
   if (retained) Log("[SHAPE-CAPTURE-RESET] controller=%p retained=%zu awaitingNativeRelease=1",self,retained);
   } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] reset=%s",e.what()); }
 }
+#ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 bool AllowsVisibility(const Bound& binding,void* renderer=nullptr) {
+#else
+bool AllowsVisibility(const Bound& binding,void* renderer) {
+#endif
   const auto dissolve=renderer?RuntimeMaterials::DissolveVisibility(renderer):std::nullopt;
+  std::optional<bool> surfaceVis;
+  if(renderer)if(auto* rec=RendererCompositor::FindRecord(renderer);rec&&rec->layer1.active)surfaceVis=rec->layer1.visible;
   return dissolve.value_or(binding.authorVisible)&&
+         surfaceVis.value_or(true)&&
          (!binding.animationCompanion||binding.animationVisible);
 }
 bool ModelRendered(void* renderer);
+bool IsShadowsOnlyRenderer(void* renderer) noexcept {
+  if(!Alive(renderer))return false;
+  try {
+    if(api.getShadowCastingModeIcall)return api.getShadowCastingModeIcall(renderer)==3;
+    if(api.getShadowCastingMode)return Scalar<int>(api.getShadowCastingMode,renderer)==3;
+  }catch(...){}
+  return false;
+}
 void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   auto& state=*binding.materialSwitch;
   const auto revision=RuntimeControls::StateRevision(spec.package);
@@ -956,6 +1165,21 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
     state.controlsRevision=RuntimeControls::revision;
     state.profiles.reset();
     if(state.outgoingMaterial)StopSwitchOutgoing(state.outgoingRenderer.Get(),binding);
+  }
+  if(state.displayed&&!Alive(state.displayed->object.Get())){
+    state.displayed.reset();
+    state.requested.reset();
+    state.revision=~uint64_t(0);
+    state.failedAt=0;
+  }
+  if(!state.selectedPart.empty()&&
+     ((state.requested&&state.requested->status==SwitchMaterial::Failed)||(!state.requested&&state.failedAt!=0))){
+    const ULONGLONG now=GetTickCount64();
+    if(!state.failedAt)state.failedAt=now;
+    else if(now-state.failedAt>=2000){
+      state.failedAt=0;
+      state.revision=~uint64_t(0);
+    }
   }
   if(state.revision!=revision){
     const auto choice=spec.materialSwitch->Select(EffectiveValues(spec.package));
@@ -972,9 +1196,11 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
        (state.requested&&state.requested->status==SwitchMaterial::Failed)){
       state.requested.reset();
       state.material=material;
+      state.failedAt=0;
       if(choice&&requestSwitchMaterial)try{
-        state.requested=requestSwitchMaterial(state.owner,spec.package,material,spec.scopedMaterial);
+        state.requested=requestSwitchMaterial(state.owner,spec.package,material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
       }catch(const std::exception& e){
+        state.failedAt=GetTickCount64();
         Log("[MATERIAL-SWITCH-GAP] request mod=%s material=%s reason=%s",spec.package.c_str(),material.c_str(),e.what());
       }
     }
@@ -982,6 +1208,8 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   }
   state.waiting=state.requested&&state.requested->status==SwitchMaterial::Waiting;
   if(state.waiting)return;
+  if(!state.selectedPart.empty()&&state.requested&&state.requested->status==SwitchMaterial::Failed&&!state.failedAt)
+    state.failedAt=GetTickCount64();
   // A failed first choice leaves the native material in the slot. Keep that
   // draw visible for a selected Part; native visibility is applied separately.
   binding.authorVisible=!state.selectedPart.empty();
@@ -992,20 +1220,22 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
     target&&(target!=state.displayed||state.selectedPart!=state.displayedPart);
   if(!changing){
     if(slotChanged&&target&&target==state.displayed){
-      const auto current=RuntimeMaterials::CurrentSlot(renderer);
-      if(current==state.original.Get())RuntimeMaterials::SwitchSlot(renderer,target->object.Get());
+      const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
+      if(current!=target->object.Get()&&Alive(target->object.Get())){
+        RendererCompositor::SetSwitchMaterial(renderer,state.original,target->object);
+      }
     }
     state.profiles.reset();
     return;
   }
   auto* material=target?target->object.Get():nullptr;
-  if(target&&!Alive(material)){state.profiles.reset();return;}
-  const auto current=RuntimeMaterials::CurrentSlot(renderer);
+  if(target&&!Alive(material)){state.requested.reset();state.revision=~uint64_t(0);state.profiles.reset();return;}
+  const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
   auto previous=state.displayed?state.displayed->object.Get():nullptr;
   // A native slot override supersedes the selected outfit until the game
   // restores its slot. Keep the most recent selection and its lease.
-  if(target&&state.displayed&&current!=previous&&current!=state.original.Get()&&
-     !RuntimeMaterials::IsSwitchSlot(renderer,previous,current)){
+  if(target&&state.displayed&&RendererCompositor::HasExternalMaterialOverride(renderer)&&
+     current!=previous&&current!=state.original.Get()){
     state.slotBlocked=true;
     return;
   }
@@ -1017,13 +1247,13 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   if(state.outgoingMaterial)StopSwitchOutgoing(outgoing,binding);
   RuntimeMaterials::RetireDissolve(renderer);
   const auto mesh=binding.mesh.Get();
-  const bool canFade=profiles&&binding.modelReady&&binding.nativeEnabled&&Alive(outgoing)&&
+  const bool canFade=profiles&&binding.modelReady&&binding.nativeEnabled&&
     RuntimeMaterials::CanRenderDissolve(renderer)&&ModelRendered(renderer);
-  if(canFade&&previous&&RuntimeMaterials::CurrentSlot(renderer)==previous){
+  if(canFade&&Alive(outgoing)&&previous&&RendererCompositor::UnwrappedBaseMaterial(renderer)==previous){
     try{
       state.outgoingMaterial=state.displayed;
       state.outgoingPart=state.displayedPart;
-      if(RuntimeMaterials::PrepareSwitchOutgoing(renderer,outgoing,previous)&&
+      if(RendererCompositor::PrepareSwitchOutgoing(renderer,outgoing,previous)&&
          RuntimeMaterials::BeginDissolve(outgoing,mesh,spec,fadeOut,false,profiles,renderer,renderer))
         WriteEnabled(outgoing,RuntimeMaterials::DissolveVisibility(outgoing).value_or(false));
       else StopSwitchOutgoing(outgoing,binding);
@@ -1034,19 +1264,177 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   }
   if(!target)RestoreSwitchSlot(renderer,binding);
   else {
-    if(!state.displayed&&!state.original.Get())state.original=Ref::Make(current,false);
-    if((target!=state.displayed||current!=material)&&!RuntimeMaterials::SwitchSlot(renderer,material)){
-      if(state.outgoingMaterial)StopSwitchOutgoing(outgoing,binding);
-      return;
+    if(!state.displayed&&!state.original.Get()&&Alive(current))state.original=Ref::Make(current,false);
+    if(target!=state.displayed||current!=material){
+      if(!RendererCompositor::materialHooksEnabled){
+        if(state.outgoingMaterial)StopSwitchOutgoing(outgoing,binding);
+        return;
+      }
+      RendererCompositor::SetSwitchMaterial(renderer,state.original,target->object);
     }
     state.displayed=target;
     state.displayedPart=state.selectedPart;
   }
   if(canFade&&target)RuntimeMaterials::BeginDissolve(renderer,mesh,spec,fadeIn,true,profiles,renderer,renderer);
 }
+const Spec* SpecFor(Bound& binding) noexcept;
+bool SiblingLazyWaiting(const Bound& binding,const std::string& package) {
+  if(!binding.modelVisibility)return false;
+  for(const auto& ref:binding.modelVisibility->renderers){
+    void* other=ref.Get();
+    if(!other)continue;
+    auto it=bound.find(other);
+    if(it==bound.end()||&it->second==&binding||!it->second.lazyMaterial)continue;
+    const auto* otherSpec=SpecFor(it->second);
+    if(!otherSpec||otherSpec->package!=package)continue;
+    const auto& otherLm=*it->second.lazyMaterial;
+    const bool liveWaiting=otherLm.requested?otherLm.requested->status==SwitchMaterial::Waiting:otherLm.waiting;
+    if(liveWaiting)return true;
+  }
+  return false;
+}
+void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
+  auto& lm=*binding.lazyMaterial;
+  if(lm.pendingControlsRevision!=RuntimeControls::revision){
+    lm.pendingProfiles.reset();
+    lm.pendingControlsRevision=RuntimeControls::revision;
+  }
+  const bool previous=binding.authorVisible;
+  const bool wantVisible=!spec.visible||spec.visible->Evaluate(EffectiveValues(spec.package))!=0;
+  const bool wasWantVisible=lm.prevWantVisible;
+  lm.prevWantVisible=wantVisible;
+  // Capture per-frame partTransitions BEFORE any early return for async lazy load or sibling hold,
+  // because RuntimeShapes::Update() clears partTransitions on Frame N+1!
+  if(lm.settled){
+    const auto event=RuntimeControls::partTransitions.find({spec.package,spec.part});
+    if(event!=RuntimeControls::partTransitions.end()&&event->second.visible==wantVisible&&event->second.profiles){
+      lm.pendingProfiles=event->second.profiles;
+      lm.pendingTarget=wantVisible;
+      lm.pendingControlsRevision=RuntimeControls::revision;
+    }else if(wantVisible==previous&&lm.pendingProfiles&&lm.pendingTarget!=wantVisible){
+      lm.pendingProfiles.reset();
+    }
+  }
+  auto resolveDissolveProfiles=[&](bool target)->std::shared_ptr<const DissolveProfiles>{
+    if(lm.pendingProfiles&&lm.pendingTarget==target&&lm.pendingControlsRevision==RuntimeControls::revision)
+      return std::move(lm.pendingProfiles);
+    const auto event=RuntimeControls::partTransitions.find({spec.package,spec.part});
+    if(event!=RuntimeControls::partTransitions.end()&&event->second.visible==target)
+      return event->second.profiles;
+    return nullptr;
+  };
+  if(wantVisible){
+    lm.holdingForSibling=false;
+    if(lm.displayed&&!Alive(lm.displayed->object.Get())){
+      lm.displayed.reset();
+      lm.requested.reset();
+      lm.failedAt=0;
+    }
+    if(lm.requested&&lm.requested->status==SwitchMaterial::Ready&&!Alive(lm.requested->object.Get()))
+      lm.requested.reset();
+    const uint64_t curStateRev=StateRevision(spec.package);
+    const bool isFailed=(lm.requested&&lm.requested->status==SwitchMaterial::Failed)||(!lm.requested&&lm.failedAt!=0);
+    const ULONGLONG now=GetTickCount64();
+    if(isFailed){
+      if(lm.failedStateRev==~uint64_t(0)){
+        lm.failedStateRev=curStateRev;
+        lm.failedControlsRev=RuntimeControls::revision;
+      }
+      if(!lm.failedAt)lm.failedAt=now;
+    }else{
+      lm.failedAt=0;
+    }
+    const bool retryAfterFailure=isFailed&&
+      (!wasWantVisible||lm.material!=spec.material||
+       lm.failedStateRev!=curStateRev||lm.failedControlsRev!=RuntimeControls::revision||
+       (lm.failedAt!=0&&now-lm.failedAt>=2000));
+    const bool needRequest=(!lm.requested&&lm.failedAt==0)||lm.material!=spec.material||retryAfterFailure;
+    if(needRequest){
+      lm.material=spec.material;
+      lm.scoped=spec.scopedMaterial;
+      lm.failedStateRev=~uint64_t(0);
+      lm.failedControlsRev=~uint64_t(0);
+      lm.failedAt=0;
+      lm.requested.reset();
+      if(requestSwitchMaterial)try{
+        lm.requested=requestSwitchMaterial(lm.owner,spec.package,lm.material,lm.scoped,IsShadowsOnlyRenderer(renderer));
+      }catch(const std::exception& e){
+        lm.failedStateRev=curStateRev;
+        lm.failedControlsRev=RuntimeControls::revision;
+        lm.failedAt=now;
+        Log("[LAZY-PART-GAP] request mod=%s part=%s material=%s reason=%s",
+            spec.package.c_str(),spec.part.c_str(),lm.material.c_str(),e.what());
+      }
+    }
+    lm.waiting=lm.requested&&lm.requested->status==SwitchMaterial::Waiting;
+    if(lm.waiting){
+      // Hold newly toggled-on Part hidden until its async material finishes loading (zero flash).
+      binding.authorVisible=false;
+      return;
+    }
+    const bool slotChanged=std::exchange(lm.slotChanged,false);
+    bool materialReady=false;
+    if(lm.requested&&lm.requested->status==SwitchMaterial::Ready){
+      void* mat=lm.requested->object.Get();
+      if(Alive(mat)){
+        if(lm.displayed!=lm.requested||slotChanged){
+          const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
+          if(!lm.displayed&&!lm.original.Get()&&Alive(current))lm.original=Ref::Make(current,false);
+          if(current!=mat){
+            RendererCompositor::SetSwitchMaterial(renderer,lm.original,lm.requested->object);
+          }
+          lm.displayed=lm.requested;
+        }
+        materialReady=true;
+      }
+    }
+    if(!materialReady){
+      // Do not expose native placeholder material if lazy load failed or was retired.
+      binding.authorVisible=false;
+      return;
+    }
+    const bool wasSettled=lm.settled;
+    lm.settled=true;
+    binding.authorVisible=true;
+    if(wasSettled&&!binding.animationCompanion&&binding.nativeEnabled&&!previous&&binding.authorVisible){
+      auto profiles=resolveDissolveProfiles(true);
+      RuntimeMaterials::BeginDissolve(renderer,binding.mesh.Get(),spec,0.f,true,profiles,renderer,renderer);
+    }
+    lm.pendingProfiles.reset();
+    return;
+  }
+  // Hidden branch: zero-flicker sibling handoff — keep outgoing outfit visible for the
+  // 1-4 frames while a sibling lazy outfit in the same model is asynchronously loading.
+  lm.waiting=false;
+  if(previous&&SiblingLazyWaiting(binding,spec.package)){
+    lm.holdingForSibling=true;
+    binding.authorVisible=true;
+    return;
+  }
+  lm.holdingForSibling=false;
+  const bool wasSettled=lm.settled;
+  lm.settled=true;
+  binding.authorVisible=false;
+  if(wasSettled&&!binding.animationCompanion&&binding.nativeEnabled&&previous&&!binding.authorVisible){
+    auto profiles=resolveDissolveProfiles(false);
+    RuntimeMaterials::BeginDissolve(renderer,binding.mesh.Get(),spec,1.f,false,profiles,renderer,renderer);
+  }
+  lm.pendingProfiles.reset();
+  // Release the hidden Part's material lease immediately once dissolve finishes.
+  // DemandLoadingProbe's event-driven bounded LRU (kMaxIdleSwitchCache=2) keeps recent
+  // toggles instant with zero per-frame timers or polling.
+  const bool dissolvingNow=RuntimeMaterials::DissolveVisibility(renderer).has_value();
+  if((lm.displayed||lm.requested)&&!dissolvingNow){
+    RestoreLazySlot(renderer,binding);
+  }
+}
 void UpdateAuthorVisibility(void* renderer,Bound& binding,const Spec& spec) {
   if(binding.materialSwitch){
     UpdateMaterialSwitch(renderer,binding,spec);
+    return;
+  }
+  if(binding.lazyMaterial){
+    UpdateLazyMaterial(renderer,binding,spec);
     return;
   }
   const bool previous=binding.authorVisible;
@@ -1057,72 +1445,104 @@ void UpdateAuthorVisibility(void* renderer,Bound& binding,const Spec& spec) {
      binding.nativeEnabled&&previous!=binding.authorVisible)
     RuntimeMaterials::BeginDissolve(renderer,binding.mesh.Get(),spec,previous,binding.authorVisible);
 }
-// Native intent and author visibility are separate. A game request to disable
-// a controlled Renderer remains disabled even when the author's part is shown.
-void SetEnabled(void* renderer,bool nativeRequest) {
-  bool output=nativeRequest;
-  try {
-    if (enabled && !visibilityWriting && Main() &&
-        (!bound.empty() || !retiredNativeIntents.empty())) {
-      auto it=bound.find(renderer);
-      if (it!=bound.end() && it->second.renderer.Get()==renderer && Alive(renderer)) {
-        auto& binding=it->second;
-        if(binding.tracksNativeEnabled){
-          // The same native Renderer can receive a new Mesh before registration.
-          if(binding.animationCompanion&&binding.nativeEnabled!=nativeRequest)++companionVisibilityRevision;
-          binding.nativeEnabled=nativeRequest;
-          if(OwnsMesh(renderer,SourceMeshFor(renderer,binding),binding.mesh.Get())){
-            if(!nativeRequest&&binding.materialSwitch){
-              auto& state=*binding.materialSwitch;
-              state.profiles.reset();
-              if(state.outgoingMaterial)StopSwitchOutgoing(state.outgoingRenderer.Get(),binding);
-              RuntimeMaterials::RetireDissolve(renderer);
-            }
-            auto spec=specs.find(binding.marker);
-            if(spec!=specs.end()&&spec->second.visible&&nativeRequest&&binding.modelReady&&
-               !binding.materialSwitch)
-              UpdateAuthorVisibility(renderer,binding,spec->second);
-            output=nativeRequest && ((!binding.modelReady && !binding.animationCompanion && !binding.materialSwitch) || AllowsVisibility(binding,renderer));
-          }
-          binding.authorSuppressed=nativeRequest&&!output;
-        }
-      } else {
-        auto retired=retiredNativeIntents.find(renderer);
-        if(retired!=retiredNativeIntents.end()) {
-          auto target=retired->second.renderer.Get();
-          if(target==renderer&&Alive(target)) {
-            retired->second.nativeEnabled=nativeRequest;
-            if(retired->second.animationCompanion&&OwnsMesh(renderer,SourceMesh(renderer),retired->second.mesh.Get()))output=false;
-            retired->second.authorSuppressed=nativeRequest&&!output;
-          }
-          else retiredNativeIntents.erase(retired);
-        }
+const Spec* SpecFor(Bound& binding) noexcept {
+  if(binding.cachedSpecRevision==RuntimeControls::revision)return binding.cachedSpec;
+  auto found=specs.find(binding.marker);
+  binding.cachedSpec=found==specs.end()?nullptr:&found->second;
+  binding.cachedSpecRevision=RuntimeControls::revision;
+  return binding.cachedSpec;
+}
+void SyncLayer0(void* renderer,Bound& binding) {
+  RendererCompositor::SwitchAndPartLayer l0;
+  l0.active=true;
+  l0.hasSwitchCapability=bool(binding.materialSwitch)||bool(binding.lazyMaterial);
+  if(binding.materialSwitch){
+    l0.originalMaterial=binding.materialSwitch->original;
+    if(binding.materialSwitch->displayed)l0.switchMaterial=binding.materialSwitch->displayed->object;
+  }else if(binding.lazyMaterial){
+    l0.originalMaterial=binding.lazyMaterial->original;
+    if(binding.lazyMaterial->displayed)l0.switchMaterial=binding.lazyMaterial->displayed->object;
+  }
+  l0.tracksVisibility=binding.tracksNativeEnabled;
+  l0.preReadyBypass=!binding.modelReady&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial;
+  l0.authorVisible=binding.authorVisible;
+  l0.animationCompanion=binding.animationCompanion;
+  l0.animationVisible=binding.animationVisible;
+  if(binding.trackedMeshRef.Get()!=binding.mesh.Get())binding.trackedMeshRef=Ref::Make(binding.mesh.Get(),true);
+  l0.trackedMesh=binding.trackedMeshRef;
+  RendererCompositor::SetSwitchAndPartLayer(renderer,l0,binding.nativeEnabled);
+}
+void OnNativeEnabledChanged(void* renderer,bool nativeRequest) noexcept {
+  auto it=bound.find(renderer);
+  if(it==bound.end()||it->second.renderer.Get()!=renderer||!it->second.tracksNativeEnabled)return;
+  auto& binding=it->second;
+  if(binding.animationCompanion&&binding.nativeEnabled!=nativeRequest)++companionVisibilityRevision;
+  binding.nativeEnabled=nativeRequest;
+  try{
+    if(!nativeRequest&&binding.materialSwitch){
+      auto& state=*binding.materialSwitch;
+      state.profiles.reset();
+      if(state.outgoingMaterial)StopSwitchOutgoing(state.outgoingRenderer.Get(),binding);
+      RuntimeMaterials::RetireDissolve(renderer);
+    }
+    const auto* spec=SpecFor(binding);
+    if(spec&&spec->visible&&nativeRequest&&binding.modelReady&&
+       !binding.materialSwitch&&!binding.lazyMaterial){
+      UpdateAuthorVisibility(renderer,binding,*spec);
+      if(auto* rec=RendererCompositor::FindRecord(renderer)){
+        rec->layer0.authorVisible=binding.authorVisible;
       }
     }
-  } catch(const std::exception& e) {Log("[CONTROL-RUNTIME-GAP] nativeEnabled=%s",e.what());}
-  originalEnabledSetter(renderer,output);
+  }catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] nativeEnabled=%s",e.what());}
 }
 bool WriteVisibility(void* renderer,Bound& binding) {
-  const bool output=binding.nativeEnabled&&AllowsVisibility(binding,renderer);
-  const bool changed=WriteEnabled(renderer,output);
-  binding.authorSuppressed=binding.nativeEnabled&&!output;
+  binding.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
+  const bool prevHw=ActualEnabled(renderer);
+  SyncLayer0(renderer,binding);
+  const bool nowHw=ActualEnabled(renderer);
+  binding.authorSuppressed=binding.nativeEnabled&&!nowHw;
+  const bool changed=(nowHw!=prevHw);
   if(changed&&binding.animationCompanion)++companionVisibilityRevision;
   return changed;
 }
 bool VisibilityDirty(Bound& binding,const Spec& spec) {
-  if(binding.visibilityCheckedRevision==RuntimeControls::valueRevision)return false;
-  if(binding.visibilityRevision!=RuntimeControls::StateRevision(spec.package))return true;
-  binding.visibilityCheckedRevision=RuntimeControls::valueRevision;
+  if(binding.visibilityCheckedRevision==RuntimeControls::shapeValueRevision)return false;
+  if(binding.cachedPkgStateRevCtrlRev!=RuntimeControls::revision){
+    auto it=RuntimeControls::shapeStateRevisions.find(spec.package);
+    binding.cachedPkgStateRev=(it!=RuntimeControls::shapeStateRevisions.end())?&it->second:nullptr;
+    binding.cachedPkgStateRevCtrlRev=RuntimeControls::revision;
+  }
+  const uint64_t pkgRev=binding.cachedPkgStateRev?*binding.cachedPkgStateRev:RuntimeControls::shapeValueRevision;
+  if(binding.visibilityRevision!=pkgRev)return true;
+  binding.visibilityCheckedRevision=RuntimeControls::shapeValueRevision;
+  return false;
+}
+bool LazyActive(const Bound& binding) noexcept {
+  if(!binding.lazyMaterial)return false;
+  const auto& lm=*binding.lazyMaterial;
+  const bool reqPending = lm.requested && lm.requested->status != SwitchMaterial::Failed;
+  const bool displayedDead = lm.displayed && !Alive(lm.displayed->object.Get());
+  const bool retryDue = lm.prevWantVisible && lm.failedAt != 0 && (GetTickCount64() - lm.failedAt >= 2000);
+  return lm.waiting||lm.slotChanged||lm.holdingForSibling||displayedDead||retryDue||
+         ((lm.displayed||reqPending)&&!binding.authorVisible);
+}
+bool SwitchRetryOrDead(const Bound& binding) noexcept {
+  if(!binding.materialSwitch)return false;
+  const auto& st=*binding.materialSwitch;
+  if(st.waiting||st.slotChanged)return true;
+  if(st.displayed&&!Alive(st.displayed->object.Get()))return true;
+  if(!st.selectedPart.empty()&&st.failedAt!=0&&(GetTickCount64()-st.failedAt>=2000))return true;
   return false;
 }
 void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfChanged=false) {
-  if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion&&!binding.materialSwitch)) return;
-  if(onlyIfChanged&&!(binding.materialSwitch&&(binding.materialSwitch->waiting||binding.materialSwitch->slotChanged))&&!VisibilityDirty(binding,spec))return;
+  if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial)) return;
+  if(onlyIfChanged&&!SwitchRetryOrDead(binding)&&!LazyActive(binding)&&!VisibilityDirty(binding,spec))return;
   const auto first=binding.visibilityRevision==~uint64_t(0);
   UpdateAuthorVisibility(renderer,binding,spec);
   const bool changed=WriteVisibility(renderer,binding);
-  binding.visibilityRevision=RuntimeControls::StateRevision(spec.package);
-  binding.visibilityCheckedRevision=RuntimeControls::valueRevision;
+  auto revIt=RuntimeControls::shapeStateRevisions.find(spec.package);
+  binding.visibilityRevision=(revIt!=RuntimeControls::shapeStateRevisions.end())?revIt->second:RuntimeControls::shapeValueRevision;
+  binding.visibilityCheckedRevision=RuntimeControls::shapeValueRevision;
   if(changed||(first&&binding.animationCompanion))
     Log("[CONTROL-RUNTIME-VISIBILITY] package=%s part=%s renderer=%p authorVisible=%d nativeEnabled=%d enabled=%d",
         spec.package.c_str(),spec.part.c_str(),renderer,int(binding.authorVisible),int(binding.nativeEnabled),int(ActualEnabled(renderer)));
@@ -1130,25 +1550,45 @@ void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfC
 void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
   if (registrationPaused) return;
   mesh=BindingMesh(renderer,mesh);
+  // Fast-path: on repeated EntityRenderHelper.InitAll calls, skip Match() (3x il2cpp_runtime_invoke + string allocs)
+  // when this Renderer is already bound to the exact same Mesh at the current controls revision and readiness!
+  if(mesh){
+    auto prevFast=bound.find(renderer);
+    if(prevFast!=bound.end()&&prevFast->second.renderer.Get()==renderer&&prevFast->second.mesh.Get()==mesh&&
+       prevFast->second.modelReady==modelReady&&prevFast->second.cachedSpecRevision==RuntimeControls::revision&&
+       prevFast->second.cachedSpec!=nullptr){
+      if(modelReady){
+        RuntimeGameBones::RegisterAnchors(renderer,mesh);
+        if(RuntimeGameBones::HasAnyRigs())RuntimeGameBones::RegisterSkin(renderer);
+      }
+      return;
+    }
+  }
   uint64_t materialScope=0;
   void* outgoing=nullptr;
   bool isOutgoing=false;
-  if (auto spec=Match(renderer,mesh,&materialScope,&outgoing,&isOutgoing)) {
-    Bind(renderer,mesh,*spec,materialScope,outgoing);
+  bool isLazyMaterial=false;
+  if (auto spec=Match(renderer,mesh,&materialScope,&outgoing,&isOutgoing,&isLazyMaterial)) {
+    const auto prevIt=bound.find(renderer);
+    const bool alreadyBoundSame =
+        prevIt!=bound.end() && prevIt->second.renderer.Get()==renderer &&
+        prevIt->second.mesh.Get()==mesh && prevIt->second.marker==spec->marker &&
+        prevIt->second.modelReady==modelReady;
+    Bind(renderer,mesh,*spec,materialScope,outgoing,isLazyMaterial);
     auto& binding=bound.at(renderer);
     if(modelReady && !binding.modelReady) {
       // Companions are already hidden during initialization. Their actual flag
       // no longer reflects the game's last enabled request.
-      if(binding.tracksNativeEnabled&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.restoreNativeIntent)
-        binding.nativeEnabled=ActualEnabled(renderer);
+      if(binding.tracksNativeEnabled&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial&&!binding.restoreNativeIntent)
+        binding.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
       binding.restoreNativeIntent=false;
       binding.modelReady=true;
     }
-    ApplyVisibility(renderer,binding,*spec);
+    if(!alreadyBoundSame) ApplyVisibility(renderer,binding,*spec);
     if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty())&&!binding.bonesRegistered){
       RuntimeBones::Register(renderer,*spec);binding.bonesRegistered=true;
     }
-    if(modelReady)RuntimeMaterials::Register(renderer,mesh,*spec);
+    if(modelReady&&!alreadyBoundSame) RuntimeMaterials::Register(renderer,mesh,*spec);
   }else if(isOutgoing)return;
   else{
     auto previous=bound.find(renderer);
@@ -1157,7 +1597,7 @@ void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
   }
   if(modelReady){
     RuntimeGameBones::RegisterAnchors(renderer,mesh);
-    RuntimeGameBones::RegisterSkin(renderer);
+    if(RuntimeGameBones::HasAnyRigs())RuntimeGameBones::RegisterSkin(renderer);
   }
 }
 bool CurrentGeneration() {
@@ -1214,17 +1654,32 @@ bool ShortcutModelRendered(const std::string& package) {
   if(!api.rendererVisible&&!api.rendererVisibleIcall)return true;
   // Build a visible Mod set only when consuming a physical shortcut. Separate
   // LODs and model copies still resolve to the same installed Mod state.
+  // Invalidate whenever boundRevision changes (e.g. mid-frame RegisterModel/RetireRenderer).
   static int sampledFrame=-2;
+  static uint64_t sampledBoundRev=~uint64_t(0);
   static std::set<std::string> visiblePackages;
-  if(sampledFrame!=lastFrame){
+  const uint64_t curBoundRev=boundRevision.load(std::memory_order_acquire);
+  if(sampledFrame!=lastFrame||sampledBoundRev!=curBoundRev){
     visiblePackages.clear();
+    std::map<std::string,bool> hasActiveHidden;
     for(const auto& [renderer,binding]:bound){
       if(!binding.modelReady||binding.renderer.Get()!=renderer)continue;
-      auto spec=specs.find(binding.marker);
-      if(spec==specs.end()||visiblePackages.count(spec->second.package))continue;
-      if(binding.modelVisibility?ModelRendered(renderer):RendererRendered(renderer))visiblePackages.insert(spec->second.package);
+      const auto* spec=SpecFor(const_cast<Bound&>(binding));
+      if(!spec||visiblePackages.count(spec->package))continue;
+      if(binding.modelVisibility?ModelRendered(renderer):RendererRendered(renderer)){
+        visiblePackages.insert(spec->package);
+      }else if(binding.authorSuppressed||(binding.lazyMaterial&&binding.lazyMaterial->waiting)){
+        // If all parts of a mod are currently hidden/author-suppressed (no visible sibling renderer),
+        // fall back to ActiveInHierarchy so the user can still toggle the outfit back ON!
+        if(!hasActiveHidden.count(spec->package)&&api.rendererGameObject){
+          auto go=Call(api.rendererGameObject,renderer);
+          if(Alive(go)&&ActiveInHierarchy(go))hasActiveHidden[spec->package]=true;
+        }
+      }
     }
+    for(const auto& [pkg,ok]:hasActiveHidden)if(ok)visiblePackages.insert(pkg);
     sampledFrame=lastFrame;
+    sampledBoundRev=curBoundRev;
   }
   return visiblePackages.count(package)!=0;
 }
@@ -1233,6 +1688,12 @@ bool ShortcutModelRendered(const std::string& package) {
 size_t RegisterModel(void* root) {
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::ModelRegister);
   if (!enabled || registrationPaused || !Main() || !Alive(root) || !CurrentGeneration()) return 0;
+  const bool needParts = !RuntimeControls::specs.empty() || !primaryMeshNames.empty();
+  if (!needParts && !bound.empty()) PruneCached();
+  if (!needParts) {
+    RuntimeAttachments::ModelReady(root);
+    return 0;
+  }
   PruneCached();
   Require(api.modelRenderers && api.rendererType,"runtime model registration unavailable");
   unsigned char inactive=1;void* args[]={api.rendererType,&inactive};
@@ -1252,16 +1713,30 @@ size_t RegisterModel(void* root) {
       if(binding!=bound.end()&&binding->second.renderer.Get()==renderer&&binding->second.modelReady)++ready;
     }
   }
-  if(ready)RegisterModelVisibility(renderers,true);
+  if(ready){
+    UnityApi::MarkEngagedObject(root);
+    RegisterModelVisibility(renderers,true);
+  }
   RuntimeAttachments::ModelReady(root);performance.hit=ready!=0;return ready;
 }
 size_t RegisterRendererList(void* renderers,bool modelReady) {
+  if (RuntimeControls::specs.empty() && primaryMeshNames.empty() && bound.empty()) return 0;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::ModelRegister);
-  auto klass=il2cpp_object_get_class(renderers);void *iterator=nullptr,*itemsField=nullptr,*sizeField=nullptr;
-  while(auto field=il2cpp_class_get_fields(klass,&iterator)) {
-    auto name=il2cpp_field_get_name(field);
-    if(name&&!strcmp(name,"_items"))itemsField=field;
-    if(name&&!strcmp(name,"_size"))sizeField=field;
+  auto klass=il2cpp_object_get_class(renderers);
+  static void* cachedListClass=nullptr;
+  static void* cachedItemsField=nullptr;
+  static void* cachedSizeField=nullptr;
+  void *itemsField=nullptr,*sizeField=nullptr;
+  if(klass==cachedListClass&&cachedItemsField&&cachedSizeField){
+    itemsField=cachedItemsField;sizeField=cachedSizeField;
+  }else{
+    void* iterator=nullptr;
+    while(auto field=il2cpp_class_get_fields(klass,&iterator)) {
+      auto name=il2cpp_field_get_name(field);
+      if(name&&!strcmp(name,"_items"))itemsField=field;
+      if(name&&!strcmp(name,"_size"))sizeField=field;
+    }
+    if(itemsField&&sizeField){cachedListClass=klass;cachedItemsField=itemsField;cachedSizeField=sizeField;}
   }
   Require(itemsField&&sizeField,"runtime shape renderer list metadata");
   void* items=nullptr;int size=0;size_t capacity=0;
@@ -1285,28 +1760,6 @@ size_t RegisterRendererList(void* renderers,bool modelReady) {
   if(ready)RegisterModelVisibility(modelRenderers,false);
   performance.hit=ready!=0;return ready;
 }
-bool GetEnabled(void* renderer) {
-  // Capture selects a visible LOD before reading its meshes. Author-hidden
-  // renderers must be excluded from that selection.
-  if(scope)return originalEnabledGetter(renderer);
-  // Game code can snapshot/replay visibility at any lifecycle boundary. Its
-  // read must recover a Game enable flag we suppressed, even during Mesh handoff.
-  // Bindings are main-thread-owned; other threads never inspect these maps.
-  if(enabled&&(!bound.empty()||!retiredNativeIntents.empty())&&
-     GetCurrentThreadId()==visibilityThread.load(std::memory_order_relaxed))try {
-    auto binding=bound.find(renderer);
-    if(binding!=bound.end()&&binding->second.tracksNativeEnabled&&
-       binding->second.renderer.Get()==renderer&&Alive(renderer)&&
-       (binding->second.authorSuppressed||OwnsMesh(renderer,SourceMeshFor(renderer,binding->second),binding->second.mesh.Get())))
-      return binding->second.nativeEnabled;
-    auto retired=retiredNativeIntents.find(renderer);
-    if(retired!=retiredNativeIntents.end()&&retired->second.renderer.Get()==renderer&&Alive(renderer)&&
-       (retired->second.authorSuppressed||
-        (retired->second.mesh.Get()&&OwnsMesh(renderer,SourceMesh(renderer),retired->second.mesh.Get()))))
-      return retired->second.nativeEnabled;
-  } catch(const std::exception& e) {Log("[CONTROL-RUNTIME-GAP] nativeEnabledRead=%s",e.what());}
-  return originalEnabledGetter(renderer);
-}
 void HelperInitialized(void* self,void* info) {
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::Initializing("EntityRenderHelper.InitAll");
@@ -1314,7 +1767,7 @@ void HelperInitialized(void* self,void* info) {
   {
     void* preList=nullptr;
     if(helperRenderersField&&enabled&&Main())il2cpp_field_get_value(self,helperRenderersField,&preList);
-    RuntimeMaterials::HelperInitScope materialInitScope(self,preList);
+    RendererCompositor::HelperInitScope materialInitScope(self,preList);
     originalHelperInit(self,info);
   }
 #if defined(EIEM_MESH_TARGET_PROBE)
@@ -1330,13 +1783,111 @@ void HelperInitialized(void* self,void* info) {
     if(ready)Log("[CONTROL-RUNTIME-HELPER] helper=%p ready=%zu cachedRendererList=1 sceneDiscovery=0",self,ready);
   }catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] helperCompletion=%s",e.what());}
 }
+struct FramePerfState {
+  int64_t freq = 0;
+  int64_t lastFrameQpc = 0;
+  int64_t windowStartQpc = 0;
+  int lastModsHidden = -1;
+  uint32_t frames = 0;
+  double reloadTicks = 0.0;
+  double inputTicks = 0.0;
+  double animTicks = 0.0;
+  double shapesTicks = 0.0;
+  double surfaceTicks = 0.0;
+  double postAnimTicks = 0.0;
+  std::vector<float> frameDtMs;
+
+  static int64_t Now() noexcept {
+    LARGE_INTEGER v{};
+    QueryPerformanceCounter(&v);
+    return v.QuadPart;
+  }
+  void EnsureInit() noexcept {
+    if (freq > 0) return;
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    freq = f.QuadPart > 0 ? f.QuadPart : 10000000;
+    frameDtMs.reserve(4096);
+  }
+  void Flush(int frame, bool modsHiddenVal) noexcept {
+    if (frames < 10 || freq <= 0) {
+      frames = 0;
+      reloadTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
+      frameDtMs.clear();
+      windowStartQpc = Now();
+      lastModsHidden = int(modsHiddenVal);
+      return;
+    }
+    const int64_t now = Now();
+    const double wallSec = (std::max)(1e-3, double(now - windowStartQpc) / double(freq));
+    const double avgFps = double(frames) / wallSec;
+    float p95 = 0.f, p99 = 0.f, maxMs = 0.f;
+    if (!frameDtMs.empty()) {
+      std::sort(frameDtMs.begin(), frameDtMs.end());
+      const size_t n = frameDtMs.size();
+      p95 = frameDtMs[(std::min)(n - 1, (n * 95) / 100)];
+      p99 = frameDtMs[(std::min)(n - 1, (n * 99) / 100)];
+      maxMs = frameDtMs.back();
+    }
+    const double toMs = 1000.0 / (double(freq) * double(frames));
+    const double rMs = reloadTicks * toMs;
+    const double iMs = inputTicks * toMs;
+    const double shMs = shapesTicks * toMs;
+    const double aMs = (std::max)(0.0, (animTicks - shapesTicks) * toMs);
+    const double sMs = surfaceTicks * toMs;
+    const double pMs = postAnimTicks * toMs;
+    const double totMs = rMs + iMs + aMs + shMs + sMs + pMs;
+    Log("[EFF-FRAME-PERF] frame=%d modsHidden=%d frames=%u avgFps=%.1f p95Ms=%.2f p99Ms=%.2f maxMs=%.2f "
+        "effMs=%.3f (reload=%.3f input=%.3f anim=%.3f shapes=%.3f surface=%.3f post=%.3f) "
+        "bound=%zu lazy=%zu hooks(vis=%u mat=%u blk=%u pd=%u) pooledClones=%zu",
+        frame, lastModsHidden >= 0 ? lastModsHidden : int(modsHiddenVal), frames,
+        avgFps, double(p95), double(p99), double(maxMs),
+        totMs, rMs, iMs, aMs, shMs, sMs, pMs,
+        bound.size(), lazyBoundCount,
+        RendererCompositor::activeVisCount.load(std::memory_order_relaxed),
+        RendererCompositor::activeMatCount.load(std::memory_order_relaxed),
+        RendererCompositor::activeBlockCount.load(std::memory_order_relaxed),
+        RendererCompositor::activePerDrawCount.load(std::memory_order_relaxed),
+        RendererCompositor::pooledClones.size());
+    frames = 0;
+    reloadTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
+    frameDtMs.clear();
+    windowStartQpc = now;
+    lastModsHidden = int(modsHiddenVal);
+  }
+} framePerf;
+
 void Update() {
   EiemLoadPerformance::Scope entry(EiemLoadPerformance::UpdateEntry);
   if (!enabled || !Main()) return;
+  static thread_local bool inUpdate = false;
+  if (inUpdate) return;
   int frame = api.frameIcall ? api.frameIcall() : Scalar<int>(api.frame);
   if (frame == lastFrame) return;
   lastFrame = frame;
+  struct UpdateGuard {
+    bool& f;
+    explicit UpdateGuard(bool& v) : f(v) { f = true; }
+    ~UpdateGuard() { f = false; }
+  } updateGuard(inUpdate);
   entry.hit=true;
+  framePerf.EnsureInit();
+  const int64_t t0 = FramePerfState::Now();
+  const bool modsHiddenNow = RuntimeControls::panel.modsHidden;
+  if (framePerf.lastModsHidden >= 0 && framePerf.lastModsHidden != int(modsHiddenNow)) {
+    framePerf.Flush(frame, modsHiddenNow);
+  }
+  if (framePerf.windowStartQpc == 0) {
+    framePerf.windowStartQpc = t0;
+    framePerf.lastModsHidden = int(modsHiddenNow);
+  }
+  if (framePerf.lastFrameQpc > 0) {
+    const float dtWallMs = float(double(t0 - framePerf.lastFrameQpc) * 1000.0 / double(framePerf.freq));
+    if (dtWallMs > 0.f && dtWallMs < 10000.f && framePerf.frameDtMs.size() < 4096) {
+      framePerf.frameDtMs.push_back(dtWallMs);
+    }
+  }
+  framePerf.lastFrameQpc = t0;
   EiemLoadPerformance::MainFrame(unsigned(frame));
 #if defined(EIEM_MESH_TARGET_PROBE)
   MeshTargetProbe::Report(frame);
@@ -1350,12 +1901,18 @@ void Update() {
   LoadingObservation::Frame(frame);
 #endif
   if(CurrentGeneration())RuntimeStory::Refresh();
+  RuntimeStage::UpdateSceneTransitionState();
   CommitPendingReload();
+  const int64_t t1 = FramePerfState::Now();
+  framePerf.reloadTicks += double(t1 - t0);
   EiemLoadPerformance::Scope controls(EiemLoadPerformance::Controls);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::AdvancePending();
 #endif
-  if (!CurrentGeneration()) return;
+  if (!CurrentGeneration()) {
+    RuntimeCharacterSurface::RestoreAllOutputs();
+    return;
+  }
   PollGpuCapture();
   // Poll once per Unity frame, independent of the number of model instances.
   double elapsed = api.elapsedIcall ? double(api.elapsedIcall()) : double(Scalar<float>(api.elapsed));
@@ -1363,12 +1920,41 @@ void Update() {
   EiemLoadPerformance::Frame(elapsed);
   auto window = GetForegroundWindow(); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
   bool focused = active.load() && pid == GetCurrentProcessId();
-  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();EiemShortcutInput::wheelFrame.Capture(focused);PanelCommands(focused);PollControls(focused,elapsed);}
+  {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();EiemShortcutInput::wheelFrame.Capture(focused);EiemShortcutInput::vkFrame.Capture(focused,RuntimeControls::panel.editingText.load());PanelCommands(focused);
+    if(RuntimeControls::anyPointerConsumer&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::SuspendForVideoCg()){
+      static std::vector<RuntimePointer::FiredEvent> firedInteractEvents;
+      RuntimePointer::Frame(focused,elapsed,frame,firedInteractEvents);
+      if(!firedInteractEvents.empty())RuntimeControls::DispatchInteractEvents(firedInteractEvents,elapsed);
+    }else if(RuntimePointer::ActiveThisFrame()){
+      RuntimePointer::ClearForHide();
+    }
+    if(RuntimeControls::anyPointerConsumer||RuntimeControls::anySpringConsumer){
+      RuntimeControls::StepPointerAndSprings(elapsed);
+    }
+    PollControls(focused,elapsed);}
+  const int64_t t2 = FramePerfState::Now();
+  framePerf.inputTicks += double(t2 - t1);
   RuntimeAnimations::Frame(elapsed,frame,focused);
+  const int64_t t3 = FramePerfState::Now();
+  framePerf.animTicks += double(t3 - t2);
   RuntimeControls::RefreshCharacterSurface();
-  RuntimeCharacterSurface::Frame();
+  RuntimeCharacterSurface::Frame(frame, elapsed);
+  const int64_t t4 = FramePerfState::Now();
+  framePerf.surfaceTicks += double(t4 - t3);
+  ++framePerf.frames;
+  if (double(t4 - framePerf.windowStartQpc) >= double(framePerf.freq) * 30.0) {
+    framePerf.Flush(frame, modsHiddenNow);
+  }
 }
 void ApplyOutputs(int frame) {
+  if (RuntimeControls::panel.modsHidden && RuntimeControls::specs.empty() && bound.empty() && (unsigned(frame) % 64u) != 0u) {
+    return;
+  }
+  const int64_t shapesStartQpc = FramePerfState::Now();
+  struct ShapesTimer {
+    int64_t start;
+    ~ShapesTimer() noexcept { framePerf.shapesTicks += double(FramePerfState::Now() - start); }
+  } shapesTimer{shapesStartQpc};
 #if defined(EIEM_MOD_ANIMATION_PROBE)
   ModAnimationProbe::BeginFrame();
 #endif
@@ -1378,67 +1964,286 @@ void ApplyOutputs(int frame) {
         frame,pid,int(focused),keys.size(),bound.size(),elapsed);
 #endif
   EiemLoadPerformance::Scope bindings(EiemLoadPerformance::ControlBindings);
-  for (auto it=bound.begin();it!=bound.end();) {
-    auto found=specs.find(it->second.marker);
-    const auto* spec=found==specs.end()?nullptr:&found->second;
-    bool visibilityDirty=spec&&spec->visible&&it->second.modelReady&&
-      (VisibilityDirty(it->second,*spec)||(it->second.materialSwitch&&(it->second.materialSwitch->waiting||it->second.materialSwitch->slotChanged)));
-    // Shape channels can be rewritten by animation each frame. Visibility
-    // already follows native setters and only needs work on author changes.
-    // Spread idle weak-reference cleanup instead of polling every Renderer.
-    bool cleanup=(uintptr_t(it->first)>>4)%64==unsigned(frame)%64;
-    if((!spec||spec->controls.empty())&&!visibilityDirty&&!cleanup){++it;continue;}
-    auto renderer=it->second.renderer.Get(), mesh=it->second.mesh.Get();
-    if (renderer!=it->first || !Alive(renderer)) {
-      auto key=it->first;++it;RetireRenderer(key);continue;
+  const uint64_t curCtrlRev = RuntimeControls::revision;
+  const uint64_t curValRev = RuntimeControls::shapeValueRevision;
+  const uint64_t curBoundRev = boundRevision.load(std::memory_order_acquire);
+  const uint64_t curCompRev = companionVisibilityRevision;
+  const bool structuralChanged = (curCtrlRev != lastApplyControlRev) ||
+                                 (curBoundRev != lastApplyBoundRev) || (curCompRev != lastApplyCompanionRev);
+  const bool valChanged = (curValRev != lastApplyValueRev);
+  const bool needFullScan = structuralChanged;
+
+  // Two-pass ordering for LazyMaterial parts: advance incoming (wantVisible=true) lazy parts FIRST
+  // so their async material requests set lm.waiting=true before any outgoing sibling part runs in
+  // hash-map iteration order (eliminates asymmetric 1-frame flash / overlap on outfit switch!).
+  // Steady-state fast-out: skip Pass 1 completely when no state changed and no lazy swap is in flight!
+  static thread_local std::unordered_set<void*> lazyPass1Applied;
+  lazyPass1Applied.clear();
+  auto runLazyPass1On = [&](void* renderer, Bound& binding) {
+    if (!binding.lazyMaterial) return;
+    const auto* spec = SpecFor(binding);
+    if (!spec || !spec->visible) return;
+    if (!VisibilityDirty(binding, *spec) && !LazyActive(binding)) return;
+    if (binding.renderer.Get() != renderer || !Alive(renderer)) return;
+    auto mesh = binding.mesh.Get();
+    if (!Alive(mesh) || !OwnsMesh(renderer, SourceMeshFor(renderer, binding), mesh)) return;
+    if (spec->visible->Evaluate(EffectiveValues(spec->package)) != 0) {
+      ApplyVisibility(renderer, binding, *spec, true);
+      lazyPass1Applied.insert(renderer);
     }
-    auto current=SourceMeshFor(renderer,it->second);
-    if (!Alive(mesh)||!OwnsMesh(renderer,current,mesh)) {
-      auto key=it->first;++it;RetireRenderer(key);
-      if(current!=mesh&&retiredNativeIntents.count(key)&&(!current||!Match(renderer,current)))
-        RestoreReusedVisibility(renderer,current);
-      continue;
+  };
+  if (lazyBoundCount > 0 && needFullScan) {
+    for (auto& [renderer, binding] : bound) runLazyPass1On(renderer, binding);
+  }
+
+  auto trackActiveSet = [&](void* key, bool la, bool sw) {
+    if (la) lazyActiveRenderers.insert(key); else lazyActiveRenderers.erase(key);
+    if (sw) switchActiveRenderers.insert(key); else switchActiveRenderers.erase(key);
+  };
+  auto processOne = [&](void* key, bool checkVis, bool& lazyActiveOut, bool& switchActiveOut) {
+    auto it = bound.find(key);
+    if (it == bound.end()) {
+      lazyActiveRenderers.erase(key);
+      switchActiveRenderers.erase(key);
+      return;
     }
-    // The current generation may no longer define this retained Renderer.
-    // Leave its last authored output intact until the owner retires it.
-    if(!spec){++it;continue;}
-    ApplyVisibility(renderer,it->second,*spec,true);
+    const auto* spec = SpecFor(it->second);
+    if (!spec) {
+      RetireRenderer(key);
+      return;
+    }
+    const bool visReady = it->second.modelReady || it->second.animationCompanion || it->second.materialSwitch || it->second.lazyMaterial;
+    bool visibilityDirty = false;
+    bool itemLazyActive = false, itemSwitchActive = false;
+    if (checkVis && spec->visible && visReady) {
+      itemLazyActive = LazyActive(it->second);
+      itemSwitchActive = SwitchRetryOrDead(it->second);
+      if (itemLazyActive) lazyActiveOut = true;
+      if (itemSwitchActive) switchActiveOut = true;
+      visibilityDirty = VisibilityDirty(it->second, *spec) || itemSwitchActive || itemLazyActive;
+    }
+    const bool hasControls = !spec->controls.empty();
+    if (!hasControls && !visibilityDirty && checkVis) {
+      const bool lazyRetryPending = it->second.lazyMaterial && it->second.lazyMaterial->prevWantVisible &&
+                                    it->second.lazyMaterial->failedAt != 0;
+      const bool switchRetryPending = it->second.materialSwitch && !it->second.materialSwitch->selectedPart.empty() &&
+                                      it->second.materialSwitch->failedAt != 0;
+      if ((lazyRetryPending || switchRetryPending) &&
+          (it->second.renderer.Get() != key || !Alive(key))) {
+        RetireRenderer(key);
+        return;
+      }
+      trackActiveSet(key, itemLazyActive || lazyRetryPending, itemSwitchActive || switchRetryPending);
+      return;
+    }
+    auto renderer = it->second.renderer.Get(), mesh = it->second.mesh.Get();
+    if (renderer != key || !Alive(renderer)) {
+      RetireRenderer(key);
+      return;
+    }
+    auto current = SourceMeshFor(renderer, it->second);
+    if (!Alive(mesh) || !OwnsMesh(renderer, current, mesh)) {
+      RetireRenderer(key);
+      if (current != mesh && RendererCompositor::HasRetiredIntent(key) && (!current || !Match(renderer, current)))
+        RestoreReusedVisibility(renderer, current);
+      return;
+    }
+    if (checkVis) {
+      if (!lazyPass1Applied.count(renderer)) {
+        ApplyVisibility(renderer, it->second, *spec, true);
+      }
+      itemLazyActive = LazyActive(it->second);
+      itemSwitchActive = SwitchRetryOrDead(it->second);
+      const bool lazyRetryPending = it->second.lazyMaterial && it->second.lazyMaterial->prevWantVisible &&
+                                    it->second.lazyMaterial->failedAt != 0;
+      const bool switchRetryPending = it->second.materialSwitch && !it->second.materialSwitch->selectedPart.empty() &&
+                                      it->second.materialSwitch->failedAt != 0;
+      if (itemLazyActive || lazyRetryPending) lazyActiveOut = true;
+      if (itemSwitchActive || switchRetryPending) switchActiveOut = true;
+      trackActiveSet(renderer, itemLazyActive || lazyRetryPending, itemSwitchActive || switchRetryPending);
+    }
 #if defined(EIEM_MOD_ANIMATION_PROBE)
-    auto nativeShapes=it->second.shapeCompatible&&it->second.modelReady?
-      ModAnimationProbe::Apply(renderer,mesh,*spec):std::set<std::string>{};
+    auto nativeShapes = it->second.shapeCompatible && it->second.modelReady ?
+      ModAnimationProbe::Apply(renderer, mesh, *spec) : std::set<std::string>{};
 #endif
-    if(it->second.shapeCompatible) for (const auto& control : spec->controls) {
+    if (it->second.shapeCompatible && !spec->controls.empty()) {
+      const auto& pkgVals = RuntimeControls::EffectiveValues(spec->package);
+      for (const auto& control : spec->controls) {
 #if defined(EIEM_MOD_ANIMATION_PROBE)
-      if(nativeShapes.count(control.first))continue;
+        if (nativeShapes.count(control.first)) continue;
 #endif
-      // A stable Part marker can also name a replacement with new channels.
-      auto channel=it->second.indices.find(control.first);
-      if(channel==it->second.indices.end())continue;
-      int index=channel->second;
-      if(RuntimeGameBones::OwnsShape(renderer,index))continue;
-      const auto weight=ShapeValue(spec->package,control.second);
-      if(!std::isfinite(weight)||std::abs(weight)>EiemControlProgram::MaxShapeWeight)continue;
-      float target=float(weight*100.0);
+        auto channel = it->second.indices.find(control.first);
+        if (channel == it->second.indices.end()) continue;
+        int index = channel->second;
+        if (RuntimeGameBones::OwnsShape(renderer, index)) continue;
+        auto vIt = pkgVals.find(control.second);
+        if (vIt == pkgVals.end()) continue;
+        const auto weight = vIt->second;
+        if (!std::isfinite(weight) || std::abs(weight) > EiemControlProgram::MaxShapeWeight) continue;
+        float target = float(weight * 100.0);
 #if defined(EIEM_SHAPE_DRAW_PROBE)
-      target=ShapeDrawProbe::Weight(renderer,mesh,index,target);
+        target = ShapeDrawProbe::Weight(renderer, mesh, index, target);
 #endif
-      float before=ReadBlendShapeWeight(renderer,index);
-      if (before!=target) {
-        WriteBlendShapeWeight(renderer,index,target);
+        float before = ReadBlendShapeWeight(renderer, index);
+        if (before != target) {
+          WriteBlendShapeWeight(renderer, index, target);
 #if defined(EIEM_DIAGNOSTICS)
-        Require(std::abs(ReadBlendShapeWeight(renderer,index)-target)<0.0001f,"runtime shape weight readback");
-        if (frame%30==0) Log("[SHAPE-RUNTIME-WEIGHT] renderer=%p channel=%s value=%.6g",renderer,control.first.c_str(),target);
+          Require(std::abs(ReadBlendShapeWeight(renderer, index) - target) < 0.0001f, "runtime shape weight readback");
+          if (frame % 30 == 0) Log("[SHAPE-RUNTIME-WEIGHT] renderer=%p channel=%s value=%.6g", renderer, control.first.c_str(), target);
 #endif
+        }
+      }
+      auto revIt = RuntimeControls::shapeStateRevisions.find(spec->package);
+      shapeControlAppliedRev[renderer] = (revIt != RuntimeControls::shapeStateRevisions.end()) ? revIt->second : curValRev;
+    }
+  };
+
+  if (needFullScan) {
+    bool nextLazy = false, nextSwitch = false;
+    lazyActiveRenderers.clear();
+    switchActiveRenderers.clear();
+    static thread_local std::vector<void*> snapshotKeys;
+    snapshotKeys.assign(boundKeys.begin(), boundKeys.end());
+    if (lazyBoundCount > 0 && !snapshotKeys.empty()) {
+      for (void* key : snapshotKeys) {
+        auto it = bound.find(key);
+        if (it != bound.end()) runLazyPass1On(key, it->second);
       }
     }
-    ++it;
+    for (void* key : snapshotKeys) {
+      processOne(key, true, nextLazy, nextSwitch);
+    }
+    // Keep shapeControlKeys in sync when controls revision changes
+    if (curCtrlRev != lastApplyControlRev) {
+      shapeControlKeys.clear();
+      shapeControlAppliedRev.clear();
+      for (auto& [r, b] : bound) {
+        const auto* sp = SpecFor(b);
+        if (sp && b.shapeCompatible && !sp->controls.empty()) shapeControlKeys.insert(r);
+      }
+    }
+    anyLazyInFlight = !lazyActiveRenderers.empty() || nextLazy;
+    anySwitchInFlight = !switchActiveRenderers.empty() || nextSwitch;
+    lastApplyControlRev = curCtrlRev;
+    lastApplyValueRev = curValRev;
+    lastApplyBoundRev = boundRevision.load(std::memory_order_acquire);
+    lastApplyCompanionRev = companionVisibilityRevision;
+  } else if (valChanged) {
+    // Package-targeted fast path: ONLY visit renderers of packages whose shape/visibility
+    // state actually changed since lastApplyValueRev (plus any already in-flight lazy/switch renderers!).
+    bool nextLazy = false, nextSwitch = false;
+    static thread_local std::vector<void*> pkgSnap;
+    pkgSnap.clear();
+    for (const auto& [pkg, pkgRev] : RuntimeControls::shapeStateRevisions) {
+      if (pkgRev <= lastApplyValueRev) continue;
+      auto bp = boundByPackage.find(pkg);
+      if (bp == boundByPackage.end()) continue;
+      pkgSnap.insert(pkgSnap.end(), bp->second.begin(), bp->second.end());
+    }
+    for (void* key : lazyActiveRenderers) pkgSnap.push_back(key);
+    for (void* key : switchActiveRenderers) pkgSnap.push_back(key);
+    if (pkgSnap.size() > 1) {
+      std::sort(pkgSnap.begin(), pkgSnap.end());
+      pkgSnap.erase(std::unique(pkgSnap.begin(), pkgSnap.end()), pkgSnap.end());
+    }
+    if (lazyBoundCount > 0 && !pkgSnap.empty()) {
+      for (void* key : pkgSnap) {
+        auto it = bound.find(key);
+        if (it != bound.end()) runLazyPass1On(key, it->second);
+      }
+    }
+    for (void* key : pkgSnap) {
+      processOne(key, true, nextLazy, nextSwitch);
+    }
+    anyLazyInFlight = !lazyActiveRenderers.empty() || nextLazy;
+    anySwitchInFlight = !switchActiveRenderers.empty() || nextSwitch;
+    lastApplyValueRev = curValRev;
+  } else {
+    // Steady-state O(inFlightLazySwitch + dirtyShapeControls + bound/64) fast path: ZERO full scan of bound renderers!
+    bool dummyL = false, dummyS = false;
+    if (!lazyActiveRenderers.empty() || !switchActiveRenderers.empty()) {
+      static thread_local std::vector<void*> activeSnap;
+      activeSnap.clear();
+      activeSnap.reserve(lazyActiveRenderers.size() + switchActiveRenderers.size());
+      for (void* key : lazyActiveRenderers) activeSnap.push_back(key);
+      for (void* key : switchActiveRenderers) {
+        if (!lazyActiveRenderers.count(key)) activeSnap.push_back(key);
+      }
+      if (lazyBoundCount > 0) {
+        for (void* key : activeSnap) {
+          auto it = bound.find(key);
+          if (it != bound.end()) runLazyPass1On(key, it->second);
+        }
+      }
+      for (void* key : activeSnap) {
+        processOne(key, true, dummyL, dummyS);
+      }
+      anyLazyInFlight = !lazyActiveRenderers.empty();
+      anySwitchInFlight = !switchActiveRenderers.empty();
+    } else {
+      anyLazyInFlight = false;
+      anySwitchInFlight = false;
+    }
+    if (!shapeControlKeys.empty()) {
+      static thread_local std::vector<void*> shapeSnap;
+      shapeSnap.clear();
+      for (void* key : shapeControlKeys) {
+        auto it = bound.find(key);
+        if (it == bound.end()) continue;
+        const auto* sp = SpecFor(it->second);
+        if (!sp) continue;
+        auto rIt = RuntimeControls::shapeStateRevisions.find(sp->package);
+        const uint64_t pkgRev = (rIt != RuntimeControls::shapeStateRevisions.end()) ? rIt->second : curValRev;
+        auto aIt = shapeControlAppliedRev.find(key);
+        if (aIt == shapeControlAppliedRev.end() || aIt->second != pkgRev) shapeSnap.push_back(key);
+      }
+      for (void* key : shapeSnap) processOne(key, false, dummyL, dummyS);
+    }
   }
 #if defined(EIEM_SHAPE_DRAW_PROBE)
   ShapeDrawProbe::Frame(frame);
 #endif
   boundCount.store(unsigned(bound.size()));
-  // Losing a managed weak reference does not prove native/GPU consumers have
-  // retired. Keep their immutable snapshots until an observed native Release.
+}
+void SweepDeadRuntimeState() noexcept {
+  if (!enabled || !Main()) return;
+  try {
+    if (!boundKeys.empty()) {
+      static thread_local std::vector<void*> snap;
+      snap.assign(boundKeys.begin(), boundKeys.end());
+      for (void* key : snap) {
+        auto it = bound.find(key);
+        if (it == bound.end()) continue;
+        auto renderer = it->second.renderer.Get(), mesh = it->second.mesh.Get();
+        if (renderer != key || !Alive(renderer)) { RetireRenderer(key); continue; }
+        auto current = SourceMeshFor(renderer, it->second);
+        if (!Alive(mesh) || !OwnsMesh(renderer, current, mesh)) {
+          RetireRenderer(key);
+          if (current != mesh && RendererCompositor::HasRetiredIntent(key) && (!current || !Match(renderer, current)))
+            RestoreReusedVisibility(renderer, current);
+        }
+      }
+      boundCount.store(unsigned(bound.size()));
+    }
+    if (!groups.empty()) {
+      for (auto it = groups.begin(); it != groups.end();) {
+        if (it->owner.Get() && it->entity.Get()) {
+          ++it;
+          continue;
+        }
+        try { Retire(it->snapshots); } catch (...) {}
+        it = groups.erase(it);
+      }
+    }
+    RendererCompositor::SweepDeadRecords();
+  } catch (...) {}
+}
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void EnsureFrameUpdated() noexcept {
+  if (!enabled || !Main()) return;
+  try { Update(); } catch(const std::exception& e) { Log("[SHAPE-RUNTIME-GAP] earlyUpdate=%s",e.what()); }
 }
 void Tick(void* self, void* info) {
   originalTick(self,info);
@@ -1448,14 +2253,16 @@ void FrameTick(void* self,void* info) {
   originalFrameTick(self,info);
   try {
     Update();
+    const int64_t postT0 = FramePerfState::Now();
     RuntimeGameBones::Tail();
     RuntimeStage::PinStagePlacement();
-    RuntimeBones::FrameRetargets();
     if(Main()&&lastFrame>=0){
-      RuntimeBones::ApplyBonePoses(lastFrame);
+      RuntimeBones::ApplyBonePoses(lastFrame, true);
       RuntimeGlobalBonePoses::Apply(lastFrame, true);
     }
+    RuntimeBones::FrameRetargets(true);
     RuntimeGlobalCloth::Frame();
+    framePerf.postAnimTicks += double(FramePerfState::Now() - postT0);
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
     GameAnimationOrderProbe::Frame();
 #endif
@@ -1474,13 +2281,16 @@ void Init(void* self, void* renderers, void* configs, void* custom, bool skip, v
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::Initializing("EntityRenderHelperMaterialController.Init");
 #endif
-  // Share the existing exact Init detour with optional observation. The
-  // observer calls this same original once; no second MinHook layer.
+  // Share the existing exact Init detour with optional observation. Detach any EFF
+  // cloned materials first so MaterialController never snapshots a temporary clone!
+  {
+    RendererCompositor::HelperInitScope materialInitScope(nullptr, renderers);
 #if defined(EIEM_DIAGNOSTICS)
-  if(ReloadObservation::ShareMaterialInit()) ReloadObservation::Material(self,renderers,configs,custom,skip,info);
-  else
+    if(ReloadObservation::ShareMaterialInit()) ReloadObservation::Material(self,renderers,configs,custom,skip,info);
+    else
 #endif
-    originalInit(self,renderers,configs,custom,skip,info);
+      originalInit(self,renderers,configs,custom,skip,info);
+  }
   try {
     if (!enabled || registrationPaused || !renderers || !Main()) return;
     // Material controllers can initialize before BaseModelViewPart saves
@@ -1500,118 +2310,89 @@ void InstallOptional(void** assemblies,size_t count) {
     Require(bool(graph),"runtime control package graph unavailable");
     LoadControls(graph);
     Require(!needed || !specs.empty(),"runtime controls absent");
-    auto object=FindClass("UnityEngine","Object",assemblies,count), mesh=FindClass("UnityEngine","Mesh",assemblies,count);
-    auto skin=FindClass("UnityEngine","SkinnedMeshRenderer",assemblies,count), time=FindClass("UnityEngine","Time",assemblies,count);
-    api.vec3Class=FindClass("UnityEngine","Vector3",assemblies,count);
-    api.main=Exact(object,"CurrentThreadIsMainThread",{},"System.Boolean",true);
-    api.alive=Exact(object,"op_Implicit",{"UnityEngine.Object"},"System.Boolean",true);
-    api.name=Exact(object,"get_name",{},"System.String",false);
-    api.mesh=Exact(skin,"get_sharedMesh",{},"UnityEngine.Mesh",false);
-    auto renderer=FindClass("UnityEngine","Renderer",assemblies,count);
-    api.rendererGameObject=Exact(FindClass("UnityEngine","Component",assemblies,count),"get_gameObject",{},"UnityEngine.GameObject",false);
-    api.activeInHierarchy=Exact(FindClass("UnityEngine","GameObject",assemblies,count),"get_activeInHierarchy",{},"System.Boolean",false);
-    api.forceRenderingOff=Exact(FindClass("UnityEngine","Renderer",assemblies,count),"get_forceRenderingOff",{},"System.Boolean",false);
-    api.skinnedMeshClass=skin;
-    api.meshRendererClass=FindClass("UnityEngine","MeshRenderer",assemblies,count);
-    api.rendererVisible=Exact(renderer,"get_isVisible",{},"System.Boolean",false);
-    api.rendererVisibleIcall=(decltype(api.rendererVisibleIcall))il2cpp_resolve_icall("UnityEngine.Renderer::get_isVisible()");
-    if(!api.rendererVisibleIcall)
-      api.rendererVisibleIcall=(decltype(api.rendererVisibleIcall))il2cpp_resolve_icall("UnityEngine.Renderer::get_isVisible");
+    // Populate api.* from central UnityApi table (bound once at start of InstallHooks)
+    auto mesh=UnityApi::meshClass;
+    api.vec3Class=UnityApi::vec3Class;
+    api.main=UnityApi::objectMainThread;
+    api.alive=UnityApi::objectAlive;
+    api.name=UnityApi::objectName;
+    api.mesh=UnityApi::smrSharedMeshGet;
+    api.rendererGameObject=UnityApi::componentGo;
+    api.activeInHierarchy=UnityApi::goActiveInHierarchy;
+    api.forceRenderingOff=UnityApi::rendererForceOffGet;
+    api.skinnedMeshClass=UnityApi::skinnedMeshClass;
+    api.meshRendererClass=UnityApi::meshRendererClass;
+    api.rendererVisible=UnityApi::rendererIsVisible;
+    api.rendererVisibleIcall=UnityApi::rendererIsVisibleIcall;
     Require(api.rendererGameObject,"runtime Renderer GameObject getter unavailable");
-    api.getEnabled=Exact(renderer,"get_enabled",{},"System.Boolean",false);
+    api.getEnabled=UnityApi::rendererEnabledGet;
     Require(api.getEnabled,"runtime Renderer enabled getter unavailable");
-    api.modelRenderers=Exact(FindClass("UnityEngine","GameObject",assemblies,count),"GetComponentsInChildren",{"System.Type","System.Boolean"},"UnityEngine.Component[]",false);
+    api.getShadowCastingMode=UnityApi::rendererShadowMode;
+    api.getShadowCastingModeIcall=UnityApi::rendererShadowModeIcall;
+    api.modelRenderers=UnityApi::goGetComponentsInChildren;
     Require(api.modelRenderers && il2cpp_class_get_type && il2cpp_type_get_object,"runtime model renderer registration unavailable");
-    api.rendererType=il2cpp_type_get_object(il2cpp_class_get_type(renderer));
+    api.rendererType=UnityApi::rendererType.Get();
     Require(api.rendererType,"runtime Renderer type missing");
-    auto filter=FindClass("UnityEngine","MeshFilter",assemblies,count);
-    api.filterType=il2cpp_type_get_object(il2cpp_class_get_type(filter));
-    api.filterMesh=Exact(filter,"get_sharedMesh",{},"UnityEngine.Mesh",false);
-    api.getComponent=Exact(FindClass("UnityEngine","Component",assemblies,count),"GetComponent",{"System.Type"},"UnityEngine.Component",false);
+    api.filterType=UnityApi::meshFilterType.Get();
+    api.filterMesh=UnityApi::meshFilterSharedMeshGet;
+    api.getComponent=UnityApi::componentGetComponent;
     Require(api.filterType&&api.filterMesh&&api.getComponent,"runtime static MeshFilter access unavailable");
     Log("[CONTROL-RUNTIME-REGISTRATION] modelCompletion=1 includeInactive=1 controllerInit=1 sceneRendererDiscovery=0");
-    api.vertexCount=Exact(mesh,"get_vertexCount",{},"System.Int32",false);
-    api.vertices=Exact(mesh,"get_vertices",{},"UnityEngine.Vector3[]",false);
-    api.normals=Exact(mesh,"get_normals",{},"UnityEngine.Vector3[]",false);
-    api.tangents=Exact(mesh,"get_tangents",{},"UnityEngine.Vector4[]",false);
-    api.readable=Exact(mesh,"get_isReadable",{},"System.Boolean",false);
-    api.shapeCount=Exact(mesh,"get_blendShapeCount",{},"System.Int32",false);
-    api.shapeName=Exact(mesh,"GetBlendShapeName",{"System.Int32"},"System.String",false);
-    api.frameCount=Exact(mesh,"GetBlendShapeFrameCount",{"System.Int32"},"System.Int32",false);
-    api.frameWeight=Exact(mesh,"GetBlendShapeFrameWeight",{"System.Int32","System.Int32"},"System.Single",false);
-    api.frameVertices=Exact(mesh,"GetBlendShapeFrameVertices",{"System.Int32","System.Int32","UnityEngine.Vector3[]","UnityEngine.Vector3[]","UnityEngine.Vector3[]"},"System.Void",false);
-    api.getWeight=Exact(skin,"GetBlendShapeWeight",{"System.Int32"},"System.Single",false);
-    api.setWeight=Exact(skin,"SetBlendShapeWeight",{"System.Int32","System.Single"},"System.Void",false);
-    api.instantiate=Exact(object,"Instantiate",{"UnityEngine.Object"},"UnityEngine.Object",true);
-    api.clear=Exact(mesh,"ClearBlendShapes",{},"System.Void",false);
-    // This build strips the managed wrapper, but UnityPlayer retains the
-    // engine's registered public Mesh binding. Resolve it through IL2CPP,
-    // with no file RVA or private native pointer layout.
-    if (!api.clear) {
-      api.clearIcall=(decltype(api.clearIcall))il2cpp_resolve_icall("UnityEngine.Mesh::ClearBlendShapes()");
-      if (!api.clearIcall) api.clearIcall=(decltype(api.clearIcall))il2cpp_resolve_icall("UnityEngine.Mesh::ClearBlendShapes");
-    }
+    api.vertexCount=UnityApi::meshVertexCount;
+    api.vertices=UnityApi::meshVertices;
+    api.normals=UnityApi::meshNormals;
+    api.tangents=UnityApi::meshTangents;
+    api.readable=UnityApi::meshIsReadable;
+    api.shapeCount=UnityApi::meshShapeCount;
+    api.shapeName=UnityApi::meshShapeName;
+    api.frameCount=UnityApi::meshFrameCount;
+    api.frameWeight=UnityApi::meshFrameWeight;
+    api.frameVertices=UnityApi::meshFrameVertices;
+    api.getWeight=UnityApi::smrGetWeight;
+    api.setWeight=UnityApi::smrSetWeight;
+    api.instantiate=UnityApi::objectInstantiate;
+    api.clear=UnityApi::meshClearBlendShapes;
+    api.clearIcall=UnityApi::meshClearBlendShapesIcall;
     Require(api.clear || api.clearIcall,"runtime shape snapshot ClearBlendShapes binding absent");
-    api.bindPoses=Exact(mesh,"get_bindposes",{},"UnityEngine.Matrix4x4[]",false);
-    auto component=FindClass("UnityEngine","Component",assemblies,count);
-    auto transform=FindClass("UnityEngine","Transform",assemblies,count);
-    api.transformClass=transform;
-    api.bones=Exact(skin,"get_bones",{},"UnityEngine.Transform[]",false);
-    api.rootBone=Exact(skin,"get_rootBone",{},"UnityEngine.Transform",false);
-    api.skinningRoot=Exact(skin,"get_skinningRoot",{},"UnityEngine.Transform",false);
-    api.transform=Exact(component,"get_transform",{},"UnityEngine.Transform",false);
-    api.localToWorld=Exact(transform,"get_localToWorldMatrix",{},"UnityEngine.Matrix4x4",false);
-    api.worldToLocal=Exact(transform,"get_worldToLocalMatrix",{},"UnityEngine.Matrix4x4",false);
-    api.boneWeights=Exact(mesh,"get_boneWeights",{},"UnityEngine.BoneWeight[]",false);
-    api.indices=Exact(mesh,"GetIndicesImpl",{"System.Int32","System.Boolean"},"System.Int32[]",false);
-    api.setChannel=Exact(mesh,"SetSizedNativeArrayForChannel",{"UnityEngine.Rendering.VertexAttribute","UnityEngine.Rendering.VertexAttributeFormat","System.Int32","System.IntPtr","System.Int32","System.Int32","System.Int32","UnityEngine.Rendering.MeshUpdateFlags"},"System.Void",false);
-    api.recalculateBounds=Exact(mesh,"RecalculateBounds",{},"System.Void",false);
-    api.destroy=Exact(object,"Destroy",{"UnityEngine.Object"},"System.Void",true);
-    api.frame=Exact(time,"get_frameCount",{},"System.Int32",true);
-    api.elapsed=Exact(time,"get_unscaledDeltaTime",{},"System.Single",true);
+    api.bindPoses=UnityApi::meshBindPoses;
+    api.transformClass=UnityApi::transformClass;
+    api.bones=UnityApi::smrBonesGet;
+    api.rootBone=UnityApi::smrRootBoneGet;
+    api.skinningRoot=UnityApi::smrSkinningRootGet;
+    api.transform=UnityApi::componentTransform;
+    api.localToWorld=UnityApi::trLocalToWorld;
+    api.worldToLocal=UnityApi::trWorldToLocal;
+    api.boneWeights=UnityApi::meshBoneWeights;
+    api.indices=UnityApi::meshIndicesImpl;
+    api.setChannel=UnityApi::meshSetChannel;
+    api.recalculateBounds=UnityApi::meshRecalcBounds;
+    api.destroy=UnityApi::objectDestroy;
+    api.frame=UnityApi::timeFrameCount;
+    api.elapsed=UnityApi::timeUnscaledDeltaTime;
     for (auto method : {api.main,api.alive,api.name,api.mesh,api.vertexCount,api.vertices,api.normals,api.tangents,api.readable,
       api.shapeCount,api.shapeName,api.frameCount,api.frameWeight,api.frameVertices,api.getWeight,api.setWeight,api.instantiate,
       api.bindPoses,api.boneWeights,api.indices,api.bones,api.rootBone,api.skinningRoot,api.transform,api.localToWorld,api.worldToLocal,api.transformClass,
       api.setChannel,api.recalculateBounds,api.destroy,api.frame,api.elapsed,api.vec3Class}) Require(method!=nullptr,"runtime shape exact API signature absent");
-    Ref::weakHandle=(decltype(Ref::weakHandle))GetProcAddress(hGA,"il2cpp_gchandle_new_weakref");
     Require(Ref::weakHandle && il2cpp_array_new && il2cpp_gchandle_new && il2cpp_gchandle_get_target && il2cpp_gchandle_free,
             "runtime shape managed lifetime exports absent");
     Require(il2cpp_resolve_icall && il2cpp_class_get_parent && il2cpp_class_get_name && il2cpp_class_get_namespace &&
             il2cpp_object_get_class && il2cpp_class_get_fields && il2cpp_field_get_name && il2cpp_field_get_value &&
             il2cpp_class_value_size && il2cpp_class_get_element_class && il2cpp_object_unbox,
             "runtime shape metadata/readback exports absent");
-    // Optional zero-boxing fast paths (fall back gracefully to Scalar/Call if any Unity update renames them).
-    {
-      void* fit = nullptr;
-      while (auto f = il2cpp_class_get_fields(object, &fit)) {
-        auto fn = il2cpp_field_get_name(f);
-        if (!fn || strcmp(fn, "m_CachedPtr")) continue;
-        if (il2cpp_field_get_flags(f) & 0x10) continue;
-        auto ft = il2cpp_type_get_name(il2cpp_field_get_type(f));
-        const bool ok = ft && !strcmp(ft, "System.IntPtr");
-        if (ft) il2cpp_free((void*)ft);
-        if (ok) {
-          api.cachedPtrField = f;
-          if (il2cpp_field_get_offset) {
-            const size_t off = il2cpp_field_get_offset(f);
-            if (off >= 2 * sizeof(void*) && off <= 64) api.cachedPtrOffset = off;
-          }
-          break;
-        }
-      }
-      api.frameIcall = (int (*)())il2cpp_resolve_icall("UnityEngine.Time::get_frameCount()");
-      api.elapsedIcall = (float (*)())il2cpp_resolve_icall("UnityEngine.Time::get_unscaledDeltaTime()");
-      api.getWeightIcall = (float (*)(void*, int))il2cpp_resolve_icall("UnityEngine.SkinnedMeshRenderer::GetBlendShapeWeight(System.Int32)");
-      api.setWeightIcall = (void (*)(void*, int, float))il2cpp_resolve_icall("UnityEngine.SkinnedMeshRenderer::SetBlendShapeWeight(System.Int32,System.Single)");
-      api.activeInHierarchyIcall = (unsigned char (*)(void*))il2cpp_resolve_icall("UnityEngine.GameObject::get_activeInHierarchy()");
-      api.localToWorldIcall = (void (*)(void*, Matrix4x4*))il2cpp_resolve_icall("UnityEngine.Transform::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)");
-      api.worldToLocalIcall = (void (*)(void*, Matrix4x4*))il2cpp_resolve_icall("UnityEngine.Transform::get_worldToLocalMatrix_Injected(UnityEngine.Matrix4x4&)");
-      Log("[SHAPE-RUNTIME-FAST] cachedPtr=%d(off=%zu) frame=%d dt=%d weight=%d/%d active=%d vis=%d mat=%d/%d",
-          int(api.cachedPtrField != nullptr), api.cachedPtrOffset, int(api.frameIcall != nullptr), int(api.elapsedIcall != nullptr),
-          int(api.getWeightIcall != nullptr), int(api.setWeightIcall != nullptr),
-          int(api.activeInHierarchyIcall != nullptr), int(api.rendererVisibleIcall != nullptr),
-          int(api.localToWorldIcall != nullptr), int(api.worldToLocalIcall != nullptr));
-    }
+    api.cachedPtrField = UnityApi::cachedPtrField;
+    api.cachedPtrOffset = UnityApi::cachedPtrOffset;
+    api.frameIcall = UnityApi::timeFrameCountIcall;
+    api.elapsedIcall = UnityApi::timeUnscaledDeltaTimeIcall;
+    api.getWeightIcall = UnityApi::smrGetWeightIcall;
+    api.setWeightIcall = UnityApi::smrSetWeightIcall;
+    api.activeInHierarchyIcall = UnityApi::goActiveInHierarchyIcall;
+    api.localToWorldIcall = UnityApi::trLocalToWorldIcall;
+    api.worldToLocalIcall = UnityApi::trWorldToLocalIcall;
+    Log("[SHAPE-RUNTIME-FAST] cachedPtr=%d(off=%zu) frame=%d dt=%d weight=%d/%d active=%d vis=%d mat=%d/%d",
+        int(api.cachedPtrField != nullptr), api.cachedPtrOffset, int(api.frameIcall != nullptr), int(api.elapsedIcall != nullptr),
+        int(api.getWeightIcall != nullptr), int(api.setWeightIcall != nullptr),
+        int(api.activeInHierarchyIcall != nullptr), int(api.rendererVisibleIcall != nullptr),
+        int(api.localToWorldIcall != nullptr), int(api.worldToLocalIcall != nullptr));
     auto mask=FindClass("Beyond.Rendering","EntityVFXRendererMask",assemblies,count); uint32_t alignment=0;
     Require(mask && il2cpp_class_value_size(mask,&alignment)==4,"runtime capture renderer mask ABI mismatch");
     Log("[SHAPE-RUNTIME-API] clearManaged=%d clearRegisteredBinding=%p captureMaskBytes=4",!!api.clear,api.clearIcall);
@@ -1641,9 +2422,8 @@ void InstallOptional(void** assemblies,size_t count) {
       Require(target && !installed.count(target),"capture public binding unavailable");
       Require(Entry::InstallAddress(target,name,hook,original),"capture public hook failed");
     };
-    // Public enabled binding: self, bool; writes retain native intent.
-    installIcall("UnityEngine.Renderer::set_enabled(System.Boolean)",(void*)SetEnabled,(void**)&originalEnabledSetter);
-    installIcall("UnityEngine.Renderer::get_enabled()",(void*)GetEnabled,(void**)&originalEnabledGetter);
+    // Visibility hooks (set_enabled/get_enabled) are owned centrally by RendererCompositor.
+    Require(RendererCompositor::visibilityHooksEnabled,"compositor visibility hooks unavailable");
     auto renderHelper=FindClass("Beyond.Gameplay.View","EntityRenderHelper",assemblies,count);
     Require(renderHelper,"runtime Renderer helper class absent");
     void* helperFields=nullptr;
@@ -1689,8 +2469,9 @@ void InstallOptional(void** assemblies,size_t count) {
   }
 }
 void Arm() {
-  enabled=CaptureObservation::afterFinished && CaptureObservation::originalFinished && originalCapture && originalRelease && originalReset && originalTick && originalFrameTick && originalInit && originalMeshGetter && originalMatrixRequest && originalEnabledSetter && originalEnabledGetter && originalHelperInit;
+  enabled=CaptureObservation::afterFinished && CaptureObservation::originalFinished && originalCapture && originalRelease && originalReset && originalTick && originalFrameTick && originalInit && originalMeshGetter && originalMatrixRequest && RendererCompositor::visibilityHooksEnabled && originalHelperInit;
   RuntimeControls::shortcutModelRendered=enabled?ShortcutModelRendered:nullptr;
   if (CaptureObservation::afterFinished) Log("[SHAPE-RUNTIME-READY] enabled=%d controlsBound=%u sourceShapesRetained=1 captureSnapshotReadyGuard=1",int(enabled.load()),boundCount.load());
 }
 } // namespace RuntimeShapes
+} // namespace Entry

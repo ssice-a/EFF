@@ -1,10 +1,10 @@
 #define main StaticFixtureMain
 #include "static_mesh_assembly_smoke.cpp"
 #undef main
-#include "../../src/eiem_compiled_mod_set.h"
-#include "../../src/eiem_compiled_mod_writer.h"
+#include "../../src/legacy/eiem_compiled_mod_set.h"
+#include "../../src/legacy/eiem_compiled_mod_writer.h"
 #include "../../src/eiem_native_view_writer.h"
-#include "../../src/eiem_compiled_input_view_writer.h"
+#include "../../src/legacy/eiem_compiled_input_view_writer.h"
 #include <regex>
 #include "author_source_smoke.h"
 

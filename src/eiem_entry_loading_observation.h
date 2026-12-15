@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 // Observe the game's existing native bindings. These bindings have pointer
 // returns and no injected/struct ABI. Exact managed metadata is required; icall
 // addresses are resolved at startup. No load/getter/unload is initiated here.
@@ -42,15 +43,14 @@ constexpr size_t identityLimit=256;
 bool Active(){return enabled.load(std::memory_order_acquire);}
 bool Sample(){return samples.fetch_add(1,std::memory_order_relaxed)<256;}
 void PruneLocked() {
-  auto prune=[](auto& objects,auto& raw,auto& expired) {
+  auto prune=[](auto& objects,auto& expired) {
     for(auto it=objects.begin();it!=objects.end();) {
       if(it->second.weak.Get()==it->first){++it;continue;}
-      {std::lock_guard<std::mutex> lock(submissionMutex);raw.erase(it->first);}
       ++expired;it=objects.erase(it);
     }
   };
-  prune(pending,submittedRequests,expiredRequests);
-  prune(bundles,submittedBundles,expiredBundles);
+  prune(pending,expiredRequests);
+  prune(bundles,expiredBundles);
   for(auto it=assetRequests.begin();it!=assetRequests.end();) {
     if(it->second.weak.Get()==it->first){++it;continue;}
     ++expiredAssetRequests;it=assetRequests.erase(it);
@@ -63,7 +63,6 @@ void Submitted(void* object,const std::string& input,unsigned inputGeneration,bo
   PruneLocked();
   auto& objects=async?pending:bundles;
   if(pending.size()+bundles.size()+assetRequests.size()>=identityLimit && !objects.count(object)) {
-    {std::lock_guard<std::mutex> rawLock(submissionMutex);(async?submittedRequests:submittedBundles).erase(object);}
     if(Sample())Log("[RELOAD-LOAD-LIMIT] input=%s maxIdentities=%zu originalPreserved=1",input.c_str(),identityLimit);
     return;
   }
@@ -97,15 +96,11 @@ void Completed(void* request,void* result,const char* boundary) {
   }
   if(result) {
     ++matchedCompletions;
-    std::lock_guard<std::mutex> lock(submissionMutex);
-    submittedRequests.erase(request);
-    if(!conflictingBundle)submittedBundles[result]=identity.input;
-    ++completedInputs;
   }
   if(Sample())Log("[RELOAD-LOAD-COMPLETE] boundary=%s input=%s inputGeneration=%u serializedHash=%s request=%p bundle=%p serial=%llu returnedNonNull=%d weakIdentity=1 sameLiveBundle=%d conflictingContent=%d cacheIsolationVerified=0",boundary,identity.input.c_str(),identity.inputGeneration,identity.serializedHash.c_str(),request,result,(unsigned long long)identity.serial,int(result!=nullptr),int(sameBundle),int(conflictingBundle));
 }
 void AssetFromIdentity(const Identity& identity,void* bundle,void* result,const char* boundary,const std::string& label,int64_t hash,void* type,uint64_t begin) {
-  if(result){++loadedAssets;++matchedAssets;}
+  if(result){++matchedAssets;}
   if(!Sample())return;
   auto klass=result?il2cpp_object_get_class(result):nullptr;
   auto ns=klass?il2cpp_class_get_namespace(klass):"<null>";
@@ -210,7 +205,6 @@ void Unloaded(void* bundle) {
   auto found=bundles.find(bundle);
   if(found==bundles.end() || found->second.weak.Get()!=bundle)return;
   if(Sample())Log("[RELOAD-LOAD-RELEASE] bundle=%p input=%s inputGeneration=%u serial=%llu boundary=game.Unload originalReturned=1",bundle,found->second.input.c_str(),found->second.inputGeneration,(unsigned long long)found->second.serial);
-  {std::lock_guard<std::mutex> rawLock(submissionMutex);submittedBundles.erase(bundle);}
   bundles.erase(found);
 }
 void Frame(int frame) {
@@ -255,3 +249,4 @@ void InstallOptional(void** assemblies,size_t count) {
   });
 }
 } // namespace LoadingObservation
+} // namespace Entry

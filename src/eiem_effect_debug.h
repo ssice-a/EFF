@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 // Included inside Entry, after native Bundle and model owner bindings.
 // Native lifecycle is shared by Mod attachments. Only the debug build starts
@@ -33,6 +34,7 @@ struct Api {
  Ref particleType,particleRendererType,bundleType;
  std::map<std::string,Ref> gameTypes;
 } api;
+void* SetParentMethod() noexcept { return api.setParent; }
 bool ActiveSelf(void* go){
  return api.activeSelfIcall?api.activeSelfIcall(go)!=0:RuntimeShapes::Scalar<unsigned char>(api.activeSelf,go)!=0;
 }
@@ -61,7 +63,7 @@ struct Instance {
  bool registrationAttempted=false,removed=false,destroyAttempted=false,quarantined=false;
 };
 #if defined(EIEM_EFFECTS_DEBUG)
-#include "eiem_effect_observation.h"
+#include "probes/eiem_effect_observation.h"
 std::shared_ptr<Generation> candidate,ready;
 std::shared_ptr<Instance> playing;
 bool firstFramePending=false;uint64_t firstFrameClock=0;
@@ -95,7 +97,7 @@ std::shared_ptr<const EiemInputSpanView::View> RuntimeInput(const Manifest& mani
  });
 }
 struct ReplacementDefinition {std::string package,effect,target;std::shared_ptr<const Manifest> manifest;};
-struct LoadedReplacement {std::shared_ptr<const Manifest> manifest;std::vector<Ref> bundles;Ref prefab;std::vector<FullResourceReload::Lease> gameLeases;
+struct LoadedReplacement {std::shared_ptr<const Manifest> manifest;std::vector<Ref> bundles;Ref prefab;std::vector<FullResourceReload::Lease> gameLeases;ULONGLONG lastUsedAt=0;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
  DemandLoadingProbe::EffectLease resources;
 #endif
@@ -109,6 +111,8 @@ DemandLoadingProbe::EffectLease PrepareAuthorResources(const Manifest& manifest,
 #endif
 std::map<std::string,ReplacementDefinition> replacementDefinitions;
 std::set<std::string> replacementConflicts;
+std::atomic<bool> hasReplacementDefinitions{false};
+bool HasReplacements() noexcept {return hasReplacementDefinitions.load(std::memory_order_acquire);}
 std::map<std::string,LoadedReplacement> loadedReplacements;
 std::vector<LoadedReplacement> retiredReplacements;
 std::vector<Ref> Particles(void* root);
@@ -165,6 +169,7 @@ void PublishReplacements(const std::vector<const Package*>& packages){
   if(conflicts.count(it->first)||desired==next.end()||!desired->second.manifest||!it->second.manifest||desired->second.manifest->key!=it->second.manifest->key){if(!ReleaseReplacement(it->second)){retiredReplacements.push_back(std::move(it->second));nativeWork=true;}it=loadedReplacements.erase(it);}else ++it;
  }
  replacementDefinitions=std::move(next);replacementConflicts=std::move(conflicts);
+ hasReplacementDefinitions.store(!replacementDefinitions.empty(),std::memory_order_release);
  for(const auto& path:replacementConflicts)Log("[EFFECT-PREFAB-CONFLICT] path=%s mode=replace_game_prefab mods=multiple gameResourcePreserved=1",path.c_str());
  Log("[EFFECT-PREFAB-ROUTES] targets=%zu conflicts=%zu matching=logical-path-only resourcesLoaded=0",replacementDefinitions.size(),replacementConflicts.size());
 }
@@ -178,6 +183,7 @@ void* LoadReplacement(const ReplacementDefinition& definition){
  auto& loaded=loadedReplacements[path];
  Require(!loaded.manifest||loaded.manifest->key==manifest->key,"replacement generation changed without retirement");
  if(!loaded.manifest){loaded.manifest=manifest;loaded.bundles.resize(manifest->bundles.size());}
+ loaded.lastUsedAt=GetTickCount64();
  Require(loaded.bundles.size()==manifest->bundles.size(),"replacement cached Bundle count differs");
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
  if((manifest->unifiedResources||!manifest->authorResources.empty())&&!loaded.resources)loaded.resources=PrepareAuthorResources(*manifest,definition.target);
@@ -207,7 +213,7 @@ void* LoadReplacement(const ReplacementDefinition& definition){
   Require(RuntimeShapes::Alive(candidatePrefab.Get())&&FullResourceReload::Inherits(candidatePrefab.Get(),"UnityEngine","GameObject"),"replacement effect Prefab asset missing");
   Require(String(Call(RuntimeShapes::api.name,candidatePrefab.Get()))==manifest->rootName,"replacement effect Prefab root identity differs");
   Require(Particles(candidatePrefab.Get()).size()==manifest->particles,"replacement effect ParticleSystem hierarchy differs");
-  loaded.prefab=std::move(candidatePrefab);auto prefab=loaded.prefab.Get();
+  loaded.prefab=std::move(candidatePrefab);loaded.lastUsedAt=GetTickCount64();auto prefab=loaded.prefab.Get();
   Log("[EFFECT-PREFAB-CACHE-RECOVER] path=%s reusedBundles=%zu submittedBundles=%zu",definition.target.c_str(),reused,submitted);
   Log("[EFFECT-PREFAB-READY] package=%s effect=%s path=%s matching=logical-path-only bundles=%zu loadMs=%.3f firstHitSync=1",definition.package.c_str(),definition.effect.c_str(),definition.target.c_str(),manifest->bundles.size(),NativeBundle::Ms(clock));return prefab;
  }
@@ -216,11 +222,11 @@ void* LoadReplacement(const ReplacementDefinition& definition){
  // containers after an exception and recreate the same collision on retry.
 }
 void* RouteReplacement(const std::string& logicalPath,void* source) noexcept{
- if(!enabled||!RuntimeShapes::Main()||!RuntimeShapes::Alive(source)||!FullResourceReload::Inherits(source,"UnityEngine","GameObject"))return source;
+ if(!HasReplacements()||!enabled||!RuntimeShapes::Main()||!RuntimeShapes::Alive(source)||!FullResourceReload::Inherits(source,"UnityEngine","GameObject"))return source;
  try{auto path=FullResourceReload::NormalizeAssetPath(logicalPath);if(path.empty()||path.rfind("assets/",0)!=0)return source;
   auto definition=replacementDefinitions.find(path);
   if(replacementConflicts.count(path)||definition==replacementDefinitions.end())return source;
-  auto loaded=loadedReplacements.find(path);void* replacement=loaded!=loadedReplacements.end()&&RuntimeShapes::Alive(loaded->second.prefab.Get())?loaded->second.prefab.Get():LoadReplacement(definition->second);
+  auto loaded=loadedReplacements.find(path);void* replacement=loaded!=loadedReplacements.end()&&RuntimeShapes::Alive(loaded->second.prefab.Get())?(loaded->second.lastUsedAt=GetTickCount64(),loaded->second.prefab.Get()):LoadReplacement(definition->second);
   // Game prefab replacement follows the source prefab's activation contract.
   // EFF-authored attachment prefabs stay inactive until EFF registers them.
   Require(api.active&&api.activeSelf,"game prefab activation API unavailable");
@@ -400,6 +406,8 @@ void ObserveUIRenderers(const Instance& instance) noexcept {
 std::shared_ptr<Instance> CreateInstance(const std::shared_ptr<Generation>& generation,void* owner,void* parent,const EffectAttachment* attachment=nullptr,void* layerSource=nullptr,bool uiOwner=false){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectCreate);performance.hit=true;EiemLoadPerformance::Add(EiemLoadPerformance::Operation::EffectCreate);
  Require(generation&&generation->phase==Phase::Ready,"effect has no prepared native prefab");auto instance=std::make_shared<Instance>();instance->generation=generation;instance->owner=Ref::Make(owner,false);instance->ownerId=FullResourceReload::Id(owner);instance->parent=Ref::Make(parent,false);
+ UnityApi::MarkEngagedObject(owner);
+ if(layerSource&&layerSource!=owner)UnityApi::MarkEngagedObject(layerSource);
  try{
   // Root is inactive in the offline bytes: Awake/OnEnable/playOnAwake cannot
   // start an effect at the wrong position before its native registration.
@@ -440,12 +448,24 @@ bool Drain(Generation& g){
  if(g.resources){g.prefab={};g.assetRequest={};g.bundles.clear();g.resources->Release();g.resources.reset();}
 #endif
  for(auto& b:g.bundles)if(b.object.Get()&&!b.owned){g.quarantined=true;Log("[EFFECT-NATIVE-QUARANTINE] ownershipUnproven=1 sourceLeaseRetained=1");return false;}
+ // Non-unified legacy effect bundles keep Unload(false) so any shared shader/material
+ // referenced outside the Generation stays valid; Format 3 unified effects reclaim via g.resources.
  for(auto& b:g.bundles)if(b.owned&&!b.unloadCalled){b.unloadCalled=true;if(RuntimeShapes::Alive(b.object.Get())){unsigned char destroy=0;void* args[]={&destroy};Call(NativeBundle::api.unload,b.object.Get(),args);}}
  if(!DrainGameLeases(g.gameLeases))return false;
  FullResourceReload::Dispose(g.lease);g.finished=true;return true;
 }
 void Collect(){
  for(auto it=retiredReplacements.begin();it!=retiredReplacements.end();)if(ReleaseReplacement(*it))it=retiredReplacements.erase(it);else ++it;
+ // Reclaim replacement cache entries whose Unity prefab has already been retired/unloaded and sat idle >60s.
+ if(!loadedReplacements.empty()){
+  const ULONGLONG now=GetTickCount64();
+  for(auto it=loadedReplacements.begin();it!=loadedReplacements.end();){
+   if(!RuntimeShapes::Alive(it->second.prefab.Get())&&it->second.lastUsedAt&&(now-it->second.lastUsedAt>=60000)){
+    if(!ReleaseReplacement(it->second)){retiredReplacements.push_back(std::move(it->second));nativeWork=true;}
+    it=loadedReplacements.erase(it);
+   }else ++it;
+  }
+ }
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectCollect);performance.hit=!retiredInstances.empty();
  for(auto it=retiredInstances.begin();it!=retiredInstances.end();){auto& i=**it;if(!i.quarantined&&!RuntimeShapes::Alive(i.object.Get()))it=retiredInstances.erase(it);else ++it;}
  for(auto it=generations.begin();it!=generations.end();){auto& g=**it;bool used=g.externalPins!=0;
@@ -470,11 +490,14 @@ void Execute(const Command& c){
 }
 #endif
 void Frame(){
+ static ULONGLONG lastReplacementSweep=0;
+ const bool replacementSweepDue=!loadedReplacements.empty()&&(GetTickCount64()-lastReplacementSweep>=5000);
 #if defined(EIEM_EFFECTS_DEBUG)
- if(!enabled||(!mailbox.waiting.load(std::memory_order_relaxed)&&!nativeWork))return;
+ if(!enabled||(!mailbox.waiting.load(std::memory_order_relaxed)&&!nativeWork&&!replacementSweepDue))return;
 #else
- if(!enabled||!nativeWork)return;
+ if(!enabled||(!nativeWork&&!replacementSweepDue))return;
 #endif
+ if(replacementSweepDue)lastReplacementSweep=GetTickCount64();
  if(!RuntimeShapes::Main())return;auto clock=NativeBundle::Clock();
 #if defined(EIEM_EFFECTS_DEBUG)
  if(firstFramePending){firstFramePending=false;Log("[EFFECT-NATIVE-FIRST-FRAME] commandToNextUnityFrameMs=%.6f gpuVisibilityVerified=0",NativeBundle::Ms(firstFrameClock));}
@@ -564,3 +587,4 @@ void Install(void** assemblies,size_t count){
  }catch(const std::exception& e){enabled=false;Log("[EFFECT-NATIVE-REJECT] install=%s productionStartupPreserved=1",e.what());}
 }
 } // namespace EffectDebug
+} // namespace Entry

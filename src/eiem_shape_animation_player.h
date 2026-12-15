@@ -25,10 +25,15 @@ struct Player {
  std::string cameraClip;
  struct CameraOutput {
   std::string clip;
+  std::string stage;
   uint64_t activation=0;
   EiemCameraAnimation::Pose pose{};
   std::string space="stage";
   float heightRef=0.f;
+  EiemCameraAnimation::HeightScaleMode heightScaleMode=EiemCameraAnimation::HeightScaleMode::Uniform;
+  std::shared_ptr<const EiemAnimationSamples::Data> curveOwner;
+  const EiemCameraAnimation::CurveData* curve=nullptr;
+  double timeSec=0.0;
  };
  std::optional<CameraOutput> cameraOutput;
  std::string selectedGroup;
@@ -76,17 +81,41 @@ private:
   double duration=0;
   size_t members=0;
   bool externalSynced=false;
+  bool seekPending=false;
   std::vector<std::string> resolvedClips;
   std::map<std::string,std::string> resolvedSlotClips;
  };
  std::map<std::string,TimelineState> timelines;
+ std::map<std::string,std::string> timelineStages; // timelineId -> stageId (empty if non-stage)
  std::map<std::string,std::set<std::string>> clipTimelines; // clipId -> set of active timelineIds sharing it
  std::map<std::string,std::string> activeVariants;
- std::map<std::string,std::set<std::string>> clipSlots; // clipId -> set of ActorSlotIds using it
+ std::map<std::string,std::set<std::string>> clipSlots; // clipId -> set of ScopedSlotKeys using it
+ std::map<std::string,std::string> scopedSlotActiveClips; // ScopedSlotKey -> clipId
+ std::set<std::string> activeCameraClips;
  std::map<std::string,SampleLease> overlayLeases;
 
- const std::string& ProfileForSlot(const std::string& slotId)const{
+ static std::string ScopedSlotKey(const std::string& stageId,const std::string& slotId){
+  return (!stageId.empty()&&!slotId.empty())?(stageId+"@"+slotId):slotId;
+ }
+ static std::string BareSlotId(const std::string& scopedKey){
+  const auto at=scopedKey.find('@');
+  return at==std::string::npos?scopedKey:scopedKey.substr(at+1);
+ }
+ void SyncBareSlotActive(const std::string& bareSlot){
+  if(bareSlot.empty())return;
+  for(auto it=scopedSlotActiveClips.rbegin();it!=scopedSlotActiveClips.rend();++it){
+   if(BareSlotId(it->first)==bareSlot){
+    slotActiveClips[bareSlot]=it->second;
+    return;
+   }
+  }
+  slotActiveClips.erase(bareSlot);
+ }
+ const std::string& ProfileForSlot(const std::string& slotId,const std::string& stageId={})const{
   if(!slotId.empty()){
+   if(!stageId.empty()){
+    if(auto it=slotProfiles.find(ScopedSlotKey(stageId,slotId));it!=slotProfiles.end())return it->second;
+   }
    if(auto it=slotProfiles.find(slotId);it!=slotProfiles.end())return it->second;
   }
   return activeProfile;
@@ -104,7 +133,7 @@ private:
   outSlotClips.clear();
   std::set<std::string> seen;
   for(const auto& [slotId,rawMember]:def.slotClips){
-   auto resolved=prog.ResolvePlaybackId(rawMember,ProfileForSlot(slotId));
+   auto resolved=prog.ResolvePlaybackId(rawMember,ProfileForSlot(slotId,def.stage));
    if(resolved.empty())continue;
    outSlotClips[slotId]=resolved;
    if(seen.insert(resolved).second)outClips.push_back(resolved);
@@ -149,7 +178,7 @@ private:
    if(timeline!=timelines.end()){
     auto& resolved=timeline->second.resolvedClips;
     resolved.erase(std::remove(resolved.begin(),resolved.end(),id),resolved.end());
-    if(--timeline->second.members==0)timelines.erase(timeline);
+    if(--timeline->second.members==0){timelines.erase(timeline);timelineStages.erase(tlId);}
    }
   }
  }
@@ -168,8 +197,8 @@ private:
    if(!ClipInTimeline(member,id))continue;
    const auto& clip=p.shapeAnimations.at(member);
    const auto time=timeline.clock.time;
-   clips.at(member).time=clip.loop&&clip.duration<timeline.duration?
-     std::fmod(time,clip.duration):std::min(time,clip.duration);
+   clips.at(member).time=(clip.loop&&clip.duration>0.0&&clip.duration<timeline.duration)?
+     std::fmod(time,clip.duration):(clip.duration>0.0?std::min(time,clip.duration):time);
    Evaluate(clip);
   }
  }
@@ -240,6 +269,11 @@ private:
   for(auto it=activeVariants.begin();it!=activeVariants.end();)
    if(it->second==id)it=activeVariants.erase(it); else ++it;
   clipSlots.erase(id);
+  activeCameraClips.erase(id);
+  std::set<std::string> touchedBareSlots;
+  for(auto it=scopedSlotActiveClips.begin();it!=scopedSlotActiveClips.end();)
+   if(it->second==id){touchedBareSlots.insert(BareSlotId(it->first));it=scopedSlotActiveClips.erase(it);} else ++it;
+  for(const auto& bare:touchedBareSlots)SyncBareSlotActive(bare);
   for(auto it=slotActiveClips.begin();it!=slotActiveClips.end();)
    if(it->second==id)it=slotActiveClips.erase(it); else ++it;
   for(auto it=slotGameClips.begin();it!=slotGameClips.end();)
@@ -263,7 +297,17 @@ private:
    if(auto it=slotFaceClips.find("");it!=slotFaceClips.end())faceClip=it->second;
    else if(!slotFaceClips.empty())faceClip=slotFaceClips.begin()->second;
   }
-  if(clearCamera){cameraClip.clear();cameraOutput.reset();}
+  if(clearCamera){
+   cameraClip.clear();cameraOutput.reset();
+   uint64_t bestAct=0;
+   for(const auto& cid:activeCameraClips){
+    auto cit=clips.find(cid);
+    if(cit!=clips.end()&&cit->second.playing&&cit->second.activation>=bestAct){
+     bestAct=cit->second.activation;
+     cameraClip=cid;
+    }
+   }
+  }
  }
 public:
  static bool Compatible(const EiemDirectory::ShapeAnimation& x,const EiemDirectory::ShapeAnimation& y){
@@ -275,7 +319,7 @@ public:
   for(size_t i=0;i<x.faceTracks.size();++i){const auto& u=x.faceTracks[i];const auto& v=y.faceTracks[i];if(u.skeleton!=v.skeleton||u.control!=v.control||u.samples!=v.samples||u.channel!=v.channel)return false;}
   if(x.HasCamera()){
    const auto& u=*x.camera;const auto& v=*y.camera;
-   if(u.transformChannel!=v.transformChannel||u.fovChannel!=v.fovChannel||u.nearChannel!=v.nearChannel||u.space!=v.space||u.heightRef!=v.heightRef||u.cutFrames!=v.cutFrames||u.transforms!=v.transforms||u.fovs!=v.fovs||u.nears!=v.nears)return false;
+   if(u.isCurve!=v.isCurve||u.transformChannel!=v.transformChannel||u.fovChannel!=v.fovChannel||u.nearChannel!=v.nearChannel||u.space!=v.space||u.heightRef!=v.heightRef||u.heightScaleMode!=v.heightScaleMode||u.cutFrames!=v.cutFrames||u.transforms!=v.transforms||u.fovs!=v.fovs||u.nears!=v.nears||u.curve!=v.curve)return false;
   }
   if(x.HasAudio()){
    const auto& u=*x.audio;const auto& v=*y.audio;
@@ -287,9 +331,72 @@ public:
  // only compatible playback, never copy the previous generation's topology or
  // sample leases. Retain the original activation order across generations.
  void RetainCompatible(const EiemDirectory::Package& next,const EiemDirectory::Package& previous,const Player& old){
+  auto hasProfile=[&](const std::string& prof)->bool{
+   if(prof.empty()||!next.program)return false;
+   return std::any_of(next.program->rigProfiles.begin(),next.program->rigProfiles.end(),
+                      [&](const auto& rp){return rp.name==prof;});
+  };
+  activeProfile=hasProfile(old.activeProfile)?old.activeProfile:std::string{};
+  slotProfiles.clear();
+  for(const auto& [sl,prof]:old.slotProfiles){
+   if(hasProfile(prof))slotProfiles.emplace(sl,prof);
+  }
+
   std::map<std::string,Playback> retained;
   for(const auto& row:next.shapeAnimations){auto before=previous.shapeAnimations.find(row.first);auto state=old.clips.find(row.first);
    if(before!=previous.shapeAnimations.end()&&state!=old.clips.end()&&Compatible(before->second,row.second)){retained.emplace(row.first,state->second);StopId(row.first);}}
+
+  // Pre-validate surviving timelines BEFORE calling Play() on individual clips so editing 1 member
+  // of a timeline never leaks sibling clips as orphaned standalone clips, and multi-rig slot clips pass
+  // their scoped slot key to Play() so they never clobber each other via StopId(gameClip).
+  struct ValidTimeline {
+   std::string id;
+   TimelineState before;
+   std::string stageId;
+   std::vector<std::string> expected;
+   std::map<std::string,std::string> expectedSlots;
+  };
+  std::vector<ValidTimeline> validTimelines;
+  std::set<std::string> survivingTimelineClips;
+  std::map<std::string,std::string> clipPrimarySlot;
+  if(next.program&&previous.program)for(const auto& [id,before]:old.timelines){
+   auto definition=next.program->timelines.find(id);
+   auto prevDef=previous.program->timelines.find(id);
+   if(definition==next.program->timelines.end()||prevDef==previous.program->timelines.end()||
+      definition->second.clips!=prevDef->second.clips||
+      definition->second.loop!=prevDef->second.loop||
+      definition->second.master!=prevDef->second.master||
+      definition->second.stage!=prevDef->second.stage||
+      definition->second.slotClips!=prevDef->second.slotClips)continue;
+   std::vector<std::string> expected;
+   std::map<std::string,std::string> expectedSlots;
+   ResolveTimelineMembers(*next.program,definition->second,expected,expectedSlots);
+   if(expected!=before.resolvedClips||expected.empty())continue;
+   const bool allMembersRetained=std::all_of(expected.begin(),expected.end(),[&](const auto& member){
+    auto rIt=retained.find(member);
+    auto pgIt=old.clipTimelines.find(member);
+    return rIt!=retained.end()&&rIt->second.playing&&
+           pgIt!=old.clipTimelines.end()&&pgIt->second.count(id)!=0;
+   });
+   if(!allMembersRetained)continue;
+   for(const auto& member:expected)survivingTimelineClips.insert(member);
+   for(const auto& [slotId,cid]:expectedSlots){
+    clipPrimarySlot.try_emplace(cid,ScopedSlotKey(definition->second.stage,slotId));
+   }
+   validTimelines.push_back({id,before,definition->second.stage,std::move(expected),std::move(expectedSlots)});
+  }
+
+  // Drop playing clips that belonged strictly to a non-surviving timeline so they cannot become orphans.
+  for(auto& [cid,st]:retained){
+   if(!st.playing)continue;
+   auto oldTl=old.clipTimelines.find(cid);
+   if(oldTl!=old.clipTimelines.end()&&!oldTl->second.empty()&&!survivingTimelineClips.count(cid)){
+    st.playing=false;
+    st.paused=false;
+    st.time=0.0;
+   }
+  }
+
   std::vector<std::string> order;
   for(const auto& row:retained)order.push_back(row.first);
   std::stable_sort(order.begin(),order.end(),[&](const auto& a,const auto& b){
@@ -298,7 +405,9 @@ public:
   for(const auto& id:order){const auto& clip=next.shapeAnimations.at(id);
    const auto& state=retained.at(id);
    if(state.playing){
-    Play(clip);
+    std::string slotKey;
+    if(auto psIt=clipPrimarySlot.find(id);psIt!=clipPrimarySlot.end())slotKey=psIt->second;
+    Play(clip,slotKey);
     clips.at(id)=state;
     if(state.paused){
      active.erase(id);
@@ -308,41 +417,37 @@ public:
     Evaluate(clip);
    }else clips.at(id)=state;
   }
-  activeProfile=old.activeProfile;
-  slotProfiles=old.slotProfiles;
-  if(next.program&&previous.program)for(const auto& [id,before]:old.timelines) {
-   auto definition=next.program->timelines.find(id);
-   const auto& previousDefinition=previous.program->timelines.at(id);
-   if(definition==next.program->timelines.end()||definition->second.clips!=previousDefinition.clips||
-      definition->second.loop!=previousDefinition.loop||
-      definition->second.master!=previousDefinition.master||
-      definition->second.stage!=previousDefinition.stage||
-      definition->second.slotClips!=previousDefinition.slotClips)continue;
-   std::vector<std::string> expected;
-   std::map<std::string,std::string> expectedSlots;
-   ResolveTimelineMembers(*next.program,definition->second,expected,expectedSlots);
-   if(expected!=before.resolvedClips||
-      !std::all_of(expected.begin(),expected.end(),[&](const auto& member){return retained.count(member)!=0;}))continue;
-   auto timeline=before;
+
+  for(const auto& vt:validTimelines){
+   auto timeline=vt.before;
    timeline.members=0;
    timeline.resolvedClips.clear();
-   timeline.resolvedSlotClips=expectedSlots;
-   for(const auto& [slotId,cid]:expectedSlots){
+   timeline.resolvedSlotClips=vt.expectedSlots;
+   for(const auto& [slotId,cid]:vt.expectedSlots){
+    const auto sk=ScopedSlotKey(vt.stageId,slotId);
+    scopedSlotActiveClips[sk]=cid;
     slotActiveClips[slotId]=cid;
-    clipSlots[cid].insert(slotId);
+    clipSlots[cid].insert(sk);
     const auto& c=next.shapeAnimations.at(cid);
-    if(c.DrivesGameRig())slotGameClips[slotId]=cid;
-    if(!c.faceTracks.empty())slotFaceClips[slotId]=cid;
+    if(c.DrivesGameRig())slotGameClips[sk]=cid;
+    if(!c.faceTracks.empty())slotFaceClips[sk]=cid;
    }
-   for(const auto& member:expected){
-    auto previousGroup=old.clipTimelines.find(member);
-    if(previousGroup==old.clipTimelines.end()||!previousGroup->second.count(id)||!clips.at(member).playing)continue;
-    clipTimelines[member].insert(id);
+   for(const auto& member:vt.expected){
+    if(!clips.at(member).playing)continue;
+    clipTimelines[member].insert(vt.id);
     active.erase(member);
     timeline.resolvedClips.push_back(member);
     ++timeline.members;
    }
-   if(timeline.members)timelines.emplace(id,timeline);
+   if(timeline.members){
+    if(!vt.stageId.empty())timelineStages[vt.id]=vt.stageId;
+    timelines.emplace(vt.id,timeline);
+    if(!cameraClip.empty()&&clips.count(cameraClip)&&clips.at(cameraClip).playing){
+     const auto& camClip=next.shapeAnimations.at(cameraClip);
+     if(camClip.HasCamera()&&clipTimelines.count(cameraClip)&&clipTimelines.at(cameraClip).count(vt.id))
+      Evaluate(camClip);
+    }
+   }
   }
   if(next.program)for(const auto& [varId,clipId]:old.activeVariants){
    if(next.program->variants.count(varId)&&next.program->ResolvePlaybackId(varId,activeProfile)==clipId&&
@@ -359,6 +464,45 @@ public:
   auto& lease=overlayLeases[clip.id];
   if(lease.source!=clip.sampleSource){auto opened=clip.sampleSource->Open();lease={clip.sampleSource,std::move(opened)};}
   return lease.data.get();
+ }
+ std::optional<CameraOutput> SampleCameraOverlay(const EiemDirectory::ShapeAnimation& clip,double timeSec,
+                                                 uint64_t activation,const std::string& stageId){
+  if(!clip.HasCamera()||!clip.SamplesActive())return std::nullopt;
+  const auto* sampledData=OverlaySamples(clip);
+  const double clampedTime=clip.duration>0.0
+   ?(clip.loop?std::fmod((std::max)(0.0,timeSec),clip.duration):std::clamp(timeSec,0.0,clip.duration))
+   :0.0;
+  const double phase=clip.duration>0.0?(clampedTime/clip.duration):0.0;
+  CameraOutput out;
+  out.clip=clip.id;
+  out.stage=stageId;
+  out.activation=activation;
+  out.space=clip.camera->space;
+  out.heightRef=clip.camera->heightRef;
+  out.heightScaleMode=clip.camera->heightScaleMode;
+  out.timeSec=clampedTime;
+  if(clip.camera->isCurve){
+   const auto* curve=clip.CameraCurve(sampledData);
+   if(auto lit=overlayLeases.find(clip.id);lit!=overlayLeases.end())out.curveOwner=lit->second.data;
+   out.curve=curve;
+   out.pose=curve?EiemCameraAnimation::SampleCurve(*curve,clampedTime,1.f,clip.camera->heightScaleMode)
+                 :EiemCameraAnimation::Pose{};
+  }else{
+   out.pose=EiemCameraAnimation::Sample(clip.CameraTransforms(sampledData),clip.CameraFovs(sampledData),
+                                        clip.CameraNears(sampledData),clip.camera->cutFrames,phase);
+  }
+  return out;
+ }
+ bool SampleScalarsOverlay(const EiemDirectory::ShapeAnimation& clip,double timeSec,EiemVariables& out){
+  if(clip.tracks.empty()||!clip.SamplesActive()||clip.duration<=0.0)return false;
+  const auto* sampledData=OverlaySamples(clip);
+  const double clampedTime=clip.loop
+   ?std::fmod((std::max)(0.0,timeSec),clip.duration)
+   :std::clamp(timeSec,0.0,clip.duration);
+  const double phase=clampedTime/clip.duration;
+  for(const auto& track:clip.tracks)
+   out[track.first]=EiemSampledAnimation::Sample(clip.ScalarSamples(track.first,sampledData),phase);
+  return true;
  }
  void PruneOverlayLeases(const std::set<std::string>& keep){
   for(auto it=overlayLeases.begin();it!=overlayLeases.end();)
@@ -419,13 +563,17 @@ public:
    for(const auto& [slotId,oldCid]:tlIt->second.resolvedSlotClips){
     auto nextIt=nextSlotClips.find(slotId);
     if(nextIt==nextSlotClips.end()||nextIt->second!=oldCid){
+     const auto sk=ScopedSlotKey(def.stage,slotId);
      if(auto cs=clipSlots.find(oldCid);cs!=clipSlots.end()){
-      cs->second.erase(slotId);
+      cs->second.erase(sk);
       if(cs->second.empty())clipSlots.erase(cs);
      }
-     if(auto sa=slotActiveClips.find(slotId);sa!=slotActiveClips.end()&&sa->second==oldCid)slotActiveClips.erase(sa);
-     if(auto sg=slotGameClips.find(slotId);sg!=slotGameClips.end()&&sg->second==oldCid)slotGameClips.erase(sg);
-     if(auto sf=slotFaceClips.find(slotId);sf!=slotFaceClips.end()&&sf->second==oldCid)slotFaceClips.erase(sf);
+     if(auto sa=scopedSlotActiveClips.find(sk);sa!=scopedSlotActiveClips.end()&&sa->second==oldCid){
+      scopedSlotActiveClips.erase(sa);
+      SyncBareSlotActive(slotId);
+     }
+     if(auto sg=slotGameClips.find(sk);sg!=slotGameClips.end()&&sg->second==oldCid)slotGameClips.erase(sg);
+     if(auto sf=slotFaceClips.find(sk);sf!=slotFaceClips.end()&&sf->second==oldCid)slotFaceClips.erase(sf);
     }
    }
    for(const auto& oldClip:oldResolved){
@@ -439,7 +587,7 @@ public:
     nextDuration=(std::max)(nextDuration,clip.duration);
     if(oldSet.count(nextClip))continue;
     std::string primarySlot;
-    for(const auto& [slotId,cid]:nextSlotClips)if(cid==nextClip){primarySlot=slotId;break;}
+    for(const auto& [slotId,cid]:nextSlotClips)if(cid==nextClip){primarySlot=ScopedSlotKey(def.stage,slotId);break;}
     if(!clipTimelines.count(nextClip)){
      StopId(nextClip);
      Play(clip,primarySlot);
@@ -448,19 +596,23 @@ public:
      if(savedPaused&&clip.sampleSource&&!clip.gameClock)pausedSampleClips.insert(nextClip);
     }else if(!primarySlot.empty()){
      clipSlots[nextClip].insert(primarySlot);
-     slotActiveClips[primarySlot]=nextClip;
+     scopedSlotActiveClips[primarySlot]=nextClip;
+     slotActiveClips[BareSlotId(primarySlot)]=nextClip;
     }
     clipTimelines[nextClip].insert(id);
    }
    for(const auto& [slotId,cid]:nextSlotClips){
-    clipSlots[cid].insert(slotId);
+    const auto sk=ScopedSlotKey(def.stage,slotId);
+    clipSlots[cid].insert(sk);
+    scopedSlotActiveClips[sk]=cid;
     slotActiveClips[slotId]=cid;
     const auto& c=p.shapeAnimations.at(cid);
-    if(c.DrivesGameRig())slotGameClips[slotId]=cid;
-    if(!c.faceTracks.empty())slotFaceClips[slotId]=cid;
+    if(c.DrivesGameRig())slotGameClips[sk]=cid;
+    if(!c.faceTracks.empty())slotFaceClips[sk]=cid;
    }
    if(nextResolved.empty()){
     timelines.erase(id);
+    timelineStages.erase(id);
     continue;
    }
    auto& tl=timelines.at(id);
@@ -545,24 +697,32 @@ public:
   SetPaused(clip,!state.paused);
  }
  void StopTimeline(const EiemDirectory::Package& p,std::string id) {
-  (void)p;
   auto it=timelines.find(id);
   if(it==timelines.end())return;
   const auto members=it->second.resolvedClips;
   const auto slotMap=it->second.resolvedSlotClips;
+  std::string stageId;
+  if(auto stIt=timelineStages.find(id);stIt!=timelineStages.end()){stageId=stIt->second;timelineStages.erase(stIt);}
   timelines.erase(it);
   for(const auto& [slotId,cid]:slotMap){
+   const auto sk=ScopedSlotKey(stageId,slotId);
    if(auto cs=clipSlots.find(cid);cs!=clipSlots.end()){
-    cs->second.erase(slotId);
+    cs->second.erase(sk);
     if(cs->second.empty())clipSlots.erase(cs);
    }
-   if(auto sa=slotActiveClips.find(slotId);sa!=slotActiveClips.end()&&sa->second==cid)slotActiveClips.erase(sa);
-   if(auto sg=slotGameClips.find(slotId);sg!=slotGameClips.end()&&sg->second==cid)slotGameClips.erase(sg);
-   if(auto sf=slotFaceClips.find(slotId);sf!=slotFaceClips.end()&&sf->second==cid)slotFaceClips.erase(sf);
+   if(auto sa=scopedSlotActiveClips.find(sk);sa!=scopedSlotActiveClips.end()&&sa->second==cid){
+    scopedSlotActiveClips.erase(sa);
+    SyncBareSlotActive(slotId);
+   }
+   if(auto sg=slotGameClips.find(sk);sg!=slotGameClips.end()&&sg->second==cid)slotGameClips.erase(sg);
+   if(auto sf=slotFaceClips.find(sk);sf!=slotFaceClips.end()&&sf->second==cid)slotFaceClips.erase(sf);
   }
   for(const auto& member:members){
    DetachClipFromTimeline(member,id);
    if(!clipTimelines.count(member))StopId(member);
+  }
+  if(!cameraClip.empty()&&!cameraOutput){
+   if(auto cIt=p.shapeAnimations.find(cameraClip);cIt!=p.shapeAnimations.end())Evaluate(cIt->second);
   }
   if(timelines.empty())overlayLeases.clear();
  }
@@ -577,34 +737,48 @@ public:
   if(!def.stage.empty())StopStage(p,def.stage);
   TimelineState timeline;
   timeline.clock.playing=true;
+  timeline.seekPending=true;
   ResolveTimelineMembers(*p.program,def,timeline.resolvedClips,timeline.resolvedSlotClips);
   if(timeline.resolvedClips.empty())return;
+  if(!def.stage.empty())timelineStages[id]=def.stage;
   for(const auto& member:timeline.resolvedClips){
    const auto& clip=p.shapeAnimations.at(member);
    std::string primarySlot;
-   for(const auto& [slotId,cid]:timeline.resolvedSlotClips)if(cid==member){primarySlot=slotId;break;}
+   for(const auto& [slotId,cid]:timeline.resolvedSlotClips)if(cid==member){primarySlot=ScopedSlotKey(def.stage,slotId);break;}
    if(!clipTimelines.count(member)){
     StopId(member);
     Play(clip,primarySlot);
     active.erase(member);
    }else if(!primarySlot.empty()){
     clipSlots[member].insert(primarySlot);
-    slotActiveClips[primarySlot]=member;
+    scopedSlotActiveClips[primarySlot]=member;
+    slotActiveClips[BareSlotId(primarySlot)]=member;
    }
    timeline.duration=(std::max)(timeline.duration,clip.duration);
   }
   for(const auto& [slotId,cid]:timeline.resolvedSlotClips){
-   clipSlots[cid].insert(slotId);
+   const auto sk=ScopedSlotKey(def.stage,slotId);
+   clipSlots[cid].insert(sk);
+   scopedSlotActiveClips[sk]=cid;
    slotActiveClips[slotId]=cid;
    const auto& c=p.shapeAnimations.at(cid);
-   if(c.DrivesGameRig())slotGameClips[slotId]=cid;
-   if(!c.faceTracks.empty())slotFaceClips[slotId]=cid;
+   if(c.DrivesGameRig())slotGameClips[sk]=cid;
+   if(!c.faceTracks.empty())slotFaceClips[sk]=cid;
   }
   timeline.members=timeline.resolvedClips.size();
   const auto first=timeline.resolvedClips.front();
   const auto resolvedCopy=timeline.resolvedClips;
   timelines.emplace(id,std::move(timeline));
   for(const auto& member:resolvedCopy)clipTimelines[member].insert(id);
+  if(!cameraClip.empty()){
+   for(const auto& member:resolvedCopy){
+    if(member==cameraClip){
+     if(cameraOutput&&cameraOutput->clip==member&&cameraOutput->stage.empty()&&!def.stage.empty())
+      cameraOutput->stage=def.stage;
+     break;
+    }
+   }
+  }
   selectedGroup=first;
  }
  void PauseTimeline(const EiemDirectory::Package& p,const std::string& id) {
@@ -666,8 +840,16 @@ public:
   auto& timeline=timelines.at(id);
   timeline.clock.time=std::clamp(seconds,0.,timeline.duration);
   timeline.externalSynced=false;
+  timeline.seekPending=true;
   SetTimelinePaused(p,id,true);
   SampleTimeline(p,id,timeline);
+ }
+ bool ConsumeTimelineSeekPending(const std::string& id,double& outSeconds) noexcept {
+  auto it=timelines.find(id);
+  if(it==timelines.end()||!it->second.seekPending)return false;
+  it->second.seekPending=false;
+  outSeconds=it->second.clock.time;
+  return true;
  }
  bool SyncTimelineTime(const EiemDirectory::Package& p,const std::string& id,double seconds) {
   if(!std::isfinite(seconds)||!p.program)return false;
@@ -721,18 +903,45 @@ public:
   const EiemAnimationSamples::Data* data=nullptr;
   bool opened=false;
   const auto samples=[&](){if(!opened){data=Samples(clip);opened=true;}return data;};
-  double phase=state.time/clip.duration;
+  double phase=clip.duration>0.0?(state.time/clip.duration):0.0;
   for(const auto& track:clip.tracks)output[track.first]=EiemSampledAnimation::Sample(clip.ScalarSamples(track.first,samples()),phase);
   for(const auto& binding:boneTopology->bindings.at(clip.id))
    if(boneWinners[binding.slot]==binding.candidate)SampleBone(binding.slot,clip,binding.track,samples());
   for(const auto& track:clip.transformTracks)transformOutput[{track.hierarchy,track.path}]=EiemAuthorBoneAnimation::Sample(clip.TransformSamples(track,samples()),phase);
   if(clip.HasCamera()&&cameraClip==clip.id){
+   std::string camStage;
+   if(auto ct=clipTimelines.find(clip.id);ct!=clipTimelines.end()&&!ct->second.empty()){
+    if(auto st=timelineStages.find(*ct->second.begin());st!=timelineStages.end())camStage=st->second;
+   }
    const auto* sampledData=samples();
-   cameraOutput=CameraOutput{
-    clip.id,state.activation,
-    EiemCameraAnimation::Sample(clip.CameraTransforms(sampledData),clip.CameraFovs(sampledData),clip.CameraNears(sampledData),clip.camera->cutFrames,phase),
-    clip.camera->space,clip.camera->heightRef
-   };
+   if(clip.camera->isCurve){
+    const auto* curve=clip.CameraCurve(sampledData);
+    std::shared_ptr<const EiemAnimationSamples::Data> leaseOwner;
+    if(auto lit=sampleLeases.find(clip.id);lit!=sampleLeases.end())leaseOwner=lit->second.data;
+    CameraOutput out;
+    out.clip=clip.id;
+    out.stage=std::move(camStage);
+    out.activation=state.activation;
+    out.pose=curve?EiemCameraAnimation::SampleCurve(*curve,state.time,1.f,clip.camera->heightScaleMode):EiemCameraAnimation::Pose{};
+    out.space=clip.camera->space;
+    out.heightRef=clip.camera->heightRef;
+    out.heightScaleMode=clip.camera->heightScaleMode;
+    out.curveOwner=std::move(leaseOwner);
+    out.curve=curve;
+    out.timeSec=state.time;
+    cameraOutput=std::move(out);
+   }else{
+    CameraOutput out;
+    out.clip=clip.id;
+    out.stage=std::move(camStage);
+    out.activation=state.activation;
+    out.pose=EiemCameraAnimation::Sample(clip.CameraTransforms(sampledData),clip.CameraFovs(sampledData),clip.CameraNears(sampledData),clip.camera->cutFrames,phase);
+    out.space=clip.camera->space;
+    out.heightRef=clip.camera->heightRef;
+    out.heightScaleMode=clip.camera->heightScaleMode;
+    out.timeSec=state.time;
+    cameraOutput=std::move(out);
+   }
   }}
  void Play(const EiemDirectory::ShapeAnimation& clip,const std::string& slotId={}){auto& state=clips.at(clip.id);selectedGroup=clip.id;
   DetachTimeline(clip.id);
@@ -786,13 +995,17 @@ public:
     if(faceClip.empty())faceClip=clip.id;
    }
   }
-  if(clip.HasCamera()){if(!cameraClip.empty()&&cameraClip!=clip.id)StopId(cameraClip);cameraClip=clip.id;}
+  if(clip.HasCamera()){
+   if(!cameraClip.empty()&&cameraClip!=clip.id&&!clipTimelines.count(cameraClip))StopId(cameraClip);
+   cameraClip=clip.id;
+   activeCameraClips.insert(clip.id);
+  }
   state.playing=true;state.paused=false;state.time=0;
   state.activation=++activationCounter;
   pausedSampleClips.erase(clip.id);
   samplesActive.at(clip.id)=clip.SamplesActive();
   RefreshBoneOwners(clip.id);
-  if(!slotId.empty()){clipSlots[clip.id].insert(slotId);slotActiveClips[slotId]=clip.id;}
+  if(!slotId.empty()){clipSlots[clip.id].insert(slotId);scopedSlotActiveClips[slotId]=clip.id;slotActiveClips[BareSlotId(slotId)]=clip.id;}
   if(!clip.gameClock){active.insert(clip.id);Evaluate(clip);}}
  void Seek(const EiemDirectory::ShapeAnimation& clip,double seconds){
   EiemDirectory::Require(!clip.gameClock&&std::isfinite(seconds),"animation cannot seek on this clock");
@@ -837,6 +1050,10 @@ public:
    // Numeric sample residency cannot stop another adapter's native output.
    // Evaluate still drops inactive samples without opening their resource.
    if(!clip.SamplesActive()&&clip.nativeOutputs.empty()){bool held=sampleLeases.count(clip.id)!=0;Evaluate(clip);changed|=held;continue;}++lastVisited;auto& state=clips.at(clip.id);
+   if(clip.duration<=0.0&&clip.HasAudio()){
+    if(!state.paused&&elapsed>0.0)state.time+=elapsed*ClipSpeed(clip,values);
+    continue;
+   }
    auto step=EiemSampledAnimation::Advance(state,clip.duration,clip.loop,ClipSpeed(clip,values),elapsed);
    if(step==EiemSampledAnimation::Step::Finished){Stop(clip);changed=true;}else if(step==EiemSampledAnimation::Step::Advanced)Evaluate(clip);
   }return ResolveBoneOutputs(p)||changed;}
@@ -846,8 +1063,8 @@ public:
   auto topology=std::make_shared<BoneTopology>();
   std::map<BoneTarget,size_t> boneSlots;
   samplesActive.clear();pausedSampleClips.clear();pendingBones.clear();lastBoneSamples=0;
-  timelines.clear();clipTimelines.clear();activeVariants.clear();activeProfile.clear();
-  slotProfiles.clear();slotGameClips.clear();slotFaceClips.clear();slotActiveClips.clear();clipSlots.clear();overlayLeases.clear();
+  timelines.clear();timelineStages.clear();clipTimelines.clear();activeVariants.clear();activeProfile.clear();
+  slotProfiles.clear();slotGameClips.clear();slotFaceClips.clear();slotActiveClips.clear();scopedSlotActiveClips.clear();activeCameraClips.clear();clipSlots.clear();overlayLeases.clear();
   for(const auto& row:p.shapeAnimations){
    auto& bindings=topology->bindings[row.first];
    samplesActive.emplace(row.first,row.second.SamplesActive());
@@ -896,7 +1113,7 @@ public:
   for(const auto& [target,owners]:nativeBoneOwners)if(auto author=authorBoneOwners.find(target);author!=authorBoneOwners.end())
    for(const auto& id:owners)for(const auto& other:author->second){conflicts[id].insert(other);conflicts[other].insert(id);}
   for(const auto& row:transformOwners)for(const auto& id:row.second)for(const auto& other:row.second)if(id!=other)conflicts[id].insert(other);
-  std::map<std::string,std::set<std::string>> nativeOwners;for(const auto& row:p.shapeAnimations){for(const auto& output:row.second.nativeOutputs)nativeOwners[output.hierarchy].insert(row.first);for(const auto& track:row.second.transformTracks)nativeOwners[track.hierarchy].insert(row.first);}
+  std::map<std::string,std::set<std::string>> nativeOwners;for(const auto& row:p.shapeAnimations){for(const auto& nativeOut:row.second.nativeOutputs)nativeOwners[nativeOut.hierarchy].insert(row.first);for(const auto& track:row.second.transformTracks)nativeOwners[track.hierarchy].insert(row.first);}
   for(const auto& row:nativeOwners)for(const auto& id:row.second)for(const auto& other:row.second)if(id!=other)conflicts[id].insert(other);
   if(p.program)for(const auto& [id,timeline]:p.program->timelines) {
    for(size_t i=0;i<timeline.clips.size();++i){

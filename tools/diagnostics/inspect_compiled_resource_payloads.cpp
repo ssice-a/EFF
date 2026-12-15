@@ -1,5 +1,5 @@
 // Read compiled native objects without rebuilding or invoking any game API.
-#include "../../src/eiem_offline_resource_package.h"
+#include "../../src/legacy/eiem_offline_resource_package.h"
 #include <iostream>
 using namespace EiemOfflinePackage;
 Value DiagnosticObject(const Bytes& bytes,const SerializedLayout& layout,int64_t id,const std::string& cab){

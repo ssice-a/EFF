@@ -2,6 +2,8 @@
 #include "../../src/eiem_demand_author_resources.h"
 #include "../../src/eiem_demand_material_assembly.h"
 #include "../../src/eiem_demand_shared_graph.h"
+#include "../../src/eiem_demand_texture_build.h"
+#include "../../src/eiem_native_generation_identity.h"
 #include "../../src/eiem_runtime_shape_identity.h"
 #include "../../src/eiem_shape_animation_player.h"
 #include "../../src/eiem_effect_relocation.h"
@@ -325,6 +327,181 @@ static void PhysicsRetargetChecks(){
  Require(mapped.groups.size()==2&&mapped.groups[0].targets.count(newA)&&mapped.groups[1].targets.count(newA),"legacy single-rule Physics did not follow INI target");
  std::cout<<"PASS Physics source integrity separated from current INI targets: per-group rule/LOD bindings, legacy single-rule retarget and ambiguous binding rejection\n";
 }
+static void CrossCharacterTextureDedupChecks(const std::filesystem::path& baseRoot){
+  using namespace EiemNativeInput;
+  namespace Dds=EiemDdsTexture;
+  namespace G=EiemNativeGenerationIdentity;
+  struct FieldSpec {std::string type,name;std::vector<FieldSpec> children;};
+  auto refSpec=[](const char* name)->FieldSpec{return {"PPtr<Object>",name,{{"int","m_FileID",{}},{"SInt64","m_PathID",{}}}};} ;
+  auto arrSpec=[](const char* name,FieldSpec item)->FieldSpec{item.name="data";return {"vector",name,{{"Array","Array",{{"int","size",{}},item}}}};} ;
+  auto schema=[](int kind,std::initializer_list<FieldSpec> fields){
+    Type t;t.classId=kind;t.hash[0]=static_cast<unsigned char>(kind);
+    auto add=[&](auto&& self,const FieldSpec& f)->size_t{
+      auto n=t.nodes.size();t.nodes.push_back({f.type,f.name,false,{}});
+      for(const auto& c:f.children){auto ch=self(self,c);t.nodes[n].children.push_back(ch);}
+      return n;
+    };
+    add(add,{"Object","Base",fields});
+    return t;
+  };
+  auto putN=[](Bytes& b,uint64_t v,size_t n){for(size_t i=0;i<n;++i)b.push_back(static_cast<unsigned char>(v>>(i*8)));};
+  auto putZ=[](Bytes& b,const std::string& s){b.insert(b.end(),s.begin(),s.end());b.push_back(0);};
+  auto putBe=[](Bytes& b,size_t at,uint64_t v,size_t n){for(size_t i=0;i<n;++i)b[at+i]=static_cast<unsigned char>(v>>((n-1-i)*8));};
+  auto infoSpec=FieldSpec{"AssetInfo","second",{{"int","preloadIndex",{}},{"int","preloadSize",{}},refSpec("asset")}};
+  const Type bundleType=schema(142,{{"string","m_Name",{}},{"string","m_AssetBundleName",{}},
+    arrSpec("m_Dependencies",{"string","data",{}}),arrSpec("m_PreloadTable",refSpec("data")),
+    arrSpec("m_Container",{"pair","data",{{"string","first",{}},infoSpec}}),
+    arrSpec("m_HashContainer",{"pair","data",{{"int","first",{}},infoSpec}}),
+    {"AssetInfo","m_MainAsset",infoSpec.children},{"UInt32","m_RuntimeCompatibility",{}}});
+  const Type textureType=schema(28,{{"string","m_Name",{}},arrSpec("m_PlatformBlob",{"UInt8","data",{}}),
+    {"TypelessData","image data",{}},{"int","m_ImageCount",{}},{"int","m_TextureDimension",{}},
+    {"StreamingInfo","m_StreamData",{{"UInt64","offset",{}},{"UInt32","size",{}},{"string","path",{}}}},
+    {"int","m_Width",{}},{"int","m_Height",{}},{"int","m_CompleteImageSize",{}},{"int","m_MipsStripped",{}},
+    {"int","m_TextureFormat",{}},{"int","m_MipCount",{}},{"bool","m_IsPreProcessed",{}},{"bool","m_IsReadable",{}},
+    {"bool","m_StreamingMipmaps",{}},{"int","m_StreamingMipmapsPriority",{}},{"int","m_ColorSpace",{}},
+    {"TextureSettings","m_TextureSettings",{{"int","m_FilterMode",{}},{"int","m_Aniso",{}},{"float","m_MipBias",{}},
+      {"int","m_WrapU",{}},{"int","m_WrapV",{}},{"int","m_WrapW",{}}}}});
+  const Type extraType=schema(48,{{"string","m_Name",{}}});
+
+  auto makeDonor=[&](const std::string& cab,int64_t texId,const std::string& texName,
+                     bool addExtraType,const std::vector<std::string>& externals,uint32_t fmtVersion,
+                     const Bytes& tailBytes){
+    std::vector<Type> types;
+    if(addExtraType)types.push_back(extraType);
+    const size_t bIdx=types.size();types.push_back(bundleType);
+    const size_t tIdx=types.size();types.push_back(textureType);
+    Value bv=EmptyValue(bundleType,0);
+    SetString(bundleType,Child(bundleType,bv,"m_Name"),cab+".ab");
+    SetString(bundleType,Child(bundleType,bv,"m_AssetBundleName"),cab+".ab");
+    SetInteger(bundleType,Child(bundleType,bv,"m_RuntimeCompatibility"),1);
+    Value tv=EmptyValue(textureType,0);
+    SetString(textureType,Child(textureType,tv,"m_Name"),texName);
+    SetInteger(textureType,Child(textureType,tv,"m_ImageCount"),1);
+    SetInteger(textureType,Child(textureType,tv,"m_TextureDimension"),2);
+    SetInteger(textureType,Child(textureType,tv,"m_ColorSpace"),1);
+    SetInteger(textureType,Child(textureType,tv,"m_StreamingMipmaps"),1);
+    SetInteger(textureType,Child(textureType,tv,"m_StreamingMipmapsPriority"),2);
+    auto& st=Child(textureType,tv,"m_StreamData");
+    SetString(textureType,Child(textureType,st,"path"),"archive:/"+cab+"/"+cab+".resS");
+    SetInteger(textureType,Child(textureType,st,"size"),4);
+    Bytes m;putZ(m,"2021.3.34f5");putN(m,19,4);putN(m,1,1);putN(m,types.size(),4);
+    for(const auto& t:types){
+      putN(m,t.classId,4);putN(m,0,1);putN(m,65535,2);
+      m.insert(m.end(),t.hash.begin(),t.hash.end());
+      Bytes strings,nodes;
+      auto emit=[&](auto&& self,size_t n,unsigned depth)->void{
+        const auto& f=t.nodes[n];
+        auto ot=strings.size();putZ(strings,f.type);auto on=strings.size();putZ(strings,f.name);
+        putN(nodes,1,2);putN(nodes,depth,1);putN(nodes,0,1);putN(nodes,ot,4);putN(nodes,on,4);
+        putN(nodes,0,8);putN(nodes,f.align?0x4000:0,4);putN(nodes,0,8);
+        for(auto c:f.children)self(self,c,depth+1);
+      };
+      emit(emit,0,0);
+      putN(m,t.nodes.size(),4);putN(m,strings.size(),4);
+      m.insert(m.end(),nodes.begin(),nodes.end());m.insert(m.end(),strings.begin(),strings.end());
+      putN(m,0,4);
+    }
+    std::map<int64_t,std::pair<size_t,Bytes>> objs;
+    objs.emplace(1,std::make_pair(bIdx,EncodeValue(bundleType,bv)));
+    objs.emplace(texId,std::make_pair(tIdx,EncodeValue(textureType,tv)));
+    putN(m,objs.size(),4);while(m.size()%4)m.push_back(0);
+    Bytes data;
+    for(const auto& row:objs){
+      while(data.size()%8)data.push_back(0);
+      putN(m,uint64_t(row.first),8);putN(m,data.size(),8);putN(m,row.second.second.size(),4);putN(m,row.second.first,4);
+      data.insert(data.end(),row.second.second.begin(),row.second.second.end());
+    }
+    putN(m,0,4);putN(m,externals.size(),4);
+    for(const auto& e:externals){putZ(m,"");m.insert(m.end(),20,0);putZ(m,"archive:/"+e+"/"+e);}
+    m.insert(m.end(),tailBytes.begin(),tailBytes.end());
+    Bytes sf(48,0);putBe(sf,8,fmtVersion,4);sf.insert(sf.end(),m.begin(),m.end());
+    while(sf.size()%16)sf.push_back(0);
+    putBe(sf,20,m.size(),4);putBe(sf,32,sf.size(),8);
+    sf.insert(sf.end(),data.begin(),data.end());putBe(sf,24,sf.size(),8);
+    ParseSerialized(sf);
+    Bytes resS(4,0xAB);
+    std::vector<EiemNativeViewWriter::Member> members{{cab,4,0,sf.size()},{cab+".resS",0,sf.size(),resS.size()}};
+    auto env=EiemNativeViewWriter::Prefix(EiemAuthorMeshBundle::EnvelopeHeader(),{{sf.size()+resS.size(),sf.size()+resS.size(),0}},members);
+    env.insert(env.end(),sf.begin(),sf.end());env.insert(env.end(),resS.begin(),resS.end());
+    return env;
+  };
+
+  const auto root=baseRoot/"cross-char-dds";
+  std::filesystem::create_directories(root);
+  // Donor A: CAB-aaa, PathID 400, 1 external, 5-byte normal tail.
+  const Bytes donorA=makeDonor("CAB-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",400,"T_CharA_Body_D",false,{"CAB-e1111111111111111111111111111111"},22,Bytes(5,0));
+  // Donor B: CAB-bbb, PathID 9421, 2 externals, extra Shader type, non-empty refTypes tail (9 bytes).
+  const Bytes donorB=makeDonor("CAB-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",9421,"T_CharB_Cloth_D",true,{"CAB-e2222222222222222222222222222222","CAB-e3333333333333333333333333333333"},22,Bytes{1,0,0,0,0,0,0,0,0});
+
+  R::ReadRange readA=[&](size_t at,unsigned char* out,size_t n){memcpy(out,donorA.data()+at,n);};
+  R::ReadRange readB=[&](size_t at,unsigned char* out,size_t n){memcpy(out,donorB.data()+at,n);};
+  R::Reader readerA(donorA.size(),readA), readerB(donorB.size(),readB);
+  const auto layoutA=readerA.Layout(readerA.directory.members.front());
+  const auto layoutB=readerB.Layout(readerB.directory.members.front());
+
+  auto dds=Dds::Header(16,16,5,25,true);
+  Bytes pixels(Dds::MipBytes(16,16,5,25));
+  for(size_t i=0;i<pixels.size();++i)pixels[i]=static_cast<unsigned char>((i*37+91)&0xFF);
+  dds.insert(dds.end(),pixels.begin(),pixels.end());
+  Save(root/"charA_skin.dds",dds);
+  Save(root/"charB_shared_skin.dds",dds);
+  auto ddsDiff=dds; ddsDiff.back()^=0x01;
+  Save(root/"charB_unique.dds",ddsDiff);
+
+  D::TextureAsset declA,declB,declDiff;
+  declA.id="TexCharA";declA.ddsFile="charA_skin.dds";declA.source={"assets/char_a/body.png","T_CharA_Body_D"};
+  declB.id="TexCharB";declB.ddsFile="charB_shared_skin.dds";declB.source={"assets/char_b/cloth.png","T_CharB_Cloth_D"};
+  declDiff.id="TexCharDiff";declDiff.ddsFile="charB_unique.dds";declDiff.source=declB.source;
+
+  const auto authA=A::OpenTexture(root,declA,{},0);
+  const auto authB=A::OpenTexture(root,declB,{},0);
+  const auto builtA=EiemDemandTextureBuild::Build(*authA,readerA,0,layoutA,400,readA);
+  const auto builtB=EiemDemandTextureBuild::Build(*authB,readerB,0,layoutB,9421,readB);
+
+  Require(builtA->cab==builtB->cab&&builtA->id==builtB->id&&builtA->contentHash==builtB->contentHash,
+    "identical DDS across different characters/donors failed to merge into one canonical CAB/PathID");
+  Require(EiemInputSpanView::SameBytes(*builtA->input,*builtB->input),
+    "cross-character merged DDS bundles are not bit-identical");
+
+  R::Reader checkR(builtA->input->Size(),[v=builtA->input](size_t at,unsigned char* out,size_t n){Require(v->ReadAt(at,out,n)==n,"checkR");});
+  const auto& cm=checkR.directory.members.at(0);
+  const auto cl=checkR.Layout(cm);
+  Require(cl.types.size()==2&&cl.objects.size()==2&&cl.externals.empty()&&cl.scriptCount==0&&
+    checkR.directory.members.size()==2&&checkR.directory.members.at(1).name==cm.name+".resS",
+    "canonical Texture2D bundle retained donor types/scripts/externals or lost .resS");
+
+  const auto namesA=G::Collect(77,{builtA->input});
+  const auto namesB=G::Collect(77,{builtB->input});
+  Require(namesA==namesB,"generation member mapping diverged for merged cross-character DDS");
+  const auto isoA=G::Isolate(builtA->input,namesA,"eff/77/res/"+builtA->cab+".ab");
+  const auto isoB=G::Isolate(builtB->input,namesB,"eff/77/res/"+builtB->cab+".ab");
+  Require(EiemInputSpanView::SameBytes(*isoA,*isoB),"isolated merged cross-character DDS views diverged");
+
+  EiemDemandSharedGraph::Graph graph;
+  EiemDemandSharedGraph::Input inA{5001,100,"eff/77/res/"+builtA->cab+".ab",builtA->cab,isoA,{}};
+  inA.generationIsolated=true;inA.texture=builtA;
+  EiemDemandSharedGraph::Input inB{5001,200,"eff/77/res/"+builtB->cab+".ab",builtB->cab,isoB,{}};
+  inB.generationIsolated=true;inB.texture=builtB;
+  graph.Commit({inA},{{100,{5001}}},{});
+  graph.Commit({inB},{{200,{5001}}},{});
+  Require(graph.Size()==1,"cross-character shared DDS created multiple graph entries");
+  graph.RetireUnreachable({200});
+  Require(graph.Contains(5001),"retiring Character A prematurely evicted shared DDS still used by Character B");
+  graph.RetireUnreachable({});
+  Require(graph.Size()==0,"shared DDS leaked after last character retired");
+
+  EiemRuntimeAuthorManifest::TextureSettings linearSettings;
+  linearSettings.hasLinear=true;linearSettings.linear=true;
+  const auto authLinear=A::OpenTexture(root,declB,linearSettings,0);
+  const auto builtLinear=EiemDemandTextureBuild::Build(*authLinear,readerB,0,layoutB,9421,readB);
+  Require(builtLinear->cab!=builtA->cab,"Linear and sRGB Texture2D with identical pixels wrongly merged");
+
+  const auto authDiff=A::OpenTexture(root,declDiff,{},0);
+  const auto builtDiff=EiemDemandTextureBuild::Build(*authDiff,readerB,0,layoutB,9421,readB);
+  Require(builtDiff->cab!=builtA->cab,"1-bit different DDS pixels wrongly merged");
+
+  std::cout<<"PASS cross-character global content-hash DDS dedup: identical CAB/PathID/bytes/graph across distinct donors, isolated colorSpace/pixels\n";
+}
 int main(int argc,char** argv){
   if(argc==3&&std::string(argv[1])=="--effect-resources"){
     try{return SmokeUnifiedEffectResources(std::filesystem::u8path(argv[2]));}
@@ -339,6 +516,7 @@ int main(int argc,char** argv){
     ("fixture-"+std::to_string(GetTickCount64()));
   R::snapshotDirectory=root/"snapshots";
   try{
+    CrossCharacterTextureDedupChecks(root);
     D::MeshAsset mesh;mesh.part="PartBody";mesh.file="meshes/body.mesh";mesh.path="assets/body.mesh";
     mesh.marker="Body";mesh.hash=std::string(64,'A');mesh.material="MaterialBody";
     mesh.vertices=3;mesh.indices=3;mesh.shapes={"Smile"};mesh.fields={"m_IndexBuffer","m_Name","m_VertexData"};

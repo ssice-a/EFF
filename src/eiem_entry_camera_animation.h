@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 // Runtime adapter for author-authored [Animation...] camera.* tracks.
 // Hooks Beyond.Gameplay.View.CameraManager.TailLateTick(System.Single) via exact
@@ -37,6 +38,8 @@ struct Api {
   void* setFocalLength = nullptr;
   void* getLensShift = nullptr;
   void* setLensShift = nullptr;
+  void* resetProjectionMatrix = nullptr;
+  void* resetWorldToCameraMatrix = nullptr;
   void* behaviourEnabled = nullptr;
   void* setBehaviourEnabled = nullptr;
   Ref brainType;
@@ -67,6 +70,7 @@ struct Lease {
 } lease;
 
 struct LatchedAnchor {
+  EiemAnim::AnimSessionId session{};
   std::string package;
   std::string clip;
   uint64_t activation = 0;
@@ -79,18 +83,28 @@ struct LatchedAnchor {
 bool hasPendingPose = false;
 EiemCameraAnimation::Pose pendingPose{};
 EiemCameraAnimation::Pose pendingLocalPose{};
+EiemAnim::AnimSessionId pendingSession{};
 std::string pendingPackage;
+std::string pendingStage;
+std::string pendingClip;
+uint64_t pendingActivation = 0;
 std::string pendingSpace;
 float pendingHeightRef = 0.f;
+EiemCameraAnimation::HeightScaleMode pendingHeightMode = EiemCameraAnimation::HeightScaleMode::Uniform;
+std::shared_ptr<const EiemAnimationSamples::Data> pendingCurveOwner;
+const EiemCameraAnimation::CurveData* pendingCurve = nullptr;
+double pendingTimeSec = 0.0;
 std::atomic<bool> yieldRequested{false};
 unsigned errorBudget = 0;
+
+bool IsLeasingCamera() noexcept { return lease.active; }
 
 bool Blocked() noexcept {
   return !active.load(std::memory_order_relaxed) ||
          !settings.Get().allowModCamera ||
          RuntimeControls::panel.modsHidden.load(std::memory_order_relaxed) ||
          RuntimeControls::panel.stopping.load(std::memory_order_relaxed) ||
-         RuntimeControls::ProtectNativeAnimation() ||
+         RuntimeControls::ProtectNativeCamera() ||
          RuntimeStage::IsInLoadingOrTransition();
 }
 
@@ -120,7 +134,11 @@ void WriteQuat(void* setter, void* target, std::array<float, 4> value) {
   Call(setter, target, args);
 }
 
-void Restore() noexcept {
+uint64_t seenSceneRev = 0;
+
+void Restore(bool skipTransformRestore = false) noexcept {
+  pendingCurveOwner.reset();
+  pendingCurve = nullptr;
   if (!lease.active) return;
   auto cam = lease.camera.Get();
   auto tr = lease.transform.Get();
@@ -131,7 +149,7 @@ void Restore() noexcept {
     const bool trAlive = Alive(tr);
     // Strict reverse restoration order:
     // nearClipPlane -> usePhysicalProperties -> orthographic/FOV/orthoSize ->
-    // focalLength/lensShift -> localPosition/localRotation -> CinemachineBrain.
+    // focalLength/lensShift -> projection/view matrix reset -> localPosition/localRotation -> CinemachineBrain.
     if (camAlive) {
       WriteFloat(api.setNear, cam, lease.origNear);
       if (lease.hasPhysical && api.setUsePhysical)
@@ -144,7 +162,10 @@ void Restore() noexcept {
       if (lease.hasLensShift && api.setLensShift)
         WriteVec2(api.setLensShift, cam, lease.origLensShift);
     }
-    if (trAlive) {
+    // When CinemachineBrain is alive and we are re-enabling it, skip writing stale origLocalPos/origLocalRot
+    // so Cinemachine resumes smoothly from the current camera pose without a 1-frame snap!
+    const bool brainWillResume = ownsBrain && api.setBehaviourEnabled && Alive(brain);
+    if (trAlive && !skipTransformRestore && !brainWillResume) {
       WriteVec3(api.setLocalPosition, tr, lease.origLocalPos);
       WriteQuat(api.setLocalRotation, tr, lease.origLocalRot);
     }
@@ -235,73 +256,28 @@ bool ContainsAsciiInsensitive(const std::string& haystack, const char* needle) n
   return false;
 }
 
-bool ResolveAnchor(const std::string& packageId, const std::string& space, float heightRef,
+#if defined(EIEM_SPLIT_TU_BUILD)
+bool ResolveAnchor(EiemAnim::AnimSessionId sessionId, const std::string& packageId,
+                   const std::string& space, float heightRef,
                    std::array<float, 3>& outPos, std::array<float, 4>& outRot,
-                   float& outHeightScale) noexcept {
+                   float& outHeightScale, const std::string& preferredStage) noexcept {
+#else
+bool ResolveAnchor(EiemAnim::AnimSessionId sessionId, const std::string& packageId,
+                   const std::string& space, float heightRef,
+                   std::array<float, 3>& outPos, std::array<float, 4>& outRot,
+                   float& outHeightScale, const std::string& preferredStage = {}) noexcept {
+#endif
   outPos = {0.f, 0.f, 0.f};
   outRot = {0.f, 0.f, 0.f, 1.f};
   outHeightScale = 1.f;
-  if (RuntimeStage::ResolveCameraAnchor(packageId, space, heightRef, outPos, outRot, outHeightScale))
+  if (RuntimeStage::ResolveCameraAnchor(sessionId, packageId, space, heightRef, outPos, outRot, outHeightScale, preferredStage))
     return true;
-  void* anchorAnimator = nullptr;
-  const RuntimeGameBones::Rig* anchorRig = nullptr;
-  // Priority 1: active rig owned by this package.
-  for (const auto& [key, group] : RuntimeGameBones::rigs) {
-    auto anim = group.animator.Get();
-    if (!Alive(anim)) continue;
-    if (group.active && group.active->package == packageId) {
-      anchorAnimator = anim;
-      anchorRig = group.active;
-      break;
-    }
-  }
-  // Priority 2: any rig owned by this package.
-  if (!anchorAnimator) {
-    for (const auto& [key, group] : RuntimeGameBones::rigs) {
-      auto anim = group.animator.Get();
-      if (!Alive(anim)) continue;
-      auto found = group.packages.find(packageId);
-      if (found != group.packages.end()) {
-        anchorAnimator = anim;
-        anchorRig = &found->second;
-        break;
-      }
-    }
-  }
-  // Priority 3: for standalone logic/camera Mods, anchor to any actively playing rig,
-  // falling back to any live bound character animator.
-  if (!anchorAnimator) {
-    for (const auto& [key, group] : RuntimeGameBones::rigs) {
-      auto anim = group.animator.Get();
-      if (!Alive(anim)) continue;
-      if (group.active) {
-        anchorAnimator = anim;
-        anchorRig = group.active;
-        break;
-      }
-      if (!anchorAnimator) anchorAnimator = anim;
-    }
-  }
-  if (!anchorAnimator) return false;
+  if (sessionId || !preferredStage.empty() || space.rfind("ActorSlot", 0) == 0)
+    return false;
   try {
-    auto tr = Call(api.componentTransform, anchorAnimator);
-    if (!Alive(tr)) return false;
-    outPos = RuntimeBones::ReadWorldPos(tr, api.getPosition);
-    outRot = EiemCameraAnimation::NormalizeQuat(RuntimeBones::ReadWorldRot(tr, api.getRotation));
-    if (heightRef > 0.f && anchorRig) {
-      for (const auto& [target, bone] : anchorRig->bones) {
-        if (!ContainsAsciiInsensitive(target.second, "head")) continue;
-        auto boneTr = bone.transform.Get();
-        if (!Alive(boneTr)) continue;
-        const auto headPos = RuntimeBones::ReadWorldPos(boneTr, api.getPosition);
-        const float h = headPos[1] - outPos[1];
-        if (std::isfinite(h) && h >= 0.4f && h <= 3.0f) {
-          outHeightScale = std::clamp(h / heightRef, 0.5f, 2.0f);
-          break;
-        }
-      }
-    }
-    return true;
+    return RuntimeGameBones::ResolveCameraAnchorRig(
+        packageId, heightRef, api.componentTransform, api.getPosition, api.getRotation,
+        outPos, outRot, outHeightScale);
   } catch (const std::exception& error) {
     if (errorBudget++ < 16) Log("[CAMERA-ANIMATION-GAP] anchor=%s", error.what());
     return false;
@@ -310,64 +286,150 @@ bool ResolveAnchor(const std::string& packageId, const std::string& space, float
 
 void Frame() noexcept {
   if (!installed || !RuntimeShapes::Main()) return;
-  bool anyCamOutput = false;
-  for (const auto& [pkgId, player] : RuntimeControls::animations) {
-    if (player.cameraOutput) { anyCamOutput = true; break; }
+  auto& eng = RuntimeControls::stageEngine;
+  bool anyCamOutput = eng.HasAnyStageSessions();
+  if (!anyCamOutput) {
+    for (const auto& [pkgId, player] : RuntimeControls::animations) {
+      if (player.cameraOutput) { anyCamOutput = true; break; }
+    }
+  }
+  const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
+  const bool sceneChanged = (curSceneRev != seenSceneRev);
+  if (sceneChanged) {
+    seenSceneRev = curSceneRev;
+    latched = {};
+    if (lease.active) Restore(/*skipTransformRestore=*/true);
   }
   if (!anyCamOutput && !hasPendingPose && !lease.active && !yieldRequested.load(std::memory_order_relaxed))
     return;
   if (yieldRequested.exchange(false, std::memory_order_relaxed) || Blocked()) {
     hasPendingPose = false;
     latched = {};
-    Restore();
+    Restore(/*skipTransformRestore=*/sceneChanged || RuntimeStage::IsInLoadingOrTransition());
     return;
   }
-  std::string winPackage;
-  const EiemShapeAnimation::Player::CameraOutput* winner = nullptr;
+
   const bool uiModelActive = anyCamOutput && RuntimeStage::HasActiveUIModel();
+  const bool gizmoActive = eng.global.gizmoTarget.has_value();
+  const auto camOverride = eng.global.cameraSessionOverride;
+
+  struct CameraCandidate {
+    EiemAnim::AnimSessionId session{};
+    std::string package;
+    EiemShapeAnimation::Player::CameraOutput output;
+    bool isOverride = false;
+  };
+  std::optional<CameraCandidate> winner;
+  auto consider = [&](CameraCandidate&& cand) {
+    if (!winner) {
+      winner = std::move(cand);
+      return;
+    }
+    if (cand.isOverride && !winner->isOverride) {
+      winner = std::move(cand);
+      return;
+    }
+    if (!cand.isOverride && winner->isOverride) return;
+    if (cand.output.activation > winner->output.activation) {
+      winner = std::move(cand);
+    }
+  };
+
+  // 1. Non-stage camera outputs owned by EiemShapeAnimation::Player.
   for (const auto& [pkgId, player] : RuntimeControls::animations) {
-    if (!player.cameraOutput) continue;
+    if (!player.cameraOutput || !player.cameraOutput->stage.empty()) continue;
     if (!RuntimeControls::CameraEnabled(pkgId)) continue;
-    if (RuntimeStage::IsPackageWaitingForLead(pkgId)) continue;
+    if (gizmoActive) continue;
     if (uiModelActive && RuntimeStage::HasAnyStagePackage(pkgId)) continue;
-    if (!winner || player.cameraOutput->activation > winner->activation) {
-      winner = &*player.cameraOutput;
-      winPackage = pkgId;
+    consider({{}, pkgId, *player.cameraOutput, false});
+  }
+
+  // 2. Unified StageGroup AnimSessions (Group #1, #2, #3... ALL drive camera cleanly!).
+  if (!gizmoActive && !uiModelActive) {
+    for (const auto& [sid, session] : eng.sessions) {
+      if (session.kind != EiemAnim::SessionKind::StageGroup || !session.stage) continue;
+      if (session.stage->waitingForLead || session.stage->pendingPlacement) continue;
+      if (!RuntimeControls::CameraEnabled(session.package)) continue;
+      const std::string effTlId = eng.EffectiveTimelineId(session);
+      if (effTlId.empty()) continue;
+      auto oIt = RuntimeControls::controlOwners.find(session.package);
+      if (oIt == RuntimeControls::controlOwners.end() || !oIt->second || !oIt->second->program) continue;
+      const auto& p = *oIt->second;
+      auto tlIt = p.program->timelines.find(effTlId);
+      if (tlIt == p.program->timelines.end()) continue;
+      auto pIt = RuntimeControls::animations.find(p.id);
+      if (pIt == RuntimeControls::animations.end()) continue;
+      auto& player = pIt->second;
+      const double tlTime = eng.EffectiveClock(session).time;
+      const bool isOverride = camOverride.has_value() && (*camOverride == sid);
+      for (const auto& rawMember : tlIt->second.clips) {
+        const auto clipId = p.program->ResolvePlaybackId(rawMember, player.activeProfile);
+        if (clipId.empty()) continue;
+        auto cIt = p.shapeAnimations.find(clipId);
+        if (cIt == p.shapeAnimations.end() || !cIt->second.HasCamera()) continue;
+        if (auto out = player.SampleCameraOverlay(cIt->second, tlTime, session.activationOrder, session.stage->stageId)) {
+          consider({sid, p.id, std::move(*out), isOverride});
+          break;
+        }
+      }
     }
   }
+
   if (!winner) {
     hasPendingPose = false;
     latched = {};
     Restore();
     return;
   }
+  const auto& winOut = winner->output;
   std::array<float, 3> anchorPos{0.f, 0.f, 0.f};
   std::array<float, 4> anchorRot{0.f, 0.f, 0.f, 1.f};
   float heightScale = 1.f;
-  const bool sameClip = latched.valid && latched.package == winPackage &&
-                        latched.clip == winner->clip && latched.activation == winner->activation;
-  const bool liveStageAnchor = RuntimeStage::HasStagePackage(winPackage);
-  if (winner->space == "stage" && sameClip && !liveStageAnchor) {
+  const bool sameClip = latched.valid && latched.session == winner->session &&
+                        latched.package == winner->package &&
+                        latched.clip == winOut.clip && latched.activation == winOut.activation;
+  const bool liveStageAnchor = winner->session || RuntimeStage::HasStagePackage(winner->package);
+  if (winOut.space == "stage" && sameClip && !liveStageAnchor) {
     anchorPos = latched.position;
     anchorRot = latched.rotation;
     heightScale = latched.heightScale;
   } else {
-    if (!ResolveAnchor(winPackage, winner->space, winner->heightRef, anchorPos, anchorRot, heightScale)) {
+    if (!ResolveAnchor(winner->session, winner->package, winOut.space, winOut.heightRef,
+                       anchorPos, anchorRot, heightScale, winOut.stage)) {
       hasPendingPose = false;
       if (lease.active) Restore();
       return;
     }
-    latched = {winPackage, winner->clip, winner->activation, anchorPos, anchorRot, heightScale, true};
+    latched = {winner->session, winner->package, winOut.clip, winOut.activation,
+               anchorPos, anchorRot, heightScale, true};
   }
-  pendingLocalPose = winner->pose;
-  pendingPackage = winPackage;
-  pendingSpace = winner->space;
-  pendingHeightRef = winner->heightRef;
+  pendingLocalPose = winOut.pose;
+  pendingSession = winner->session;
+  pendingPackage = winner->package;
+  pendingStage = winOut.stage;
+  pendingClip = winOut.clip;
+  pendingActivation = winOut.activation;
+  pendingSpace = winOut.space;
+  pendingHeightRef = winOut.heightRef;
+  pendingHeightMode = winOut.heightScaleMode;
+  pendingCurveOwner = winOut.curveOwner;
+  pendingCurve = winOut.curve;
+  pendingTimeSec = winOut.timeSec;
   try {
-    pendingPose = EiemCameraAnimation::ComposeWorldPose(winner->pose, anchorPos, anchorRot, heightScale);
+    if (pendingCurve) {
+      const auto localPose = EiemCameraAnimation::SampleCurve(
+          *pendingCurve, pendingTimeSec, heightScale, pendingHeightMode);
+      pendingPose = EiemCameraAnimation::ComposeWorldPose(
+          localPose, anchorPos, anchorRot, 1.f, EiemCameraAnimation::HeightScaleMode::Uniform);
+    } else {
+      pendingPose = EiemCameraAnimation::ComposeWorldPose(
+          winOut.pose, anchorPos, anchorRot, heightScale, pendingHeightMode);
+    }
     hasPendingPose = true;
   } catch (const std::exception& error) {
     hasPendingPose = false;
+    pendingCurveOwner.reset();
+    pendingCurve = nullptr;
     if (lease.active) Restore();
     if (errorBudget++ < 16) Log("[CAMERA-ANIMATION-GAP] compose=%s", error.what());
   }
@@ -378,28 +440,53 @@ void __fastcall TailLateTick(void* self, float dt, void* info) {
   if (!installed) return;
   try {
     if (!RuntimeShapes::Main()) return;
-    // Pin live-following stage companions & refresh live stage anchors at the very end of
-    // LateTick (after all character locomotion/AI updates) for zero-lag tracking & camera sync.
-    RuntimeStage::PinStagePlacement();
-    if (!hasPendingPose && !lease.active && !yieldRequested.load(std::memory_order_relaxed))
+    const bool animOrCameraActive =
+        hasPendingPose || lease.active ||
+        RuntimeStage::HasAnyActiveStage() || RuntimeGameBones::HasAnyCustomAnimated();
+    if (!animOrCameraActive && !yieldRequested.load(std::memory_order_relaxed))
       return;
+    // Active-only frame sync: while a Stage, custom animation, or camera lease is active,
+    // advance RuntimeShapes::Update() once for this Unity frame BEFORE writing the camera
+    // transform so camera pose & actor poses are 100% same-frame synchronized (0-frame lag,
+    // 0-frame hard-cut flash, and 0 overhead/frame-order change during normal gameplay/UI/combat).
+    if (animOrCameraActive) {
+      RuntimeShapes::EnsureFrameUpdated();
+    }
     if (yieldRequested.exchange(false, std::memory_order_relaxed) || Blocked()) {
+      const bool sceneChanged = RuntimeStage::IsInLoadingOrTransition() ||
+                                RuntimeStage::SceneTransitionRevision() != seenSceneRev;
+      seenSceneRev = RuntimeStage::SceneTransitionRevision();
       hasPendingPose = false;
       latched = {};
-      Restore();
+      Restore(/*skipTransformRestore=*/sceneChanged);
       return;
     }
     if (!hasPendingPose) {
       if (lease.active) Restore();
       return;
     }
-    if (RuntimeStage::HasFollowingStage(pendingPackage)) {
+    // Pin live-following stage companions & anchors only while a camera animation is actually running.
+    RuntimeStage::PinStagePlacement();
+    const bool needLiveRecompose =
+        (pendingSession ? RuntimeStage::HasFollowingStage(pendingSession)
+                        : RuntimeStage::HasFollowingStage(pendingPackage)) ||
+        pendingSpace == "actor" ||
+        pendingSpace.rfind("ActorSlot", 0) == 0;
+    if (needLiveRecompose) {
       std::array<float, 3> livePos{};
       std::array<float, 4> liveRot{0.f, 0.f, 0.f, 1.f};
       float liveHeightScale = 1.f;
-      if (RuntimeStage::ResolveCameraAnchor(pendingPackage, pendingSpace, pendingHeightRef,
-                                            livePos, liveRot, liveHeightScale)) {
-        pendingPose = EiemCameraAnimation::ComposeWorldPose(pendingLocalPose, livePos, liveRot, liveHeightScale);
+      if (ResolveAnchor(pendingSession, pendingPackage, pendingSpace, pendingHeightRef,
+                        livePos, liveRot, liveHeightScale, pendingStage)) {
+        if (pendingCurve) {
+          const auto localPose = EiemCameraAnimation::SampleCurve(
+              *pendingCurve, pendingTimeSec, liveHeightScale, pendingHeightMode);
+          pendingPose = EiemCameraAnimation::ComposeWorldPose(
+              localPose, livePos, liveRot, 1.f, EiemCameraAnimation::HeightScaleMode::Uniform);
+        } else {
+          pendingPose = EiemCameraAnimation::ComposeWorldPose(
+              pendingLocalPose, livePos, liveRot, liveHeightScale, pendingHeightMode);
+        }
       }
     }
     auto cam = Call(api.mainCamera, self);
@@ -416,17 +503,23 @@ void __fastcall TailLateTick(void* self, float dt, void* info) {
     }
     if (lease.ownsBrainDisable && api.behaviourEnabled && api.setBehaviourEnabled) {
       auto brain = lease.brain.Get();
-      if (Alive(brain) && Scalar<unsigned char>(api.behaviourEnabled, brain) != 0)
+      if (Alive(brain) && Scalar<unsigned char>(api.behaviourEnabled, brain) != 0) {
         WriteBool(api.setBehaviourEnabled, brain, false);
+      }
     }
     RuntimeBones::WriteWorldPosRot(tr, pendingPose.position, pendingPose.rotation, api.setPosition, api.setRotation);
     if (lease.hasPhysical && api.getUsePhysical && api.setUsePhysical &&
         Scalar<unsigned char>(api.getUsePhysical, cam) != 0) {
       WriteBool(api.setUsePhysical, cam, false);
     }
+    if (lease.hasLensShift && api.setLensShift) {
+      WriteVec2(api.setLensShift, cam, {0.f, 0.f});
+    }
     WriteBool(api.setOrtho, cam, false);
     WriteFloat(api.setFov, cam, pendingPose.fov);
-    if (pendingPose.hasNear) WriteFloat(api.setNear, cam, pendingPose.nearClip);
+    // MMD close-ups get within 0.08m-0.25m of the face; lower Endfield's default 0.3m near plane
+    // cleanly to 0.04m whenever the camera track does not specify an explicit near curve.
+    WriteFloat(api.setNear, cam, pendingPose.hasNear ? pendingPose.nearClip : 0.04f);
   } catch (const std::exception& error) {
     if (errorBudget++ < 16) Log("[CAMERA-ANIMATION-GAP] apply=%s", error.what());
     Restore();
@@ -475,6 +568,8 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
     next.setFocalLength = Exact(camera, "set_focalLength", {"System.Single"}, "System.Void", false);
     next.getLensShift = Exact(camera, "get_lensShift", {}, "UnityEngine.Vector2", false);
     next.setLensShift = Exact(camera, "set_lensShift", {"UnityEngine.Vector2"}, "System.Void", false);
+    next.resetProjectionMatrix = Exact(camera, "ResetProjectionMatrix", {}, "System.Void", false);
+    next.resetWorldToCameraMatrix = Exact(camera, "ResetWorldToCameraMatrix", {}, "System.Void", false);
     if (behaviour) {
       next.behaviourEnabled = Exact(behaviour, "get_enabled", {}, "System.Boolean", false);
       next.setBehaviourEnabled = Exact(behaviour, "set_enabled", {"System.Boolean"}, "System.Void", false);
@@ -494,3 +589,4 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
   }
 }
 }  // namespace RuntimeCamera
+} // namespace Entry

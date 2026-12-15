@@ -10,7 +10,7 @@ if defined entry_vs_install call "%entry_vs_install%\VC\Auxiliary\Build\vcvars64
 where cl >nul 2>nul
 if errorlevel 1 exit /b 1
 if not exist bin\resource-directory-entry mkdir bin\resource-directory-entry
-cl /nologo /utf-8 /O2 /MD /EHsc /std:c++17 /Isrc /Fo"bin\resource-directory-entry\loading_graph_audit_smoke.obj" tools\diagnostics\loading_graph_audit_smoke.cpp /Fe"bin\resource-directory-entry\loading_graph_audit_smoke.exe" /link bcrypt.lib
+cl /nologo /utf-8 /O2 /MD /EHsc /std:c++17 /Isrc /Isrc\legacy /Fo"bin\resource-directory-entry\loading_graph_audit_smoke.obj" tools\diagnostics\loading_graph_audit_smoke.cpp /Fe"bin\resource-directory-entry\loading_graph_audit_smoke.exe" /link bcrypt.lib
 set "entry_result=%errorlevel%"
 popd
 exit /b %entry_result%

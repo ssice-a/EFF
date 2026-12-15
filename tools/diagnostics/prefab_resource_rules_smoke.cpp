@@ -1,5 +1,5 @@
 #define NOMINMAX
-#include "../../src/eiem_prefab_resource_rules.h"
+#include "../../src/legacy/eiem_prefab_resource_rules.h"
 #include <iostream>
 using namespace EiemOfflinePackage;
 size_t VerifyMaterialCopies(const Manifest& manifest,const Bytes& original,const Bytes& current,

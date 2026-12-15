@@ -1,10 +1,12 @@
 #pragma once
+#include "eiem_camera_animation.h"
 #include <array>
 #include <atomic>
 #include <functional>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,7 @@ struct Data {
   std::vector<std::vector<float>> scalar;
   std::vector<std::vector<std::array<float,10>>> bone;
   std::vector<BoneBinding> bindings;
+  std::optional<EiemCameraAnimation::CurveData> cameraCurve;
 };
 struct Activity { std::atomic<size_t> owners{0}; };
 struct Owner {

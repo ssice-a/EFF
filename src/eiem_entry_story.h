@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 namespace RuntimeStory {
 using RuntimeShapes::Call;
@@ -10,11 +11,21 @@ using FullResourceReload::ReadBoundObject;
 
 struct Api {
   ObjectField cutscene,dialogTimeline,dialog;
+  ObjectField levelLoader,narrativeManager,videoManager,playerSquadManager;
   void *mainHandle=nullptr,*mainPlaying=nullptr,*beforeScreen=nullptr,*afterScreen=nullptr;
   void *dialogPlaying=nullptr,*dialogPreparing=nullptr,*dialogHandle=nullptr;
+  void *loaderIsLoading=nullptr,*loaderIsSeamless=nullptr,*loaderIsLoadingCg=nullptr;
+  void *narrativeInNarrative=nullptr;
+  void *videoIsPlayingFmv=nullptr,*videoGetName=nullptr;
+  void *getPlayer=nullptr,*squadLeaderIndex=nullptr,*squadIsLoading=nullptr;
 } api;
 bool installed=false;
 unsigned entryDepth=0;
+std::map<void*,Ref> activeCgPerformers;
+bool cgPerformerIsUnityObject=false;
+bool hookFmvFlag=false;
+int lastObservedLeaderIndex=-999;
+bool lastObservedSquadLoading=false;
 
 struct TimelineClothApi {
   void *ready=nullptr,*stopped=nullptr,*director=nullptr,*root=nullptr;
@@ -93,7 +104,11 @@ void RefreshTimelineCloth(void* world) noexcept {
   try {
     std::array<void*,3> live{};
     size_t count=0;
-    const bool wantTimelineActors = !RuntimeControls::globalCloths.empty() || !RuntimeControls::animations.empty();
+    const bool wantTimelineActors = !RuntimeControls::globalCloths.empty() ||
+                                    RuntimeControls::renderRules.hasGlobalRendererRules ||
+                                    !RuntimeControls::globalBonePoses.empty() ||
+                                    RuntimeControls::stageEngine.HasAnyStageSessions() ||
+                                    RuntimeGameBones::HasAnyCustomAnimated();
     if(world&&wantTimelineActors){
       const auto addHandle=[&](const ObjectField& field,void* getter){
         if(auto manager=ReadBoundObject(field,world))if(auto handle=Call(getter,manager)){
@@ -186,11 +201,28 @@ void InstallTimelineCloth(void* handle,const char* handleName,void** assemblies,
 
 void Enter() {
   if(std::exchange(RuntimeControls::storyOwnsAnimation,true))return;
-  RuntimeGameBones::YieldToGame();
+  // User Policy #1: Real-time story (skippable dialog & unskippable cutscene) allows
+  // user-enabled animations / KeepLive Replace-mode Stage to stay active, while Camera,
+  // Free-Mode Stage, and 3D Gizmo ALWAYS yield cleanly to the game.
   RuntimeStage::YieldForStory();
   RuntimeCamera::YieldToGame();
-  RuntimeAudio::YieldToGame();
   Log("[STORY-ANIMATION] nativeOwnership=1");
+}
+
+void EnterVideoCg(const char* source) {
+  if(std::exchange(RuntimeControls::videoCgActive,true))return;
+  RuntimeControls::panel.videoCgActive.store(true,std::memory_order_release);
+  RuntimeGameBones::YieldToGame();
+  RuntimeStage::YieldToGame();
+  RuntimeCamera::YieldToGame();
+  RuntimeAudio::YieldToGame();
+  Log("[VIDEO-CG] active=1 source=%s",source?source:"unknown");
+}
+
+void ExitVideoCg() {
+  if(!std::exchange(RuntimeControls::videoCgActive,false))return;
+  RuntimeControls::panel.videoCgActive.store(false,std::memory_order_release);
+  Log("[VIDEO-CG] active=0");
 }
 
 bool MainTimelineBusy(void* manager){
@@ -203,24 +235,93 @@ bool NativeBusy(void* world){
   if(MainTimelineBusy(ReadBoundObject(api.cutscene,world))||
      MainTimelineBusy(ReadBoundObject(api.dialogTimeline,world)))return true;
   const auto dialog=ReadBoundObject(api.dialog,world);
-  return dialog&&(Scalar<unsigned char>(api.dialogPreparing,dialog)||Scalar<unsigned char>(api.dialogPlaying,dialog)||
-                  Call(api.dialogHandle,dialog));
+  if(dialog&&(Scalar<unsigned char>(api.dialogPreparing,dialog)||Scalar<unsigned char>(api.dialogPlaying,dialog)||
+              Call(api.dialogHandle,dialog)))return true;
+  if(api.narrativeManager.field&&api.narrativeInNarrative){
+    const auto narr=ReadBoundObject(api.narrativeManager,world);
+    if(narr&&Scalar<unsigned char>(api.narrativeInNarrative,narr))return true;
+  }
+  return false;
+}
+
+bool NativeVideoCgBusy(void* instance,void* world){
+  bool readLiveFmv=false;
+  if(instance&&api.videoManager.field&&api.videoIsPlayingFmv){
+    if(auto vm=ReadBoundObject(api.videoManager,instance)){
+      readLiveFmv=true;
+      if(Scalar<unsigned char>(api.videoIsPlayingFmv,vm))return true;
+      // Reconcile stale hookFmvFlag against live VideoManager state so a missed
+      // set_isPlayingFMV(false) (e.g. off-thread reset / manager recreation) can never deadlock.
+      hookFmvFlag=false;
+    }
+  }
+  if(!readLiveFmv&&hookFmvFlag)return true;
+  for(auto it=activeCgPerformers.begin();it!=activeCgPerformers.end();){
+    if(it->second.Get()!=it->first||(cgPerformerIsUnityObject&&!Alive(it->first)))
+      it=activeCgPerformers.erase(it);
+    else return true;
+  }
+  if(world&&api.levelLoader.field&&api.loaderIsLoadingCg){
+    if(auto loader=ReadBoundObject(api.levelLoader,world)){
+      if(Scalar<unsigned char>(api.loaderIsLoadingCg,loader))return true;
+    }
+  }
+  return false;
+}
+
+bool NativeSceneLoading(void* world){
+  if(!world)return RuntimeControls::nativeSceneLoading;
+  if(api.levelLoader.field){
+    if(auto loader=ReadBoundObject(api.levelLoader,world)){
+      if(api.loaderIsLoading&&Scalar<unsigned char>(api.loaderIsLoading,loader))return true;
+      if(api.loaderIsSeamless&&Scalar<unsigned char>(api.loaderIsSeamless,loader))return true;
+      if(api.loaderIsLoadingCg&&Scalar<unsigned char>(api.loaderIsLoadingCg,loader))return true;
+      return false;
+    }
+  }
+  return false;
+}
+
+void PollSquadLeadSignal() noexcept {
+  if(!api.getPlayer||!api.playerSquadManager.field||!api.squadLeaderIndex)return;
+  try {
+    auto player=Call(api.getPlayer);
+    if(!player)return;
+    auto squadMgr=ReadBoundObject(api.playerSquadManager,player);
+    if(!squadMgr)return;
+    const int leader=Scalar<int>(api.squadLeaderIndex,squadMgr);
+    const bool loading=api.squadIsLoading?(Scalar<unsigned char>(api.squadIsLoading,squadMgr)!=0):false;
+    if(lastObservedLeaderIndex!=-999&&(leader!=lastObservedLeaderIndex||loading!=lastObservedSquadLoading)){
+      RuntimeControls::nativeSquadEventRevision.fetch_add(1,std::memory_order_release);
+    }
+    lastObservedLeaderIndex=leader;
+    lastObservedSquadLoading=loading;
+  }catch(...){}
 }
 
 void Refresh() noexcept {
   if(!installed||!RuntimeControls::storyAnimationContract||entryDepth)return;
-  // Story entry is already hooked synchronously via PlayMainTimelineSync/_PlayMainTimelineStep2/
-  // _BeforePrepareCommon/_DoPrepareCommon (NativeEntry -> Enter()). When NOT currently in a story,
-  // skip per-frame 12-invoke NativeBusy polling (run a lightweight 1Hz fallback safety check only).
-  if(!RuntimeControls::storyOwnsAnimation&&timelineClothHandles.empty()){
+  // Story entry, FMV, CgPerformer, and GameWorld scene transitions are hooked synchronously.
+  // When idle (no story/CG/loading active), run a lightweight 8Hz (125ms) fallback & squad-lead poll
+  // so unhooked transitions, seamless loading, or 1/2/3/4 lead swaps never face a 1s blind spot.
+  const bool activeWatch=RuntimeControls::storyOwnsAnimation||RuntimeControls::videoCgActive||
+                         !timelineClothHandles.empty();
+  if(!activeWatch){
     static ULONGLONG nextIdleCheck=0;
     const auto now=GetTickCount64();
     if(now<nextIdleCheck)return;
-    nextIdleCheck=now+1000;
+    const bool fastPoll=RuntimeControls::nativeSceneLoading||
+                        RuntimeControls::stageEngine.HasAnyStageSessions();
+    nextIdleCheck=now+(fastPoll?150:1000);
   }
   try {
     const auto instance=Call(FullResourceReload::api.instance);
     const auto world=instance?ReadBoundObject(FullResourceReload::api.world,instance):nullptr;
+    const bool loading=NativeSceneLoading(world);
+    RuntimeControls::nativeSceneLoading=loading;
+    const bool cgBusy=NativeVideoCgBusy(instance,world);
+    if(cgBusy)EnterVideoCg("poll");
+    else ExitVideoCg();
     const auto busy=NativeBusy(world);
     if(busy)Enter();
     else if(std::exchange(RuntimeControls::storyOwnsAnimation,false)){
@@ -228,18 +329,13 @@ void Refresh() noexcept {
       Log("[STORY-ANIMATION] nativeOwnership=0");
     }
     if(busy||!timelineClothHandles.empty())RefreshTimelineCloth(busy?world:nullptr);
+    if(world&&!loading&&!cgBusy)PollSquadLeadSignal();
   }catch(const std::exception& error){
-    // Animation takes over the native Animator. A failed ownership check
-    // invalidates that capability, while ordinary asset loading can continue.
-    RuntimeControls::storyAnimationContract=false;
-    RuntimeControls::storyOwnsAnimation=false;
-    RuntimeGameBones::YieldToGame();
-    RuntimeStage::YieldToGame();
-    RuntimeGlobalBonePoses::RestoreAll();
-    RuntimeCamera::YieldToGame();
-    RuntimeAudio::YieldToGame();
-    RefreshTimelineCloth(nullptr);
-    Log("[STORY-ANIMATION-GAP] read=%s",error.what());
+    // Transient IL2CPP read errors (e.g. mid-map-unload GameWorld teardown) must NEVER
+    // permanently brick storyAnimationContract or spuriously yield unrelated active state.
+    if(!timelineClothHandles.empty())RefreshTimelineCloth(nullptr);
+    static unsigned transientErrors=0;
+    if(transientErrors++<8)Log("[STORY-ANIMATION-GAP] read=%s transient=1",error.what());
   }
 }
 
@@ -275,6 +371,138 @@ void (*originalDialogSetup)(void*,unsigned char,void*)=nullptr;
 void DialogSetup(void* self,unsigned char synchronous,void* info){
   NativeEntry entry;
   originalDialogSetup(self,synchronous,info);
+}
+
+// Optional native Video CG / FMV & GameWorld lifecycle hooks (zero-latency detection).
+void (*originalSetIsPlayingFmv)(void*,unsigned char,void*)=nullptr;
+void SetIsPlayingFmv(void* self,unsigned char playing,void* info){
+  if(installed&&RuntimeShapes::Main()){
+    hookFmvFlag=(playing!=0);
+    if(playing)EnterVideoCg("VideoManager.set_isPlayingFMV");
+  }
+  originalSetIsPlayingFmv(self,playing,info);
+}
+
+void (*originalCgPlay)(void*,void*)=nullptr;
+void CgPerformerPlay(void* self,void* info){
+  if(installed&&RuntimeShapes::Main()&&self){
+    activeCgPerformers.insert_or_assign(self,Ref::Make(self,true));
+    EnterVideoCg("CgPerformer.Play");
+  }
+  originalCgPlay(self,info);
+}
+void (*originalCgStop)(void*,void*)=nullptr;
+void CgPerformerStop(void* self,void* info){
+  if(installed&&RuntimeShapes::Main()&&self)activeCgPerformers.erase(self);
+  originalCgStop(self,info);
+}
+void (*originalCgEnd)(void*,void*)=nullptr;
+void CgPerformerEnd(void* self,void* info){
+  if(installed&&RuntimeShapes::Main()&&self)activeCgPerformers.erase(self);
+  originalCgEnd(self,info);
+}
+
+void (*originalWorldPreInitChangeScene)(void*)=nullptr;
+void WorldPreInitChangeScene(void* info){
+  if(installed&&RuntimeShapes::Main()){
+    activeCgPerformers.clear();
+    RuntimeControls::nativeSceneLoading=true;
+    RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
+    RuntimeCamera::YieldToGame();
+  }
+  originalWorldPreInitChangeScene(info);
+}
+void (*originalWorldPreInitEnterScene)(void*)=nullptr;
+void WorldPreInitEnterScene(void* info){
+  if(installed&&RuntimeShapes::Main()){
+    RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
+  }
+  originalWorldPreInitEnterScene(info);
+}
+void (*originalWorldRelease)(void*,void*)=nullptr;
+void WorldRelease(void* self,void* info){
+  if(installed&&RuntimeShapes::Main()){
+    activeCgPerformers.clear();
+    RuntimeControls::nativeSceneLoading=true;
+    RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
+    RuntimeCamera::YieldToGame();
+  }
+  originalWorldRelease(self,info);
+}
+void (*originalWorldStart)(void*,void*)=nullptr;
+void WorldStart(void* self,void* info){
+  originalWorldStart(self,info);
+  if(installed&&RuntimeShapes::Main()){
+    RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
+    RuntimeControls::nativeSquadEventRevision.fetch_add(1,std::memory_order_release);
+  }
+}
+
+void InstallOptionalNativeObservers(void* world,void** assemblies,size_t count) noexcept {
+  bool loaderOk=false,videoOk=false,fmvHook=false,cgHooks=false,worldHooks=false,narrOk=false,squadOk=false;
+  try {
+    if(auto loaderCls=FindClass("Beyond.Gameplay.Core","GameLevelLoader",assemblies,count)){
+      try{api.levelLoader=FullResourceReload::BindObjectField(world,"levelLoader","Beyond.Gameplay.Core.GameLevelLoader");}catch(...){}
+      api.loaderIsLoading=Exact(loaderCls,"get_isLoading",{},"System.Boolean",false);
+      api.loaderIsSeamless=Exact(loaderCls,"get_isSeamlessLoading",{},"System.Boolean",false);
+      api.loaderIsLoadingCg=Exact(loaderCls,"get_isPlayingLoadingCg",{},"System.Boolean",false);
+      loaderOk=api.levelLoader.field&&(api.loaderIsLoading||api.loaderIsSeamless||api.loaderIsLoadingCg);
+    }
+  }catch(...){}
+  try {
+    if(auto narrCls=FindClass("Beyond.Gameplay.Core","NarrativeManager",assemblies,count)){
+      try{api.narrativeManager=FullResourceReload::BindObjectField(world,"narrativeManager","Beyond.Gameplay.Core.NarrativeManager");}catch(...){}
+      api.narrativeInNarrative=Exact(narrCls,"get_inNarrative",{},"System.Boolean",false);
+      narrOk=api.narrativeManager.field&&api.narrativeInNarrative;
+    }
+  }catch(...){}
+  try {
+    auto giCls=FindClass("Beyond.Gameplay","GameInstance",assemblies,count);
+    auto vmCls=FindClass("Beyond.Gameplay.View","VideoManager",assemblies,count);
+    if(giCls&&vmCls){
+      try{api.videoManager=FullResourceReload::BindObjectField(giCls,"videoManager","Beyond.Gameplay.View.VideoManager");}catch(...){}
+      api.videoIsPlayingFmv=Exact(vmCls,"get_isPlayingFMV",{},"System.Boolean",false);
+      api.videoGetName=Exact(vmCls,"get_videoName",{},"System.String",false);
+      videoOk=api.videoManager.field&&api.videoIsPlayingFmv;
+      fmvHook=Entry::Install(vmCls,"set_isPlayingFMV",{"System.Boolean"},"System.Void",false,
+                             (void*)SetIsPlayingFmv,(void**)&originalSetIsPlayingFmv);
+    }
+  }catch(...){}
+  try {
+    if(auto cgCls=FindClass("Beyond.Gameplay.Core","CgPerformer",assemblies,count)){
+      cgPerformerIsUnityObject=FullResourceReload::InheritsClass(cgCls,"UnityEngine","Object");
+      // Install Stop / _OnCgEnd FIRST and only hook Play if at least one exit hook succeeded!
+      bool s=Entry::Install(cgCls,"Stop",{},"System.Void",false,(void*)CgPerformerStop,(void**)&originalCgStop);
+      bool e=Entry::Install(cgCls,"_OnCgEnd",{},"System.Void",false,(void*)CgPerformerEnd,(void**)&originalCgEnd);
+      bool p=(s||e)&&Entry::Install(cgCls,"Play",{},"System.Void",false,(void*)CgPerformerPlay,(void**)&originalCgPlay);
+      cgHooks=p&&(s||e);
+    }
+  }catch(...){}
+  try {
+    bool h1=Entry::Install(world,"OnPreInitChangeScene",{},"System.Void",true,
+                           (void*)WorldPreInitChangeScene,(void**)&originalWorldPreInitChangeScene);
+    bool h2=Entry::Install(world,"OnPreInitEnterScene",{},"System.Void",true,
+                           (void*)WorldPreInitEnterScene,(void**)&originalWorldPreInitEnterScene);
+    bool h3=Entry::Install(world,"OnRelease",{},"System.Void",false,
+                           (void*)WorldRelease,(void**)&originalWorldRelease);
+    bool h4=Entry::Install(world,"OnWorldStart",{},"System.Void",false,
+                           (void*)WorldStart,(void**)&originalWorldStart);
+    worldHooks=h1||h2||h3||h4;
+  }catch(...){}
+  try {
+    auto giCls=FindClass("Beyond.Gameplay","GameInstance",assemblies,count);
+    auto gpCls=FindClass("Beyond.Gameplay","GamePlayer",assemblies,count);
+    auto sqCls=FindClass("Beyond.Gameplay.Core","SquadManager",assemblies,count);
+    if(giCls&&gpCls&&sqCls){
+      api.getPlayer=Exact(giCls,"get_player",{},"Beyond.Gameplay.GamePlayer",true);
+      try{api.playerSquadManager=FullResourceReload::BindObjectField(gpCls,"squadManager","Beyond.Gameplay.Core.SquadManager");}catch(...){}
+      api.squadLeaderIndex=Exact(sqCls,"get_leaderIndex",{},"System.Int32",false);
+      api.squadIsLoading=Exact(sqCls,"get_isSquadLoading",{},"System.Boolean",false);
+      squadOk=api.getPlayer&&api.playerSquadManager.field&&api.squadLeaderIndex;
+    }
+  }catch(...){}
+  Log("[NATIVE-LIFECYCLE-OBSERVERS] loader=%d narrative=%d video=%d fmvHook=%d cgHooks=%d worldHooks=%d squadSignal=%d",
+      int(loaderOk),int(narrOk),int(videoOk),int(fmvHook),int(cgHooks),int(worldHooks),int(squadOk));
 }
 
 void Install(void** assemblies,size_t count){
@@ -320,7 +548,9 @@ void Install(void** assemblies,size_t count){
     installed=true;
     RuntimeControls::storyAnimationContract=true;
     Log("[STORY-ANIMATION-READY] cutscene=1 dialog=1");
+    InstallOptionalNativeObservers(world,assemblies,count);
     InstallTimelineCloth(handleClass,name,assemblies,count);
   }catch(const std::exception& error){Log("[STORY-ANIMATION-GAP] bind=%s",error.what());}
 }
 }
+} // namespace Entry

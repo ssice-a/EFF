@@ -1,13 +1,48 @@
 #pragma once
+namespace Entry {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+namespace RuntimeStage { bool IsInLoadingOrTransition() noexcept; }
+namespace RuntimeAudio {
+void TriggerAudio(const std::string& pkgId, const std::string& targetId,
+                  float volMult, float pitchMult,
+                  const std::array<float, 3>* worldPos) noexcept;
+void StartEffectLoop(uint64_t effectKey, const std::string& pkgId, const std::string& targetId,
+                     const std::array<float, 3>* worldPos = nullptr) noexcept;
+void UpdateEffectLoopPos(uint64_t effectKey, const std::array<float, 3>& worldPos) noexcept;
+void StopEffectLoop(uint64_t effectKey) noexcept;
+}
+#endif
 namespace RuntimeGameBones::DisplayPose {
 void* ActiveTarget(void* source) noexcept;
 void* EnsureBoneForSource(void* source) noexcept;
 uint64_t TopologyRevision() noexcept;
+void* InstalledNativeBones(void* renderer) noexcept;
+void* InstalledNativeRootBone(void* renderer) noexcept;
 }
 namespace RuntimeAttachments {
 using RuntimeShapes::Ref;using FullResourceReload::Call;namespace Native=EffectDebug;
 struct AnchorPin {std::shared_ptr<RuntimeAuthorTransforms::Basis> basis;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;};
-struct Binding {std::shared_ptr<AnchorPin> anchor;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;std::string package,id,variable;Ref owner,parent,activeParent;std::vector<Ref> renderers;std::vector<Ref> rendererGos;EffectAttachment attachment;std::shared_ptr<Native::Generation> generation;std::shared_ptr<Native::Instance> instance;uint64_t displayTopologyRev=~uint64_t(0);bool failed=false,changed=false;};
+struct Binding {std::shared_ptr<AnchorPin> anchor;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;std::string package,id,variable,contextPath;Ref owner,parent,activeParent;std::vector<Ref> renderers;std::vector<Ref> rendererGos;EffectAttachment attachment;std::shared_ptr<Native::Generation> generation;std::shared_ptr<Native::Instance> instance;uint64_t displayTopologyRev=~uint64_t(0);uint64_t audioLoopKey=0;ULONGLONG hiddenAt=0;ULONGLONG recoverCooldownUntil=0;unsigned recoverCount=0;bool failed=false,changed=false;};
+inline uint64_t nextEffectAudioKey = 1;
+inline bool TryGetEffectWorldPos(const Binding& b, std::array<float, 3>& outPos) noexcept {
+ if(!RuntimeShapes::managedAlive||!FullResourceReload::api.goTransform)return false;
+ static void* getWorldPos=nullptr;
+ static bool worldPosLookedUp=false;
+ if(!worldPosLookedUp){
+  worldPosLookedUp=true;
+  if(RuntimeShapes::api.transformClass)
+   getWorldPos=Exact(RuntimeShapes::api.transformClass,"get_position",{},"UnityEngine.Vector3",false);
+ }
+ if(!getWorldPos)return false;
+ void* tr=nullptr;
+ if(b.instance&&RuntimeShapes::Alive(b.instance->object.Get())){
+  try{tr=Call(FullResourceReload::api.goTransform,b.instance->object.Get());}catch(...){}
+ }
+ if(!RuntimeShapes::Alive(tr)&&RuntimeShapes::Alive(b.parent.Get()))tr=b.parent.Get();
+ if(!RuntimeShapes::Alive(tr))return false;
+ try{outPos=RuntimeShapes::Scalar<std::array<float,3>>(getWorldPos,tr);return true;}
+ catch(...){return false;}
+}
 void CacheRendererGos(Binding& b) noexcept {
  b.rendererGos.clear();
  b.rendererGos.reserve(b.renderers.size());
@@ -46,12 +81,12 @@ bool DeclaresMount(const Package& package,const std::string& id){
 std::shared_ptr<const std::vector<Package>> standalone=std::make_shared<const std::vector<Package>>();
 bool IsStandalonePackage(const Package& package){return standalone&&std::any_of(standalone->begin(),standalone->end(),[&](const Package& row){return row.id==package.id&&row.root==package.root;});}
 std::vector<const Package*> RuntimePackages(){std::vector<const Package*> result;auto graph=RuntimeControls::controlGraph;
- if(graph)for(const auto& package:*graph)if(!IsStandalonePackage(package))result.push_back(&package);
- if(standalone)for(const auto& package:*standalone)result.push_back(&package);return result;}
+ if(graph)for(const auto& package:*graph)if(!IsStandalonePackage(package)&&!RuntimeControls::disabledAppearanceMods.count(package.id))result.push_back(&package);
+ if(standalone)for(const auto& package:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(package.id))result.push_back(&package);return result;}
 std::shared_ptr<const std::vector<Package>> pendingStandalone;
 std::map<std::string,std::map<std::string,EffectAttachment>> pendingEffects;
-struct AttachmentStamp {std::string hierarchy,node,part,bone,variable,nativeKey,targetPrefab,rendererPath,targetPath,targetAsset,lodIdentity;bool autoplay=true;std::array<float,3> position{0,0,0},scale{1,1,1};std::array<float,4> rotation{0,0,0,1};std::vector<std::string> targetBones;
- bool operator==(const AttachmentStamp& other)const{return hierarchy==other.hierarchy&&node==other.node&&part==other.part&&bone==other.bone&&variable==other.variable&&nativeKey==other.nativeKey&&targetPrefab==other.targetPrefab&&rendererPath==other.rendererPath&&targetPath==other.targetPath&&targetAsset==other.targetAsset&&autoplay==other.autoplay&&position==other.position&&scale==other.scale&&rotation==other.rotation&&targetBones==other.targetBones&&lodIdentity==other.lodIdentity;}
+struct AttachmentStamp {std::string hierarchy,node,part,bone,variable,nativeKey,targetPrefab,rendererPath,targetPath,targetAsset,lodIdentity,audioSpawn,audioLoop,audioStop;bool autoplay=true;std::array<float,3> position{0,0,0},scale{1,1,1};std::array<float,4> rotation{0,0,0,1};std::vector<std::string> targetBones;
+ bool operator==(const AttachmentStamp& other)const{return hierarchy==other.hierarchy&&node==other.node&&part==other.part&&bone==other.bone&&variable==other.variable&&nativeKey==other.nativeKey&&targetPrefab==other.targetPrefab&&rendererPath==other.rendererPath&&targetPath==other.targetPath&&targetAsset==other.targetAsset&&autoplay==other.autoplay&&position==other.position&&scale==other.scale&&rotation==other.rotation&&targetBones==other.targetBones&&lodIdentity==other.lodIdentity&&audioSpawn==other.audioSpawn&&audioLoop==other.audioLoop&&audioStop==other.audioStop;}
  bool operator!=(const AttachmentStamp& other)const{return !(*this==other);}
 };
 using AttachmentStamps=std::map<std::tuple<unsigned,std::string,std::string>,AttachmentStamp>;
@@ -59,7 +94,7 @@ AttachmentStamps activeStamps;bool stampsInitialized=false,pendingForceReload=fa
 std::mutex reloadMutex;std::atomic<bool> reloadPending{false};uint64_t reconcileClock=0;
 std::map<void*,Ref> pendingOwners;
 std::map<void*,Ref> retryOwners;
-void QueueOwnerReady(void* root){if(root&&!pendingOwners.count(root))pendingOwners.emplace(root,Ref::Make(root,true));}
+void QueueOwnerReady(void* root){if(!needed||!root)return;if(!pendingOwners.count(root))pendingOwners.emplace(root,Ref::Make(root,true));}
 std::map<int,Ref> ReconcileOwners(){
  // The game lifecycle directory collapses descendants under model roots.
  // Attachment addresses belong to the exact root that completed its callback,
@@ -74,8 +109,8 @@ std::map<int,Ref> ReconcileOwners(){
  return owners;
 }
 std::string OwnerPath(void* root){for(const auto& row:FullResourceReload::liveParts)if(row.second.root.Get()==root)return row.second.path;auto ui=FullResourceReload::liveUIModels.find(root);if(ui!=FullResourceReload::liveUIModels.end())return ui->second.path;auto clone=FullResourceReload::liveControlledClones.find(root);if(clone!=FullResourceReload::liveControlledClones.end()&&clone->second.root.Get()==root)return clone->second.path;for(const auto& row:FullResourceReload::liveHelperModels)if(row.second.root.Get()==root)return "render-helper";return {};}
-void AddStamps(AttachmentStamps& result,unsigned source,const Package& package,const std::map<std::string,EffectAttachment>& effects,bool applyOverrides){for(const auto& row:effects){const EffectAttachment* effect=&row.second;if(applyOverrides){auto replacement=overrides.find({package.id,row.first});if(replacement!=overrides.end())effect=&replacement->second;}if(IsGamePrefabReplacement(*effect))continue;AttachmentStamp stamp;stamp.hierarchy=effect->hierarchy?RuntimeAuthorTransforms::Signature(package,*effect->hierarchy):std::string();stamp.node=effect->node;stamp.part=effect->part;stamp.bone=effect->bone;stamp.variable=effect->variable;stamp.nativeKey=effect->native?effect->native->key:std::string();stamp.targetPrefab=effect->targetPrefab;stamp.rendererPath=effect->rendererPath;stamp.targetPath=effect->targetPath;stamp.targetAsset=effect->targetAsset;stamp.targetBones=effect->targetBones;stamp.lodIdentity=EffectLodIdentity(*effect);stamp.autoplay=effect->autoplay;stamp.position=effect->position;stamp.rotation=effect->rotation;stamp.scale=effect->scale;result.emplace(std::make_tuple(source,package.id,row.first),std::move(stamp));}}
-AttachmentStamps CaptureStamps(){AttachmentStamps result;auto graph=RuntimeControls::controlGraph;if(graph)for(const auto& p:*graph)if(!IsStandalonePackage(p)){AddStamps(result,0,p,p.effects,false);AddStamps(result,1,p,Effects(p),true);}if(standalone)for(const auto& p:*standalone)AddStamps(result,2,p,Effects(p),true);return result;}
+void AddStamps(AttachmentStamps& result,unsigned source,const Package& package,const std::map<std::string,EffectAttachment>& effects,bool applyOverrides){for(const auto& row:effects){const EffectAttachment* effect=&row.second;if(applyOverrides){auto replacement=overrides.find({package.id,row.first});if(replacement!=overrides.end())effect=&replacement->second;}if(IsGamePrefabReplacement(*effect))continue;AttachmentStamp stamp;stamp.hierarchy=effect->hierarchy?RuntimeAuthorTransforms::Signature(package,*effect->hierarchy):std::string();stamp.node=effect->node;stamp.part=effect->part;stamp.bone=effect->bone;stamp.variable=effect->variable;stamp.nativeKey=effect->native?effect->native->key:std::string();stamp.targetPrefab=effect->targetPrefab;stamp.rendererPath=effect->rendererPath;stamp.targetPath=effect->targetPath;stamp.targetAsset=effect->targetAsset;stamp.targetBones=effect->targetBones;stamp.lodIdentity=EffectLodIdentity(*effect);stamp.audioSpawn=effect->audioSpawn;stamp.audioLoop=effect->audioLoop;stamp.audioStop=effect->audioStop;stamp.autoplay=effect->autoplay;stamp.position=effect->position;stamp.rotation=effect->rotation;stamp.scale=effect->scale;result.emplace(std::make_tuple(source,package.id,row.first),std::move(stamp));}}
+AttachmentStamps CaptureStamps(){AttachmentStamps result;auto graph=RuntimeControls::controlGraph;if(graph)for(const auto& p:*graph)if(!IsStandalonePackage(p)&&!RuntimeControls::disabledAppearanceMods.count(p.id)){AddStamps(result,0,p,p.effects,false);AddStamps(result,1,p,Effects(p),true);}if(standalone)for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))AddStamps(result,2,p,Effects(p),true);return result;}
 bool HasMountEffects(const std::map<std::string,EffectAttachment>& effects){return std::any_of(effects.begin(),effects.end(),[](const auto& row){return !IsGamePrefabReplacement(row.second);});}
 void PublishPrefabReplacements(){auto packages=RuntimePackages();EffectDebug::PublishReplacements(packages);}
 void PrepareDiskReload(bool force=true){try{
@@ -102,14 +137,48 @@ void CommitResourceGeneration(const std::shared_ptr<const DemandLoadingProbe::In
  if(!next)return;DemandLoadingProbe::PublishInstalledGeneration(next);
  standalone=next->standalone;
  diskEffects.clear();overrides.clear();needed=false;
- for(const auto& package:*standalone)needed|=HasMountEffects(package.effects);
- auto graph=RuntimeControls::controlGraph;if(graph)for(const auto& package:*graph)if(!IsStandalonePackage(package))needed|=HasMountEffects(package.effects);
+ for(const auto& package:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(package.id))needed|=HasMountEffects(package.effects);
+ auto graph=RuntimeControls::controlGraph;if(graph)for(const auto& package:*graph)if(!IsStandalonePackage(package)&&!RuntimeControls::disabledAppearanceMods.count(package.id))needed|=HasMountEffects(package.effects);
  PublishPrefabReplacements();
  {std::lock_guard<std::mutex> lock(reloadMutex);pendingStandalone.reset();pendingEffects.clear();pendingForceReload=false;reloadPending=false;}
 }
 #endif
-void Stop(Binding& b){if(b.instance){--b.instance->generation->externalPins;Native::Retire(b.instance);b.instance.reset();}if(!b.mount&&!(b.anchor&&b.anchor->basis))b.activeParent={};b.displayTopologyRev=~uint64_t(0);}
-void Release(Binding& b){Stop(b);b.activeParent={};b.displayTopologyRev=~uint64_t(0);if(b.generation){--b.generation->externalPins;b.generation.reset();Native::nativeWork=true;}}
+void DetachAnchorPin(Binding& b) noexcept {
+ if(!RuntimeShapes::managedAlive||!RuntimeShapes::Main()||!Native::api.setParent||!FullResourceReload::api.goTransform)return;
+ auto detachGo=[](void* go) noexcept {
+  if(!RuntimeShapes::Alive(go))return;
+  try{
+   auto tr=Call(FullResourceReload::api.goTransform,go);
+   if(!RuntimeShapes::Alive(tr))return;
+   unsigned char keepWorld=0;
+   void* args[]={nullptr,&keepWorld};
+   Call(Native::api.setParent,tr,args);
+  }catch(...){}
+ };
+ if(b.anchor&&b.anchor->basis)detachGo(b.anchor->basis->root.Get());
+ if(b.mount)detachGo(b.mount->root.Get());
+}
+void Stop(Binding& b,bool playStopAudio=false){
+ const bool wasRunning=bool(b.instance)||b.audioLoopKey!=0;
+ if(b.audioLoopKey){
+  RuntimeAudio::StopEffectLoop(b.audioLoopKey);
+  b.audioLoopKey=0;
+ }
+ if(playStopAudio&&wasRunning&&!b.attachment.audioStop.empty()){
+  std::array<float,3> pos{};
+  const bool hasPos=TryGetEffectWorldPos(b,pos);
+  RuntimeAudio::TriggerAudio(b.package,b.attachment.audioStop,1.f,1.f,hasPos?&pos:nullptr);
+ }
+ if(b.instance){--b.instance->generation->externalPins;Native::Retire(b.instance);b.instance.reset();}
+ if(!b.mount&&!(b.anchor&&b.anchor->basis))b.activeParent={};
+ b.displayTopologyRev=~uint64_t(0);
+}
+void Release(Binding& b,bool detachAnchors=false){
+ Stop(b,false);
+ if(detachAnchors)DetachAnchorPin(b);
+ b.activeParent={};b.displayTopologyRev=~uint64_t(0);
+ if(b.generation){--b.generation->externalPins;b.generation.reset();Native::nativeWork=true;}
+}
 void* TopOwnedGameObject(const Binding& b) noexcept {
  if(b.anchor&&b.anchor->basis&&RuntimeShapes::Alive(b.anchor->basis->root.Get()))return b.anchor->basis->root.Get();
  if(b.mount&&RuntimeShapes::Alive(b.mount->root.Get()))return b.mount->root.Get();
@@ -129,26 +198,46 @@ void SyncBindingDisplayParent(Binding& b) noexcept {
  if(!RuntimeShapes::managedAlive||!RuntimeShapes::Main()||!Native::api.setParent||!FullResourceReload::api.goTransform)return;
  if(b.attachment.bone.empty())return;
  const uint64_t topoRev=RuntimeGameBones::DisplayPose::TopologyRevision();
- if(b.displayTopologyRev==topoRev&&b.activeParent.handle)return;
+ if(b.displayTopologyRev==topoRev&&b.activeParent.handle&&RuntimeShapes::Alive(b.activeParent.Get()))return;
  auto targetParent=EffectiveBoneParent(b);
  if(!RuntimeShapes::Alive(targetParent))return;
  auto topGo=TopOwnedGameObject(b);
  if(!RuntimeShapes::Alive(topGo)){b.activeParent={};b.displayTopologyRev=~uint64_t(0);return;}
- if(b.activeParent.Get()==targetParent){b.displayTopologyRev=topoRev;return;}
- try{
-  auto topTr=Call(FullResourceReload::api.goTransform,topGo);
-  if(!RuntimeShapes::Alive(topTr))return;
-  if(FullResourceReload::api.parent){
-   if(Call(FullResourceReload::api.parent,topTr)==targetParent){b.activeParent=Ref::Make(targetParent,true);b.displayTopologyRev=topoRev;return;}
-  }
+ auto reparentGo=[&](void* go) -> bool {
+  if(!RuntimeShapes::Alive(go))return false;
+  auto tr=Call(FullResourceReload::api.goTransform,go);
+  if(!RuntimeShapes::Alive(tr))return false;
+  if(FullResourceReload::api.parent&&Call(FullResourceReload::api.parent,tr)==targetParent)return false;
   unsigned char keepWorld=0;
   void* args[]={targetParent,&keepWorld};
-  Call(Native::api.setParent,topTr,args);
+  Call(Native::api.setParent,tr,args);
+  return true;
+ };
+ try{
+  bool moved=false;
+  if(b.activeParent.Get()!=targetParent)moved|=reparentGo(topGo);
+  // During async F10 reload, b.instance may still hold a previous AnchorPin (basis/mount)
+  // distinct from b.anchor; reparent it too so DisplayPose DestroyImmediate cannot kill it!
+  if(b.instance){
+   void* oldGo=nullptr;
+   if(b.instance->anchorOwner&&b.instance->anchorOwner.get()!=b.anchor.get()){
+    auto oldPin=std::static_pointer_cast<AnchorPin>(b.instance->anchorOwner);
+    if(oldPin->basis&&RuntimeShapes::Alive(oldPin->basis->root.Get()))
+     oldGo=oldPin->basis->root.Get();
+    else if(oldPin->mount&&RuntimeShapes::Alive(oldPin->mount->root.Get()))
+     oldGo=oldPin->mount->root.Get();
+   }else if(!b.instance->anchorOwner&&RuntimeShapes::Alive(b.instance->object.Get())&&b.instance->object.Get()!=topGo){
+    oldGo=b.instance->object.Get();
+   }
+   if(oldGo&&oldGo!=topGo)moved|=reparentGo(oldGo);
+  }
   b.activeParent=Ref::Make(targetParent,true);
   b.displayTopologyRev=topoRev;
-  Log("[EFFECT-ATTACHMENT-DISPLAY] package=%s effect=%s owner=%p mode=%s",
-      b.package.c_str(),b.id.c_str(),b.owner.Get(),
-      targetParent==b.parent.Get()?"native":"display");
+  if(moved){
+   Log("[EFFECT-ATTACHMENT-DISPLAY] package=%s effect=%s owner=%p mode=%s",
+       b.package.c_str(),b.id.c_str(),b.owner.Get(),
+       targetParent==b.parent.Get()?"native":"display");
+  }
  }catch(const std::exception& error){Log("[EFFECT-ATTACHMENT-GAP] displayReparent=%s",error.what());}
 }
 void SyncDisplayParents() noexcept {
@@ -176,17 +265,20 @@ void* Parent(void* root,void* renderer,const Package& p,const EffectAttachment& 
  if(effect.bone.empty()){Require(RuntimeShapes::RendererKind(renderer)!=0,"renderer-mounted effect owner Renderer absent");auto gameObject=FullResourceReload::Call(FullResourceReload::api.componentGo,renderer);Require(RuntimeShapes::Alive(gameObject),"renderer-mounted effect owner GameObject absent");auto transform=FullResourceReload::Call(FullResourceReload::api.goTransform,gameObject);Require(RuntimeShapes::Alive(transform),"renderer-mounted effect owner Transform absent");return transform;}
  Require(RuntimeShapes::RendererKind(renderer)==137,"bone effect requires a skinned owner mesh");auto expected=effect.part.empty()?effect.targetBones:p.meshes.at(p.parts.at(effect.part).mesh).bones;
  if(effect.part.empty())if(auto spec=RuntimeShapes::Match(renderer,RuntimeShapes::SourceMesh(renderer)))if(RuntimeControls::controlGraph)for(const auto& author:*RuntimeControls::controlGraph)if(author.id==spec->package)expected=author.meshes.at(author.parts.at(spec->part).mesh).bones;
- auto array=Ref::Make(FullResourceReload::Call(RuntimeShapes::api.bones,renderer),false);size_t count=0;
+ void* nativeBones=RuntimeGameBones::DisplayPose::InstalledNativeBones(renderer);
+ auto array=nativeBones?Ref::Make(nativeBones,false):Ref::Make(FullResourceReload::Call(RuntimeShapes::api.bones,renderer),false);size_t count=0;
  Require(ArrayLength(array.Get(),&count),"effect owner bone array unavailable: "+effect.part);
  Require(count==expected.size(),"effect owner bone palette differs: part="+effect.part+" expected="+std::to_string(expected.size())+" actual="+std::to_string(count));
  auto bones=FullResourceReload::ReferenceArray(array.Get(),count);Require(!bones.empty(),"effect owner mesh has no skeleton provenance");
- auto rootBone=Ref::Make(FullResourceReload::Call(RuntimeShapes::api.rootBone,renderer),false);FullResourceReload::BoneHierarchy hierarchy(root);void* anchor=nullptr;size_t anchors=0;
+ void* nativeRoot=RuntimeGameBones::DisplayPose::InstalledNativeRootBone(renderer);
+ auto rootBone=RuntimeShapes::Alive(nativeRoot)?Ref::Make(nativeRoot,false):Ref::Make(FullResourceReload::Call(RuntimeShapes::api.rootBone,renderer),false);FullResourceReload::BoneHierarchy hierarchy(root);void* anchor=nullptr;size_t anchors=0;
  for(auto candidate:hierarchy.Chain(rootBone.Get())){bool matches=true;for(size_t i=0;i<bones.size();++i){auto chain=hierarchy.Chain(bones[i]);if(std::find(chain.begin(),chain.end(),candidate)==chain.end()||hierarchy.Relative(chain,candidate)!=expected[i]){matches=false;break;}}if(matches){anchor=candidate;++anchors;}}
  Require(anchors==1,"effect skeleton anchor missing/ambiguous");FullResourceReload::AssemblyTree tree(root);void* parent=nullptr;size_t matches=0;
  for(const auto& node:tree.nodes){auto chain=hierarchy.Chain(node.second.Get());if(std::find(chain.begin(),chain.end(),anchor)!=chain.end()&&hierarchy.Relative(chain,anchor)==effect.bone){parent=node.second.Get();++matches;}}
  Require(matches==1,"effect bone path absent/ambiguous in owner skeleton: "+effect.bone);return parent;
 }
 void ModelReadyDetails(void* root,bool audit){
+ if(!needed&&bindings.empty()){if(root)retryOwners.erase(root);return;}
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectBind);
  if(!root||!Native::enabled||!RuntimeShapes::Main())return;
  if(!RuntimeShapes::Alive(root)){retryOwners.erase(root);return;}
@@ -243,7 +335,10 @@ void ModelReadyDetails(void* root,bool audit){
    if(!groups.count(reinterpret_cast<void*>(std::get<3>(it->first)))){Release(it->second);it=bindings.erase(it);}else ++it;
   for(auto& group:groups){auto key=KeyFor(p.id,e.id,root,group.first);auto& matched=group.second;auto existing=bindings.find(key);
   if(existing!=bindings.end()){auto& old=existing->second;const auto& a=old.attachment;bool same=old.generation&&old.generation->manifest->key==e.native->key&&!old.failed&&a.part==e.part&&a.bone==e.bone&&a.variable==e.variable&&a.targetPrefab==e.targetPrefab&&a.rendererPath==e.rendererPath&&a.targetPath==e.targetPath&&a.targetAsset==e.targetAsset&&a.targetBones==e.targetBones&&a.position==e.position&&a.rotation==e.rotation&&a.scale==e.scale&&a.autoplay==e.autoplay;
-   if(same){same=EffectLodIdentity(a)==EffectLodIdentity(e)&&a.node==e.node&&bool(a.hierarchy)==bool(e.hierarchy)&&(!e.hierarchy||(old.mount&&old.mount->signature==RuntimeAuthorTransforms::Signature(p,*e.hierarchy)));}
+   if(same){same=EffectLodIdentity(a)==EffectLodIdentity(e)&&a.node==e.node&&bool(a.hierarchy)==bool(e.hierarchy)&&
+     a.audioSpawn==e.audioSpawn&&a.audioLoop==e.audioLoop&&a.audioStop==e.audioStop&&
+     (!e.hierarchy||(old.mount&&RuntimeShapes::Alive(old.mount->root.Get())&&old.mount->signature==RuntimeAuthorTransforms::Signature(p,*e.hierarchy)))&&
+     (!e.lodAnchor||(old.anchor&&old.anchor->basis&&RuntimeShapes::Alive(old.anchor->basis->root.Get())));}
    if(same){bool sameRenderers=old.renderers.size()==matched.size();for(size_t i=0;sameRenderers&&i<matched.size();++i)sameRenderers=old.renderers[i].Get()==matched[i].Get();
     // A late/retired LOD only changes which Renderer supplies visibility and
     // layer. Keep the bone's running simulation and native resource pins.
@@ -253,8 +348,10 @@ void ModelReadyDetails(void* root,bool audit){
    if(e.lodAnchor)b.anchor->basis=RuntimeAuthorTransforms::AcquireBasis(root,group.first,p,e);
    if(e.hierarchy){b.mount=RuntimeAuthorTransforms::Acquire(root,b.anchor->basis?b.anchor->basis->tip.Get():group.first,p,e.hierarchy);b.anchor->mount=b.mount;}
    auto contextPath=OwnerPath(root);if(contextPath.rfind("assets/",0)!=0&&contextPath.rfind("packages/",0)!=0)contextPath=e.targetPath;
+   b.contextPath=contextPath;
    b.generation=Acquire(e.native,contextPath);
-   if(existing!=bindings.end()){b.instance=std::move(existing->second.instance);if(existing->second.generation)--existing->second.generation->externalPins;existing->second=std::move(b);}else bindings.emplace(key,std::move(b));
+   if(existing!=bindings.end()){if(existing->second.audioLoopKey){RuntimeAudio::StopEffectLoop(existing->second.audioLoopKey);existing->second.audioLoopKey=0;}b.instance=std::move(existing->second.instance);if(existing->second.generation){--existing->second.generation->externalPins;Native::nativeWork=true;}existing->second=std::move(b);}else bindings.emplace(key,std::move(b));
+   UnityApi::MarkEngagedObject(root);
    SyncBindingDisplayParent(bindings.at(key));
     Log("[EFFECT-ATTACHMENT-BIND] package=%s effect=%s part=%s bone=%s owner=%p scope=%s renderers=%zu targetRenderer=%s path=%s",p.id.c_str(),e.id.c_str(),e.part.c_str(),e.bone.c_str(),root,FullResourceReload::liveUIModels.count(root)?"ui":"model-part",bindings.at(key).renderers.size(),e.rendererPath.c_str(),OwnerPath(root).c_str());
   }catch(const std::exception& error){Log("[EFFECT-ATTACHMENT-GAP] package=%s effect=%s reason=%s previousInstanceRetained=1",p.id.c_str(),e.id.c_str(),error.what());}
@@ -271,26 +368,37 @@ void Reload(const std::string& package,const EffectAttachment& effect){
  Log("[EFFECT-ATTACHMENT-RELOAD] package=%s effect=%s key=%s modelRebuilds=0",package.c_str(),effect.id.c_str(),effect.native->key.c_str());
 }
 void OwnerReleasing(void* root) noexcept {
- if(!root)return;pendingOwners.erase(root);retryOwners.erase(root);if(!RuntimeShapes::Main())return;FullResourceReload::ForgetControlledClone(root);
- try{for(auto it=bindings.begin();it!=bindings.end();)if(it->second.owner.Get()==root){Release(it->second);it=bindings.erase(it);}else ++it;
-  if(RuntimeShapes::Alive(root)&&!RuntimeMaterials::bound.empty())for(const auto& renderer:FullResourceReload::Components(root))RuntimeMaterials::Forget(renderer.Get());
+ if(!root)return;pendingOwners.erase(root);retryOwners.erase(root);if(bindings.empty()||!RuntimeShapes::Main())return;
+ try{
+  auto containsSafe=[&](void* child) noexcept -> bool {
+   if(!child)return false;
+   if(child==root)return true;
+   try{return FullResourceReload::RootContains(root,child);}catch(...){return false;}
+  };
+  for(auto it=bindings.begin();it!=bindings.end();){
+   void* o=it->second.owner.Get();
+   if(o==root||!RuntimeShapes::Alive(o)||containsSafe(o)){Release(it->second,/*detachAnchors=*/true);it=bindings.erase(it);}
+   else ++it;
+  }
  }catch(const std::exception& e){Log("[EFFECT-ATTACHMENT-GAP] ownerRelease=%s",e.what());}
 }
 void Frame(){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectFrame);
+ if(RuntimeControls::panel.modsHidden&&!reloadPending.load(std::memory_order_relaxed)&&
+    revision==RuntimeControls::revision&&bindings.empty()&&pendingOwners.empty())return;
  bool diskReload=false,forceDiskReload=false;
- if(reloadPending.load()){std::lock_guard<std::mutex> lock(reloadMutex);if(reloadPending.exchange(false)){standalone=std::move(pendingStandalone);overrides.clear();diskEffects=std::move(pendingEffects);pendingEffects.clear();diskReload=true;forceDiskReload=pendingForceReload;pendingForceReload=false;needed=false;for(const auto& p:*standalone)needed|=HasMountEffects(Effects(p));for(const auto& p:diskEffects)needed|=HasMountEffects(p.second);if(forceDiskReload)for(auto& b:bindings){b.second.failed=false;if(b.second.mount)b.second.mount->failed.clear();if(b.second.generation&&b.second.generation->phase==Native::Phase::Rejected)b.second.generation->retryRequested=true;}PublishPrefabReplacements();}}
+ if(reloadPending.load()){std::lock_guard<std::mutex> lock(reloadMutex);if(reloadPending.exchange(false)){standalone=std::move(pendingStandalone);overrides.clear();diskEffects=std::move(pendingEffects);pendingEffects.clear();diskReload=true;forceDiskReload=pendingForceReload;pendingForceReload=false;needed=false;for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));for(const auto& p:diskEffects)if(!RuntimeControls::disabledAppearanceMods.count(p.first))needed|=HasMountEffects(p.second);if(forceDiskReload)for(auto& b:bindings){b.second.failed=false;if(b.second.mount)b.second.mount->failed.clear();if(b.second.generation&&b.second.generation->phase==Native::Phase::Rejected)b.second.generation->retryRequested=true;}PublishPrefabReplacements();}}
   bool controlsChanged=revision!=RuntimeControls::revision;
- if(controlsChanged){revision=RuntimeControls::revision;if(!diskReload)overrides.clear();needed=false;if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p))needed|=HasMountEffects(Effects(p));if(standalone)for(const auto& p:*standalone)needed|=HasMountEffects(Effects(p));PublishPrefabReplacements();}
+ if(controlsChanged){revision=RuntimeControls::revision;if(!diskReload)overrides.clear();needed=false;if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p)&&!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));if(standalone)for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));PublishPrefabReplacements();}
  bool sourceChanged=controlsChanged||diskReload;bool definitionsChanged=false;
  if(sourceChanged||!stampsInitialized){auto next=CaptureStamps();definitionsChanged=!stampsInitialized||next!=activeStamps;activeStamps=std::move(next);stampsInitialized=true;}
  bool reconcileAll=definitionsChanged||(diskReload&&forceDiskReload);
- if(!needed&&bindings.empty()&&!sourceChanged){pendingOwners.clear();return;}if(!Native::enabled||!RuntimeShapes::Main())return;
+ if(!needed&&bindings.empty()){pendingOwners.clear();retryOwners.clear();return;}if(!Native::enabled||!RuntimeShapes::Main())return;
  if(reconcileAll){
   // Capture exact owners before removing obsolete bindings: replacing an
   // attachment ID must still allow the new declaration to bind that root.
   auto owners=ReconcileOwners();
-  for(auto it=bindings.begin();it!=bindings.end();){bool exists=false;for(const auto& p:*standalone)exists|=p.id==it->second.package&&DeclaresMount(p,it->second.id);if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p))exists|=p.id==it->second.package&&DeclaresMount(p,it->second.id);if(!exists){Release(it->second);it=bindings.erase(it);}else ++it;}
+  for(auto it=bindings.begin();it!=bindings.end();){bool exists=false;if(!RuntimeControls::disabledAppearanceMods.count(it->second.package)){for(const auto& p:*standalone)exists|=p.id==it->second.package&&DeclaresMount(p,it->second.id);if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p))exists|=p.id==it->second.package&&DeclaresMount(p,it->second.id);}if(!exists){Release(it->second);it=bindings.erase(it);}else ++it;}
   pendingOwners.clear();retryOwners.clear();for(auto& owner:owners)ModelReadyDetails(owner.second.Get(),forceDiskReload);reconcileClock=NativeBundle::Clock();
   if(forceDiskReload){for(auto& row:bindings){auto& b=row.second;Log("[EFFECT-ATTACHMENT-STATE] package=%s effect=%s owner=%p parent=%p renderers=%zu instance=%p failed=%d desiredDefault=%d",b.package.c_str(),b.id.c_str(),b.owner.Get(),b.parent.Get(),b.renderers.size(),b.instance?b.instance->object.Get():nullptr,int(b.failed),int(b.attachment.autoplay));
     if(b.instance){Native::Observation::Capture(*b.instance,"after-F10");b.instance->observationClock=NativeBundle::Clock();b.instance->observationStep=0;}}}
@@ -304,17 +412,29 @@ void Frame(){
  // missing bindings against tracked game-owned models; never query the scene.
  if(!retryOwners.empty()&&NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry)if(RuntimeShapes::Alive(owner.first))ModelReadyDetails(owner.first,false);}
  if(bindings.empty())return;performance.hit=true;auto clock=NativeBundle::Clock();std::set<Native::Generation*> stepped;++cleanupTick;
- const bool shown=active&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping;
+ const bool shown=active&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping&&
+                  !RuntimeControls::SuspendForVideoCg()&&!RuntimeStage::IsInLoadingOrTransition();
+ const ULONGLONG frameNow=GetTickCount64();
  for(auto it=bindings.begin();it!=bindings.end();){auto& b=it->second;
   const EiemVariables* values=RuntimeControls::variables.count(b.package)?&RuntimeControls::EffectiveValues(b.package):nullptr;
   bool desired=shown&&(!values||!values->count(b.variable)?b.attachment.autoplay:values->at(b.variable)>=.5);
   bool visible=false;
   if(!desired&&!b.instance&&(std::get<2>(it->first)>>4)%64!=cleanupTick%64){++it;continue;}
   auto owner=b.owner.Get();bool ownerAlive=RuntimeShapes::Alive(owner);
-  if(!ownerAlive||!RuntimeShapes::Alive(b.parent.Get())){if(ownerAlive)retryOwners[owner]=Ref::Make(owner,true);else FullResourceReload::ForgetControlledClone(reinterpret_cast<void*>(std::get<2>(it->first)));Release(b);it=bindings.erase(it);continue;}
+  if(!ownerAlive||!RuntimeShapes::Alive(b.parent.Get())){if(ownerAlive)retryOwners[owner]=Ref::Make(owner,true);else FullResourceReload::ForgetControlledClone(reinterpret_cast<void*>(std::get<2>(it->first)));Release(b,true);it=bindings.erase(it);continue;}
   // The game's scene cleanup can retire an unmanaged effect independently of
-  // its model. A strong managed handle does not keep the Unity object alive.
-  if(b.instance&&(!RuntimeShapes::Alive(b.instance->object.Get())||!Native::ActiveSelf(b.instance->object.Get()))){Stop(b);b.failed=false;b.changed=true;Log("[EFFECT-ATTACHMENT-RECOVER] package=%s effect=%s owner=%p reason=clone-retired-or-disabled",b.package.c_str(),b.id.c_str(),b.owner.Get());}
+  // its model. Back off if a game script repeatedly disables the clone to avoid
+  // an infinite per-frame destroy/recreate storm.
+  if(b.instance&&(!RuntimeShapes::Alive(b.instance->object.Get())||!Native::ActiveSelf(b.instance->object.Get()))){
+   Stop(b,false);
+   ++b.recoverCount;
+   const ULONGLONG delayMs=(b.recoverCount>=4)?3000ULL:(ULONGLONG(b.recoverCount)*250ULL);
+   b.recoverCooldownUntil=frameNow+delayMs;
+   if(b.recoverCount>=10)b.failed=true;
+   else b.changed=true;
+   if(b.recoverCount<=4)Log("[EFFECT-ATTACHMENT-RECOVER] package=%s effect=%s owner=%p attempt=%u backoffMs=%llu reason=clone-retired-or-disabled",
+       b.package.c_str(),b.id.c_str(),b.owner.Get(),b.recoverCount,(unsigned long long)delayMs);
+  }
   void* layerSourceGo=nullptr;
   if(b.rendererGos.size()!=b.renderers.size())CacheRendererGos(b);
   for(size_t ri=0;ri<b.renderers.size();++ri){
@@ -329,7 +449,29 @@ void Frame(){
    if(RuntimeShapes::ActiveInHierarchy(goPtr)){visible=true;layerSourceGo=goPtr;break;}
   }
   desired&=visible;
-  if(!desired){Stop(b);++it;continue;}
+  if(!desired){
+   Stop(b,/*playStopAudio=*/shown);
+   b.recoverCount=0;b.recoverCooldownUntil=0;
+   // Release effect Generation pins after 15s hidden (or immediately on F11) so
+   // hidden outfits' effect AssetBundles and gameLeases are evicted from VRAM.
+   if(b.generation){
+    const ULONGLONG now=GetTickCount64();
+    if(!b.hiddenAt)b.hiddenAt=now;
+    if(RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping||(now-b.hiddenAt>=15000)){
+     --b.generation->externalPins;
+     b.generation.reset();
+     b.hiddenAt=0;
+     b.changed=true;
+     Native::nativeWork=true;
+    }
+   }
+   ++it;continue;
+  }
+  b.hiddenAt=0;
+  if(!b.generation){
+   try{b.generation=Acquire(b.attachment.native,b.contextPath);b.changed=true;}
+   catch(const std::exception& e){b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] reacquire=%s",e.what());++it;continue;}
+  }
   auto& g=*b.generation;if(!b.failed&&g.phase!=Native::Phase::Ready&&(g.phase!=Native::Phase::Rejected||g.retryRequested)&&stepped.insert(&g).second){try{
     if(g.phase==Native::Phase::Rejected){
      // F10 may retry identical content only after all prior native requests and
@@ -340,10 +482,32 @@ void Frame(){
     }
     while(g.phase!=Native::Phase::Rejected&&NativeBundle::Ms(clock)<1.&&Native::Step(g))if(g.phase==Native::Phase::Ready){Log("[EFFECT-ATTACHMENT-READY] key=%s prepareMs=%.3f",g.manifest->key.c_str(),NativeBundle::Ms(g.clock));break;}}
    catch(const std::exception& e){g.phase=Native::Phase::Rejected;g.retryRequested=false;g.failure=e.what();b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] prepare=%s previousInstanceRetained=1",e.what());}}
-  if(!b.failed&&g.phase==Native::Phase::Ready&&(b.changed||!b.instance||b.instance->generation!=b.generation))try{if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;++b.generation->externalPins;Stop(b);b.instance=std::move(next);if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;Log("[EFFECT-ATTACHMENT-PLAY] package=%s effect=%s owner=%p layer=%d particles=%zu readyToPlayMs=%.3f modelRebuilds=0",b.package.c_str(),b.id.c_str(),b.owner.Get(),b.instance->layer,b.instance->particles.size(),NativeBundle::Ms(clock));}
+  if(!b.failed&&g.phase==Native::Phase::Ready&&(b.changed||!b.instance||b.instance->generation!=b.generation)&&
+     (!b.recoverCooldownUntil||frameNow>=b.recoverCooldownUntil))try{
+   const bool firstStart=!b.instance;
+   if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;Stop(b,false);++b.generation->externalPins;b.instance=std::move(next);if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;b.recoverCooldownUntil=0;
+   if((firstStart&&!b.attachment.audioSpawn.empty())||!b.attachment.audioLoop.empty()){
+    std::array<float,3> pos{};
+    const bool hasPos=TryGetEffectWorldPos(b,pos);
+    if(firstStart&&!b.attachment.audioSpawn.empty())
+     RuntimeAudio::TriggerAudio(b.package,b.attachment.audioSpawn,1.f,1.f,hasPos?&pos:nullptr);
+    if(!b.attachment.audioLoop.empty()){
+     b.audioLoopKey=nextEffectAudioKey++;
+     RuntimeAudio::StartEffectLoop(b.audioLoopKey,b.package,b.attachment.audioLoop,hasPos?&pos:nullptr);
+    }
+   }
+   Log("[EFFECT-ATTACHMENT-PLAY] package=%s effect=%s owner=%p layer=%d particles=%zu readyToPlayMs=%.3f modelRebuilds=0",b.package.c_str(),b.id.c_str(),b.owner.Get(),b.instance->layer,b.instance->particles.size(),NativeBundle::Ms(clock));
+  }
    catch(const std::exception& e){b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] play=%s previousInstanceRetained=1",e.what());}
-  if(b.instance&&!b.failed)try{SyncBindingDisplayParent(b);Native::FollowLayer(*b.instance,layerSourceGo);Native::Observation::Tick(*b.instance);}catch(const std::exception& e){b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] layer=%s previousInstanceRetained=1",e.what());}
+  if(b.instance&&!b.failed)try{
+   SyncBindingDisplayParent(b);Native::FollowLayer(*b.instance,layerSourceGo);Native::Observation::Tick(*b.instance);
+   if(b.audioLoopKey){
+    std::array<float,3> pos{};
+    if(TryGetEffectWorldPos(b,pos))RuntimeAudio::UpdateEffectLoopPos(b.audioLoopKey,pos);
+   }
+  }catch(const std::exception& e){b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] layer=%s previousInstanceRetained=1",e.what());}
   ++it;
  }
 }
 }
+} // namespace Entry

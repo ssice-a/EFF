@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 // Optional read-only observation of the game's own capture eligibility test.
 // This never forces completion, writes a Mesh, or supplies alternate geometry.
 namespace CaptureObservation {
@@ -58,3 +59,4 @@ void InstallOptional(void** assemblies, size_t count) {
   } catch (const std::exception& error) { Log("[CAPTURE-OBSERVATION] optional-install-failed=%s resourceSubmissionUnaffected=1", error.what()); }
 }
 }
+} // namespace Entry

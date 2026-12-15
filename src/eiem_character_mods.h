@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_resource_directory.h"
 #include "eiem_control_program.h"
+#include "eiem_string_util.h"
 #include <string_view>
 
 namespace EiemCharacterMods {
@@ -40,23 +41,10 @@ inline const char* CategoryLabel(Category cat,bool english) noexcept {
   return english?"Other":u8"其它";
 }
 inline std::string LowerAscii(std::string_view text) {
-  std::string out(text.size(),'\0');
-  for(size_t i=0;i<text.size();++i){
-    const unsigned char c=static_cast<unsigned char>(text[i]);
-    out[i]=(c>='A'&&c<='Z')?char(c-'A'+'a'):char(c);
-  }
-  return out;
+  return EiemStringUtil::LowerAscii(text);
 }
 inline std::string ShortCharacterCode(std::string_view id) {
-  auto low=LowerAscii(id);
-  if(low.size()>5&&low.compare(0,4,"chr_")==0){
-    const auto sep=low.find('_',4);
-    if(sep!=low.npos&&sep>4&&std::all_of(low.begin()+4,low.begin()+sep,[](char c){return c>='0'&&c<='9';})){
-      auto code=low.substr(sep+1);
-      if(!code.empty())return code;
-    }
-  }
-  return low;
+  return EiemStringUtil::ShortCharacterCode(id);
 }
 struct OperatorNameEntry { const char* code; const char* zh; const char* en; };
 inline constexpr OperatorNameEntry kKnownOperators[]={
@@ -96,6 +84,7 @@ inline constexpr OperatorNameEntry kKnownOperators[]={
   {"jsspsi",  u8"祀",          "Si"},
   {"minghe",  u8"明河",        "Argent Flow"},
   {"purrche", u8"噗切娜",      "Purrchena"},
+  {"mimino",  u8"米米诺",      "Mimino"},
   {"sweetpie",u8"小刻",        "Kay"},
 };
 inline const char* KnownOperatorName(std::string_view id,bool english) noexcept {
@@ -139,15 +128,25 @@ inline std::string TargetDisplayLabel(const std::string& id,bool english,
     return typeLbl?(std::string(typeLbl)+" · "+id):id;
   }
   if(IsNpcId(id)){
-    const auto live=findLive(id);
-    return !live.empty()?(live+" ("+id+")"):("NPC · "+id);
+    if(auto live=findLive(id);!live.empty())return live+" ("+id+")";
+    if(id.size()>3&&id[id.size()-3]=='_'&&
+       std::isdigit(static_cast<unsigned char>(id[id.size()-2]))&&
+       std::isdigit(static_cast<unsigned char>(id[id.size()-1]))){
+      if(auto live=findLive(id.substr(0,id.size()-3));!live.empty())return live+" ("+id+")";
+    }
+    return "NPC · "+id;
   }
-  if(const char* known=KnownOperatorName(id,english))return std::string(known)+" ("+id+")";
   const auto shortCode=ShortCharacterCode(id);
+  // Keep explicit M/F gender distinction for Endministrator (live table calls both "管理员").
+  if(shortCode=="endminf"||shortCode=="endminm"){
+    if(const char* known=KnownOperatorName(id,english))return std::string(known)+" ("+id+")";
+  }
+  // Prefer live game-table localized names over static fallback so updates/renames/languages need zero maintenance.
   if(auto live=findLive(id);!live.empty())return live+" ("+id+")";
   if(shortCode!=id){
     if(auto live=findLive(shortCode);!live.empty())return live+" ("+id+")";
   }
+  if(const char* known=KnownOperatorName(id,english))return std::string(known)+" ("+id+")";
   return id;
 }
 
@@ -166,6 +165,15 @@ inline std::string Character(std::string_view path) {
       auto end=path.find('/',family+1);
       auto code=path.substr(family+1,end==path.npos?end:end-family-1);
       if(end!=path.npos&&valid(code)&&code.compare(0,3,"wpn")!=0)return std::string(code);
+    }
+  }
+  constexpr std::string_view majorNpc="/entity/npc/major/";
+  if(auto start=path.find(majorNpc);start!=path.npos){
+    auto family=path.find('/',start+majorNpc.size());
+    if(family!=path.npos){
+      auto end=path.find('/',family+1);
+      auto code=path.substr(family+1,end==path.npos?end:end-family-1);
+      if(end!=path.npos&&valid(code))return "npc_major_"+std::string(code);
     }
   }
   const auto endsWith=[](std::string_view text,std::string_view suffix){
@@ -248,6 +256,41 @@ inline std::string AppearanceTarget(std::string_view path) {
   return Weapon(path);
 }
 
+// Extract canonical body-type folder directly from Endfield logical asset paths
+// (zero hardcoded character lists):
+//   .../entity/actor/<body_type>/<code?>/...
+//   .../entity/npc/major/<body_type>/<code?>/...
+//   .../entity/npc/pedestrain|pedestrian/<body_type>/...
+//   .../npc/animation/humanoid/<body_type>/...
+//   .../skeletalmorphcfg/<body_type>/...
+inline std::string BodyType(std::string_view rawPath) {
+  if(rawPath.empty())return {};
+  std::string path=LowerAscii(rawPath);
+  std::replace(path.begin(),path.end(),'\\','/');
+  auto extractAfter=[&](std::string_view marker)->std::string {
+    const auto pos=path.find(marker);
+    if(pos==std::string::npos)return {};
+    const auto start=pos+marker.size();
+    const auto end=path.find_first_of("/.",start);
+    const auto seg=path.substr(start,end==std::string::npos?end:end-start);
+    if(seg.size()<2||seg.size()>24)return {};
+    if(!std::all_of(seg.begin(),seg.end(),[](char c){return c>='a'&&c<='z';}))return {};
+    if(seg=="common"||seg=="models"||seg=="materials"||seg=="textures"||seg=="prefabs")return {};
+    return seg;
+  };
+  for(std::string_view marker:{
+      std::string_view("/entity/actor/"),
+      std::string_view("/entity/npc/major/"),
+      std::string_view("/entity/npc/pedestrain/"),
+      std::string_view("/entity/npc/pedestrian/"),
+      std::string_view("/npc/animation/humanoid/"),
+      std::string_view("/skeletalmorphcfg/")}){
+    if(auto bt=extractAfter(marker);!bt.empty())return bt;
+  }
+  if(path.find("/npc/animation/generic/")!=std::string::npos)return "generic";
+  return {};
+}
+
 inline bool IsUiPath(std::string_view path) {
   const auto low=LowerAscii(path);
   return low.find("/ui/")!=low.npos||low.find("/uiprefab")!=low.npos||
@@ -276,8 +319,25 @@ inline bool HasAdditive(const Package& package,const Rule& rule) {
   });
 }
 
+inline bool ModDisabledByAppearance(const Choices& choices,const Package& package) {
+  if(choices.empty())return false;
+  bool hasAppearanceTarget=false;
+  for(const auto& [identity,ruleId]:package.targetIndex){
+    auto ruleIt=package.rules.find(ruleId);
+    if(ruleIt==package.rules.end()||!ReplacesAppearance(package,ruleIt->second))continue;
+    const auto target=AppearanceTarget(identity.path);
+    if(target.empty())continue;
+    hasAppearanceTarget=true;
+    auto ch=choices.find(target);
+    if(ch==choices.end()||ch->second==package.id)return false;
+  }
+  return hasAppearanceTarget;
+}
+
 inline bool AllowsTarget(const Choices& choices,const Identity& target,const Package& package,const Rule& rule) {
-  return AllowsBase(choices,target,package.id)||HasAdditive(package,rule);
+  if(AllowsBase(choices,target,package.id))return true;
+  if(!HasAdditive(package,rule))return false;
+  return !ModDisabledByAppearance(choices,package);
 }
 
 struct Member {size_t package;bool appearance=false,additive=false;};
@@ -329,12 +389,15 @@ inline Groups Build(const std::vector<Package>& packages) {
         std::any_of(p.program->rigProfiles.begin(),p.program->rigProfiles.end(),[](const auto& r){return r.global;})||
         std::any_of(p.program->stages.begin(),p.program->stages.end(),[](const auto& kv){return kv.second.global;})||
         std::any_of(p.program->actorSlots.begin(),p.program->actorSlots.end(),[](const auto& kv){return kv.second.global;})||
-        std::any_of(p.program->actorPrefabs.begin(),p.program->actorPrefabs.end(),[](const auto& kv){return kv.second.global;}));
+        std::any_of(p.program->actorPrefabs.begin(),p.program->actorPrefabs.end(),[](const auto& kv){return kv.second.global;})||
+        std::any_of(p.program->actorPools.begin(),p.program->actorPools.end(),[](const auto& ap){return ap.global;})||
+        std::any_of(p.program->anchors.begin(),p.program->anchors.end(),[](const auto& kv){return kv.second.global;}));
     const bool hasLocalStages=p.program&&(
         std::any_of(p.program->stages.begin(),p.program->stages.end(),[](const auto& kv){return !kv.second.global;})||
         !p.program->externalStages.empty());
     if(p.program&&(!p.program->dissolves.empty()||!p.program->surfaces.empty()||!p.program->globalCloths.empty()||
         !p.program->globalBonePoses.empty()||hasGlobalStageTemplates||p.program->hasActionsHostUi||
+        std::any_of(p.program->rendererRules.begin(),p.program->rendererRules.end(),[](const auto& rule){return rule.global;})||
         std::any_of(p.program->faceRules.begin(),p.program->faceRules.end(),[](const auto& rule){return rule.global;})))
       memberships.emplace(GlobalRules,Member{i});
     if(p.program&&(hasLocalStages||
@@ -376,8 +439,33 @@ inline bool Available(const Groups& groups,const std::vector<Package>& packages,
 
 inline Choices Available(const Groups& groups,const std::vector<Package>& packages,const Choices& choices) {
   Choices available;
-  for(const auto& [character,mod]:choices)
-    if(Available(groups,packages,character,mod))available.emplace(character,mod);
+  for(const auto& [character,mod]:choices) {
+    if(Available(groups,packages,character,mod)) {
+      available.emplace(character,mod);
+      continue;
+    }
+    // Fallback when game install or Mod folder was moved: if saved choice was
+    // "<authorId>_INSTANCE_<oldHash>" and exactly one appearance Mod in this
+    // group matches <authorId>, seamlessly resolve to its current instance ID.
+    if(!character.empty() && !mod.empty()) {
+      auto group=groups.find(character);
+      if(group!=groups.end()) {
+        const auto pos=mod.find("_INSTANCE_");
+        const auto authorKey=pos!=std::string::npos?mod.substr(0,pos):mod;
+        const std::string* uniqueId=nullptr;
+        size_t matches=0;
+        for(const auto& member:group->second.members) {
+          if(!member.appearance)continue;
+          const auto& pkg=packages.at(member.package);
+          if(DeclaredId(pkg)==authorKey) {
+            uniqueId=&pkg.id;
+            ++matches;
+          }
+        }
+        if(matches==1 && uniqueId) available.emplace(character,*uniqueId);
+      }
+    }
+  }
   return available;
 }
 
@@ -385,14 +473,26 @@ inline Choices ReadChoices(const std::filesystem::path& path) {
   std::ifstream input(path,std::ios::binary);
   if(!input)return {};
   std::string line;
-  Require(bool(std::getline(input,line))&&Trim(line)=="[Appearance]","invalid appearance settings section");
+  bool firstLine=true,seenHeader=false;
+  while(std::getline(input,line)){
+    if(firstLine){
+      firstLine=false;
+      if(line.size()>=3&&uint8_t(line[0])==0xEF&&uint8_t(line[1])==0xBB&&uint8_t(line[2])==0xBF)
+        line.erase(0,3);
+    }
+    line=Trim(line);
+    if(line.empty()||line[0]==';'||line[0]=='#')continue;
+    Require(line=="[Appearance]","invalid appearance settings section");
+    seenHeader=true;break;
+  }
+  Require(seenHeader,"invalid appearance settings section");
   Choices choices;
   while(std::getline(input,line)){
     line=Trim(line);
-    if(line.empty())continue;
+    if(line.empty()||line[0]==';'||line[0]=='#')continue;
     auto separator=line.find('=');
     Require(separator!=line.npos,"invalid appearance setting");
-    auto character=line.substr(0,separator),mod=line.substr(separator+1);
+    auto character=Trim(line.substr(0,separator)),mod=Trim(line.substr(separator+1));
     Require(Identifier(character)&&(mod.empty()||Identifier(mod))&&choices.emplace(character,mod).second,
       "invalid or duplicate appearance setting");
   }

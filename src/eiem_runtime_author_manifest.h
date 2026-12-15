@@ -53,6 +53,7 @@ struct Manifest {
   bool inlineControls = true;
   EiemCustomGui::Declaration customGui;
   bool standalone=false, functional=false;
+  std::vector<std::string> requiresMods;
 };
 
 inline void ResourcePath(const std::string& value) {
@@ -196,8 +197,15 @@ inline Manifest Read(const std::filesystem::path& root,
 
   auto mod = index.find("Mod");
   Require(mod != index.end(), "format 3 Mod section absent");
-  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version", "assembly_version"});
+  Keys(*mod->second, {"format", "id"}, {"controls", "key_switch_enabled", "type", "gui_script", "gui_key", "gui_enabled", "script_version", "assembly_version", "requires"});
   const unsigned scriptVersion = EiemControlProgram::ReadScriptVersion(mod->second->values);
+  if (auto reqIt = mod->second->values.find("requires"); reqIt != mod->second->values.end() && !reqIt->second.empty()) {
+    std::set<std::string> seenReq;
+    for (const auto& token : Split(reqIt->second)) {
+      Require(Identifier(token), "invalid Mod requires id: " + token);
+      if (seenReq.insert(token).second) result.requiresMods.push_back(token);
+    }
+  }
   const auto assemblyField=mod->second->values.find("assembly_version");
   const bool compactAssembly=assemblyField!=mod->second->values.end()&&assemblyField->second=="1";
   Require(assemblyField==mod->second->values.end()||assemblyField->second=="0"||assemblyField->second=="1",
@@ -283,9 +291,12 @@ inline Manifest Read(const std::filesystem::path& root,
       if(values.count("author"))resource.author=values.at("author");
       isResource = true;
     } else if (Begins(section.id, "Material")) {
-      Keys(section, {"path"}, {"source.path", "source.asset", "source.prefab"}, {"texture."});
+      Keys(section, result.functional ? std::initializer_list<const char*>{} : std::initializer_list<const char*>{"path"},
+           {"path", "source.path", "source.asset", "source.prefab"}, {"texture."});
       resource.kind = 2;
-      resource.path = values.at("path");
+      if(values.count("path"))resource.path = values.at("path");
+      Require(result.functional || !resource.path.empty(),
+              "Material path is required: " + section.id);
       Require(values.count("source.path") == values.count("source.asset"),
               "Material source identity is incomplete: " + section.id);
       if(values.count("source.path"))resource.source = Source(values, "source.");
@@ -318,7 +329,8 @@ inline Manifest Read(const std::filesystem::path& root,
         Require(values.count("source.path") && values.count("source.asset"), "Texture source identity is incomplete");
         resource.source = Source(values, "source.");
       }
-      Require(!resource.path.empty() || (!resource.source.path.empty() && !resource.source.asset.empty()),
+      Require(!resource.path.empty() || (!resource.source.path.empty() && !resource.source.asset.empty()) ||
+              (result.functional && !resource.dds.empty()),
               "DDS Texture requires a logical source template");
       Require(!resource.dds.empty()||resource.path.empty(),"Texture scaffold without DDS is not a game logical reference");
       if(resource.dds.empty())for(const auto* setting:{"linear","filter","wrap","aniso","mip_bias"})

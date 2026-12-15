@@ -6,7 +6,7 @@ for /f "usebackq tokens=*" %%i in (`"%shape_vswhere%" -latest -products * -requi
 call tools\build_imgui.cmd
 if errorlevel 1 exit /b 1
 if not exist bin\resource-directory-entry mkdir bin\resource-directory-entry
-cl /nologo /utf-8 /O2 /MD /EHsc /std:c++17 /Ideps\minhook_lib\include /Fo"bin\resource-directory-entry\entry_reload_observation_smoke.obj" tools\diagnostics\entry_reload_observation_smoke.cpp deps\minhook_lib\lib\libMinHook.x64.lib /Fe"bin\resource-directory-entry\entry_reload_observation_smoke.exe" /link bcrypt.lib user32.lib
+cl /nologo /Isrc /Isrc\legacy /Isrc\probes /utf-8 /O2 /MD /EHsc /std:c++17 /Ideps\minhook_lib\include /Fo"bin\resource-directory-entry\entry_reload_observation_smoke.obj" tools\diagnostics\entry_reload_observation_smoke.cpp deps\minhook_lib\lib\libMinHook.x64.lib /Fe"bin\resource-directory-entry\entry_reload_observation_smoke.exe" /link bcrypt.lib user32.lib
 set "shape_result=%errorlevel%"
 popd
 exit /b %shape_result%

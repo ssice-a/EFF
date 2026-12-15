@@ -1,6 +1,6 @@
-#include "../../src/eiem_resource_compiler.h"
-#include "../../src/eiem_compiled_mod_writer.h"
-#include "../../src/eiem_compiled_mod_store.h"
+#include "../../src/legacy/eiem_resource_compiler.h"
+#include "../../src/legacy/eiem_compiled_mod_writer.h"
+#include "../../src/legacy/eiem_compiled_mod_store.h"
 #include <iostream>
 using namespace EiemCompiledModWriter;
 std::string SerializedAuthorFolder(const Bytes& manifest){

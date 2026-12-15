@@ -8,6 +8,7 @@
 // compiler and demand loader use this before the game creates any components.
 namespace EiemPhysicsInput {
 using namespace EiemNativeInput;
+using EiemNativeInput::Vector3;
 constexpr const char* structure="EFF_NEW_BONE_CLOTH/path+trs+mesh-consumers+native-templates/le64";
 constexpr const char* experimentalStructure="EFF_CLOTH/path+trs+mesh-parts+selection+native-templates/le64";
 struct Reader {

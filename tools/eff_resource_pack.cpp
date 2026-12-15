@@ -1,9 +1,9 @@
-#include "../src/eiem_resource_compiler.h"
-#include "../src/eiem_compiled_mod_writer.h"
-#include "../src/eiem_prepared_prefab_compiler.h"
-#include "../src/eiem_prepared_export_carryover.h"
-#include "../src/eiem_compiled_object_merge.h"
-#include "../src/eiem_effect_author_update.h"
+#include "../src/legacy/eiem_resource_compiler.h"
+#include "../src/legacy/eiem_compiled_mod_writer.h"
+#include "../src/legacy/eiem_prepared_prefab_compiler.h"
+#include "../src/legacy/eiem_prepared_export_carryover.h"
+#include "../src/legacy/eiem_compiled_object_merge.h"
+#include "../src/legacy/eiem_effect_author_update.h"
 #include "eff_author_sources.h"
 #include <iostream>
 #include <thread>

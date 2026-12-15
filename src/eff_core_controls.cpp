@@ -1,0 +1,37 @@
+// TU1: Zero-IL2CPP Core Controls, INI Grammar, Directory & Preferences.
+// Archived into bin/eff_core.lib for standalone unit tests and linked into eff.dll.
+#define _CRT_SECURE_NO_WARNINGS
+#define NOMINMAX
+#define EIEM_IMPL_CORE_CONTROLS 1
+
+#include "eiem_string_util.h"
+#include "eiem_file_identity.h"
+#include "eiem_file_io.h"
+#include "eiem_keys.h"
+#include "eiem_version.h"
+#include "eiem_package_protocol.h"
+#include "eiem_expression.h"
+#include "eiem_renderer_query.h"
+#include "eiem_control_render_rules.h"
+#include "eiem_rig_profile.h"
+#include "eiem_control_program.h"
+#include "eiem_author_control_metadata.h"
+#include "eiem_author_controls_ini.h"
+#include "eiem_author_material_edits.h"
+#include "eiem_author_resource_metadata.h"
+#include "eiem_author_transform_hierarchy.h"
+#include "eiem_custom_gui.h"
+#include "eiem_effect_native_types.h"
+#include "eiem_mod_directory.h"
+#include "eiem_resource_directory.h"
+#include "eiem_runtime_author_manifest.h"
+#include "eiem_runtime_author_directory.h"
+#include "eiem_character_mods.h"
+#include "eiem_composed_package.h"
+#include "eiem_target_mod_precedence.h"
+#include "eiem_global_settings.h"
+#include "eiem_mod_key_settings.h"
+#include "eiem_entry_settings.h"
+#include "eiem_entry_preferences.h"
+#include "eiem_load_performance.h"
+#include "eiem_model_pool_discard.h"

@@ -17,17 +17,6 @@ inline std::string Scoped(uint64_t scope,const std::string& name){
   while(result.size()<base.size())result+=hex.substr(0,std::min(hex.size(),base.size()-result.size()));
   return result+suffix;
 }
-inline Names Collect(uint64_t scope,const std::vector<View>& inputs) {
-  Require(scope!=0,"native generation identity scope absent");
-  Names names;
-  for(const auto& input:inputs){Require(bool(input),"native generation input absent");
-    EiemNativeRandomAccess::Reader reader(input->Size(),[input](size_t at,unsigned char* out,size_t n){
-      Require(input->ReadAt(at,out,n)==n,"native generation input truncated");});
-    for(const auto& member:reader.directory.members){
-      names.emplace(member.name,Scoped(scope,member.name));
-    }
-  }return names;
-}
 struct PathNames {
   const Names& exact;
   std::map<std::string,const std::string*> folded;
@@ -39,6 +28,26 @@ struct PathNames {
     auto fallback=folded.find(Lower(name));return fallback==folded.end()?nullptr:fallback->second;
   }
 };
+#if defined(EIEM_SPLIT_TU_BUILD) && !defined(EIEM_IMPL_NATIVE_DEMAND)
+Names Collect(uint64_t scope,const std::vector<View>& inputs);
+ScriptPreloads CollectScriptPreloads(const std::vector<View>& inputs);
+View Isolate(const View& input,const PathNames& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={});
+#else
+#if defined(EIEM_SPLIT_TU_BUILD)
+Names Collect(uint64_t scope,const std::vector<View>& inputs) {
+#else
+inline Names Collect(uint64_t scope,const std::vector<View>& inputs) {
+#endif
+  Require(scope!=0,"native generation identity scope absent");
+  Names names;
+  for(const auto& input:inputs){Require(bool(input),"native generation input absent");
+    EiemNativeRandomAccess::Reader reader(input->Size(),[input](size_t at,unsigned char* out,size_t n){
+      Require(input->ReadAt(at,out,n)==n,"native generation input truncated");});
+    for(const auto& member:reader.directory.members){
+      names.emplace(member.name,Scoped(scope,member.name));
+    }
+  }return names;
+}
 inline std::string Path(std::string value,const PathNames& names){
   for(size_t begin=0;begin<value.size();){auto end=value.find_first_of("/\\",begin);if(end==value.npos)end=value.size();
     auto token=value.substr(begin,end-begin);
@@ -57,7 +66,11 @@ inline bool RemapStream(const Type& type,Value& value,const PathNames& names,boo
     if(before!=after){SetString(type,value,after);changed=true;}}
   for(auto& child:value.children)changed=RemapStream(type,child,names,stream)||changed;return changed;
 }
+#if defined(EIEM_SPLIT_TU_BUILD)
+ScriptPreloads CollectScriptPreloads(const std::vector<View>& inputs){
+#else
 inline ScriptPreloads CollectScriptPreloads(const std::vector<View>& inputs){
+#endif
   ScriptPreloads result;
   for(const auto& input:inputs){
     EiemNativeRandomAccess::Reader reader(input->Size(),[input](size_t at,unsigned char* out,size_t n){
@@ -99,7 +112,11 @@ inline bool IncludeScriptPreloads(const Type& type,Value& bundle,SerializedLayou
   std::set<NativeReference> referenced;
   return ExpandNativePreloads(type,bundle,layout,cab,expansion,referenced,NativePreloadPlacement::BeforeAnchor);
 }
+#if defined(EIEM_SPLIT_TU_BUILD)
+View Isolate(const View& input,const PathNames& names,const std::string& bundleName,const ScriptPreloads& scriptPreloads){
+#else
 inline View Isolate(const View& input,const PathNames& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={}){
+#endif
   namespace R=EiemNativeRandomAccess;namespace P=EiemNativeSerializedSplice;namespace S=EiemNativeSpliceView;
   auto read=[input](size_t at,unsigned char* out,size_t n){Require(input->ReadAt(at,out,n)==n,"native generation source truncated");};
   R::Reader reader(input->Size(),read);std::vector<S::Rewrite> rewrites;
@@ -158,6 +175,7 @@ inline View Isolate(const View& input,const PathNames& names,const std::string& 
   prepared.size=prepared.size-prepared.spans.at(0).size+prefix->size();prepared.spans.at(0)={EiemInputSpanView::literalSource,0,prefix->size(),prefix};
   return prepared.Bind(read);
 }
+#endif  // !EIEM_SPLIT_TU_BUILD || EIEM_IMPL_NATIVE_DEMAND
 inline View Isolate(const View& input,const Names& names,const std::string& bundleName={},const ScriptPreloads& scriptPreloads={}){
   return Isolate(input,PathNames(names),bundleName,scriptPreloads);
 }

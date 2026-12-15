@@ -29,7 +29,8 @@ struct Image: Layout {
 inline void Check(HRESULT result,const char* message) {
   if(FAILED(result))throw std::runtime_error(message);
 }
-inline Image Decode(const std::filesystem::path& root,const std::string& relative) {
+inline Image Decode(const std::filesystem::path& root,const std::string& relative,
+                    IWICImagingFactory* sharedFactory=nullptr) {
   auto data=EiemCustomGui::ReadFile(root,relative,24*1024*1024);
   Image image;
   if(data.size()>=4&&memcmp(data.data(),"DDS ",4)==0) {
@@ -58,17 +59,27 @@ inline Image Decode(const std::filesystem::path& root,const std::string& relativ
   if(!png&&!jpeg)throw std::runtime_error("GUI images must be PNG, JPEG or DDS BC7");
   if(data.size()>8*1024*1024)throw std::runtime_error("GUI PNG/JPEG file exceeds 8 MiB");
   struct Com {
-    HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    ~Com(){if(SUCCEEDED(result))CoUninitialize();}
+    HRESULT result=RPC_E_CHANGED_MODE;
+    bool active=false;
+    void Init(){
+      result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+      active=SUCCEEDED(result);
+    }
+    ~Com(){if(active)CoUninitialize();}
   } com;
-  if(com.result!=RPC_E_CHANGED_MODE)Check(com.result,"GUI image COM initialization failed");
-  Ptr<IWICImagingFactory> factory;
-  Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),"WIC unavailable");
+  Ptr<IWICImagingFactory> ownedFactory;
+  IWICImagingFactory* factoryPtr=sharedFactory;
+  if(!factoryPtr) {
+    com.Init();
+    if(com.result!=RPC_E_CHANGED_MODE)Check(com.result,"GUI image COM initialization failed");
+    Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&ownedFactory)),"WIC unavailable");
+    factoryPtr=ownedFactory.Get();
+  }
   Ptr<IWICStream> stream;
-  Check(factory->CreateStream(&stream),"Cannot create GUI image stream");
+  Check(factoryPtr->CreateStream(&stream),"Cannot create GUI image stream");
   Check(stream->InitializeFromMemory(data.data(),DWORD(data.size())),"Cannot read GUI image stream");
   Ptr<IWICBitmapDecoder> decoder;
-  Check(factory->CreateDecoder(png?GUID_ContainerFormatPng:GUID_ContainerFormatJpeg,nullptr,&decoder),"GUI image codec unavailable");
+  Check(factoryPtr->CreateDecoder(png?GUID_ContainerFormatPng:GUID_ContainerFormatJpeg,nullptr,&decoder),"GUI image codec unavailable");
   Check(decoder->Initialize(stream.Get(),WICDecodeMetadataCacheOnDemand),"Cannot decode GUI image");
   Ptr<IWICBitmapFrameDecode> bitmap;
   Check(decoder->GetFrame(0,&bitmap),"GUI image has no frame");
@@ -76,7 +87,7 @@ inline Image Decode(const std::filesystem::path& root,const std::string& relativ
   if(!image.width||!image.height||image.width>2048||image.height>2048)
     throw std::runtime_error("GUI image dimensions exceed 2048 pixels");
   Ptr<IWICFormatConverter> converter;
-  Check(factory->CreateFormatConverter(&converter),"Cannot create GUI image converter");
+  Check(factoryPtr->CreateFormatConverter(&converter),"Cannot create GUI image converter");
   Check(converter->Initialize(bitmap.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom),"Cannot convert GUI image to RGBA");
   image.pixels.resize(size_t(image.width)*image.height*4);
   image.extent=image.pixels.size();
@@ -112,6 +123,15 @@ private:
     }
   }
   void Run() {
+    const HRESULT comHr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    Ptr<IWICImagingFactory> workerFactory;
+    if(SUCCEEDED(comHr)||comHr==RPC_E_CHANGED_MODE)
+      CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&workerFactory));
+    struct WorkerComGuard {
+      Ptr<IWICImagingFactory>& f;
+      bool owns=false;
+      ~WorkerComGuard(){f.Reset();if(owns)CoUninitialize();}
+    } comGuard{workerFactory,SUCCEEDED(comHr)};
     for(;;) {
       Request request;
       {
@@ -122,7 +142,7 @@ private:
       }
       if(request.ticket.expired())continue;
       Result result;
-      try{result.image=Decode(request.root,request.path);}
+      try{result.image=Decode(request.root,request.path,workerFactory.Get());}
       catch(const std::exception& error){result.error=error.what();}
       const auto bytes=result.image.Bytes();
       std::unique_lock<std::mutex> lock(mutex);

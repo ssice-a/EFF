@@ -1,4 +1,4 @@
-#include "../../src/eiem_offline_cache.h"
+#include "../../src/legacy/eiem_offline_cache.h"
 #include <iostream>
 
 void StartupReuseRegression(const std::filesystem::path& folder){

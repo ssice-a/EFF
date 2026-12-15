@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 void ReportRuntimeMemory() noexcept {
   static ULONGLONG next=0;
@@ -7,6 +8,19 @@ void ReportRuntimeMemory() noexcept {
   next=now+30000;
   try{
     StartupDependencies::PruneProxySnapshots();
+    FullResourceReload::PruneExpiredCaches([](void* deadRoot) noexcept {
+      Entry::NotifyOwnerReleasing(deadRoot, Entry::ReleaseKind::HelperRelease);
+    });
+    RuntimeShapes::SweepDeadRuntimeState();
+    RuntimeShapes::PruneCached();
+    UnityApi::PruneDeadEngagedRoots();
+    RuntimeGlobalBonePoses::PruneDeadRoots();
+    RuntimeGlobalCloth::PruneDeadState();
+    PhysicsRuntime::PruneExpired();
+    DemandLoadingProbe::PruneDeadState();
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    DemandLoadingProbe::PruneDeadVersionedProxies();
+#endif
     using MemoryFn=BOOL(WINAPI*)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
     static const auto query=reinterpret_cast<MemoryFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
     PROCESS_MEMORY_COUNTERS_EX memory{};memory.cb=sizeof(memory);
@@ -18,7 +32,7 @@ void ReportRuntimeMemory() noexcept {
     Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu dissolveMasks=%zu",
       RuntimeShapes::lastFrame,int(measured),(unsigned long long)memory.PrivateUsage,
       (unsigned long long)memory.WorkingSetSize,bundleRequests,bundles,bundleUnloads,
-      RuntimeMaterials::dissolveTextures.size());
+      RuntimeMaterials::DissolveTextureCount());
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(!settings.Get().detailedDiagnostics)DemandLoadingProbe::ReportGameTextureMemory(RuntimeShapes::lastFrame);
 #endif
@@ -42,16 +56,19 @@ void CommitPendingReload() {
     using W=EiemLoadPerformance::Workload;using EiemLoadPerformance::Set;
     Set(W::Mods,RuntimeControls::controlGraph?RuntimeControls::controlGraph->size():0);
     Set(W::Parts,FullResourceReload::liveParts.size());Set(W::UIModels,FullResourceReload::liveUIModels.size());Set(W::PendingUI,FullResourceReload::pendingUIModels.size());
-    Set(W::ShapeBindings,RuntimeShapes::bound.size());Set(W::ShapeCache,RuntimeShapes::cached.size());Set(W::CaptureGroups,RuntimeShapes::groups.size());Set(W::CaptureSnapshots,RuntimeShapes::liveSnapshots);
-    Set(W::MaterialBindings,RuntimeMaterials::bound.size());size_t active=0,channels=0;
+    size_t cachedShapes=0,captureGroups=0,liveSnaps=0;
+    RuntimeShapes::TelemetryCounts(cachedShapes,captureGroups,liveSnaps);
+    Set(W::ShapeBindings,RuntimeShapes::bound.size());Set(W::ShapeCache,cachedShapes);Set(W::CaptureGroups,captureGroups);Set(W::CaptureSnapshots,liveSnaps);
+    Set(W::MaterialBindings,RuntimeMaterials::BoundCount());size_t active=0,channels=0;
     for(const auto& row:RuntimeControls::animations){active+=row.second.ActiveCount();channels+=row.second.output.size();}
     Set(W::ActiveAnimations,active);Set(W::AnimationChannels,channels);Set(W::EffectBindings,RuntimeAttachments::bindings.size());size_t instances=0,quarantined=0;uint64_t archiveBytes=0;
     for(const auto& row:RuntimeAttachments::bindings)instances+=bool(row.second.instance);
     for(const auto& g:EffectDebug::generations){quarantined+=g->quarantined;for(const auto& b:g->manifest->bundles)archiveBytes+=b.Size();}
     for(const auto& instance:EffectDebug::retiredInstances)quarantined+=instance->quarantined;
     Set(W::EffectInstances,instances);Set(W::EffectGenerations,EffectDebug::generations.size());Set(W::EffectRetired,EffectDebug::retiredInstances.size());Set(W::EffectQuarantined,quarantined);Set(W::EffectArchiveBytes,archiveBytes);
-    Set(W::RetainedGenerations,FullResourceReload::retained.size());auto routes=std::atomic_load(&FullResourceReload::routes);Set(W::Routes,routes?routes->size():0);
+    Set(W::RetainedGenerations,0);Set(W::Routes,0);
     EiemLoadPerformance::FinishRuntimeSample();
   }
 #endif
 }
+} // namespace Entry

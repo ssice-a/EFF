@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 // Included by the host after full model lifecycle bindings. No Unity on worker.
 namespace StandaloneEffects {
 struct PublishReadLock {
@@ -38,3 +39,4 @@ inline std::vector<Package> ReadAll(const std::filesystem::path& game){
  }return result;
 }
 }
+} // namespace Entry

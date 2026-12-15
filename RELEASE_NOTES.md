@@ -1,3 +1,13 @@
+# EFF v2.0.28
+
+- Consolidates Renderer visibility, shared-Renderer material switches, material animations/dissolve, character surface rules, and per-draw rain/snow overrides into a unified 3-tier `RendererCompositor` with zero-clone MPB dynamic properties, preserved render queues, and mesh-handoff native visibility recovery.
+- Replaces periodic polling/GC sweeps with pure event-driven runtime tracking across shapes, surface rules, global cloth, NPC overlays, and `MaterialSwitch` (now backed by explicit atomic holder leases and bounded LRU caching), eliminating idle-frame overhead and reducing hitching on F10/F11 reloads and scene transitions.
+- Adds pointer/mouse interaction primitives (screen/world pointer coordinates, hover, drag, spring, pull, and look-at) to the INI control program, consolidates sample global rules under `examples/EFF-Functions/` (`Material-Control`, `MMD-Core`, `Secondary-Physics`, `Skirt-Auxiliary`), and adds `[Graphics] allow_mod_camera` and `[Audio]` settings to `eff.ini`.
+- Improves `ChainPose` sitting drape, deep-squat anti-clipping, backward-folded calf outward guards, and pre-collision temporal smoothing; isolates companion-animation `GlobalCloth` teams from the character's main cloth solver and adds native teleport/blink anti-stretch clamping.
+- Fixes Stage `replace`-mode logical mesh matching, `NpcModOverlay` coexistence with open-world/UI/story actors, streaming WASAPI/MediaFoundation audio seek/EOF/failure handling, deferred F10 prefab-proxy retry state reset and early wakeup, and pooled native bundle header lifecycle safety.
+
+Download `EFF_v2.0.28_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible.
+
 # EFF v2.0.27
 
 - Adds INI script v3 (`script_version=3`) with native camera animation, standalone WASAPI/MediaFoundation audio playback (with per-group track controls and game BGM handoff), rig-profile adaptation, contact IK, and multi-actor stage playback supporting both `replace` and `free` modes, companion dancers on world and UI pages, and an interactive terrain-aware 3D stage gizmo.

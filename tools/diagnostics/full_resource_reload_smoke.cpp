@@ -1,5 +1,5 @@
 #include "../../src/eiem_resource_entry.cpp"
-#include "../../src/eiem_vfs_catalog.h"
+#include "../../src/legacy/eiem_vfs_catalog.h"
 #include <iostream>
 using namespace Entry;
 namespace Test {
@@ -4571,21 +4571,38 @@ void DependencyOnlyMeshRouteRegression(){
  missingManifestPaths=missingManifestSubassets=0;
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(catalog));
  auto missing=D::Current(dependencyManifest);Require(missing->bindings.empty(),"fixture unexpectedly has a standalone weapon asset entry");
+ Require(missing->unresolved.size()==2&&missing->HasUnresolvedTargets(),
+  "unrouted targets without a Bundle hint did not enter request-local discovery");
  Require(missingManifestPaths==1&&missingManifestSubassets==2,
   "different Mesh targets repeated their shared container fallback or skipped the exact name lookup");
  auto routed=std::make_shared<D::InstalledGeneration>(*catalog);routed->serial++;routed->targets.pop_back();routed->targets[0].bundle="main/weapon.ab";
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(routed));
  auto resolved=D::Current(dependencyManifest);
- Require(resolved->bindings.size()==1&&resolved->bindings[0].bundle==key&&resolved->bindings[0].asset==0&&resolved->bundles.count(key),
-  "dependency-only Mesh was dropped instead of routed by its current native Bundle key with exact payload identity deferred");
- D::api.subLookup=(void*)183;materialVfsBundle=0x1111976;materialVfsAsset=42;
- auto changed=std::make_shared<D::InstalledGeneration>(*routed);changed->serial++;
+ Require(resolved->bindings.size()==1&&resolved->bindings[0].bundle==key&&resolved->bindings[0].asset==0&&resolved->bundles.count(key)&&
+  resolved->unresolved.empty()&&!resolved->HasUnresolvedTargets(),
+  "dependency-only Mesh was dropped, left unresolved despite valid Bundle hint, or missed deferred payload identity");
+ resolved->PromoteUnresolvedTarget(0);
+ Require(resolved->HasUnresolvedTargets()&&resolved->SnapshotUnresolvedTargets()==std::vector<size_t>{0},
+  "stale Bundle hint promotion did not activate dynamic unresolved discovery");
+ auto singleAssetGen=std::make_shared<D::InstalledGeneration>();singleAssetGen->serial=routed->serial+1;
+ EiemMeshTargetDirectory::Target singleAssetTarget;singleAssetTarget.mod="chr";
+ singleAssetTarget.source={"assets/beyond/arts/entity/actor/girl/endminf/models/s_actor_endminf_body_01_lod0.asset","S_actor_endminf_body_01_lod0"};
+ singleAssetGen->targets.push_back(singleAssetTarget);
+ D::api.lookup=(void*)183;D::api.subLookup=(void*)3918;materialVfsBundle=0x2222976;materialVfsAsset=77;
+ missingManifestPaths=missingManifestSubassets=0;
+ std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(singleAssetGen));
+ auto singleResolved=D::Current(dependencyManifest);
+ Require(singleResolved->bindings.size()==1&&singleResolved->bindings[0].bundle==materialVfsBundle&&
+  singleResolved->unresolved.empty()&&!singleResolved->HasUnresolvedTargets()&&missingManifestSubassets==0,
+  "single-asset .asset queried subasset lookup or stayed unresolved after path resolution");
+ D::api.lookup=(void*)181;D::api.subLookup=(void*)183;materialVfsBundle=0x1111976;materialVfsAsset=42;
+ auto changed=std::make_shared<D::InstalledGeneration>(*routed);changed->serial=singleAssetGen->serial+1;
  const auto manifestReads=dependencyManifestReads;
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(changed));auto logical=D::Current(dependencyManifest);
  Require(logical->bindings.size()==1&&logical->bindings[0].bundle==materialVfsBundle&&logical->bindings[0].asset==42&&
   dependencyManifestReads==manifestReads&&logical->meshRoutes==resolved->meshRoutes,
   "same native manifest rescanned the Bundle table or cached an unresolved logical target");
- auto removed=std::make_shared<D::InstalledGeneration>();removed->serial=routed->serial+1;removed->deltaBundles.insert("main/weapon.ab");
+ auto removed=std::make_shared<D::InstalledGeneration>();removed->serial=changed->serial+1;removed->deltaBundles.insert("main/weapon.ab");
  removed->delta.targets.insert({target.source.path,target.source.asset});removed->deltaRoutes[target.source].insert("main/weapon.ab");
  std::atomic_store(&D::installedGeneration,std::shared_ptr<const D::InstalledGeneration>(removed));auto restored=D::Current(dependencyManifest);
  Require(restored->bindings.empty()&&restored->bundles.count(key)&&restored->bundles.count(materialVfsBundle),"F10 removed-target routing did not preserve both legacy hint and current logical roots");

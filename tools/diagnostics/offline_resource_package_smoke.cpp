@@ -1,5 +1,5 @@
-#include "../../src/eiem_offline_resource_package.h"
-#include "../../src/eiem_offline_cache.h"
+#include "../../src/legacy/eiem_offline_resource_package.h"
+#include "../../src/legacy/eiem_offline_cache.h"
 #include <iostream>
 using namespace EiemOfflinePackage;
 std::shared_ptr<Resource> FixtureResource(unsigned kind,unsigned char marker){

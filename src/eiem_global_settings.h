@@ -164,8 +164,8 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     else return fail("Unknown setting: " + key);
   }
   if (input.bad()) return fail("Read failed");
-  if (next.reload.vk == next.gui.vk) return fail("reload and gui must use different shortcuts");
-  if (next.toggleMods.vk == next.reload.vk || next.toggleMods.vk == next.gui.vk)
+  if (next.reload == next.gui) return fail("reload and gui must use different shortcuts");
+  if (next.toggleMods == next.reload || next.toggleMods == next.gui)
     return fail("toggle_mods must use a different key from reload and gui");
   *out = next;
   return true;

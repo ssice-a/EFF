@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry { namespace DemandLoadingProbe {
 
 // Included inside DemandLoadingProbe. The game's AssetProxy cache precedes
 // its BundleProxy lookup. Only the cache key changes for a refreshed Prefab;
@@ -25,6 +26,26 @@ struct PrefabCacheIdentity {
 };
 struct PrefabCacheEntry {Ref proxy;PrefabCacheIdentity key;};
 std::map<void*,PrefabCacheEntry> versionedPrefabProxies;
+struct ProxyPtrBloom {
+  static constexpr size_t kWords=64;
+  std::array<std::atomic<uint64_t>,kWords> bits{};
+  static uint64_t Mix(uint64_t x) noexcept {
+    x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;x^=x>>31;return x;
+  }
+  void Add(const void* p) noexcept {
+    const uint64_t k=reinterpret_cast<uintptr_t>(p);
+    const uint64_t h1=Mix(k),h2=Mix(k^0x9e3779b97f4a7c15ULL);
+    bits[(h1>>6)&(kWords-1)].fetch_or(1ULL<<(h1&63),std::memory_order_release);
+    bits[(h2>>6)&(kWords-1)].fetch_or(1ULL<<(h2&63),std::memory_order_release);
+  }
+  bool MayContain(const void* p) const noexcept {
+    const uint64_t k=reinterpret_cast<uintptr_t>(p);
+    const uint64_t h1=Mix(k);
+    if(!(bits[(h1>>6)&(kWords-1)].load(std::memory_order_acquire)&(1ULL<<(h1&63))))return false;
+    const uint64_t h2=Mix(k^0x9e3779b97f4a7c15ULL);
+    return (bits[(h2>>6)&(kWords-1)].load(std::memory_order_acquire)&(1ULL<<(h2&63)))!=0;
+  }
+} versionedProxyFilter;
 
 struct PrefabCacheLookupScope {
   static thread_local PrefabCacheLookupScope* current;
@@ -42,19 +63,44 @@ void RefreshPrefabCachePaths(uint64_t generation,const std::vector<uint64_t>& ha
   for(auto hash:hashes)if(hash)refreshedPrefabPaths[hash]=generation;
   prefabCacheHasRoutes=!refreshedPrefabPaths.empty();
 }
+void PruneDeadVersionedProxies() noexcept {
+  if(!prefabCacheReady||!prefabCacheHasProxies)return;
+  std::lock_guard<std::mutex> lock(prefabCacheMutex);
+  for(auto it=versionedPrefabProxies.begin();it!=versionedPrefabProxies.end();){
+    if(it->second.proxy.Get()!=it->first)it=versionedPrefabProxies.erase(it);
+    else ++it;
+  }
+  prefabCacheHasProxies=!versionedPrefabProxies.empty();
+}
+void PruneRefreshedPrefabCachePaths(uint64_t currentGeneration,
+                                    const std::unordered_set<uint64_t>* keepHashes) noexcept {
+  if(!prefabCacheReady)return;
+  std::lock_guard<std::mutex> lock(prefabCacheMutex);
+  for(auto it=refreshedPrefabPaths.begin();it!=refreshedPrefabPaths.end();){
+    if(it->second<=currentGeneration&&(!keepHashes||!keepHashes->count(it->first)))
+      it=refreshedPrefabPaths.erase(it);
+    else ++it;
+  }
+  prefabCacheHasRoutes=!refreshedPrefabPaths.empty();
+  for(auto it=versionedPrefabProxies.begin();it!=versionedPrefabProxies.end();){
+    if(it->second.proxy.Get()!=it->first)it=versionedPrefabProxies.erase(it);
+    else ++it;
+  }
+  prefabCacheHasProxies=!versionedPrefabProxies.empty();
+}
 PrefabCacheIdentity KeyForPrefabProxy(void* proxy) {
-  if(!prefabCacheHasProxies)return {};
+  if(!proxy||!prefabCacheHasProxies.load(std::memory_order_acquire)||!versionedProxyFilter.MayContain(proxy))return {};
   std::lock_guard<std::mutex> lock(prefabCacheMutex);
   auto found=versionedPrefabProxies.find(proxy);
   if(found!=versionedPrefabProxies.end()&&found->second.proxy.Get()==proxy)return found->second.key;
   return {};
 }
 void SetPrefabProxyKey(void* proxy,PrefabCacheIdentity key) {
-  if(!proxy||(!key.isolated&&!prefabCacheHasProxies))return;
+  if(!proxy||(!key.isolated&&!prefabCacheHasProxies.load(std::memory_order_acquire)))return;
   std::lock_guard<std::mutex> lock(prefabCacheMutex);
-  if(key.isolated)versionedPrefabProxies.insert_or_assign(proxy,PrefabCacheEntry{Ref::Make(proxy,true),key});
+  if(key.isolated){versionedProxyFilter.Add(proxy);versionedPrefabProxies.insert_or_assign(proxy,PrefabCacheEntry{Ref::Make(proxy,true),key});}
   else versionedPrefabProxies.erase(proxy);
-  prefabCacheHasProxies=!versionedPrefabProxies.empty();
+  prefabCacheHasProxies.store(!versionedPrefabProxies.empty(),std::memory_order_release);
 }
 uint64_t PrefabCacheKey(uint64_t path,void* type,void* info) {
   auto key=originalPrefabKey(path,type,info);
@@ -68,12 +114,30 @@ uint64_t PrefabCacheInstanceKey(void* proxy,void* info) {
   return key.isolated?key.isolated:originalPrefabInstanceKey(proxy,info);
 }
 void FreePrefabCacheProxy(void* container,void* proxy,void* info) {
+  if(!prefabCacheHasProxies.load(std::memory_order_acquire)||!versionedProxyFilter.MayContain(proxy)){
+    originalPrefabFree(container,proxy,info);return;
+  }
   // Native Free recomputes its key from the path and type. FreeByKey callers
   // instead obtain the key through the instance getter above.
   PrefabCacheLookupScope scope;
   scope.key=KeyForPrefabProxy(proxy);
   originalPrefabFree(container,proxy,info);
-  if(scope.key.isolated)SetPrefabProxyKey(proxy,{});
+  if(scope.key.isolated){
+    bool stillInPool=false;
+    if(container&&prefabPools&&prefabPoolLookup){
+      try{
+        auto pools=Ref::Make(Call(prefabPools,container),false);
+        if(pools.Get()){
+          void* cached=nullptr;
+          uint64_t isoKey=scope.key.isolated;
+          void* args[]={&isoKey,&cached};
+          if(RuntimeShapes::Scalar<unsigned char>(prefabPoolLookup,pools.Get(),args)&&cached==proxy)
+            stillInPool=true;
+        }
+      }catch(...){}
+    }
+    if(!stillInPool)SetPrefabProxyKey(proxy,{});
+  }
 }
 PrefabCacheIdentity SelectPrefabCacheKey(void* container,void* pack,void* type) {
   if(!prefabCacheHasRoutes||!pack||type!=FullResourceReload::prefabType.Get())return {};
@@ -91,18 +155,28 @@ PrefabCacheIdentity SelectPrefabCacheKey(void* container,void* pack,void* type) 
   uint64_t bundle=0;
   memcpy(&bundle,static_cast<const char*>(pack)+api.bundleOffset,sizeof(bundle));
   if(!bundle)return {};
-  // Prepare only a real game request for a path selected by the F10 reload
-  // plan. A plain native Prefab without a changed dependency needs no alias.
-  uint64_t bundleAlias=0;
-  auto shared=ExistingShared(manifest.Get());
-  if(!shared||!PublishedRootAlias(*shared,bundle,bundleAlias)){
-    if(!PrepareDependencyGroup(state,bundle,nullptr))return {};
-    shared=ExistingShared(manifest.Get());
-    Require(shared&&PublishedRootAlias(*shared,bundle,bundleAlias),"refreshed Prefab has no prepared Bundle alias");
-  }
   auto pools=Ref::Make(Call(prefabPools,container),false);
   Require(pools.Get(),"game AssetProxy cache is absent");
   PrefabCacheIdentity key{originalPrefabKey(path,type,nullptr),0,path};
+  // Prepare a real game request for a path selected by the F10/F11 reload plan.
+  // When transitioning back to vanilla (F11 Hide or mod removal), there is no mod
+  // PublishedRootAlias; still isolate if a stale modded proxy remains at key.logical!
+  uint64_t bundleAlias=0;
+  auto shared=ExistingShared(manifest.Get());
+  bool hasAlias=(shared&&PublishedRootAlias(*shared,bundle,bundleAlias));
+  if(!hasAlias){
+    if(PrepareDependencyGroup(state,bundle,nullptr)){
+      shared=ExistingShared(manifest.Get());
+      hasAlias=(shared&&PublishedRootAlias(*shared,bundle,bundleAlias));
+      Require(hasAlias,"refreshed Prefab has no prepared Bundle alias");
+    }else{
+      void* existingLogical=nullptr;
+      uint64_t logKey=key.logical;
+      void* logArgs[]={&logKey,&existingLogical};
+      const bool logicalOccupied=RuntimeShapes::Scalar<unsigned char>(prefabPoolLookup,pools.Get(),logArgs)!=0&&existingLogical!=nullptr;
+      if(!logicalOccupied)return {};
+    }
+  }
   // The game reduces path hashes to 32 bits before composing its cache key.
   // Derive a private 64-bit key from the complete path and generation instead.
   for(uint64_t probe=0;probe!=8;++probe){
@@ -117,6 +191,10 @@ PrefabCacheIdentity SelectPrefabCacheKey(void* container,void* pack,void* type) 
   throw std::runtime_error("no unoccupied game AssetProxy cache key for refreshed Prefab");
 }
 void GetPrefabCacheProxy(void* container,void* pack,void* type,void** proxy,void* info,PrefabCacheIdentity key) {
+  if(!key.isolated&&(!prefabCacheHasProxies.load(std::memory_order_acquire)||type!=FullResourceReload::prefabType.Get())){
+    originalPrefabLookup(container,pack,type,proxy,info);
+    return;
+  }
   PrefabCacheLookupScope scope;
   scope.key=key;
   originalPrefabLookup(container,pack,type,proxy,info);
@@ -132,9 +210,15 @@ void GetPrefabCacheProxy(void* container,void* pack,void* type,void** proxy,void
   }else if(!scope.used&&prior.isolated)SetPrefabProxyKey(*proxy,{});
 }
 void LookupPrefabCacheProxy(void* container,void* pack,void* type,void** proxy,void* info) {
+  if(!prefabCacheReady.load(std::memory_order_acquire)||
+     (!prefabCacheHasRoutes.load(std::memory_order_acquire)&&!prefabCacheHasProxies.load(std::memory_order_acquire))){
+    originalPrefabLookup(container,pack,type,proxy,info);
+    return;
+  }
   PrefabCacheIdentity key;
-  if(prefabCacheReady)try{key=SelectPrefabCacheKey(container,pack,type);}
-  catch(const std::exception& error){++gaps;LogGap("prefab-cache-key",error.what());}
+  if(prefabCacheHasRoutes.load(std::memory_order_acquire)&&type==FullResourceReload::prefabType.Get())
+    try{key=SelectPrefabCacheKey(container,pack,type);}
+    catch(const std::exception& error){++gaps;LogGap("prefab-cache-key",error.what());}
   GetPrefabCacheProxy(container,pack,type,proxy,info,key);
 }
 void InstallPrefabCache(void** assemblies,size_t count) {
@@ -185,3 +269,4 @@ void InstallPrefabCache(void** assemblies,size_t count) {
     throw std::runtime_error("game AssetProxy cache key type differs");
   }catch(const std::exception& error){LogGap("prefab-cache-bind",error.what());}
 }
+} } // namespace Entry::DemandLoadingProbe

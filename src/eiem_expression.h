@@ -14,9 +14,9 @@
 using EiemVariables = std::unordered_map<std::string, double>;
 
 struct EiemExpression {
-  enum Op { Number, Variable, Not, Negative, Equal, NotEqual, Less, LessEqual,
+  enum Op { Number, Variable, Not, Negative, Abs, Sqrt, Equal, NotEqual, Less, LessEqual,
             Greater, GreaterEqual, And, Or, Add, Subtract, Multiply, Divide, Modulo,
-            Min, Max, Clamp, Lerp, Truth, JumpFalse, JumpTrue } op = Number;
+            Min, Max, Clamp, Lerp, Smoothstep, Truth, JumpFalse, JumpTrue } op = Number;
   double number = 0;
   std::string variable;
   size_t localSlot=size_t(-1);
@@ -66,6 +66,8 @@ struct EiemExpression {
     switch(op) {
       case Not:return !lhs;
       case Negative:return -lhs;
+      case Abs:return std::abs(lhs);
+      case Sqrt:if(lhs<0)throw std::runtime_error("expression sqrt of negative number");return std::sqrt(lhs);
       case And:case Or:case Truth:return bool(rhs);
       case Equal:return lhs==rhs;
       case NotEqual:return lhs!=rhs;
@@ -84,6 +86,11 @@ struct EiemExpression {
         if(rhs>third)throw std::runtime_error("clamp minimum exceeds maximum");
         return std::clamp(lhs,rhs,third);
       case Lerp:result=lhs+(rhs-lhs)*third;break;
+      case Smoothstep: {
+        if(lhs==rhs)return third>=rhs?1.0:0.0;
+        const double t=std::clamp((third-lhs)/(rhs-lhs),0.0,1.0);
+        return t*t*(3.0-2.0*t);
+      }
       default:throw std::logic_error("invalid expression opcode");
     }
     if(!std::isfinite(result))throw std::runtime_error("expression result is nonfinite");
@@ -154,7 +161,9 @@ struct EiemExpression {
       if(node->op==Number||node->op==Variable){value=node->op==Number?node->number:read(*node);stack.pop_back();continue;}
       if(frame.phase==0){frame.phase=1;stack.push_back({node->left.get()});continue;}
       if(frame.phase==1){
-        if(node->op==Not||node->op==Negative){value=node->op==Not?double(!value):-value;stack.pop_back();continue;}
+        if(node->op==Not||node->op==Negative||node->op==Abs||node->op==Sqrt){
+          value=Calculate(node->op,value,0);stack.pop_back();continue;
+        }
         if((node->op==And&&!value)||(node->op==Or&&value)){value=node->op==Or;stack.pop_back();continue;}
         frame.lhs=value;frame.phase=2;stack.push_back({node->right.get()});continue;
       }
@@ -195,7 +204,10 @@ struct EiemExpression {
         case Truth:values[count-1]=bool(values[count-1]);break;
         case Not:values[count-1]=!values[count-1];break;
         case Negative:values[count-1]=-values[count-1];break;
-        case Clamp:case Lerp:
+        case Abs:case Sqrt:
+          values[count-1]=Calculate(n.op,values[count-1],0);
+          break;
+        case Clamp:case Lerp:case Smoothstep:
           count-=2;
           values[count-1]=Calculate(n.op,values[count-1],values[count],values[count+1]);
           break;
@@ -261,8 +273,10 @@ class EiemExpressionParser {
       if(functions_&&pos_<text_.size()&&text_[pos_]=='(') {
         using E=EiemExpression;
         static constexpr Operator functions[]={
+          {"abs",0,E::Abs,false,0,0,1},{"sqrt",0,E::Sqrt,false,0,0,1},
           {"min",0,E::Min,false,0,0,2},{"max",0,E::Max,false,0,0,2},
-          {"clamp",0,E::Clamp,false,0,0,3},{"lerp",0,E::Lerp,false,0,0,3}};
+          {"clamp",0,E::Clamp,false,0,0,3},{"lerp",0,E::Lerp,false,0,0,3},
+          {"smoothstep",0,E::Smoothstep,false,0,0,3}};
         for(const auto& function:functions)if(token==function.text) {
           auto call=function;
           call.text="(";call.base=values_.size();
@@ -313,7 +327,7 @@ class EiemExpressionParser {
             auto call=EiemExpression::Make();
             call->op=group.op;
             call->left=values_[group.base];
-            call->right=values_[group.base+1];
+            if(group.arity>=2)call->right=values_[group.base+1];
             if(group.arity==3)call->third=values_.back();
             values_.resize(group.base);
             values_.push_back(std::move(call));

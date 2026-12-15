@@ -519,47 +519,157 @@ do=target.shape.Fold = $fold * 1e37
  noSamples.erase(noSamples.find("[RulePlay]"));
  bool unsampled=false;try{readSampled(noSamples);}catch(const std::exception& e){unsampled=std::string(e.what()).find("no Animation samples")!=std::string::npos;}
  Require(unsampled,"a sampled material Rule without matching animation must fail validation");
- const auto dissolveBytes=Read(std::filesystem::path("examples/EFF-Functions/Outfit-Dissolve/mod.ini"));
- const auto weatherBytes=Read(std::filesystem::path("examples/EFF-Functions/Character-Weather/mod.ini"));
+ const auto materialControlBytes=Read(std::filesystem::path("examples/EFF-Functions/Material-Control/mod.ini"));
  const auto physicsBytes=Read(std::filesystem::path("examples/EFF-Functions/Secondary-Physics/mod.ini"));
  const auto mmdCoreBytes=Read(std::filesystem::path("examples/EFF-Functions/MMD-Core/mod.ini"));
  const auto skirtAuxBytes=Read(std::filesystem::path("examples/EFF-Functions/Skirt-Auxiliary/mod.ini"));
- EiemVariables dissolveValues,weatherValues,globalValues,mmdCoreValues,skirtAuxValues;
- const auto dissolveText=std::string(dissolveBytes.begin(),dissolveBytes.end());
- const auto weatherText=std::string(weatherBytes.begin(),weatherBytes.end());
+ EiemVariables materialControlValues,globalValues,mmdCoreValues,skirtAuxValues;
+ const auto materialControlText=std::string(materialControlBytes.begin(),materialControlBytes.end());
  const auto exampleText=std::string(physicsBytes.begin(),physicsBytes.end());
  const auto mmdCoreText=std::string(mmdCoreBytes.begin(),mmdCoreBytes.end());
  const auto skirtAuxText=std::string(skirtAuxBytes.begin(),skirtAuxBytes.end());
- const auto dissolveProg=Build(dissolveText,dissolveValues);
- const auto weatherProg=Build(weatherText,weatherValues);
+ const auto materialControlProg=Build(materialControlText,materialControlValues);
  const auto global=Build(exampleText,globalValues);
  const auto mmdCore=Build(mmdCoreText,mmdCoreValues);
  const auto skirtAux=Build(skirtAuxText,skirtAuxValues);
- Require(dissolveProg->dissolves.size()==1&&weatherProg->surfaces.size()==2&&global->globalCloths.size()==1,
-         "modular EFF-Functions packs must compile dissolve, weather, and secondary physics independently");
+ Require(materialControlProg->dissolves.size()==1&&materialControlProg->rendererRules.size()==5&&global->globalCloths.size()==1,
+         "modular EFF-Functions packs must compile Material-Control (dissolve + 3 weather + 2 batched body streak rules) and secondary physics");
+ // Verify Material-Control unified renderer rules: zero live-target per-frame dynamic rules, structural _SDFLIGHTMAP/_SHADOW_LUT_TEX split, batched do= blocks, and $include_enemies default=false
+ {
+   for(const auto& r:materialControlProg->rendererRules){
+     Require(!r.whereExpr||!r.whereExpr->usesDynamic,"Material-Control where= expressions must remain 100% structural (no per-frame dynamic reads)");
+     Require(!r.whenExpr||!r.whenExpr->usesLiveTarget,"Material-Control when= must not trigger per-frame target material readbacks");
+   }
+   auto wetIt=std::find_if(materialControlProg->rendererRules.begin(),materialControlProg->rendererRules.end(),
+     [](const auto& r){return r.id=="RuleCharacterWetness";});
+   Require(wetIt!=materialControlProg->rendererRules.end(),"Material-Control must define RuleCharacterWetness");
+   const auto& wetRule=*wetIt;
+   Require(wetRule.whereExpr&&!wetRule.legacyCharacterDefault,"Material-Control must use explicit INI where= selector");
+   const std::string enemyType="Enemy", charType="Character", abilityType="AbilityEntity", projType="Projectile";
+   auto evalWhere=[&](const std::string& entType,bool isStage,bool hasProp,const char* shaderName,const EiemVariables& vars,bool allHasProp=true){
+     struct Stub { bool hasProp, allHasProp; const char* shader; } st{hasProp,hasProp&&allHasProp,shaderName};
+     EiemRendererQuery::EvalContext ctx;
+     ctx.vars=&vars;ctx.user=&st;ctx.entityType=&entType;ctx.isStageSpawn=isStage;
+     ctx.hasProperty=[](void* u,const std::string& p){return p=="_DisableRainEffectOnMaterial"&&static_cast<Stub*>(u)->hasProp;};
+     ctx.allHasProperty=[](void* u,const std::string& p){return p=="_DisableRainEffectOnMaterial"&&static_cast<Stub*>(u)->allHasProp;};
+     ctx.hasShader=[](void* u,const std::string& pat){return EiemRendererQuery::WildcardMatch(pat,static_cast<Stub*>(u)->shader);};
+     return wetRule.whereExpr->EvalBool(ctx);
+   };
+   Require(materialControlValues.at("$include_enemies")==0.0,"$include_enemies must default to false");
+   Require(evalWhere(charType,false,true,"HGRP/CharacterNPR",materialControlValues),"player character with weather prop must match");
+   Require(!evalWhere(charType,false,true,"HGRP/CharacterNPR",materialControlValues,false),"partial-slot renderer without all_has_property must be excluded");
+   Require(!evalWhere(enemyType,false,true,"HGRP/CharacterNPR",materialControlValues),"enemy must be excluded by default ($include_enemies=false)");
+   Require(!evalWhere(abilityType,false,true,"HGRP/CharacterNPR",materialControlValues),"AbilityEntity must be excluded by where=");
+   Require(!evalWhere(projType,false,true,"HGRP/CharacterNPR",materialControlValues),"Projectile must be excluded by where=");
+   Require(evalWhere(charType,true,true,"HGRP/CharacterNPR",materialControlValues),"stage spawn with weather prop must share the exact same weather branch");
+   Require(!evalWhere(charType,false,true,"HGRP/Lit",materialControlValues),"Lit shader renderer must be excluded by where=");
+   Require(!evalWhere(charType,false,true,"HGRP/VFXBaseV2",materialControlValues),"VFX shader renderer must be excluded by where=");
+   auto withEnemy=materialControlValues; withEnemy["$include_enemies"]=1;
+   Require(evalWhere(enemyType,false,true,"HGRP/CharacterNPR",withEnemy),"$include_enemies=1 must include Enemy via INI");
+   Require(evalWhere(charType,false,true,"HGRP/CharacterNPR",withEnemy),"$include_enemies=1 must still include Character");
+   Require(!evalWhere(abilityType,false,true,"HGRP/CharacterNPR",withEnemy),"AbilityEntity must stay excluded even when $include_enemies=1");
+   auto bodyIt=std::find_if(materialControlProg->rendererRules.begin(),materialControlProg->rendererRules.end(),
+     [](const auto& r){return r.id=="RuleBodyRainFlow";});
+   auto hasAct=[](const EiemControlRenderRules::RendererRule& r,EiemControlRenderRules::RendererRule::ActionKind k,
+                  const std::string& prop,const std::string& sv={}){
+     return std::any_of(r.actions.begin(),r.actions.end(),[&](const auto& a){
+       return a.kind==k&&(prop.empty()||a.property==prop)&&(sv.empty()||a.stringValue==sv);
+     });
+   };
+   using AK=EiemControlRenderRules::RendererRule::ActionKind;
+   Require(bodyIt!=materialControlProg->rendererRules.end()&&bodyIt->actions.size()==24&&
+           hasAct(*bodyIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
+           hasAct(*bodyIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
+           hasAct(*bodyIt,AK::MaterialKeyword,"_SHADOW_LUT_TEX")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorBrightness")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorSaturation")&&
+           hasAct(*bodyIt,AK::MaterialColorComp,"_BaseColor")&&
+           hasAct(*bodyIt,AK::MaterialColorComp,"_SilkStockingsColor"),
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (LUT path) with 24 actions");
+   auto bodyAltIt=std::find_if(materialControlProg->rendererRules.begin(),materialControlProg->rendererRules.end(),
+     [](const auto& r){return r.id=="RuleBodyAltRainSilk";});
+   Require(bodyAltIt!=materialControlProg->rendererRules.end()&&bodyAltIt->actions.size()==21&&
+           hasAct(*bodyAltIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
+           hasAct(*bodyAltIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
+           hasAct(*bodyAltIt,AK::MaterialColorComp,"_BaseColor")&&
+           hasAct(*bodyAltIt,AK::MaterialColorComp,"_SilkStockingsColor"),
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (non-LUT path) with 21 actions");
+   struct KwStub { bool sdf, lut; };
+   auto evalBodyRule=[&](const auto& rule,bool hasSdf,bool hasLut,const std::string& src="part",const std::string& code="chr_0003_endminf",const std::string& entType="Character"){
+     KwStub st{hasSdf,hasLut};
+     EiemRendererQuery::EvalContext ctx;
+     const std::string skinShader="HGRP/CharacterNPR_Skin";
+     ctx.vars=&materialControlValues;ctx.entityType=&entType;ctx.entityCode=&code;ctx.source=&src;ctx.shader=&skinShader;ctx.user=&st;
+     ctx.hasProperty=[](void*,const std::string& p){return p=="_DisableRainEffectOnMaterial";};
+     ctx.allHasProperty=[](void*,const std::string& p){return p=="_DisableRainEffectOnMaterial";};
+     ctx.hasKeyword=[](void* u,const std::string& kw){
+       const auto* s=static_cast<const KwStub*>(u);
+       if(kw=="_SDFLIGHTMAP")return s->sdf;
+       if(kw=="_SHADOW_LUT_TEX")return s->lut;
+       return false;
+     };
+     return rule.whereExpr->EvalBool(ctx);
+   };
+   Require(evalBodyRule(*bodyIt,false,true),"Body with _SHADOW_LUT_TEX must match blob-695 LUT-replacement rule");
+   Require(!evalBodyRule(*bodyIt,false,true,"part","chr_0017_yvonne","AbilityEntity"),"AbilityEntity must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,false,true,"ui"),"UI model Body must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,false,true,"helper","chr_0003_endminf_uimodel(Clone)"),"Helper-spawned uimodel Body must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,true,true),"Face with _SDFLIGHTMAP must be excluded from blob-695 LUT rule");
+   Require(!evalBodyRule(*bodyIt,false,false),"Body without _SHADOW_LUT_TEX must not match blob-695 LUT rule");
+   Require(evalBodyRule(*bodyAltIt,false,false),"Body without _SHADOW_LUT_TEX must match blob-695 alt rule");
+   Require(!evalBodyRule(*bodyAltIt,false,false,"ui"),"UI model Body without LUT must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyAltIt,false,true),"Body with _SHADOW_LUT_TEX must not match blob-695 alt rule");
+   Require(!evalBodyRule(*bodyAltIt,true,false),"Face with _SDFLIGHTMAP must be excluded from blob-695 alt rule");
+   // Verify semicolon-separated batch do=, 3/4-component color/vector with nested clamp(), and arity rejection.
+   {
+     EiemVariables batchVals;
+     const auto batchProg=Build(
+       "[Mod]\nformat=3\nid=BatchMatTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+       "[ParameterGain]\nvariable=$gain\ntype=float\ndefault=0.5\n"
+       "[RuleBatch]\nscope=global\ntarget=game.renderers\nwhere=target.shader == \"HGRP/Test\"\n"
+       "do=target.material.float._A = clamp($gain, 0, 1); target.material.color._Col = clamp($gain, 0, 1), 0.25, 0.5; "
+       "target.material.vector._Vec = 1, 2, clamp($gain * 4, 0, 3), 4\n",batchVals);
+     Require(batchProg->rendererRules.size()==1&&batchProg->rendererRules[0].actions.size()==8,
+             "semicolon + 3/4-component color/vector batch expansion mismatch");
+     const auto& acts=batchProg->rendererRules[0].actions;
+     EiemRendererQuery::EvalContext bctx;bctx.vars=&batchVals;
+     Require(acts[0].kind==AK::MaterialFloat&&acts[0].property=="_A"&&std::abs(acts[0].valueExpr->EvalNumber(bctx)-0.5)<1e-6&&
+             acts[1].kind==AK::MaterialColorComp&&acts[1].component==0&&std::abs(acts[1].valueExpr->EvalNumber(bctx)-0.5)<1e-6&&
+             acts[2].kind==AK::MaterialColorComp&&acts[2].component==1&&std::abs(acts[2].valueExpr->EvalNumber(bctx)-0.25)<1e-6&&
+             acts[3].kind==AK::MaterialColorComp&&acts[3].component==2&&std::abs(acts[3].valueExpr->EvalNumber(bctx)-0.5)<1e-6&&
+             acts[4].kind==AK::MaterialVectorComp&&acts[4].component==0&&std::abs(acts[4].valueExpr->EvalNumber(bctx)-1.0)<1e-6&&
+             acts[6].kind==AK::MaterialVectorComp&&acts[6].component==2&&std::abs(acts[6].valueExpr->EvalNumber(bctx)-2.0)<1e-6&&
+             acts[7].kind==AK::MaterialVectorComp&&acts[7].component==3&&std::abs(acts[7].valueExpr->EvalNumber(bctx)-4.0)<1e-6,
+             "batched color/vector action evaluation mismatch");
+     Reject("[Mod]\nformat=3\nid=BadArity2\ntype=logic\ncontrols=ini\nscript_version=3\n"
+            "[RuleBad]\nscope=global\ntarget=game.renderers\ndo=target.material.color._Col = 1, 2\n");
+     Reject("[Mod]\nformat=3\nid=BadArity5\ntype=logic\ncontrols=ini\nscript_version=3\n"
+            "[RuleBad]\nscope=global\ntarget=game.renderers\ndo=target.material.vector._Vec = 1, 2, 3, 4, 5\n");
+   }
+ }
  Require(mmdCore->rigProfiles.size()==4&&mmdCore->actorSlots.size()==9&&mmdCore->stages.size()==7&&
          mmdCore->globalBonePoses.empty(),
          "modular EFF-Functions/MMD-Core pack must compile global rig profiles and 1-7 actor slots/stages cleanly");
- Require(skirtAux->globalBonePoses.size()==1&&skirtAux->globalBonePoses.front().skirtCapsule.has_value(),
-         "standalone EFF-Functions/Skirt-Auxiliary pack must compile global skirt_capsule solver rule");
+ Require(skirtAux->globalBonePoses.size()==5&&skirtAux->globalBonePoses.front().chainPose.has_value(),
+         "standalone EFF-Functions/Skirt-Auxiliary pack must compile global chain_pose solver rules");
  for(const auto& [sid,st]:mmdCore->stages)
    Require(st.global&&st.mode==P::Program::Stage::Mode::Replace,"MMD-Core global stages must default to replace mode");
- const auto& dissolve=dissolveProg->dissolves.front();
- const auto& dissolveParameter=dissolveProg->parameters.at("$dissolve_enabled");
- Require(dissolve.enabled&&dissolve.enabled->Evaluate(dissolveValues)==1&&
+ const auto& dissolve=materialControlProg->dissolves.front();
+ const auto& dissolveParameter=materialControlProg->parameters.at("$dissolve_enabled");
+ Require(dissolve.enabled&&dissolve.enabled->Evaluate(materialControlValues)==1&&
          dissolveParameter.persistent&&dissolveParameter.type==P::Type::Boolean,
-         "Outfit-Dissolve pack must expose persistent dissolve switch");
- auto invalidDissolve=dissolveText;
+         "Material-Control pack must expose persistent dissolve switch");
+ auto invalidDissolve=materialControlText;
  const std::string dissolveCondition="enabled=$dissolve_enabled";
  invalidDissolve.replace(invalidDissolve.find(dissolveCondition),dissolveCondition.size(),"enabled=$missing");
  Reject(invalidDissolve);
- auto previousDissolve=dissolveText;
+ auto previousDissolve=materialControlText;
  previousDissolve.replace(previousDissolve.find(dissolveCondition),dissolveCondition.size(),"");
  EiemVariables previousDissolveValues;
  Require(!Build(previousDissolve,previousDissolveValues)->dissolves.front().enabled,
          "a transition with no enable condition must stay unconditional");
  const auto& route=global->globalCloths.front();
- Require(route.id=="RuleSecondaryPhysics"&&route.paths.size()==12&&
+ Require(route.id=="RuleSecondaryPhysics"&&route.paths.size()==20&&
          std::count(route.paths.begin(),route.paths.end(),"**/Bip001_Spine2/xiong_L_0_skin_jnt")==1,
          "bone hierarchy suffix lost");
  auto commentedExample=exampleText;
@@ -816,20 +926,488 @@ do=target.shape.Fold = $fold * 1e37
        EiemVariables skirtVals;
        const auto skirtProg=Build(ss.str(),skirtVals);
        Require(skirtProg->hasActionsHostUi,"Skirt-Auxiliary missing scope=actions quick panel");
-       Require(skirtProg->globalBonePoses.size()==1,"Skirt-Auxiliary rule count mismatch");
-       const auto& r=skirtProg->globalBonePoses.front();
-       Require(r.skirtCapsule.has_value(),"Skirt-Auxiliary must compile do=solve skirt_capsule");
-       Require(r.skirtCapsule->followRatio&&r.skirtCapsule->leadIn&&r.skirtCapsule->clearanceShift&&
-               r.skirtCapsule->ringCoupling&&r.skirtCapsule->chainDepth==1,
-               "Skirt-Auxiliary must compile gly-style fixed-root skirt driver expressions");
-       Require(r.ReadsStoryActive()&&r.ReadsCustomAnimation()&&r.ReadsTargetAuthoredPhysics(),
-               "Skirt-Auxiliary rule missing story/custom/authored runtime inputs");
+       Require(skirtProg->colliders.size()==13,"Skirt-Auxiliary must declare all 13 body [Collider*] sections in INI");
+       Require(skirtProg->chainDrivers.size()==2&&skirtProg->chainDrivers.count("ChainDriverLegs")&&
+               skirtProg->chainDrivers.count("ChainDriverArms"),
+               "Skirt-Auxiliary must declare ChainDriverLegs and ChainDriverArms in INI");
+       Require(skirtProg->globalBonePoses.size()==5,"Skirt-Auxiliary universal chain_pose rule count mismatch");
+       const auto& r0=skirtProg->globalBonePoses.front();
+       Require(r0.chainPose.has_value(),"Skirt-Auxiliary primary rule must compile do=solve chain_pose");
+       Require(r0.chainPose->maxDepth==10&&r0.chainPose->colliderDepth==-1&&
+               r0.chainPose->postClothClamp&&
+               r0.chainPose->driverIds.size()==1&&r0.chainPose->driverIds[0]=="ChainDriverLegs"&&
+               r0.chainPose->colliderIds.size()==8&&r0.chainPose->groundEnabled&&
+               r0.chainPose->anchorBones.size()==4&&!r0.chainPose->scaleRefA.empty()&&
+               r0.chainPose->gravity&&r0.chainPose->driverWeight&&r0.chainPose->ringCoupling&&
+               r0.chainPose->postSmoothing&&r0.chainPose->maxAngularSpeed,
+               "Skirt-Auxiliary primary chain_pose config mismatch");
+       Require(r0.ReadsStoryActive()&&r0.ReadsCustomAnimation()&&r0.priority<0,
+               "Skirt-Auxiliary rule must gate on custom_animation/story_active and use negative fallback priority");
+       Require(skirtVals.at("$rig_global_always")==0.0&&skirtVals.at("$rig_custom_anim_only")==1.0&&
+               skirtVals.at("$rig_authored_phys_always")==0.0,
+               "Skirt-Auxiliary dual-mode defaults must be custom-anim-only (zero open-world overhead)");
+       bool hasHair=false,hasCoat=false,hasSleeve=false,hasPelvisFallback=false;
+       for(const auto& r:skirtProg->globalBonePoses){
+         Require(r.chainPose.has_value(),"all Skirt-Auxiliary rules must use chain_pose");
+         Require(r.ReadsCustomAnimation()&&r.ReadsStoryActive()&&r.priority<0,
+                 "all Skirt-Auxiliary fallback rules must gate on custom_animation/story_active and use negative priority ("+r.id+")");
+         if(r.id=="RuleHairChainGlobal"){
+           hasHair=true;
+           Require(r.chainPose->clothOnly&&r.chainPose->anchorBones.size()==2&&
+                   r.chainPose->driverIds.empty()&&r.chainPose->colliderIds.size()==4&&
+                   r.chainPose->colliderDepth==2&&r.chainPose->minLinks==4&&r.ReadsTargetInClothChain(),
+                   "RuleHairChainGlobal config mismatch");
+         }else if(r.id=="RuleCoatCapeChainGlobal"){
+           hasCoat=true;
+           Require(r.chainPose->clothOnly&&r.chainPose->driverIds.size()==1&&
+                   r.chainPose->driverIds[0]=="ChainDriverLegs"&&
+                   r.chainPose->colliderIds.size()==8&&r.chainPose->colliderDepth==-1&&
+                   r.chainPose->postClothClamp&&
+                   r.ReadsTargetInClothChain(),
+                   "RuleCoatCapeChainGlobal config mismatch");
+         }else if(r.id=="RuleSleeveRibbonTailGlobal"){
+           hasSleeve=true;
+           Require(r.chainPose->clothOnly&&r.chainPose->driverIds.empty()&&
+                   r.chainPose->colliderIds.size()==4&&r.chainPose->colliderDepth==2&&
+                   r.chainPose->allowUnanchored&&r.ReadsTargetInClothChain(),
+                   "RuleSleeveRibbonTailGlobal config mismatch");
+         }else if(r.id=="RulePelvisClothFallback"){
+           hasPelvisFallback=true;
+           Require(r.chainPose->clothOnly&&r.chainPose->anchorBones.size()==3&&
+                   r.chainPose->colliderIds.size()==8&&r.chainPose->colliderDepth==-1&&
+                   r.chainPose->postClothClamp&&
+                   r.ReadsTargetInClothChain(),"RulePelvisClothFallback config mismatch");
+         }
+         Require(r.condition!=nullptr&&r.ReadsStoryActive(),"Skirt-Auxiliary rule missing story_active gate");
+         auto buildSlots=[&](bool storyActive,bool customAnim,bool authoredPhys,bool inCloth){
+           std::vector<double> slots(r.InputCount()+r.parameters.size(),0.0);
+           size_t sc=0;
+           for(size_t bit=0;bit<EiemControlProgram::GlobalBoneInputs.size();++bit){
+             if(!(r.reads&(1u<<bit))) continue;
+             if(bit==9) slots[sc]=customAnim?1.0:0.0;
+             else if(bit==10) slots[sc]=authoredPhys?1.0:0.0;
+             else if(bit==11) slots[sc]=storyActive?1.0:0.0;
+             else if(bit==12) slots[sc]=inCloth?1.0:0.0;
+             ++sc;
+           }
+           for(size_t pi=0;pi<r.parameters.size();++pi){
+             if(auto it=skirtVals.find(r.parameters[pi]);it!=skirtVals.end()) slots[sc+pi]=it->second;
+           }
+           return slots;
+         };
+         auto evalRule=[&](bool storyActive,bool customAnim,bool authoredPhys,bool inCloth)->double{
+           return r.condition->EvaluateSlots(buildSlots(storyActive,customAnim,authoredPhys,inCloth));
+         };
+         Require(evalRule(true,true,true,true)==0.0,"Skirt-Auxiliary rule fired during story_active=1 ("+r.id+")");
+         Require(evalRule(false,true,false,true)==1.0,"Skirt-Auxiliary rule failed to fire during custom_animation=1 ("+r.id+")");
+         Require(evalRule(false,false,false,true)==0.0,"Skirt-Auxiliary rule fired outside custom_animation by default ("+r.id+")");
+         Require(evalRule(false,false,true,true)==0.0,"Skirt-Auxiliary rule fired outside custom_animation even on authored_physics by default ("+r.id+")");
+         // Verify global mode ($rig_global_always=1) fires outside custom_animation while still yielding to story_active=1!
+         {
+           auto globalSlots=buildSlots(false,false,false,true);
+           for(size_t pi=0;pi<r.parameters.size();++pi)
+             if(r.parameters[pi]=="$rig_global_always") globalSlots[r.InputCount()+pi]=1.0;
+           Require(r.condition->EvaluateSlots(globalSlots)==1.0,"Skirt-Auxiliary global mode failed to fire outside custom_animation ("+r.id+")");
+           auto storyGlobalSlots=buildSlots(true,false,false,true);
+           for(size_t pi=0;pi<r.parameters.size();++pi)
+             if(r.parameters[pi]=="$rig_global_always") storyGlobalSlots[r.InputCount()+pi]=1.0;
+           Require(r.condition->EvaluateSlots(storyGlobalSlots)==0.0,"Skirt-Auxiliary global mode failed to yield during story_active=1 ("+r.id+")");
+         }
+         // Verify authored-physics mode ($rig_authored_phys_always=1) fires ONLY when authored_physics=1 outside custom_animation!
+         {
+           auto authOff=buildSlots(false,false,false,true);
+           auto authOn=buildSlots(false,false,true,true);
+           for(size_t pi=0;pi<r.parameters.size();++pi){
+             if(r.parameters[pi]=="$rig_authored_phys_always"){
+               authOff[r.InputCount()+pi]=1.0;
+               authOn[r.InputCount()+pi]=1.0;
+             }
+           }
+           Require(r.condition->EvaluateSlots(authOff)==0.0,"Skirt-Auxiliary authored_phys mode fired on vanilla bone ("+r.id+")");
+           Require(r.condition->EvaluateSlots(authOn)==1.0,"Skirt-Auxiliary authored_phys mode failed on authored_physics bone ("+r.id+")");
+         }
+         // Regression test: postSmoothing & maxAngularSpeed slot compilation must succeed!
+         const auto evalSlots=buildSlots(false,true,false,true);
+         if(r.chainPose->postSmoothing){
+           const double ps=r.chainPose->postSmoothing->EvaluateSlots(evalSlots);
+           Require(ps>=0.0&&ps<=0.85,"postSmoothing slot evaluation out of range ("+r.id+")");
+         }
+         if(r.chainPose->maxAngularSpeed){
+           const double mas=r.chainPose->maxAngularSpeed->EvaluateSlots(evalSlots);
+           Require(mas>=180.0&&mas<=1200.0,"maxAngularSpeed slot evaluation out of range ("+r.id+")");
+         }
+       }
+       Require(hasHair&&hasCoat&&hasSleeve&&hasPelvisFallback,
+               "Skirt-Auxiliary missing one of Hair/Coat/Sleeve/PelvisFallback chain_pose rules");
      }
-     Reject("[Mod]\nformat=3\nid=BadCap1\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\ncapsule.chain_depth=0\ndo=solve skirt_capsule\n");
-     Reject("[Mod]\nformat=3\nid=BadCap2\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\ncapsule.chain_depth=9\ndo=solve skirt_capsule\n");
-     Reject("[Mod]\nformat=3\nid=BadCap3\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\nwhen=source.angle > 5\ndo=solve skirt_capsule\n");
+     // Verify sound AST detection of requiresCustomAnimation, exactTarget, and author-over-fallback priority.
+     {
+       EiemVariables astVals;
+       const auto astProg=Build(
+           "[Mod]\nformat=3\nid=AstGateTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+           "[ParameterOn]\nvariable=$on\ntype=bool\ndefault=true\n"
+           "[ParameterWorld]\nvariable=$world\ntype=bool\ndefault=false\n"
+           "[RuleCustomAnd]\nscope=global\ntarget=game.character.bone_pose\nmatch.character=chr_0016_laevat\n"
+           "match.source=bip001_l_thigh\nmatch.target=skirt_l_01\nlimits=-30,30\n"
+           "when=$on && runtime.custom_animation && !runtime.story_active\n"
+           "do=target.rotation_offset = clamp(source.angle, -30, 30)\n"
+           "[RuleStageOnly]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=bip001_l_thigh\n"
+           "match.target=*skirt*\nlimits=-30,30\n"
+           "when=runtime.stage_active != 0 && $on\n"
+           "do=target.rotation_offset = clamp(source.angle, -30, 30)\n"
+           "[RuleWorldOr]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=bip001_l_thigh\n"
+           "match.target=skirt_r_01\nlimits=-30,30\n"
+           "when=$on && (runtime.custom_animation || $world)\n"
+           "do=target.rotation_offset = clamp(source.angle, -30, 30)\n"
+           "[RuleNotCustom]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=bip001_l_thigh\n"
+           "match.target=skirt_b_01\nlimits=-30,30\n"
+           "when=!runtime.custom_animation\n"
+           "do=target.rotation_offset = clamp(source.angle, -30, 30)\n",
+           astVals);
+       Require(astProg->globalBonePoses.size()==4,"AST gate test rule count mismatch");
+       for(const auto& r:astProg->globalBonePoses){
+         if(r.id=="RuleCustomAnd") Require(r.requiresCustomAnimation&&r.exactTarget&&r.priority==0,"RuleCustomAnd flags mismatch");
+         else if(r.id=="RuleStageOnly") Require(r.requiresCustomAnimation&&!r.exactTarget,"RuleStageOnly flags mismatch");
+         else if(r.id=="RuleWorldOr") Require(!r.requiresCustomAnimation&&r.exactTarget,"RuleWorldOr must NOT require custom anim");
+         else if(r.id=="RuleNotCustom") Require(!r.requiresCustomAnimation,"RuleNotCustom must NOT require custom anim");
+       }
+     }
+     Reject("[Mod]\nformat=3\nid=BadCol1\ntype=logic\ncontrols=ini\nscript_version=3\n[ColliderBad]\nbone_a=a\n");
+     Reject("[Mod]\nformat=3\nid=BadCol2\ntype=logic\ncontrols=ini\nscript_version=3\n[ColliderBad]\nbone_a=a\nbone_b=b\nradius_a=-1\n");
+     Reject("[Mod]\nformat=3\nid=BadDrv1\ntype=logic\ncontrols=ini\nscript_version=3\n[ChainDriverBad]\nframe_root=a\n");
+     Reject("[Mod]\nformat=3\nid=BadCh1\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.max_depth=0\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh2\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.max_depth=13\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh3\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.drivers=UndeclaredDriver\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh4\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.colliders=UndeclaredGroup\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh5\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.scale_ref=only_two, bones\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh6\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nwhen=source.angle > 5\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh7\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.gravity=0.5\ndo=solve skirt_capsule\n");
+     Reject("[Mod]\nformat=3\nid=BadCh8\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.collider_depth=-2\ndo=solve chain_pose\n");
+     Reject("[Mod]\nformat=3\nid=BadCh9\ntype=logic\ncontrols=ini\nscript_version=3\n[RuleC]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*\nchain.collider_depth=1.5\ndo=solve chain_pose\n");
+
+     // Verify Generic Standalone Audio Service (Stage 3): optional duration, AudioBank, inline play/stop/stop_channel,
+     // local part.visibility.changed(PartX) with event.visible, continuous target=Audio*, UI audio_controls.
+     {
+       const std::string audioIni=
+         "[Mod]\nformat=3\nid=GenericAudioTest\ncontrols=ini\nscript_version=3\n\n"
+         "[ParameterCoat]\nvariable=$coat\ntype=bool\ndefault=true\npublic=true\n\n"
+         "[PartCoat]\nmesh=MeshCoat\nvisible=$coat\n\n"
+         "[ResourceHit1]\ntype=audio\npath=audio/hit1.wav\n\n"
+         "[ResourceHit2]\ntype=audio\npath=audio/hit2.wav\n\n"
+         "[ResourceCombatBgm]\ntype=audio\npath=audio/combat.ogg\n\n"
+         "[AudioHit1]\nresource=ResourceHit1\nchannel=sfx\nplay_mode=oneshot\nvolume=0.85\npitch=1.05\n"
+         "pitch_jitter=0.08\ncooldown=0.1\nmax_voices=6\nspatial=actor\nmax_distance=25\nin_story=duck\nin_menu=pause\n\n"
+         "[AudioHit2]\nresource=ResourceHit2\nchannel=sfx\nplay_mode=oneshot\n\n"
+         "[AudioCombatBgm]\nresource=ResourceCombatBgm\nchannel=bgm\nplay_mode=sustain\nloop=true\nfade_in=0.5\nfade_out=1.0\nduck_bgm=0.6\n\n"
+         "[AudioBankHits]\nclips=AudioHit1,AudioHit2\nmode=random_no_repeat\nchannel=sfx\n\n"
+         "[ActionPlayHit]\nlabel=Hit\npublic=true\ncode=\n"
+         "    play AudioHit1 volume=0.8 pitch=1.1\n"
+         "    play AudioBankHits\n"
+         "    stop AudioCombatBgm fade=0.25\n"
+         "    stop_channel sfx fade=0.1\n\n"
+         "[RuleCoatVis]\non=part.visibility.changed(PartCoat)\ndo=\n"
+         "    if event.visible\n"
+         "        play AudioHit1\n"
+         "    else\n"
+         "        play AudioHit2\n"
+         "    endif\n\n"
+         "[RuleCombatMusic]\ntarget=AudioCombatBgm\nwhen=game.in_combat\ndo=\n"
+         "    target.playing = true\n"
+         "    target.volume = 0.75\n"
+         "    target.pitch = 1.0\n"
+         "    target.muted = false\n\n"
+         "[UIAudio]\ntype=audio_controls\nlabel=Sound\n";
+       auto parsed=EiemAuthorControlsIni::Read(
+           Ini(audioIni),
+           [](const auto&){return EiemAuthorControlsIni::Samples{};},
+           [](const auto&){return EiemAuthorResourceMetadata::Effect{};},
+           {},
+           [](const std::string& res){return std::pair<std::filesystem::path,std::string>{std::filesystem::u8path(res),"fp_"+res};});
+       Require(parsed.animations.count("AudioHit1")&&parsed.animations.count("AudioHit2")&&parsed.animations.count("AudioCombatBgm"),
+               "GenericAudioTest missing parsed [Audio*] clips");
+       const auto& hit1=parsed.animations.at("AudioHit1");
+       Require(hit1.HasAudio()&&!hit1.audio->explicitDuration&&hit1.audio->channel=="sfx"&&
+               hit1.audio->playMode==ShapeAnimation::AudioTrack::PlayMode::OneShot&&
+               std::abs(hit1.audio->pitch-1.05f)<1e-4f&&std::abs(hit1.audio->pitchJitter-0.08f)<1e-4f&&
+               std::abs(hit1.audio->cooldown-0.1f)<1e-4f&&hit1.audio->maxVoices==6&&
+               hit1.audio->spatial=="actor"&&std::abs(hit1.audio->maxDistance-25.f)<1e-4f&&
+               hit1.audio->inStory==ShapeAnimation::AudioTrack::StoryPolicy::Duck&&
+               hit1.audio->inMenu==ShapeAnimation::AudioTrack::MenuPolicy::Pause,
+               "AudioHit1 generic audio attributes mismatch");
+       const auto& bgm=parsed.animations.at("AudioCombatBgm");
+       Require(bgm.HasAudio()&&bgm.audio->channel=="bgm"&&
+               std::abs(bgm.audio->fadeIn-0.5f)<1e-4f&&std::abs(bgm.audio->fadeOut-1.0f)<1e-4f&&
+               std::abs(bgm.audio->duckBgm-0.6f)<1e-4f,"AudioCombatBgm fade/duck attributes mismatch");
+       Require(parsed.program!=nullptr,"GenericAudioTest missing compiled program");
+       Require(parsed.program->audioBanks.count("AudioBankHits")==1,"AudioBankHits not compiled");
+       const auto& bank=parsed.program->audioBanks.at("AudioBankHits");
+       Require(bank.clips.size()==2&&bank.mode==P::Program::AudioBank::Mode::RandomNoRepeat&&bank.channel=="sfx",
+               "AudioBankHits fields mismatch");
+       Require(parsed.program->partVisibilityEvents.count("PartCoat")==1,"local part.visibility.changed(PartCoat) not compiled");
+       Require(parsed.program->audioRules.size()==1&&parsed.program->audioRules[0].targetAudio=="AudioCombatBgm"&&
+               parsed.program->audioRules[0].whenExpr!=nullptr&&parsed.program->audioRules[0].playingExpr!=nullptr&&
+               parsed.program->audioRules[0].volumeExpr!=nullptr&&parsed.program->audioRules[0].pitchExpr!=nullptr&&
+               parsed.program->audioRules[0].mutedExpr!=nullptr,"continuous target=Audio* rule mismatch");
+       Require(parsed.program->ui.at("UIAudio").type=="audio_controls","UI audio_controls type mismatch");
+       const auto& actPlay=parsed.program->actions.at("ActionPlayHit");
+       Require(actPlay.code.size()==4&&
+               actPlay.code[0].op==P::Instruction::Play&&actPlay.code[0].target=="AudioHit1?volume=0.8&pitch=1.1"&&
+               actPlay.code[1].op==P::Instruction::Play&&actPlay.code[1].target=="AudioBankHits"&&
+               actPlay.code[2].op==P::Instruction::Stop&&actPlay.code[2].target=="AudioCombatBgm?fade=0.25"&&
+               actPlay.code[3].op==P::Instruction::StopChannel&&actPlay.code[3].target=="sfx?fade=0.1",
+               "Action inline play/stop/stop_channel instruction mismatch");
+       const auto execPlay=P::Execute(*parsed.program,"ActionPlayHit",parsed.defaults,0);
+       Require(execPlay.commands.size()==4&&
+               execPlay.commands[0].first==P::Instruction::Play&&execPlay.commands[0].second=="AudioHit1?volume=0.8&pitch=1.1"&&
+               execPlay.commands[1].first==P::Instruction::Play&&execPlay.commands[1].second=="AudioBankHits"&&
+               execPlay.commands[2].first==P::Instruction::Stop&&execPlay.commands[2].second=="AudioCombatBgm?fade=0.25"&&
+               execPlay.commands[3].first==P::Instruction::StopChannel&&execPlay.commands[3].second=="sfx?fade=0.1",
+               "ActionPlayHit Execute commands mismatch");
+       const auto& coatEv=parsed.program->partVisibilityEvents.at("PartCoat")[0];
+       const P::ParameterChange visOn{0.0,1.0},visOff{1.0,0.0};
+       const auto resOn=P::Execute(*parsed.program,coatEv.action,parsed.defaults,0,nullptr,&visOn);
+       const auto resOff=P::Execute(*parsed.program,coatEv.action,parsed.defaults,0,nullptr,&visOff);
+       Require(resOn.commands.size()==1&&resOn.commands[0].first==P::Instruction::Play&&resOn.commands[0].second=="AudioHit1"&&
+               resOff.commands.size()==1&&resOff.commands[0].first==P::Instruction::Play&&resOff.commands[0].second=="AudioHit2",
+               "local part.visibility.changed event.visible branching mismatch");
+       RejectAuthor("[Mod]\nformat=3\nid=BadAud1\ncontrols=ini\nscript_version=3\n[ResourceA]\ntype=audio\npath=a.wav\n[AudioX]\nresource=ResourceA\nchannel=bogus\n");
+       RejectAuthor("[Mod]\nformat=3\nid=BadAud2\ncontrols=ini\nscript_version=3\n[ResourceA]\ntype=audio\npath=a.wav\n[AudioX]\nresource=ResourceA\nplay_mode=bogus\n");
+       RejectAuthor("[Mod]\nformat=3\nid=BadAud3\ncontrols=ini\nscript_version=3\n[AudioBankX]\nclips=AudioMissing\n");
+       // Audit fix: [Audio*] scope=global requires type=logic
+       RejectAuthor("[Mod]\nformat=3\nid=BadAudGlobal\ncontrols=ini\nscript_version=3\n[ResourceA]\ntype=audio\npath=a.wav\n[AudioX]\nscope=global\nresource=ResourceA\n");
+     }
+
+     // Audit fixes + Phase 1 & Phase 2: abs/sqrt/smoothstep, multiline ActorPool, AudioRule priority,
+     // mouse.*, [Interact*], [Spring*], on=interact.*, do=pull, do=look_at, chain.interact, and pure math.
+     {
+       // 1) Pure C++ math builtins in EiemExpression & EiemRendererQuery
+       {
+         auto eAbs = P::Expression("abs(-3.5) + sqrt(16) + smoothstep(0, 10, 5)", {}, "mathTest", true);
+         const double v = eAbs->Evaluate({});
+         Require(std::abs(v - (3.5 + 4.0 + 0.5)) < 1e-6, "abs/sqrt/smoothstep expression value mismatch");
+         auto rq = EiemRendererQuery::Parse("abs(-2) + sqrt(9) + smoothstep(0, 1, 0.5) + mouse.u + interact.HeadPat.ratio", {});
+         Require(rq->usesPointer && rq->usesDynamic, "EiemRendererQuery pointer flags mismatch");
+         EiemRendererQuery::EvalContext rctx;
+         rctx.readMouse = [](void*, EiemPointerInteract::MouseField f) {
+           return f == EiemPointerInteract::MouseField::U ? 0.25 : 0.0;
+         };
+         rctx.readInteract = [](void*, const std::string& h, EiemPointerInteract::InteractField f) {
+           return (h == "HeadPat" && f == EiemPointerInteract::InteractField::Ratio) ? 0.75 : 0.0;
+         };
+         const double rv = rq->EvalNumber(rctx);
+         Require(std::abs(rv - (2.0 + 3.0 + 0.5 + 0.25 + 0.75)) < 1e-6, "EiemRendererQuery pointer+math eval mismatch");
+       }
+       // 2) Pure C++ Ray-Sphere / Ray-Capsule / Ray-Plane / Spring1D / Spring3D
+       {
+         float hitT = 0.f, segT = 0.f;
+         EiemPointerInteract::Vec3 hitW{};
+         Require(EiemPointerInteract::RaySphereIntersect({0.f, 0.f, -2.f}, {0.f, 0.f, 1.f},
+                                                         {0.f, 0.f, 0.f}, 0.5f, hitT, hitW),
+                 "RaySphereIntersect missed direct hit");
+         Require(std::abs(hitT - 1.5f) < 1e-4f, "RaySphereIntersect hitT mismatch");
+         Require(!EiemPointerInteract::RaySphereIntersect({0.f, 2.f, -2.f}, {0.f, 0.f, 1.f},
+                                                          {0.f, 0.f, 0.f}, 0.5f, hitT, hitW),
+                 "RaySphereIntersect false positive");
+         Require(EiemPointerInteract::RayCapsuleIntersect({0.f, 0.25f, -2.f}, {0.f, 0.f, 1.f},
+                                                          {0.f, 0.f, 0.f}, {0.f, 0.5f, 0.f},
+                                                          0.2f, 0.2f,
+                                                          hitT, segT, hitW),
+                 "RayCapsuleIntersect missed midpoint");
+         Require(std::abs(segT - 0.5f) < 1e-3f && std::abs(hitT - 1.8f) < 1e-3f,
+                 "RayCapsuleIntersect segT/hitT mismatch");
+         EiemPointerInteract::Vec3 planeHit{};
+         Require(EiemPointerInteract::IntersectRayPlane({0.f, 0.f, -2.f}, {0.f, 0.f, 1.f},
+                                                        {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}, planeHit),
+                 "IntersectRayPlane failed");
+         Require(std::abs(planeHit[2] - 1.f) < 1e-4f, "IntersectRayPlane z mismatch");
+
+         double sv = 0.0, svel = 0.0;
+         for (int i = 0; i < 120; ++i)
+           EiemPointerInteract::StepSpring1D(sv, svel, 1.0, 140.0, 20.0, 1.0 / 60.0, -2.0, 2.0);
+         Require(std::abs(sv - 1.0) < 0.02 && std::abs(svel) < 0.05, "StepSpring1D failed to settle");
+
+         EiemPointerInteract::Vec3 v3{0.f, 0.f, 0.f}, vel3{0.f, 0.f, 0.f};
+         for (int i = 0; i < 120; ++i)
+           EiemPointerInteract::StepSpring3D(v3, vel3, {0.2f, -0.1f, 0.15f}, 140.f, 20.f, 1.f / 60.f, 1.f);
+         Require(std::abs(v3[0] - 0.2f) < 0.01f && std::abs(v3[1] + 0.1f) < 0.01f && std::abs(v3[2] - 0.15f) < 0.01f,
+                 "StepSpring3D failed to settle");
+       }
+       // 3) Full INI compilation for [Interact*], [Spring*], on=interact.*, target.shape.*,
+       //    do=pull, do=look_at, chain.interact, multiline [ActorPool*], and AudioRule priority sorting
+       {
+         const std::string interactIni =
+           "[Mod]\nformat=3\nid=MouseInteractTest\ntype=logic\ncontrols=ini\nscript_version=3\n\n"
+           "[ParameterEnabled]\nvariable=$enabled\ntype=bool\ndefault=true\npublic=true\n\n"
+           "[ParameterPatCount]\nvariable=$pat_count\ntype=int\ndefault=0\nmin=0\nmax=999\n\n"
+           "[ParameterLastStroke]\nvariable=$last_stroke\ntype=float\ndefault=0\nmin=0\nmax=100\n\n"
+           "[ParameterTilt]\nvariable=$tilt\ntype=float\nmin=-1\nmax=1\nvalue=clamp(interact.HeadPat.x * 2 + mouse.u * 0, -1, 1)\n\n"
+           "[SpringBlush]\nvariable=$blush\ninput=smoothstep(0.05, 0.6, interact.HeadPat.stroke)\nstiffness=90\ndamping=14\nmin=0\nmax=1\npublic=true\nlabel=Blush\n\n"
+           "[ActorPoolGirls]\n"
+           "prefer=\n"
+           "    game:chen\n"
+           "    game:pelica\n"
+           "exclude=\n"
+           "    endminm\n\n"
+           "[ResourceA]\ntype=audio\npath=a.wav\n"
+           "[AudioPat]\nresource=ResourceA\nchannel=sfx\nplay_mode=oneshot\n\n"
+           "[RuleAudioLow]\ntarget=AudioPat\npriority=5\nwhen=interact.HeadPat.dragging\ndo=target.playing = true; target.volume = 0.4\n\n"
+           "[RuleAudioHigh]\ntarget=AudioPat\npriority=25\nwhen=interact.HeadPat.dragging\ndo=target.playing = true; target.volume = 0.9\n\n"
+           "[InteractHeadPat]\n"
+           "scope=global\n"
+           "match.character=chen, pelica\n"
+           "bone=Bip001_Head\n"
+           "offset=0, 0.08, 0\n"
+           "radius=0.14\n"
+           "button=left\n"
+           "modifiers=alt\n"
+           "require_cursor=true\n"
+           "capture=drag\n"
+           "drag_space=actor\n"
+           "max_distance=0.25\n"
+           "spring_stiffness=150\n"
+           "spring_damping=18\n"
+           "stroke_decay=0.8\n"
+           "priority=12\n"
+           "enabled=$enabled\n\n"
+           "[InteractHair]\n"
+           "scope=global\n"
+           "bone_a=hair_l_01\n"
+           "bone_b=hair_l_03\n"
+           "radius=0.10\n"
+           "radius_b=0.06\n\n"
+           "[RulePatPress]\n"
+           "on=interact.press(HeadPat)\n"
+           "do=\n"
+           "    $pat_count = $pat_count + 1\n"
+           "    $last_stroke = event.stroke\n\n"
+           "[RulePatDrag]\n"
+           "on=interact.drag(HeadPat)\n"
+           "do=$last_stroke = event.stroke\n\n"
+           "[RulePatRelease]\n"
+           "on=interact.release(HeadPat)\n"
+           "do=$last_stroke = event.distance\n\n"
+           "[RuleHeadPull]\n"
+           "scope=global\n"
+           "target=game.character.bone_pose\n"
+           "match.target=Bip001_Head\n"
+           "pull.chain_root=Bip001_Neck\n"
+           "pull.mode=rotate\n"
+           "pull.max_angle=28\n"
+           "when=$enabled\n"
+           "do=pull interact.HeadPat weight=0.85 scale=1.2\n\n"
+           "[RuleEyeLook]\n"
+           "scope=global\n"
+           "target=game.character.bone_pose\n"
+           "match.target=Bip001_Head\n"
+           "look.smoothing=0.20\n"
+           "look.distance=2.0\n"
+           "when=$enabled\n"
+           "do=look_at mouse weight=0.6 max_angle=20\n\n"
+           "[RuleHairChain]\n"
+           "scope=global\n"
+           "target=game.character.bone_pose\n"
+           "match.target=*hair*\n"
+           "chain.interact=Hair, HeadPat\n"
+           "chain.interact_radius=0.35\n"
+           "chain.interact_strength=1.2\n"
+           "do=solve chain_pose\n\n"
+           "[RuleTouchShader]\n"
+           "scope=global\n"
+           "target=game.renderers\n"
+           "where=target.has_property(\"_BaseColor\")\n"
+           "when=interact.HeadPat.dragging\n"
+           "do=target.material.vector._TouchPos = interact.HeadPat.world_x, interact.HeadPat.world_y, interact.HeadPat.world_z, interact.HeadPat.ratio\n\n"
+           "[RuleFaceBlush]\n"
+           "scope=global\n"
+           "target=game.character.face\n"
+           "when=$blush > 0.01\n"
+           "do=target.face.eye_happy_m_ctrl = $blush\n";
+
+         auto parsed = EiemAuthorControlsIni::Read(
+             Ini(interactIni),
+             [](const auto&) { return EiemAuthorControlsIni::Samples{}; },
+             [](const auto&) { return EiemAuthorResourceMetadata::Effect{}; },
+             {},
+             [](const std::string& res) { return std::pair<std::filesystem::path, std::string>{std::filesystem::u8path(res), "fp_" + res}; });
+         Require(parsed.program != nullptr, "MouseInteractTest missing compiled program");
+         const auto& prog = *parsed.program;
+         Require(prog.usesPointer, "MouseInteractTest usesPointer must be true");
+         Require(prog.interacts.size() == 2, "MouseInteractTest interacts count mismatch");
+         Require(prog.springs.size() == 1 && prog.springs[0].variable == "$blush" &&
+                 prog.parameters.at("$blush").springDriven && prog.parameters.at("$blush").IsReadOnly(),
+                 "SpringBlush parameter/read-only mismatch");
+         Require(prog.interactEvents.size() == 3, "MouseInteractTest interactEvents count mismatch");
+         // Verify AudioRule priority sorting (highest priority first)
+         Require(prog.audioRules.size() == 2 && prog.audioRules[0].id == "RuleAudioHigh" && prog.audioRules[1].id == "RuleAudioLow",
+                 "AudioRule priority sorting mismatch");
+         // Verify multiline ActorPool prefer/exclude
+         Require(prog.actorPools.size() == 1 &&
+                 prog.actorPools[0].id == "ActorPoolGirls" &&
+                 prog.actorPools[0].prefer.size() == 2 &&
+                 prog.actorPools[0].exclude.size() == 1,
+                 "ActorPool multiline prefer/exclude mismatch");
+         // Verify GlobalBonePoseRule pullPose, lookAtPose, chain.interact
+         bool sawPull = false, sawLook = false, sawChainInteract = false;
+         for (const auto& r : prog.globalBonePoses) {
+           if (r.id == "RuleHeadPull") {
+             sawPull = r.pullPose.has_value() && r.pullPose->interactName == "HeadPat" &&
+                       r.pullPose->chainRootPattern == "bip001_neck" && std::abs(r.pullPose->maxAngleDeg - 28.f) < 1e-4f;
+           } else if (r.id == "RuleEyeLook") {
+             sawLook = r.lookAtPose.has_value() && r.lookAtPose->targetMouse &&
+                       std::abs(r.lookAtPose->maxAngleDeg - 20.f) < 1e-4f && std::abs(r.lookAtPose->refDistance - 2.0f) < 1e-4f;
+           } else if (r.id == "RuleHairChain") {
+             sawChainInteract = r.chainPose.has_value() && r.chainPose->interactHandles.size() == 2 &&
+                                std::abs(r.chainPose->interactRadius - 0.35f) < 1e-4f;
+           }
+         }
+         Require(sawPull && sawLook && sawChainInteract, "pullPose/lookAtPose/chain.interact compile mismatch");
+         // Verify RendererRule pointer detection
+         Require(prog.rendererRules.size() == 1 && prog.rendererRules[0].UsesPointer() && prog.rendererRules[0].actions.size() == 4,
+                 "RuleTouchShader pointer renderer rule mismatch");
+
+         // Verify Evaluate & Execute with PointerLookupFn + InteractEventPayload
+         auto ptrCb = [](void*, const std::string& tok) -> double {
+           if (tok == "interact.HeadPat.x") return 0.35;
+           if (tok == "mouse.u") return 0.5;
+           return 0.0;
+         };
+         const auto evVals = P::Evaluate(prog, parsed.defaults, ptrCb, nullptr);
+         Require(std::abs(evVals.at("$tilt") - 0.70) < 1e-6, "Evaluate with pointer lookup mismatch");
+         P::InteractEventPayload pay{};
+         pay.stroke = 1.75;
+         pay.distance = 0.22;
+         const auto pressRes = P::Execute(prog, prog.interactEvents[0].action, parsed.defaults, 0, &evVals, nullptr, ptrCb, nullptr, &pay);
+         Require(pressRes.updates.at("$pat_count") == 1.0 && std::abs(pressRes.updates.at("$last_stroke") - 1.75) < 1e-6,
+                 "on=interact.press Execute payload mismatch");
+
+         // Verify target.shape.* with interact.* routes to bindings (not rendererRules)
+         {
+           const std::string shapeIni =
+             "[Mod]\nformat=3\nid=ShapeInteract\ncontrols=ini\nscript_version=3\n"
+             "[PartFace]\nmesh=MeshFace\n"
+             "[InteractCheek]\nbone=Bip001_Head\n"
+             "[RuleSmileShape]\ntarget=PartFace\ndo=target.shape.Smile = interact.Cheek.ratio\n";
+           auto sIni = Ini(shapeIni);
+           EiemVariables shapeVars;
+           std::set<std::string> shapeSaved;
+           auto shapeProg = P::Declare(sIni, shapeVars, shapeSaved);
+           P::Compile(*shapeProg, sIni, shapeVars, {});
+           Require(shapeProg->rendererRules.empty() && shapeProg->bindings.size() == 1 && shapeProg->usesPointer,
+                   "target.shape.* with interact.* misrouted away from bindings");
+         }
+
+         // Rejections: writing to [Spring*] variable, bad button, bad drag_space
+         Reject("[Mod]\nformat=3\nid=BadSprWrite\ncontrols=ini\nscript_version=3\n"
+                "[SpringA]\nvariable=$s\ninput=0\n"
+                "[RuleBad]\non=key.press(F7)\ndo=$s = 1\n");
+         Reject("[Mod]\nformat=3\nid=BadIntBtn\ncontrols=ini\nscript_version=3\n"
+                "[InteractX]\nbone=Bip001_Head\nbutton=bogus\n");
+         Reject("[Mod]\nformat=3\nid=BadIntSpace\ncontrols=ini\nscript_version=3\n"
+                "[InteractX]\nbone=Bip001_Head\ndrag_space=world\n");
+       }
+     }
    }
  }
  bool failed=false;try{auto bad=P::Expression("1 / 0",{},"test");bad->Evaluate({});}catch(const std::exception&){failed=true;}Require(failed,"division zero accepted");
- std::cout<<"PASS control program: ordered actions, arithmetic, typed parameters, UI, cycles, material binding, face rules, timeline pairing, source preservation\n";return 0;
+ std::cout<<"PASS control program: ordered actions, arithmetic, typed parameters, UI, cycles, material binding, face rules, timeline pairing, source preservation, pointer/interact/spring/pull/look_at\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 namespace GameFaceAnimation {
 using RuntimeShapes::Call;
@@ -80,6 +81,10 @@ struct ReadbackApi {
 } readbackApi;
 
 void BindReadback(void** assemblies,size_t count,void* core) {
+#if !defined(EIEM_DIAGNOSTICS)
+  (void)assemblies; (void)count; (void)core;
+  return;
+#else
   try {
     if(!std::filesystem::is_regular_file(gameDirectory/"plugin/diagnostics/game-face-readback.txt"))return;
     auto mapping=FindClass("Beyond.Gameplay.Core","SkeletalMorphMappingData",assemblies,count);
@@ -116,6 +121,7 @@ void BindReadback(void** assemblies,size_t count,void* core) {
   } catch(const std::exception& error){
     Log("[GAME-FACE-READBACK] setup=%s",error.what());
   }
+#endif
 }
 
 bool Bind(void** assemblies,size_t count,void* core) {
@@ -224,7 +230,9 @@ TransformSample ComposeFaceBone(const FaceOffset& base,const FaceOffset& offset)
                                base.rotation[2]+offset.rotation[2]});
   return {base.position[0]+offset.position[0],base.position[1]+offset.position[1],base.position[2]+offset.position[2],
           q[0],q[1],q[2],q[3],
-          base.scale[0]+offset.scale[0],base.scale[1]+offset.scale[1],base.scale[2]+offset.scale[2]};
+          std::max(0.05f,base.scale[0]+offset.scale[0]),
+          std::max(0.05f,base.scale[1]+offset.scale[1]),
+          std::max(0.05f,base.scale[2]+offset.scale[2])};
 }
 
 TransformSample ComposeAdditiveFaceBone(const TransformSample& current,const FaceOffset& rest,const FaceOffset& offset) {
@@ -239,7 +247,9 @@ TransformSample ComposeAdditiveFaceBone(const TransformSample& current,const Fac
   const auto qOut=Normalize(Multiply({current[3],current[4],current[5],current[6]},qDelta));
   return {current[0]+offset.position[0],current[1]+offset.position[1],current[2]+offset.position[2],
           qOut[0],qOut[1],qOut[2],qOut[3],
-          current[7]+offset.scale[0],current[8]+offset.scale[1],current[9]+offset.scale[2]};
+          std::max(0.05f,current[7]+offset.scale[0]),
+          std::max(0.05f,current[8]+offset.scale[1]),
+          std::max(0.05f,current[9]+offset.scale[2])};
 }
 
 bool SameFaceSample(const TransformSample& a,const TransformSample& b) {
@@ -403,7 +413,7 @@ struct DirectFacePose {
   }
 
   void Restore(void* core) noexcept {
-    if(!bones.empty()&&core)try {
+    if(!bones.empty()&&RuntimeShapes::Alive(core))try {
       if(Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
     }
     catch(const std::exception& error){
@@ -437,6 +447,7 @@ struct FaceLayerState {
     std::string control;
     float weight=0;
     EiemControlProgram::FaceRule::Mode mode=EiemControlProgram::FaceRule::Mode::Override;
+    bool fromClip=false;
   };
   std::vector<Entry> entries;
   bool fullReplace=false;
@@ -448,12 +459,13 @@ struct FaceLayerState {
     fullReplace=true;
   }
 
-  void SetControl(const std::string& control,float weight,EiemControlProgram::FaceRule::Mode mode) {
+  void SetControl(const std::string& control,float weight,EiemControlProgram::FaceRule::Mode mode,
+                  bool fromClip=false) {
     using Mode=EiemControlProgram::FaceRule::Mode;
     weight=std::clamp(weight,0.f,1.f);
     if(mode==Mode::Replace)fullReplace=true;
     if(mode==Mode::Additive&&weight<=0.f)return;
-    entries.push_back({control,weight,mode});
+    entries.push_back({control,weight,mode,fromClip});
   }
 };
 
@@ -477,6 +489,10 @@ struct DynamicDirectFacePose {
     size_t boneIndex=0;
     FaceOffset offset;
   };
+  struct CachedControlGroup {
+    std::vector<size_t> trackIndices;
+    std::vector<DenseDelta> deltas;
+  };
   std::map<int,Bone> bones;
   std::map<uint32_t,std::vector<int>> partBones;
   std::map<std::string,Control> controls;
@@ -486,11 +502,14 @@ struct DynamicDirectFacePose {
   std::map<int,size_t> boneIdToDense;
   const void* cachedClipPtr=nullptr;
   std::string cachedClipId;
+  std::string boundExcludeClipId;
+  uint64_t boundExcludeControlRev=~uint64_t(0);
   size_t cachedTrackCount=0;
-  std::vector<std::vector<DenseDelta>> cachedTrackDeltas;
+  std::vector<CachedControlGroup> cachedControlGroups;
   std::vector<FaceOffset> scratchAcc;
   std::vector<uint8_t> scratchTouched;
   std::vector<uint8_t> boneHasScaleDelta;
+  std::vector<uint8_t> bonePrevHadScale;
 
   void Clear() noexcept {
     bones.clear();
@@ -501,11 +520,14 @@ struct DynamicDirectFacePose {
     boneIdToDense.clear();
     cachedClipPtr=nullptr;
     cachedClipId.clear();
+    boundExcludeClipId.clear();
+    boundExcludeControlRev=~uint64_t(0);
     cachedTrackCount=0;
-    cachedTrackDeltas.clear();
+    cachedControlGroups.clear();
     scratchAcc.clear();
     scratchTouched.clear();
     boneHasScaleDelta.clear();
+    bonePrevHadScale.clear();
   }
 
   void Bind(void* avatar,const std::function<void*(int,size_t)>& resolve,bool strongBones=false) {
@@ -590,26 +612,143 @@ struct DynamicDirectFacePose {
     },strongBones);
   }
 
+  const Control* FindPopulated(const std::string& key) const noexcept {
+    auto it=controls.find(key);
+    return (it!=controls.end()&&!it->second.deltas.empty())?&it->second:nullptr;
+  }
+
+  // Per-avatar runtime fallback for SkeletalMorph controls that are missing or 0-bone (NO-OP)
+  // on a given character's Avatar (e.g. mouth_*_happy on lastrite/bounda/karin/pograni/antal,
+  // eye_happy_m on mimino/lastrite-L, brow_offset_d/u on endminf). Preserves _L/_R side so
+  // single-eyed/eyepatched characters never get driven on the covered eye.
+  const Control* FindPopulatedOrFallback(const std::string& name) const {
+    if(const auto* direct=FindPopulated(name))return direct;
+    const size_t len=name.size();
+    const bool endsCtrl=len>5&&name.compare(len-5,5,"_ctrl")==0;
+    if(!endsCtrl)return nullptr;
+    // 1. Mood-colored vowels: mouth_[aiueo]_{happy,sad,angry,surprised}_ctrl -> mouth_[aiueo]_normal_ctrl
+    if(len>14&&name.compare(0,6,"mouth_")==0&&name[7]=='_'){
+      const char v=name[6];
+      if(v=='a'||v=='i'||v=='u'||v=='e'||v=='o'){
+        const std::string_view mood(name.data()+8,len-13);
+        if(mood=="happy"||mood=="sad"||mood=="angry"||mood=="surprised"){
+          std::string fb="mouth_";
+          fb.push_back(v);
+          fb+="_normal_ctrl";
+          if(const auto* c=FindPopulated(fb))return c;
+        }
+      }
+    }
+    // 2. Mouth emotion fallbacks
+    if(name.compare(0,6,"mouth_")==0){
+      struct MouthFallback { const char* from; const char* alts[5]; };
+      static constexpr MouthFallback kMouthFallbacks[]={
+        {"mouth_surprised_l_a_ctrl",     {"mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
+        {"mouth_surprised_l_b_ctrl",     {"mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
+        {"mouth_laugh_a_ctrl",           {"mouth_a_happy_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
+        {"mouth_happy_m_ctrl",           {"mouth_happy_s_ctrl","mouth_happy_l_ctrl","mouth_favour_a_ctrl","mouth_relax_a_M_ctrl","mouth_fightidle_a_ctrl"}},
+        {"mouth_happy_l_ctrl",           {"mouth_happy_m_ctrl","mouth_happy_s_ctrl","mouth_favour_a_ctrl","mouth_relax_a_M_ctrl",nullptr}},
+        {"mouth_happy_s_ctrl",           {"mouth_happy_m_ctrl","mouth_favour_a_ctrl","mouth_relax_a_M_ctrl","mouth_fightidle_a_ctrl",nullptr}},
+        {"mouth_sad_m_ctrl",             {"mouth_sad_s_ctrl","mouth_angry_s_ctrl","mouth_fightidle_a_ctrl","mouth_attack_a_ctrl",nullptr}},
+        {"mouth_sad_s_ctrl",             {"mouth_sad_m_ctrl","mouth_angry_s_ctrl","mouth_fightidle_a_ctrl",nullptr,nullptr}},
+        {"mouth_angry_m_ctrl",           {"mouth_angry_s_ctrl","mouth_attack_a_ctrl","mouth_fightidle_a_ctrl",nullptr,nullptr}},
+        {"mouth_angry_l_ctrl",           {"mouth_angry_m_ctrl","mouth_angry_s_ctrl","mouth_attack_a_ctrl","mouth_fightidle_a_ctrl",nullptr}},
+        {"mouth_thinkclosemouths_a_ctrl",{"mouth_bizui_a_M_ctrl","mouth_relax_a_M_ctrl","mouth_fightidle_a_ctrl",nullptr,nullptr}},
+      };
+      for(const auto& row:kMouthFallbacks){
+        if(name!=row.from)continue;
+        for(const char* alt:row.alts){
+          if(!alt)break;
+          if(const auto* c=FindPopulated(alt))return c;
+        }
+        break;
+      }
+      return nullptr;
+    }
+    // 3. Sided eye / brow fallbacks (strictly preserving _L_ctrl or _R_ctrl)
+    const bool hasL=len>7&&name.compare(len-7,7,"_L_ctrl")==0;
+    const bool hasR=!hasL&&len>7&&name.compare(len-7,7,"_R_ctrl")==0;
+    if(!hasL&&!hasR)return nullptr;
+    const char* sideSuffix=hasL?"_L_ctrl":"_R_ctrl";
+    struct SidedFallback { const char* stem; const char* alts[6]; };
+    if(name.compare(0,4,"eye_")==0&&len>11){
+      const std::string_view stem(name.data()+4,len-11);
+      static constexpr SidedFallback kEyeFallbacks[]={
+        {"happy_m",      {"happysquint_a","happy_s","happy_l","relax_a","thinkcloseeyes_a",nullptr}},
+        {"happy_l",      {"happy_m","happysquint_a","happy_s","relax_a","thinkcloseeyes_a",nullptr}},
+        {"happy_s",      {"happy_m","happysquint_a","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
+        {"happysquint_a",{"happy_m","happy_s","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
+        {"pain_a",       {"sad_m","worried_a","thinkcloseeyes_a",nullptr,nullptr,nullptr}},
+        {"relax_a",      {"happy_s","happy_m","thinkcloseeyes_a",nullptr,nullptr,nullptr}},
+        {"favour_a",     {"happy_s","happy_m","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
+        {"surprised_l",  {"surprised_s","afraid_l","afraid_s",nullptr,nullptr,nullptr}},
+        {"afraid_l",     {"afraid_s","worried_a","sad_s","relax_a",nullptr,nullptr}},
+        {"sad_m",        {"worried_a","sad_s","shy_a","relax_a","thinkcloseeyes_a",nullptr}},
+        {"sad_s",        {"shy_a","worried_a","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
+        {"despise_a",    {"serious_a","attack_a","fightidle_a",nullptr,nullptr,nullptr}},
+      };
+      for(const auto& row:kEyeFallbacks){
+        if(stem!=row.stem)continue;
+        for(const char* alt:row.alts){
+          if(!alt)break;
+          std::string cand="eye_";
+          cand+=alt;
+          cand+=sideSuffix;
+          if(const auto* c=FindPopulated(cand))return c;
+        }
+        break;
+      }
+      return nullptr;
+    }
+    if(name.compare(0,5,"brow_")==0&&len>12){
+      const std::string_view stem(name.data()+5,len-12);
+      static constexpr SidedFallback kBrowFallbacks[]={
+        {"offset_d",  {"serious_a","angry_s","angry_m","attack_a","fightidle_a",nullptr}},
+        {"offset_u",  {"surprised_s","surprised_l","happy_s","happy_m","favour_a",nullptr}},
+        {"worried_a", {"sad_m","sad_s","afraid_s","fightidle_a","attack_a",nullptr}},
+        {"angry_m",   {"angry_s","attack_a","serious_a","fightidle_a",nullptr,nullptr}},
+        {"angry_l",   {"angry_m","angry_s","attack_a","fightidle_a",nullptr,nullptr}},
+        {"serious_a", {"attack_a","angry_s","angry_m","fightidle_a",nullptr,nullptr}},
+        {"afraid_l",  {"afraid_s","worried_a","sad_s","fightidle_a",nullptr,nullptr}},
+        {"happy_m",   {"happy_s","favour_a","relax_a","offset_u",nullptr,nullptr}},
+        {"attack_a",  {"angry_m","angry_s","serious_a","fightidle_a",nullptr,nullptr}},
+        {"relax_a",   {"favour_a","happy_s","thinkcloseeyes_a","offset_u",nullptr,nullptr}},
+      };
+      for(const auto& row:kBrowFallbacks){
+        if(stem!=row.stem)continue;
+        for(const char* alt:row.alts){
+          if(!alt)break;
+          std::string cand="brow_";
+          cand+=alt;
+          cand+=sideSuffix;
+          if(const auto* c=FindPopulated(cand))return c;
+        }
+        break;
+      }
+    }
+    return nullptr;
+  }
+
   void ResolveControls(const std::string& name,std::vector<const Control*>& out) const {
-    if(auto found=controls.find(name);found!=controls.end()){out.push_back(&found->second);return;}
+    if(const auto* direct=FindPopulatedOrFallback(name)){out.push_back(direct);return;}
     const bool sided=name.rfind("eye_",0)==0||name.rfind("brow_",0)==0;
     const bool endsCtrl=name.size()>5&&name.compare(name.size()-5,5,"_ctrl")==0;
     if(sided){
       const bool hasSide=name.size()>7&&(name.compare(name.size()-7,7,"_L_ctrl")==0||name.compare(name.size()-7,7,"_R_ctrl")==0);
       if(endsCtrl&&!hasSide){
         const auto stem=name.substr(0,name.size()-5);
-        if(auto left=controls.find(stem+"_L_ctrl");left!=controls.end())out.push_back(&left->second);
-        if(auto right=controls.find(stem+"_R_ctrl");right!=controls.end())out.push_back(&right->second);
+        if(const auto* left=FindPopulatedOrFallback(stem+"_L_ctrl"))out.push_back(left);
+        if(const auto* right=FindPopulatedOrFallback(stem+"_R_ctrl"))out.push_back(right);
         return;
       }
       if(!endsCtrl){
-        if(auto exact=controls.find(name+"_ctrl");exact!=controls.end()){out.push_back(&exact->second);return;}
-        if(auto left=controls.find(name+"_L_ctrl");left!=controls.end())out.push_back(&left->second);
-        if(auto right=controls.find(name+"_R_ctrl");right!=controls.end())out.push_back(&right->second);
+        if(const auto* exact=FindPopulatedOrFallback(name+"_ctrl")){out.push_back(exact);return;}
+        if(const auto* left=FindPopulatedOrFallback(name+"_L_ctrl"))out.push_back(left);
+        if(const auto* right=FindPopulatedOrFallback(name+"_R_ctrl"))out.push_back(right);
         return;
       }
     }else if(!endsCtrl&&name.rfind("mouth_",0)==0){
-      if(auto exact=controls.find(name+"_ctrl");exact!=controls.end())out.push_back(&exact->second);
+      if(const auto* exact=FindPopulatedOrFallback(name+"_ctrl"))out.push_back(exact);
     }
   }
 
@@ -644,34 +783,48 @@ struct DynamicDirectFacePose {
       cachedClipPtr=static_cast<const void*>(&clip);
       cachedClipId=clip.id;
       cachedTrackCount=clip.faceTracks.size();
-      cachedTrackDeltas.clear();
-      cachedTrackDeltas.resize(clip.faceTracks.size());
+      cachedControlGroups.clear();
+      bonePrevHadScale.resize(denseBones.size(),uint8_t(0));
+      for(size_t bi=0;bi<boneHasScaleDelta.size()&&bi<bonePrevHadScale.size();++bi)
+        if(boneHasScaleDelta[bi])bonePrevHadScale[bi]=1;
       boneHasScaleDelta.assign(denseBones.size(),uint8_t(0));
+      std::map<const Control*,size_t> ctrlToGroup;
       std::vector<const Control*> resolved;
       for(size_t tIdx=0;tIdx<clip.faceTracks.size();++tIdx){
         resolved.clear();
         ResolveControls(clip.faceTracks[tIdx].control,resolved);
-        auto& dst=cachedTrackDeltas[tIdx];
         for(const auto* ctrl:resolved){
-          for(const auto& delta:ctrl->deltas){
-            if(auto it=boneIdToDense.find(delta.boneId);it!=boneIdToDense.end()){
-              dst.push_back({it->second,delta.offset});
-              if(delta.offset.scale[0]!=0.f||delta.offset.scale[1]!=0.f||delta.offset.scale[2]!=0.f)
-                boneHasScaleDelta[it->second]=1;
+          auto [it,inserted]=ctrlToGroup.emplace(ctrl,cachedControlGroups.size());
+          if(inserted){
+            CachedControlGroup grp;
+            grp.deltas.reserve(ctrl->deltas.size());
+            for(const auto& delta:ctrl->deltas){
+              if(auto dit=boneIdToDense.find(delta.boneId);dit!=boneIdToDense.end()){
+                grp.deltas.push_back({dit->second,delta.offset});
+                if(delta.offset.scale[0]!=0.f||delta.offset.scale[1]!=0.f||delta.offset.scale[2]!=0.f)
+                  boneHasScaleDelta[dit->second]=1;
+              }
             }
+            if(grp.deltas.empty()){
+              ctrlToGroup.erase(it);
+              continue;
+            }
+            cachedControlGroups.push_back(std::move(grp));
           }
+          cachedControlGroups[it->second].trackIndices.push_back(tIdx);
         }
       }
     }
     std::fill(scratchTouched.begin(),scratchTouched.end(),uint8_t(0));
-    for(size_t tIdx=0;tIdx<clip.faceTracks.size();++tIdx){
-      const auto& deltas=cachedTrackDeltas[tIdx];
-      if(deltas.empty())continue;
-      const double raw=EiemSampledAnimation::Sample(clip.FaceSamples(clip.faceTracks[tIdx],data),phase);
-      if(!std::isfinite(raw))continue;
-      const float w=std::clamp(float(raw),0.f,1.f);
+    for(const auto& grp:cachedControlGroups){
+      float wSum=0.f;
+      for(size_t tIdx:grp.trackIndices){
+        const double raw=EiemSampledAnimation::Sample(clip.FaceSamples(clip.faceTracks[tIdx],data),phase);
+        if(std::isfinite(raw)&&raw>0.0)wSum+=float(raw);
+      }
+      const float w=std::clamp(wSum,0.f,1.f);
       if(w<=1e-5f)continue;
-      for(const auto& d:deltas){
+      for(const auto& d:grp.deltas){
         if(!scratchTouched[d.boneIndex]){
           scratchTouched[d.boneIndex]=1;
           scratchAcc[d.boneIndex]=FaceOffset{};
@@ -690,20 +843,30 @@ struct DynamicDirectFacePose {
       if(!RuntimeShapes::Alive(transform))continue;
       const auto target=scratchTouched[bi]?ComposeFaceBone(bone.rest,scratchAcc[bi]):bone.restSample;
       if(bone.applied&&SameFaceSample(*bone.applied,target))continue;
+      if(!bone.before)bone.before=bone.restSample;
       bone.applied=target;
       if(!bone.dirty){bone.dirty=true;dirtyBones.insert(denseBones[bi].first);}
-      if(bi<boneHasScaleDelta.size()&&boneHasScaleDelta[bi])RuntimeBones::Write(transform,target);
-      else RuntimeBones::WriteLocalPosRot(transform,target);
+      const bool needScale=(bi<boneHasScaleDelta.size()&&boneHasScaleDelta[bi])||
+                           (bi<bonePrevHadScale.size()&&bonePrevHadScale[bi]);
+      if(needScale){
+        RuntimeBones::Write(transform,target);
+        if(bi<bonePrevHadScale.size()&&!(bi<boneHasScaleDelta.size()&&boneHasScaleDelta[bi]))
+          bonePrevHadScale[bi]=0;
+      } else RuntimeBones::WriteLocalPosRot(transform,target);
     }
   }
 
-  void Apply(void* core,const FaceLayerState& state,bool display=false,bool stableDisplayBase=false) {
+  void Apply(void* core,const FaceLayerState& state,bool display=false,bool stableDisplayBase=false,bool displayPreservesPrevFrame=false) {
     if(bones.empty())return;
     if(!display&&core&&directFaceApi.complete)Call(directFaceApi.complete,core);
     using Mode=EiemControlProgram::FaceRule::Mode;
-    std::map<const Control*,float> activeOverrides,activeAdditives;
+    static thread_local std::map<const Control*,float> activeOverrides,activeAdditives;
+    static thread_local std::set<const Control*> clipOwnedOverrides;
+    static thread_local std::vector<const Control*> resolved;
+    activeOverrides.clear();
+    activeAdditives.clear();
+    clipOwnedOverrides.clear();
     uint32_t replacedParts=0;
-    std::vector<const Control*> resolved;
     for(const auto& entry:state.entries){
       resolved.clear();
       ResolveControls(entry.control,resolved);
@@ -716,12 +879,22 @@ struct DynamicDirectFacePose {
             activeAdditives[ctrl]=std::clamp(activeAdditives[ctrl]+entry.weight,0.f,1.f);
         }else{
           replacedParts|=ctrl->part;
-          activeOverrides[ctrl]=std::clamp(entry.weight,0.f,1.f);
+          const float w=std::clamp(entry.weight,0.f,1.f);
+          if(entry.fromClip&&clipOwnedOverrides.count(ctrl)){
+            // Multiple clip channels falling back to the same target control (e.g. mouth_a_happy + mouth_a_normal)
+            // sum smoothly and clamp to [0, 1] instead of alphabetically clobbering each other!
+            activeOverrides[ctrl]=std::clamp(activeOverrides[ctrl]+w,0.f,1.f);
+          }else{
+            activeOverrides[ctrl]=w;
+            if(entry.fromClip)clipOwnedOverrides.insert(ctrl);
+            else clipOwnedOverrides.erase(ctrl);
+          }
           activeAdditives.erase(ctrl);
         }
       }
     }
-    std::set<int> replacedBones;
+    static thread_local std::set<int> replacedBones;
+    replacedBones.clear();
     if(state.fullReplace){
       for(const auto& [id,bone]:bones)replacedBones.insert(id);
     }else{
@@ -730,7 +903,9 @@ struct DynamicDirectFacePose {
       for(const auto& [ctrl,weight]:activeOverrides)
         for(const auto& delta:ctrl->deltas)replacedBones.insert(delta.boneId);
     }
-    std::map<int,FaceOffset> overrideAcc,additiveAcc;
+    static thread_local std::map<int,FaceOffset> overrideAcc,additiveAcc;
+    overrideAcc.clear();
+    additiveAcc.clear();
     const auto accumulate=[](FaceOffset& dst,const FaceOffset& src,float w){
       for(size_t axis=0;axis<3;++axis){
         dst.position[axis]+=src.position[axis]*w;
@@ -753,6 +928,18 @@ struct DynamicDirectFacePose {
         const int id=*it;
         if(replacedBones.count(id)||additiveAcc.count(id)){++it;continue;}
         if(auto found=bones.find(id);found!=bones.end())RestoreBoneTransform(found->second);
+        it=dirtyBones.erase(it);
+      }
+    }else if(display&&displayPreservesPrevFrame&&!dirtyBones.empty()){
+      for(auto it=dirtyBones.begin();it!=dirtyBones.end();){
+        const int id=*it;
+        if(replacedBones.count(id)||additiveAcc.count(id)){++it;continue;}
+        if(auto found=bones.find(id);found!=bones.end()){
+          auto& bone=found->second;
+          auto transform=bone.transform.Get();
+          if(RuntimeShapes::Alive(transform))try { RuntimeBones::Write(transform,ComposeFaceBone(bone.rest,FaceOffset{})); } catch(...){}
+          bone.before.reset();bone.applied.reset();bone.dirty=false;
+        }
         it=dirtyBones.erase(it);
       }
     }
@@ -782,10 +969,10 @@ struct DynamicDirectFacePose {
       if(!RuntimeShapes::Alive(transform))continue;
       TransformSample basePose;
       if(display){
-        basePose=DirectFacePose::Current(transform);
+        basePose=displayPreservesPrevFrame?ComposeFaceBone(bone.rest,FaceOffset{}):DirectFacePose::Current(transform);
       }else{
         const auto current=DirectFacePose::Current(transform);
-        if(!bone.applied||!SameFaceSample(current,*bone.applied))bone.before=current;
+        if(!bone.before||!bone.applied||!SameFaceSample(current,*bone.applied))bone.before=current;
         basePose=*bone.before;
       }
       const auto target=ComposeAdditiveFaceBone(basePose,bone.rest,offset);
@@ -795,9 +982,20 @@ struct DynamicDirectFacePose {
     }
   }
 
+  void RestoreDisplayRest() noexcept {
+    if(dirtyBones.empty())return;
+    for(int id:dirtyBones)if(auto found=bones.find(id);found!=bones.end()){
+      auto& bone=found->second;
+      auto transform=bone.transform.Get();
+      if(RuntimeShapes::Alive(transform))try { RuntimeBones::Write(transform,ComposeFaceBone(bone.rest,FaceOffset{})); } catch(...){}
+      bone.before.reset();bone.applied.reset();bone.dirty=false;
+    }
+    dirtyBones.clear();
+  }
+
   void Restore(void* core) noexcept {
     if(dirtyBones.empty())return;
-    if(core&&directFaceApi.complete)try {
+    if(RuntimeShapes::Alive(core)&&directFaceApi.complete)try {
       if(!api.ready||Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
     }catch(const std::exception& error){
       Log("[GAME-FACE-GAP] complete dynamic pose=%s",error.what());
@@ -1132,17 +1330,20 @@ struct NativeFacePresets {
     }
   }
 
-  void RetireUnused(int frame) noexcept {
+  void RetireUnused(int frame,bool forceAll=false) noexcept {
     for(auto it=requests.begin();it!=requests.end();){
       auto item=it++;
       auto& request=item->second;
-      if(request.used==frame)continue;
+      if(!forceAll&&frame>=request.used&&frame-request.used<=60)continue;
       try {
         Poll(request,false);
-        if(request.lease.handle.Get()&&!request.lease.done)continue;
+        if(!forceAll&&request.lease.handle.Get()&&!request.lease.done)continue;
         FullResourceReload::Dispose(request.lease);
         requests.erase(item);
-      }catch(const std::exception& error){Log("[GAME-FACE-PRESET-GAP] release=%s",error.what());}
+      }catch(const std::exception& error){
+        Log("[GAME-FACE-PRESET-GAP] release=%s",error.what());
+        requests.erase(item);
+      }
     }
   }
 } presets;
@@ -1330,7 +1531,7 @@ struct TrackPlayback {
 
   void Stop(void* core,FullResourceReload::NativeEnum& track) noexcept {
     if(applied)try {
-      if(core&&Scalar<unsigned char>(api.ready,core)){
+      if(RuntimeShapes::Alive(core)&&Scalar<unsigned char>(api.ready,core)){
         void* args[]={track.Data()};
         Call(api.stop,core,args);
       }
@@ -1442,6 +1643,12 @@ struct Pose {
       }
       il2cpp_field_set_value_object(native.Get(),api.lists[i],list.Get());
     }
+    constexpr size_t kMaxCachedFaceClips=16;
+    while(cachedClips.size()>=kMaxCachedFaceClips){
+      auto victim=cachedClips.begin();
+      if(victim->first==key&&cachedClips.size()>1)++victim;
+      cachedClips.erase(victim);
+    }
     clip=cachedClips.insert_or_assign(std::move(key),std::move(native)).first->second;
   }
 
@@ -1464,4 +1671,24 @@ struct Pose {
     if(first)Log("[GAME-FACE-PLAY] core=%p clip=%s time=%.3f",object,authored.id.c_str(),time(phase));
   }
 };
+
+#ifndef EIEM_DIRECT_FACE_BOX_DEFINED
+struct DirectFacePoseBox {
+  std::shared_ptr<DynamicDirectFacePose> impl;
+  void Clear() noexcept;
+  bool HasDirty() const noexcept;
+  void Restore(void* core) noexcept;
+};
+#define EIEM_DIRECT_FACE_BOX_DEFINED 1
+#endif
+void DirectFacePoseBox::Clear() noexcept {
+  if(impl)impl->Clear();
+}
+bool DirectFacePoseBox::HasDirty() const noexcept {
+  return impl&&!impl->dirtyBones.empty();
+}
+void DirectFacePoseBox::Restore(void* core) noexcept {
+  if(impl)impl->Restore(core);
+}
 } // namespace GameFaceAnimation
+} // namespace Entry

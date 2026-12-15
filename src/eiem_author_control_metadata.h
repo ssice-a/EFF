@@ -70,19 +70,19 @@ inline void Validate(const State& s){
       " speed="+std::to_string(b.speed)+" values="+std::to_string(b.values.size())+" type="+b.type);
     for(auto value:b.values)Require(std::isfinite(value),"author key value nonfinite");
     if(s.program){auto parameter=s.program->parameters.find(b.variable);if(parameter!=s.program->parameters.end()){
-      const auto& d=parameter->second;Require(!d.computed,"author key cannot write computed parameter: "+b.variable);
+      const auto& d=parameter->second;Require(!d.IsReadOnly(),"author key cannot write read-only parameter: "+b.variable);
       Require(b.type!="hold"||d.type==EiemControlProgram::Type::Float,"author hold key requires a float parameter: "+b.variable);
       for(auto value:b.values)d.Validate(value);
     }}}
   for(const auto& row:s.parts){std::string error;Require(!row.first.empty()&&row.second.visible,"author Part visibility absent");
     std::map<const EiemExpression*,unsigned char> seen;std::vector<std::pair<const EiemExpression*,bool>> pending{{row.second.visible.get(),false}};
     while(!pending.empty()){auto next=pending.back();pending.pop_back();auto node=next.first;if(next.second){seen[node]=2;continue;}Require(seen[node]!=1,"author visibility expression cycle");if(seen[node]==2)continue;seen[node]=1;
-      auto op=node->op;bool leaf=op==EiemExpression::Number||op==EiemExpression::Variable,unary=op==EiemExpression::Not||op==EiemExpression::Negative,ternary=op==EiemExpression::Clamp||op==EiemExpression::Lerp;
-      Require(op<=EiemExpression::Lerp&&std::isfinite(node->number)&&(leaf?(!node->left&&!node->right&&!node->third):(unary?(bool(node->left)&&!node->right&&!node->third):(ternary?(bool(node->left)&&bool(node->right)&&bool(node->third)):(bool(node->left)&&bool(node->right)&&!node->third)))),"author visibility expression arity/opcode differs");
+      auto op=node->op;bool leaf=op==EiemExpression::Number||op==EiemExpression::Variable,unary=op==EiemExpression::Not||op==EiemExpression::Negative||op==EiemExpression::Abs||op==EiemExpression::Sqrt,ternary=op==EiemExpression::Clamp||op==EiemExpression::Lerp||op==EiemExpression::Smoothstep;
+      Require(op<=EiemExpression::Smoothstep&&std::isfinite(node->number)&&(leaf?(!node->left&&!node->right&&!node->third):(unary?(bool(node->left)&&!node->right&&!node->third):(ternary?(bool(node->left)&&bool(node->right)&&bool(node->third)):(bool(node->left)&&bool(node->right)&&!node->third)))),"author visibility expression arity/opcode differs");
       if(op==EiemExpression::Variable)Require(s.defaults.count(node->variable),"author visibility variable absent");pending.push_back({node,true});if(node->third)pending.push_back({node->third.get(),false});if(node->right)pending.push_back({node->right.get(),false});if(node->left)pending.push_back({node->left.get(),false});}
     for(const auto& shape:row.second.shapes)Require(!shape.first.empty()&&s.controls.count(shape.second),"author Part shape variable absent");}
   Package p;p.defaults=s.defaults;p.persistent=s.persistent;p.controls=s.controls;p.shapeAnimations=s.animations;
-  for(const auto& row:s.animations){const auto& a=row.second;Require(row.first==a.id&&!a.id.empty()&&std::isfinite(a.duration)&&a.duration>0&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty()||a.HasCamera()||a.HasAudio())&&(EiemValidKeyChord(a.key)||(!a.key.vk&&!a.key.modifiers)),"author sampled animation differs");
+  for(const auto& row:s.animations){const auto& a=row.second;const bool okDuration=std::isfinite(a.duration)&&(a.duration>0||(a.HasAudio()&&a.duration>=0&&!a.audio->explicitDuration));Require(row.first==a.id&&!a.id.empty()&&okDuration&&std::isfinite(a.speed)&&a.speed>0&&(!a.tracks.empty()||!a.boneTracks.empty()||!a.transformTracks.empty()||!a.faceTracks.empty()||!a.nativeOutputs.empty()||a.HasCamera()||a.HasAudio())&&(EiemValidKeyChord(a.key)||(!a.key.vk&&!a.key.modifiers)),"author sampled animation differs");
     for(const auto& track:a.tracks){Require(a.sampleSource||track.second.size()>=2,"author sampled animation lacks samples");for(auto value:track.second)Require(std::isfinite(value),"author sampled animation value nonfinite");}}
   ValidateShapeAnimations(p);
   for(const auto& id:s.materialAnimations)Require(s.animations.count(id),"author material animation absent");

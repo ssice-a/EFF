@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry {
 
 namespace GameAnimationCloth {
 using RuntimeShapes::Call;
@@ -19,12 +20,15 @@ struct Api {
   void *isProcessEnable=nullptr,*getTeamId=nullptr,*startUse=nullptr,*endUse=nullptr,*getUpdateMode=nullptr;
   void *teamManager=nullptr,*teamSetEnable=nullptr,*containsTeamData=nullptr,*getTeamDataRef=nullptr;
   size_t tdFlagOff=0,tdSimOff=0,tdFadeOff=0,tdBlendOff=0,tdResetSimOff=0;
+  size_t tdProxyStartOff=0,tdProxyLenOff=0;
   uint64_t tdCullMask=0;
-  bool teamDataReady=false,hasTdResetSim=false;
+  bool teamDataReady=false,hasTdResetSim=false,hasTdProxyChunk=false;
   void *behaviourActive=nullptr,*setBehaviourEnabled=nullptr;
 } api;
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 enum class Backend {Beyond,Magica};
+#endif
 
 struct MagicaApi {
   struct BoneType {Ref type;void* transforms=nullptr;};
@@ -202,10 +206,30 @@ void Bind(void** assemblies,size_t count) {
              next.containsTeamData&&next.getTeamDataRef){
             next.teamDataReady=true;
             next.hasTdResetSim=tdOff("resetSimulationToAnimationPose",sizeof(int32_t),next.tdResetSimOff);
+            try {
+              auto pcField=FullResourceReload::Field(tdClass,"proxyTransformChunk",nullptr);
+              const size_t pcRaw=il2cpp_field_get_offset(pcField);
+              auto pcClass=il2cpp_class_from_type(il2cpp_field_get_type(pcField));
+              if(pcClass&&pcRaw>=hdr){
+                const size_t pcBase=pcRaw-hdr;
+                auto startF=FullResourceReload::Field(pcClass,"startIndex","System.Int32");
+                auto lenF=FullResourceReload::Field(pcClass,"dataLength","System.Int32");
+                const size_t sRaw=il2cpp_field_get_offset(startF);
+                const size_t lRaw=il2cpp_field_get_offset(lenF);
+                if(sRaw>=hdr&&lRaw>=hdr&&
+                   pcBase+(sRaw-hdr)+sizeof(int32_t)<=tdSize&&
+                   pcBase+(lRaw-hdr)+sizeof(int32_t)<=tdSize){
+                  next.tdProxyStartOff=pcBase+(sRaw-hdr);
+                  next.tdProxyLenOff=pcBase+(lRaw-hdr);
+                  next.hasTdProxyChunk=true;
+                }
+              }
+            }catch(...){}
           }
-          Log("[GAME-ANIMATION-CLOTH-TEAMDATA] ready=%d size=%zu flagOff=0x%zx simOff=0x%zx fadeOff=0x%zx blendOff=0x%zx resetOff=0x%zx cullMask=0x%llx",
+          Log("[GAME-ANIMATION-CLOTH-TEAMDATA] ready=%d size=%zu flagOff=0x%zx simOff=0x%zx fadeOff=0x%zx blendOff=0x%zx resetOff=0x%zx proxyChunk=(%d,0x%zx,0x%zx) cullMask=0x%llx",
               int(next.teamDataReady),tdSize,next.tdFlagOff,next.tdSimOff,next.tdFadeOff,next.tdBlendOff,
               next.hasTdResetSim?next.tdResetSimOff:size_t(0),
+              int(next.hasTdProxyChunk),next.tdProxyStartOff,next.tdProxyLenOff,
               static_cast<unsigned long long>(next.tdCullMask));
         }
       }
@@ -242,6 +266,7 @@ void Bind(void** assemblies,size_t count) {
   }
 }
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 struct Weights {float simulate,blend;};
 struct StageOverride {
   Weights weights{1.f,1.f};
@@ -268,10 +293,12 @@ struct Chain {
   bool eligible=false;
   bool authored=false;
   bool affected=false;
+  bool isGlobalCloth=false;
   Backend backend=Backend::Beyond;
   std::vector<Ref> moving;
   std::optional<StageOverride> stageOverride;
 };
+#endif
 
 std::vector<Ref> ReadTransforms(void* data,void* field,void* sizeField,void* arrayField,bool keepSlots=false) {
   void* list=nullptr;
@@ -332,8 +359,13 @@ bool Descendant(void* target,void* ancestor) {
   return Scalar<unsigned char>(FullResourceReload::api.isChild,target,args)!=0;
 }
 
-template<class FindAnimator>
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
+bool IsGlobalClothComponent(void* component) noexcept;
+using FindAnimator = std::function<bool(void*)>;
 std::vector<Chain> Collect(void* owner,void* ownerTransform,const FindAnimator& findAnimator,bool nativeMagica=false) {
+#else
+std::vector<Chain> Collect(void* owner,void* ownerTransform,const FindAnimator& findAnimator,bool nativeMagica) {
+#endif
   std::vector<Chain> result;
   unsigned char includeInactive=1;
   const auto owned=[&](const Ref& ref) {
@@ -350,8 +382,13 @@ std::vector<Chain> Collect(void* owner,void* ownerTransform,const FindAnimator& 
       auto roots=ReadTransforms(data.Get(),api.roots,api.listSize,api.listArray);
       if(roots.empty()||!std::all_of(roots.begin(),roots.end(),owned))continue;
       auto ignored=ReadTransforms(data.Get(),api.ignored,api.listSize,api.listArray);
-      result.push_back({Ref::Make(component,true),std::move(roots),std::move(ignored),
-                        {},false,PhysicsRuntime::IsAuthoredGroup(component)});
+      Chain chain;
+      chain.component=Ref::Make(component,true);
+      chain.roots=std::move(roots);
+      chain.ignored=std::move(ignored);
+      chain.authored=PhysicsRuntime::IsAuthoredGroup(component);
+      chain.isGlobalCloth=IsGlobalClothComponent(component);
+      result.push_back(std::move(chain));
     }
   }
   if(nativeMagica)for(const auto& entry:magicaApi.boneTypes){
@@ -430,7 +467,11 @@ void Write(void* component,Weights weights,Backend backend=Backend::Beyond) {
   Call(backend==Backend::Magica?magicaApi.apply:api.apply,component);
 }
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 void Restore(const Ref& reference,Weights previous,Backend backend=Backend::Beyond) {
+#else
+void Restore(const Ref& reference,Weights previous,Backend backend) {
+#endif
   auto component=reference.Get();
   if(!RuntimeShapes::Alive(component))return;
   const auto current=Read(component,backend);
@@ -464,6 +505,7 @@ void Update(Chain& chain) {
   Write(component,{1.f,1.f},chain.backend);
 }
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 struct ChainDiag {
   bool running=false;
   bool processEnabled=true;
@@ -481,6 +523,7 @@ struct ChainDiag {
   float tdBlend=-1.f;
   uint64_t tdFlag=0;
 };
+#endif
 
 inline void* CachedTeamManagerForFrame() noexcept {
   static int cachedFrame=-1;
@@ -561,11 +604,40 @@ inline bool SyncTeamDataPtr(unsigned char* td,float wantSim,float wantBlend,bool
   return true;
 }
 
+struct PendingTeamDataSync {
+  int32_t teamId = -1;
+  float wantSim = 1.f;
+  float wantBlend = 1.f;
+};
+inline std::vector<PendingTeamDataSync> pendingTeamDataSyncs;
+
+inline void FlushPendingTeamDataSyncs() noexcept {
+  if(pendingTeamDataSyncs.empty())return;
+  for(const auto& item:pendingTeamDataSyncs){
+    if(item.teamId<=0)continue;
+    if(auto td=static_cast<unsigned char*>(GetTeamDataPtrById(item.teamId))){
+      SyncTeamDataPtr(td,item.wantSim,item.wantBlend,nullptr);
+    }
+  }
+  pendingTeamDataSyncs.clear();
+}
+
+inline void QueueTeamDataSync(int32_t teamId,float wantSim,float wantBlend) noexcept {
+  if(teamId<=0)return;
+  for(auto& item:pendingTeamDataSyncs){
+    if(item.teamId==teamId){item.wantSim=wantSim;item.wantBlend=wantBlend;return;}
+  }
+  pendingTeamDataSyncs.push_back({teamId,wantSim,wantBlend});
+}
+
 inline bool SyncTeamDataDirect(void* process,float wantSim,float wantBlend,bool* driftedOut=nullptr) noexcept {
   return SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtr(process)),wantSim,wantBlend,driftedOut);
 }
 
-inline ChainDiag InspectChain(const Chain& chain) noexcept {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+ChainDiag InspectChain(const Chain& chain) noexcept {
   ChainDiag d;
   auto comp=chain.component.Get();
   if(!RuntimeShapes::Alive(comp))return d;
@@ -606,6 +678,7 @@ inline void SetSkipWriting(void* comp,bool skip) noexcept {
   }catch(...){}
 }
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 struct StandInConfigResult {
   size_t total=0;
   size_t vanilla=0;
@@ -615,6 +688,7 @@ struct StandInConfigResult {
   size_t rebuilt=0;
   size_t runningAlready=0;
 };
+#endif
 
 // Rebuilds a spawned stand-in BeyondBoneCloth component so ClothProcess bakes
 // updateMode=Normal (0) instead of AnimatorLinkage (10), which otherwise stalls at dt=0
@@ -755,7 +829,10 @@ inline bool RebuildStandInClothComponent(void* component,bool authored,StandInCo
     if(api.setParameterChange)try{Call(api.setParameterChange,component);}catch(...){}
     try{
       auto proc=Ref::Make(Call(api.process,component),false);
-      if(proc.Get())SyncTeamDataDirect(proc.Get(),1.f,targetBlend);
+      if(proc.Get()&&api.teamDataReady){
+        int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
+        if(tid>0&&GetTeamDataPtrById(tid))QueueTeamDataSync(tid,1.f,targetBlend);
+      }
     }catch(...){}
     if(built&&stats)++stats->rebuilt;
     return built;
@@ -764,16 +841,47 @@ inline bool RebuildStandInClothComponent(void* component,bool authored,StandInCo
   }
 }
 
+inline std::unordered_set<void*> globalClothComponents;
+
+inline void RegisterGlobalClothComponent(void* component) noexcept {
+  if (component) globalClothComponents.insert(component);
+}
+
+inline void UnregisterGlobalClothComponent(void* component) noexcept {
+  if (component) globalClothComponents.erase(component);
+}
+
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+bool IsGlobalClothComponent(void* component) noexcept {
+  if (!component) return false;
+  if (globalClothComponents.count(component)) return true;
+  if (FullResourceReload::api.componentGo && RuntimeShapes::api.name) {
+    try {
+      void* go = Call(FullResourceReload::api.componentGo, component);
+      if (RuntimeShapes::Alive(go)) {
+        const auto nm = String(Call(RuntimeShapes::api.name, go));
+        if (nm.rfind("__EFF_GlobalCloth_", 0) == 0) return true;
+      }
+    } catch (...) {}
+  }
+  return false;
+}
+
 // Keep stage-owned BeyondBoneCloth chains (both vanilla AND authored extra skeletons)
 // pinned at full simulation weight and un-culled LOD continuously across Cross-Frame jobs,
 // restoring original fields only when the stage stops.
-inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void ApplyStageOverride(Chain& chain,bool isSpawned) {
   if(chain.backend!=Backend::Beyond){
     if(chain.eligible)Update(chain);
     return;
   }
   auto comp=chain.component.Get();
-  if(!RuntimeShapes::Alive(comp))return;
+  if(!RuntimeShapes::Alive(comp)||chain.isGlobalCloth||globalClothComponents.count(comp))return;
   const bool forceSimWeight=isSpawned||chain.eligible;
   const bool forceFullBlend=(!chain.authored)&&forceSimWeight;
   constexpr int32_t kStageLodThreshold=999;
@@ -805,12 +913,13 @@ inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
   auto& ov=*chain.stageOverride;
   const float wantBlend=forceFullBlend?1.f:((std::isfinite(ov.weights.blend)&&ov.weights.blend>0.05f)?std::clamp(ov.weights.blend,0.05f,1.f):1.f);
   const float minWantBlend=forceFullBlend?0.999f:std::min(wantBlend,0.999f)*0.95f;
-  // Steady-state zero-boxing fast path: sync live TeamData via cached teamId + direct mp
-  // (zero il2cpp_runtime_invoke, zero GC boxing, zero GCHandle churn across ~95 chains/frame!).
-  if(ov.runningSynced&&ov.verifyCountdown>0){
-    --ov.verifyCountdown;
+  // Steady-state zero-boxing fast path: sync live TeamData via cached teamId + direct ptr
+  // (zero il2cpp_runtime_invoke, zero GC boxing, zero GCHandle churn across ~100+ chains/frame!).
+  if(ov.runningSynced){
+    const bool dueVerify=(ov.verifyCountdown<=0);
+    if(!dueVerify)--ov.verifyCountdown;
     bool drifted=false;
-    if(--ov.propCheckCountdown<=0){
+    if(dueVerify||--ov.propCheckCountdown<=0){
       ov.propCheckCountdown=8;
       if(api.lodProp){
         int32_t cur=0;
@@ -832,10 +941,10 @@ inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
     if(!drifted&&forceSimWeight&&api.teamDataReady){
       bool synced=false;
       if(ov.cachedTeamId>0&&ov.cachedProcess.Get()){
-        if(auto td=static_cast<unsigned char*>(GetTeamDataPtrById(ov.cachedTeamId))){
-          // SyncTeamDataPtr repairs cull/fade/sim/blend directly in TeamData memory.
-          // Do NOT fall through to the slow SerializeData path for transient cull/fade clears!
-          SyncTeamDataPtr(td,1.f,wantBlend,nullptr);
+        if(GetTeamDataPtrById(ov.cachedTeamId)){
+          // Defer direct TeamData writes until ScheduleWithPose completes the Cross-Frame
+          // job dependency so we NEVER race BeyondDynamicBone Burst worker threads!
+          QueueTeamDataSync(ov.cachedTeamId,1.f,wantBlend);
           synced=true;
         }else{
           ov.cachedTeamId=-1;
@@ -847,19 +956,26 @@ inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
           auto proc=Ref::Make(Call(api.process,comp),false);
           if(proc.Get()){
             int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
-            if(tid>0){
+            if(tid>0&&GetTeamDataPtrById(tid)){
               ov.cachedProcess=Ref::Make(proc.Get(),true);
               ov.cachedTeamId=tid;
-            }
-            if(!SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtrById(tid)),1.f,wantBlend,nullptr))
+              QueueTeamDataSync(tid,1.f,wantBlend);
+            }else{
               drifted=true;
+            }
           }else{
             drifted=true;
           }
         }catch(...){drifted=true;}
       }
     }
-    if(!drifted)return;
+    if(!drifted){
+      if(dueVerify){
+        static uint32_t fastVerifyStagger=0;
+        ov.verifyCountdown=120+int((fastVerifyStagger++*17u)%60u);
+      }
+      return;
+    }
   }
 
   const bool running=Running(chain);
@@ -1047,11 +1163,11 @@ inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
         auto proc=Ref::Make(Call(api.process,comp),false);
         if(proc.Get()){
           int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
-          if(tid>0){
+          if(tid>0&&GetTeamDataPtrById(tid)){
             ov.cachedProcess=Ref::Make(proc.Get(),true);
             ov.cachedTeamId=tid;
+            QueueTeamDataSync(tid,1.f,wantBlend);
           }
-          SyncTeamDataPtr(static_cast<unsigned char*>(GetTeamDataPtrById(tid)),1.f,wantBlend);
         }
       }catch(...){}
     }
@@ -1060,7 +1176,10 @@ inline void ApplyStageOverride(Chain& chain,bool isSpawned) {
   }
 }
 
-inline void RestoreStageOverride(Chain& chain) noexcept {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void RestoreStageOverride(Chain& chain) noexcept {
   if(chain.backend!=Backend::Beyond){
     try{Restore(chain);}catch(...){}
     return;
@@ -1110,7 +1229,14 @@ inline void RestoreStageOverride(Chain& chain) noexcept {
 // Spawned stand-in character prefabs (and extra generated skeletons) have no gameplay
 // Entity/LOD/AnimatorController. Rebuild every BeyondBoneCloth (vanilla + authored __EFF_*)
 // cleanly with updateMode=Normal (0), culling=Off, LOD=999, and full simulation weight!
-inline StandInConfigResult ConfigureStandInCloth(void* owner) noexcept {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
+StandInConfigResult ConfigureStandInCloth(void* owner,bool enableCloth=true) noexcept {
+#else
+StandInConfigResult ConfigureStandInCloth(void* owner,bool enableCloth) noexcept {
+#endif
   StandInConfigResult stats;
   if(!RuntimeShapes::Alive(owner)||!api.type.Get()||!FullResourceReload::api.components)return stats;
   try {
@@ -1118,10 +1244,18 @@ inline StandInConfigResult ConfigureStandInCloth(void* owner) noexcept {
     void* args[]={api.type.Get(),&includeInactive};
     auto components=Ref::Make(Call(FullResourceReload::api.components,owner,args),false);
     for(auto component:FullResourceReload::ReferenceArray(components.Get())){
-      if(!RuntimeShapes::Alive(component))continue;
+      if(!RuntimeShapes::Alive(component)||IsGlobalClothComponent(component))continue;
       ++stats.total;
       const bool authored=PhysicsRuntime::IsAuthoredGroup(component);
       if(!authored)++stats.vanilla;
+      if(!enableCloth){
+        if(api.setBehaviourEnabled){
+          unsigned char off=0;
+          void* offArgs[]={&off};
+          try{Call(api.setBehaviourEnabled,component,offArgs);}catch(...){}
+        }
+        continue;
+      }
       RebuildStandInClothComponent(component,authored,&stats);
       auto process=Ref::Make(Call(api.process,component),false);
       if(process.Get()&&Scalar<unsigned char>(api.running,process.Get()))++stats.runningAlready;
@@ -1153,6 +1287,7 @@ void (*complete)(JobHandle*)=nullptr;
 void* animatorBufferFlag=nullptr;
 bool projectionReady=false,transformJobsReady=false,magicaProjectionReady=false;
 
+#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED
 struct Input {
   Ref transform;
   EiemAuthorBoneAnimation::TransformSample pose;
@@ -1161,6 +1296,7 @@ struct Input {
 struct Projection {
   std::vector<Input> inputs;
   std::map<void*,EiemAuthorBoneAnimation::TransformSample> outputs;
+  std::unordered_set<void*> writtenOutputs;
   std::map<void*,EiemAuthorBoneAnimation::TransformSample> segmentInputs;
   struct WeightOverride {Ref component;Weights weights;Backend backend;};
   std::vector<WeightOverride> weights;
@@ -1169,19 +1305,22 @@ struct Projection {
   bool wrote=false;
   Backend backend=Backend::Beyond;
   void* magicaManager=nullptr;
-
-  void CompleteMagicaJobs() const {
-    if(magicaManager)
-      if(auto compute=Call(magicaApi.compute,magicaManager))Call(magicaApi.complete,compute);
-  }
-
-  ~Projection(){
-    if(!weights.empty())try {CompleteMagicaJobs();}
-    catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] complete Magica jobs=%s",error.what());}
-    for(const auto& [component,previous,backend]:weights)try {Restore(component,previous,backend);}
-    catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] release display weights=%s",error.what());}
-  }
+  void CompleteMagicaJobs() const;
+  ~Projection();
 };
+#endif
+
+void Projection::CompleteMagicaJobs() const {
+  if(magicaManager)
+    if(auto compute=Call(magicaApi.compute,magicaManager))Call(magicaApi.complete,compute);
+}
+
+Projection::~Projection(){
+  if(!weights.empty())try {CompleteMagicaJobs();}
+  catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] complete Magica jobs=%s",error.what());}
+  for(const auto& [component,previous,backend]:weights)try {Restore(component,previous,backend);}
+  catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] release display weights=%s",error.what());}
+}
 thread_local Projection* projection=nullptr;
 thread_local Projection* magicaProjection=nullptr;
 
@@ -1213,7 +1352,7 @@ struct ProjectedTransforms {
     if(restore.capacity()<base+inputs.size())restore.reserve(base+inputs.size());
     for(const auto& input:inputs){
       auto transform=input.transform.Get();
-      Require(RuntimeShapes::Alive(transform),"display cloth Transform retired");
+      if(!RuntimeShapes::Alive(transform))continue;
       const auto current=readPose(transform);
       const bool differs=(current!=input.pose);
       if(!differs&&(!writing||!active.outputs.count(transform)))continue;
@@ -1273,10 +1412,15 @@ void Complete(JobHandle& handle) {
 
 template<class Schedule>
 bool ScheduleWithPose(Projection& active,JobHandle* dependency,JobHandle& result,bool writing,const Schedule& schedule) {
+  if(active.inputs.empty()&&(!writing||active.outputs.empty())){
+    schedule();
+    return true;
+  }
   // Before applying any Transform changes, finish a job that may still read
   // from the same TransformAccessArray. Complete this job before restoring
   // the pose, so the native worker can never observe a half-restored rig.
   Complete(*dependency);
+  if(active.backend==Backend::Beyond)FlushPendingTeamDataSyncs();
   ProjectedTransforms temporary;
   try {temporary.Apply(active,writing,ReadNativePose);}
   catch(const std::exception& error){
@@ -1285,19 +1429,41 @@ bool ScheduleWithPose(Projection& active,JobHandle* dependency,JobHandle& result
     if(reports<4){++reports;Log("[GAME-ANIMATION-CLOTH-GAP] project display pose=%s",error.what());}
     return false;
   }
+  std::vector<std::pair<void*,EiemAuthorBoneAnimation::TransformSample>> preOutputs;
+  if(writing&&!active.outputs.empty()){
+    preOutputs.reserve(active.outputs.size());
+    for(const auto& [transform,_pose]:active.outputs){
+      if(RuntimeShapes::Alive(transform)){
+        try{preOutputs.emplace_back(transform,ReadNativePose(transform));}catch(...){}
+      }
+    }
+  }
   schedule();
   Complete(result);
-  if(writing)for(auto& [transform,pose]:active.outputs)try {
-    if(!RuntimeShapes::Alive(transform))continue;
-    auto solved=ReadNativePose(transform);
-    if(auto input=active.segmentInputs.find(transform);input!=active.segmentInputs.end())
-      PreserveSegmentTwist(input->second,solved);
-    pose=solved;
-  }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] read solved pose=%s",error.what());}
+  if(writing){
+    size_t preIdx=0;
+    for(auto& [transform,pose]:active.outputs)try {
+      if(!RuntimeShapes::Alive(transform))continue;
+      const EiemAuthorBoneAnimation::TransformSample* prePtr=nullptr;
+      while(preIdx<preOutputs.size()&&preOutputs[preIdx].first<transform)++preIdx;
+      if(preIdx<preOutputs.size()&&preOutputs[preIdx].first==transform)prePtr=&preOutputs[preIdx].second;
+      auto solved=ReadNativePose(transform);
+      const bool unchanged=prePtr&&(*prePtr==solved);
+      if(unchanged&&active.writtenOutputs.count(transform))continue;
+      if(auto input=active.segmentInputs.find(transform);input!=active.segmentInputs.end())
+        PreserveSegmentTwist(input->second,solved);
+      pose=solved;
+      if(!unchanged)active.writtenOutputs.insert(transform);
+    }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] read solved pose=%s",error.what());}
+  }
   return true;
 }
 
 JobHandle ReadTransform(void* manager,JobHandle dependency,void* method) {
+  if(!pendingTeamDataSyncs.empty()){
+    Complete(dependency);
+    FlushPendingTeamDataSyncs();
+  }
   if(!projection||projection->reading)return originalRead(manager,dependency,method);
   JobScope read(projection->reading);
   return originalRead(manager,dependency,method);
@@ -1376,10 +1542,6 @@ void ScheduleWrite(void* params,void* array,JobHandle* result) {
     }
   }
   schedule();
-  if(!projection&&needSpawnWriteSample&&onSpawnWriteSample&&needSpawnWriteSample()){
-    Complete(*result);
-    onSpawnWriteSample();
-  }
 }
 
 bool CanProject() {
@@ -1450,3 +1612,4 @@ void InstallProjection(void** assemblies,size_t count) {
   }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] install display pose=%s",error.what());}
 }
 } // namespace GameAnimationCloth
+} // namespace Entry

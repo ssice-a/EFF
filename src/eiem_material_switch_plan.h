@@ -122,6 +122,21 @@ inline std::optional<Group> Plan(const Package& package,const Rule& rule,const I
 }
 
 inline std::string Marker(const std::string& partMarker) {return partMarker+"__EFF_SWITCH";}
+inline std::string LazyMarker(const std::string& partMarker) {return partMarker+"__EFF_LAZY";}
+inline bool IsLazyMaterialPart(const Package& package,const std::string& partId,const Part& part) {
+  if(part.mesh.empty()||part.material.empty()||!part.visible||
+     (part.visible->op==EiemExpression::Number&&part.visible->number!=0.0))return false;
+  for(const auto& row:package.materialTracks){
+    const auto& track=row.second;
+    if(track.material==part.material&&(track.part.empty()||track.part==partId))return false;
+  }
+  if(package.program)for(const auto& binding:package.program->bindings){
+    if(!EiemControlProgram::Starts(binding.target,"material."))continue;
+    if((!binding.part.empty()&&binding.part==partId)||
+       (!binding.material.empty()&&binding.material==part.material))return false;
+  }
+  return true;
+}
 struct Assembly {
   std::string primary;
   std::set<std::string> parts;
@@ -159,6 +174,33 @@ inline uint64_t MarkerScope(const std::string& marker,size_t& baseSize) {
   }
   if(scope)baseSize=start+tag.size()-1;
   return scope;
+}
+inline uint64_t LazyMarkerScope(const std::string& marker,size_t& baseSize) {
+  constexpr std::string_view tag="__EFF_LAZY";
+  baseSize=marker.size();
+  const auto start=marker.rfind(tag);
+  if(start==std::string::npos)return 0;
+  const size_t after=start+tag.size();
+  if(after==marker.size()){baseSize=start;return 0;}
+  if(marker[after]!='_'||after+1==marker.size())return 0;
+  uint64_t scope=0;
+  for(size_t i=after+1;i<marker.size();++i){
+    const auto c=marker[i];
+    if(c<'0'||c>'9'||scope>(UINT64_MAX-unsigned(c-'0'))/10)return 0;
+    scope=scope*10+unsigned(c-'0');
+  }
+  if(scope)baseSize=start;
+  return scope;
+}
+inline bool HasLazyMarker(const std::string& marker,size_t& baseSize,uint64_t& scope) {
+  scope=LazyMarkerScope(marker,baseSize);
+  if(scope)return true;
+  constexpr std::string_view tag="__EFF_LAZY";
+  if(marker.size()>=tag.size()&&marker.compare(marker.size()-tag.size(),tag.size(),tag)==0){
+    baseSize=marker.size()-tag.size();
+    return true;
+  }
+  return false;
 }
 
 inline void CollectDissolveShaders(const Package& package,std::set<std::string>& shaders) {

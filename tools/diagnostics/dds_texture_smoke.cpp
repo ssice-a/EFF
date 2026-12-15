@@ -5,9 +5,9 @@ using namespace EiemNativeInput;
 template<class F>void Rejected(F f){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}Require(rejected,"invalid replacement DDS accepted");}
 int main(){try{
  namespace D=EiemDdsTexture;
- for(auto format:{4u,25u,27u})for(bool linear:{false,true}){
+ for(auto format:{4u,10u,12u,25u,26u,27u})for(bool linear:{false,true}){
   auto header=D::Header(5,7,3,format,linear);auto extent=D::MipBytes(5,7,3,format);auto layout=D::Parse(header,header.size()+extent);
-  Require(layout.width==5&&layout.height==7&&layout.mips==3&&layout.format==format&&layout.linear==(format==27||linear),"DDS authoritative layout differs");
+  Require(layout.width==5&&layout.height==7&&layout.mips==3&&layout.format==format&&layout.linear==(format==26||format==27||linear),"DDS authoritative layout differs");
   Require(layout.offset==148&&layout.bytes==extent,"DDS encoded mip range differs");
   Rejected([&]{D::Parse(header,header.size()+extent-1);});
   auto photoshop=header;photoshop[24]=1;auto ps=D::Parse(photoshop,photoshop.size()+extent);

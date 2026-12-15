@@ -2,6 +2,7 @@
 #include "eiem_keys.h"
 #include <GameInput.h>
 #include <Xinput.h>
+#include <intrin.h>
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
@@ -44,6 +45,44 @@ inline std::atomic_uint requested{0};
 inline std::atomic_uint modFeatures{0};
 inline std::array<std::atomic_uint,ExtendedWords> published{};
 inline std::array<std::atomic_uint,4> wheelSequence{};
+inline std::array<std::atomic_uint,8> latchedVkPress{};
+inline std::array<std::atomic_uint,8> liveVkDown{};
+inline std::array<std::atomic_uint,8> watchedVkMask{};
+inline std::atomic<bool> watchedVkMaskActive{false};
+inline std::atomic<bool> liveVkValid{false};
+inline void AddWatchedVk(std::array<uint32_t,8>& mask,UINT vk) noexcept {
+  if(vk>=1&&vk<=0xfe) mask[vk/32]|=(1u<<(vk%32));
+}
+inline void WatchVk(UINT vk) noexcept {
+  if(vk>=1&&vk<=0xfe) {
+    const uint32_t bit=1u<<(vk%32);
+    if((watchedVkMask[vk/32].load(std::memory_order_relaxed)&bit)==0)
+      watchedVkMask[vk/32].fetch_or(bit,std::memory_order_relaxed);
+  }
+}
+inline void SetWatchedVkMask(std::array<uint32_t,8> mask) noexcept {
+  // Always keep modifiers, mouse buttons, default global hotkeys, and Stage FreeMove/Gizmo keys watched.
+  static constexpr UINT kAlwaysWatched[]={
+    VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2,
+    VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_SHIFT,VK_LSHIFT,VK_RSHIFT,
+    VK_MENU,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN,
+    VK_INSERT,VK_F10,VK_F11,VK_ESCAPE,VK_RETURN,
+    VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,'I','J','K','L','U','O',
+    VK_ADD,VK_SUBTRACT,VK_OEM_4,VK_OEM_6,VK_NUMPAD7,VK_NUMPAD9
+  };
+  for(UINT vk:kAlwaysWatched) AddWatchedVk(mask,vk);
+  mask[0]&=~1u;
+  mask[7]&=~0x80000000u;
+  for(size_t w=0;w<8;++w) watchedVkMask[w].store(mask[w],std::memory_order_relaxed);
+  watchedVkMaskActive.store(true,std::memory_order_release);
+}
+inline std::array<std::atomic<uint8_t>,256> latchedVkMods{};
+inline std::array<std::atomic<int64_t>,256> latchedVkQpc{};
+inline int64_t NowQpc() noexcept {
+  LARGE_INTEGER li{};
+  QueryPerformanceCounter(&li);
+  return int64_t(li.QuadPart);
+}
 struct WheelFrame {
   std::array<unsigned,4> seen{};
   unsigned directions=0;
@@ -56,10 +95,53 @@ struct WheelFrame {
     }
   }
 };
+struct VkFrame {
+  std::array<uint32_t,8> pressed{};
+  std::array<uint8_t,256> mods{};
+  std::array<int64_t,256> qpc{};
+  std::array<int64_t,256> lastReleaseQpc{};
+  bool prevPanelBlocked=false;
+  void Capture(bool focused,bool panelBlocked=false) {
+    const bool allowLatch=focused&&!panelBlocked&&!prevPanelBlocked;
+    prevPanelBlocked=panelBlocked;
+    for(size_t w=0;w<pressed.size();++w) {
+      const uint32_t bits=latchedVkPress[w].exchange(0,std::memory_order_acq_rel);
+      pressed[w]=allowLatch?bits:0u;
+      if(allowLatch&&bits) {
+        for(unsigned b=0;b<32;++b) {
+          if(bits&(1u<<b)) {
+            const size_t vk=w*32+b;
+            if(vk<mods.size()) {
+              mods[vk]=latchedVkMods[vk].load(std::memory_order_relaxed);
+              qpc[vk]=latchedVkQpc[vk].load(std::memory_order_relaxed);
+            }
+          }
+        }
+      }
+    }
+  }
+  void NotePhysical(UINT vk,bool physical,bool previous) noexcept {
+    if(vk<1||vk>0xfe) return;
+    if(previous&&!physical) lastReleaseQpc[vk]=NowQpc();
+  }
+  bool LatchedChord(const EiemKeyChord& key,bool exactMods=true) const noexcept {
+    if(key.vk<1||key.vk>0xfe) return false;
+    if((pressed[key.vk/32]&(1u<<(key.vk%32)))==0) return false;
+    if(qpc[key.vk]<=lastReleaseQpc[key.vk]) return false;
+    const uint8_t m=mods[key.vk];
+    return exactMods ? (m==key.modifiers) : (!key.modifiers||(m&key.modifiers)==key.modifiers);
+  }
+};
 inline thread_local WheelFrame wheelFrame;
+inline thread_local VkFrame vkFrame;
 inline bool Down(UINT code) {
   if(!code) return false;
   if(code<=0xfe) {
+    if(liveVkValid.load(std::memory_order_acquire)) {
+      const bool watched=!watchedVkMaskActive.load(std::memory_order_relaxed)||
+                         ((watchedVkMask[code/32].load(std::memory_order_relaxed)&(1u<<(code%32)))!=0);
+      if(watched) return (liveVkDown[code/32].load(std::memory_order_relaxed)&(1u<<(code%32)))!=0;
+    }
     if((code==VK_LBUTTON||code==VK_RBUTTON)&&GetSystemMetrics(SM_SWAPBUTTON)) {
       if(code==VK_LBUTTON) return (GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
       if(code==VK_RBUTTON) return (GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
@@ -116,6 +198,8 @@ class Sampler {
   std::vector<Device> devices;
   struct XInputSlot { Buttons buttons; ULONGLONG retry=0; };
   std::array<XInputSlot,XUSER_MAX_COUNT> xinputSlots{};
+  std::array<uint32_t,8> prevVkDown{};
+  bool wasFocused=false;
   bool padAvailable=false, polling=false;
 
   static void CALLBACK OnDevice(GameInputCallbackToken,void* context,IGameInputDevice* device,
@@ -278,6 +362,67 @@ public:
     if(xinputModule) FreeLibrary(xinputModule);
   }
   void Poll(bool focused,unsigned configured) {
+    // High-frequency Win32 VK edge latching: captures brief keypress taps occurring
+    // between Unity frames (e.g. during scene/shader load hitches) without double-firing.
+    // Skip all 254 VK syscalls when unfocused, and seed prevVkDown without latching on focus gain!
+    {
+      if(!focused) {
+        if(wasFocused) {
+          for(auto& word:latchedVkPress) word.store(0,std::memory_order_relaxed);
+          for(auto& word:liveVkDown) word.store(0,std::memory_order_relaxed);
+          liveVkValid.store(false,std::memory_order_release);
+          wasFocused=false;
+        }
+      } else {
+        const bool justFocused=!wasFocused;
+        wasFocused=true;
+        const int64_t pollQpc=NowQpc();
+        const bool swapMouse=GetSystemMetrics(SM_SWAPBUTTON)!=0;
+        auto vkDown=[&](UINT code)->bool{
+          if(swapMouse&&(code==VK_LBUTTON||code==VK_RBUTTON))
+            return (GetAsyncKeyState(code==VK_LBUTTON?VK_RBUTTON:VK_LBUTTON)&0x8000)!=0;
+          return (GetAsyncKeyState(int(code))&0x8000)!=0;
+        };
+        const bool lctrl=vkDown(VK_LCONTROL),rctrl=vkDown(VK_RCONTROL),ctrl=lctrl||rctrl||vkDown(VK_CONTROL);
+        const bool lshift=vkDown(VK_LSHIFT),rshift=vkDown(VK_RSHIFT),shift=lshift||rshift||vkDown(VK_SHIFT);
+        const bool lalt=vkDown(VK_LMENU),ralt=vkDown(VK_RMENU),alt=lalt||ralt||vkDown(VK_MENU);
+        const bool lwin=vkDown(VK_LWIN),rwin=vkDown(VK_RWIN),win=lwin||rwin;
+        uint8_t baseMods=0;
+        if(ctrl) baseMods|=MOD_CONTROL;
+        if(shift) baseMods|=MOD_SHIFT;
+        if(alt) baseMods|=MOD_ALT;
+        if(win) baseMods|=MOD_WIN;
+        const bool useMask=watchedVkMaskActive.load(std::memory_order_acquire);
+        for(size_t w=0;w<8;++w) {
+          uint32_t wordMask=useMask?watchedVkMask[w].load(std::memory_order_relaxed):0xFFFFFFFFu;
+          if(w==0) wordMask&=~1u;
+          if(w==7) wordMask&=~0x80000000u;
+          prevVkDown[w]&=wordMask;
+          while(wordMask) {
+            unsigned long b=0;
+            _BitScanForward(&b,wordMask);
+            wordMask&=(wordMask-1u);
+            const UINT vk=UINT(w*32+b);
+            const bool nowDown=vkDown(vk);
+            const uint32_t bit=1u<<b;
+            const bool wasDown=(prevVkDown[w]&bit)!=0;
+            if(nowDown) prevVkDown[w]|=bit; else prevVkDown[w]&=~bit;
+            if(!justFocused&&nowDown&&!wasDown) {
+              uint8_t effMods=baseMods;
+              if(vk==VK_CONTROL||(vk==VK_LCONTROL&&!rctrl)||(vk==VK_RCONTROL&&!lctrl)) effMods&=~MOD_CONTROL;
+              if(vk==VK_SHIFT||(vk==VK_LSHIFT&&!rshift)||(vk==VK_RSHIFT&&!lshift)) effMods&=~MOD_SHIFT;
+              if(vk==VK_MENU||(vk==VK_LMENU&&!ralt)||(vk==VK_RMENU&&!lalt)) effMods&=~MOD_ALT;
+              if((vk==VK_LWIN&&!rwin)||(vk==VK_RWIN&&!lwin)) effMods&=~MOD_WIN;
+              latchedVkMods[vk].store(effMods,std::memory_order_relaxed);
+              latchedVkQpc[vk].store(pollQpc,std::memory_order_relaxed);
+              latchedVkPress[w].fetch_or(bit,std::memory_order_release);
+            }
+          }
+        }
+        for(size_t w=0;w<8;++w) liveVkDown[w].store(prevVkDown[w],std::memory_order_relaxed);
+        liveVkValid.store(true,std::memory_order_release);
+      }
+    }
     const auto features=configured|requested.exchange(0,std::memory_order_relaxed);
     if(!features&&!polling) return;
     polling=features!=0;

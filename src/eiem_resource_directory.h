@@ -120,6 +120,24 @@ inline Digest Sha(const unsigned char* p, size_t n) {
   Require(status >= 0, "SHA256 calculation failed");
   return d;
 }
+template <class ReadFn>
+inline Digest ShaStream(size_t total, ReadFn&& readAt) {
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  Digest d{};
+  NTSTATUS status = BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0);
+  unsigned char buf[65536];
+  size_t pos = 0;
+  while (pos < total && status >= 0) {
+    const size_t step = std::min(sizeof(buf), total - pos);
+    readAt(pos, buf, step);
+    status = BCryptHashData(hash, buf, static_cast<ULONG>(step), 0);
+    pos += step;
+  }
+  if (status >= 0) status = BCryptFinishHash(hash, d.data(), (ULONG)d.size(), 0);
+  if (hash) BCryptDestroyHash(hash);
+  Require(status >= 0, "streaming SHA256 calculation failed");
+  return d;
+}
 inline std::string Hex(const unsigned char* p, size_t n) {
   std::string s;
   static const char digits[] = "0123456789ABCDEF";
@@ -336,7 +354,10 @@ inline std::vector<Section> ParseIni(const Bytes& bytes) {
         if(!code.empty()&&code.back()!='\n')code+="\n";
         code+=line+"\n";continue;
       }
-      if(Begins(section.id,"Rule")&&!continuation.empty()){
+      if(!continuation.empty()&&
+         (Begins(section.id,"Rule")||Begins(section.id,"RigProfile")||
+          Begins(section.id,"StageRule")||Begins(section.id,"Contact")||
+          Begins(section.id,"ActorPool")||Begins(section.id,"Interact"))){
         if(!line.empty()&&line.front()!=';'&&line.front()!='#')
           section.values.at(continuation)+="\n"+line;
         continue;
@@ -355,7 +376,11 @@ inline std::vector<Section> ParseIni(const Bytes& bytes) {
     Require(!out.empty() && equals != line.npos,
             "expected key=value at line " + std::to_string(number));
     auto key = Trim(line.substr(0, equals)), value = Trim(line.substr(equals + 1));
-    const bool ruleContinuation=Begins(out.back().id,"Rule")&&(key=="when"||key=="do"||key=="match"||key=="match.target");
+    const bool ruleContinuation=
+      (Begins(out.back().id,"Rule")&&(key=="when"||key=="where"||key=="do"||key=="match"||key=="match.target"||key=="exclude.target"||key=="prefer"))||
+      ((Begins(out.back().id,"RigProfile")||Begins(out.back().id,"StageRule")||Begins(out.back().id,"Contact"))&&key=="when")||
+      (Begins(out.back().id,"ActorPool")&&(key=="prefer"||key=="exclude"))||
+      (Begins(out.back().id,"Interact")&&(key=="enabled"||key=="match.character"));
     const bool actionContinuation=Begins(out.back().id,"Action")&&key=="code";
     Require(!key.empty() && (!value.empty()||ruleContinuation||actionContinuation) && out.back().values.emplace(key, value).second,
             "empty/duplicate setting at line " + std::to_string(number));
@@ -397,7 +422,9 @@ inline Identity Source(const Settings& v, const std::string& prefix) {
   Identity id{LogicalResourcePath(v.at(prefix + "path")), v.at(prefix + "asset")};
   return id;
 }
+} // namespace EiemDirectory
 #include "eiem_shape_animation_types.h"
+namespace EiemDirectory {
 struct Mesh {
   std::string resource;
   unsigned vertices = 0, indices = 0;
@@ -445,7 +472,9 @@ struct Binding {
   double speed = 1;
   std::string label;
 };
+} // namespace EiemDirectory
 #include "eiem_runtime_control_types.h"
+namespace EiemDirectory {
 struct Package {
   std::filesystem::path root;
   std::string id;
@@ -468,6 +497,7 @@ struct Package {
   bool keySwitchEnabled=true;
   EiemCustomGui::Declaration customGui;
   bool functional=false;
+  std::vector<std::string> requiresMods;
   std::shared_ptr<const EiemControlProgram::Program> program;
   std::string loadError;
   // Compiler-only ownership metadata, reconstructed from the original authors
@@ -497,8 +527,9 @@ inline void RestoreShapeAnimations(Package& p){
 }
 inline void ValidateShapeAnimationSamples(const ShapeAnimation& clip,const std::map<std::string,Control>& controls,
                                          const EiemAnimationSamples::Data* data=nullptr){
- const size_t cameraScalars=clip.camera?(1u+(clip.camera->HasNear()?1u:0u)):0u;
- const size_t cameraTransforms=clip.camera?1u:0u;
+ const bool cameraSampled=clip.camera&&!clip.camera->isCurve;
+ const size_t cameraScalars=cameraSampled?(1u+(clip.camera->HasNear()?1u:0u)):0u;
+ const size_t cameraTransforms=cameraSampled?1u:0u;
  if(data)Require(data->scalar.size()==clip.tracks.size()+clip.faceTracks.size()+cameraScalars&&data->bone.size()==clip.boneTracks.size()+clip.transformTracks.size()+cameraTransforms,"animation sample channel count differs from INI bindings");
  size_t sampleCount=0;
  for(const auto& track:clip.tracks){auto c=controls.find(track.first);Require(c!=controls.end(),"animation track absent");
@@ -516,12 +547,19 @@ inline void ValidateShapeAnimationSamples(const ShapeAnimation& clip,const std::
    Require(!track.hierarchy.empty()&&!track.path.empty()&&samples.size()>=2&&(!sampleCount||sampleCount==samples.size()),"animation Transform channels do not share one sample timeline");sampleCount=samples.size();
    for(const auto& sample:samples){double rotation=0;for(size_t i=0;i<sample.size();++i){Require(std::isfinite(sample[i]),"animation Transform sample is nonfinite");if(i>=3&&i<7)rotation+=double(sample[i])*sample[i];}Require(std::abs(rotation-1.0)<=.001&&sample[7]>0&&sample[8]>0&&sample[9]>0,"animation Transform sample rotation/scale differs");}}
   if(clip.camera){
-   const auto& transforms=clip.CameraTransforms(data);
-   const auto& fovs=clip.CameraFovs(data);
-   const auto* nears=clip.CameraNears(data);
-   EiemCameraAnimation::ValidateSamples(transforms,fovs,nears,clip.camera->cutFrames);
-   Require(!sampleCount||sampleCount==transforms.size(),"animation Camera channels do not share one sample timeline");
-   sampleCount=transforms.size();
+   if(clip.camera->isCurve){
+    const auto* curve=clip.CameraCurve(data);
+    Require(curve!=nullptr,"animation Camera curve payload absent");
+    EiemCameraAnimation::ValidateCurve(*curve);
+    if(!sampleCount)sampleCount=2;
+   }else{
+    const auto& transforms=clip.CameraTransforms(data);
+    const auto& fovs=clip.CameraFovs(data);
+    const auto* nears=clip.CameraNears(data);
+    EiemCameraAnimation::ValidateSamples(transforms,fovs,nears,clip.camera->cutFrames);
+    Require(!sampleCount||sampleCount==transforms.size(),"animation Camera channels do not share one sample timeline");
+    sampleCount=transforms.size();
+   }
   }
   Require(sampleCount>=2||!clip.nativeOutputs.empty()||clip.HasAudio(),"animation clip has no sampled channels or native outputs");
 }
@@ -546,14 +584,14 @@ inline void ValidateShapeAnimations(const Package& p){
    std::set<size_t> scalar,bone;std::set<std::pair<std::string,std::string>> targets,transforms;
   for(const auto& track:clip.tracks)Require(p.controls.count(track.first)&&clip.scalarChannels.count(track.first)&&scalar.insert(clip.scalarChannels.at(track.first)).second,"animation lazy scalar binding differs");
   for(const auto& track:clip.faceTracks)Require(scalar.insert(track.channel).second,"animation facial sample index is duplicated");
-  if(clip.camera){
+  if(clip.camera&&!clip.camera->isCurve){
    Require(scalar.insert(clip.camera->fovChannel).second,"animation camera FOV sample index is duplicated");
    if(clip.camera->HasNear())Require(scalar.insert(clip.camera->nearChannel).second,"animation camera near sample index is duplicated");
   }
   for(size_t i=0;i<scalar.size();++i)Require(scalar.count(i),"animation scalar channel indices are not contiguous");
   for(const auto& track:clip.boneTracks)Require(!track.skeleton.empty()&&!track.path.empty()&&targets.emplace(track.skeleton,track.path).second&&bone.insert(track.channel).second,"animation lazy Bone binding differs");
    for(const auto& track:clip.transformTracks)Require(!track.hierarchy.empty()&&!track.path.empty()&&transforms.emplace(track.hierarchy,track.path).second&&bone.insert(track.channel).second,"animation lazy Transform binding differs");
-  if(clip.camera)Require(bone.insert(clip.camera->transformChannel).second,"animation camera transform sample index is duplicated");
+  if(clip.camera&&!clip.camera->isCurve)Require(bone.insert(clip.camera->transformChannel).second,"animation camera transform sample index is duplicated");
   for(size_t i=0;i<bone.size();++i)Require(bone.count(i),"animation Bone channel indices are not contiguous");
  }
 }

@@ -1,6 +1,6 @@
 // Read the installed compiled Mod's exact Prefab and Renderer identities.
 // Does not rebuild, materialize game inputs, or modify any Mod/game file.
-#include "../../src/eiem_compiled_mod.h"
+#include "../../src/legacy/eiem_compiled_mod.h"
 #include <iostream>
 using namespace EiemCompiledMod;
 std::string Quote(const std::string& value){

@@ -1,6 +1,6 @@
 #pragma once
-#include "../src/eiem_static_resource_sources.h"
-#include "../src/eiem_vfs_catalog.h"
+#include "../src/legacy/eiem_static_resource_sources.h"
+#include "../src/legacy/eiem_vfs_catalog.h"
 #include <string_view>
 #include <unordered_map>
 

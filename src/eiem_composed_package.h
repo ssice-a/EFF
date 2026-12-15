@@ -17,8 +17,7 @@ inline std::string Name(const std::string& id,const std::string& section) {retur
 // Author Mod IDs identify reusable content; the canonical directory identifies
 // one live installation and its controls, animations and native ownership.
 inline std::string InstalledInstanceId(const std::string& id,const std::filesystem::path& root){
- auto path=InputPath(std::filesystem::weakly_canonical(root).u8string());
- std::transform(path.begin(),path.end(),path.begin(),[](unsigned char c){return char(std::tolower(c));});
+ auto path=EiemFileIo::LowerInvariantUtf8Path(std::filesystem::weakly_canonical(root));
  auto hash=Sha(reinterpret_cast<const unsigned char*>(path.data()),path.size());return id+"_INSTANCE_"+Hex(hash.data(),hash.size());
 }
 inline void AssignInstalledIdentity(Package& package){

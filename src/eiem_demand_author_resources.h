@@ -46,6 +46,7 @@ struct Texture {
   EiemRuntimeAuthorManifest::TextureSettings settings;
   std::shared_ptr<R::File> dds;
   size_t ddsReadOffset=0;
+  std::string contentHash;
   bool nativeMipStreaming=false;
   bool GameOwned()const{return declaration.file.empty()&&declaration.ddsFile.empty();}
 };
@@ -84,14 +85,48 @@ inline std::filesystem::path AssetPath(const std::filesystem::path& root,const s
   auto relative=path.lexically_relative(base);Require(!relative.empty()&&!relative.is_absolute(),"native author asset outside Mod");
   for(const auto& part:relative)Require(part!="..","native author link escapes Mod");return path;
 }
+// Fast path when canonicalRoot is already canonicalized: validates D::Relative(file)
+// and verifies via Win32 GetFileAttributesW that neither intermediate directories nor
+// the leaf are reparse points/symlinks. Any reparse point or missing path falls back
+// to full std::filesystem::canonical() AssetPath() so escape checks stay 100% fail-closed.
+inline std::filesystem::path AssetPathFast(const std::filesystem::path& canonicalRoot,const std::string& file,
+    std::set<std::string>* verifiedDirs=nullptr) {
+  D::Relative(file);
+  std::filesystem::path rel=std::filesystem::u8path(file);
+  std::filesystem::path candidate=canonicalRoot/rel;
+  bool safe=true;
+  if(auto parent=rel.parent_path();!parent.empty()){
+    std::filesystem::path cur=canonicalRoot;
+    std::string acc;
+    for(const auto& part:parent){
+      if(!acc.empty())acc+='/';
+      acc+=part.u8string();
+      cur/=part;
+      if(verifiedDirs&&verifiedDirs->count(acc))continue;
+      const DWORD dirAttr=GetFileAttributesW(cur.c_str());
+      if(dirAttr==INVALID_FILE_ATTRIBUTES||!(dirAttr&FILE_ATTRIBUTE_DIRECTORY)||(dirAttr&FILE_ATTRIBUTE_REPARSE_POINT)){
+        safe=false;break;
+      }
+      if(verifiedDirs)verifiedDirs->insert(acc);
+    }
+  }
+  if(safe){
+    const DWORD attr=GetFileAttributesW(candidate.c_str());
+    if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_REPARSE_POINT)){
+      return candidate;
+    }
+  }
+  return AssetPath(canonicalRoot,file);
+}
 inline constexpr size_t AnimationSampleLimit=64*1024*1024;
 inline EiemAnimationSamples::Data ReadAnimationSamples(const std::filesystem::path& path,const std::string& stamp={}){
   auto verify=[&](){Require(stamp.empty()||EiemDemandGenerationDiff::FileFingerprint(path)==stamp,
     "Animation samples changed before F10; reload the Mod generation");};
   verify();R::File file(path,0);
   Require(file.Size()<=AnimationSampleLimit,"Animation sample file exceeds 64 MiB");
-  file.Freeze();verify();
-  Bytes bytes(file.Size());file.ReadAt(0,bytes.data(),bytes.size());file.VerifyStable();
+  // Read directly under ProtectSource() into RAM without writing/deleting a 64 MiB temporary disk snapshot.
+  Bytes bytes=file.ReadAllProtected();
+  verify();
   return EiemAuthorControlsIni::DecodeSamples(bytes);
 }
 inline EiemAuthorResourceFile::Layout AuthorLayout(const std::shared_ptr<R::File>& file,unsigned kind) {
@@ -207,10 +242,13 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
     result->declaration.file.clear();result->declaration.ddsFile.clear();
     return result;
   }
-  if(log&&(capped||aboveLimit||std::max(original.width,original.height)>=8192))
-    log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u capUnmet=%d",
+  if(log&&(capped||aboveLimit||std::max(original.width,original.height)>=8192||
+           (ddsLayout.format==4&&ddsLayout.bytes>=8*1024*1024)||
+           (ddsLayout.mips==1&&ddsLayout.bytes>=4*1024*1024)))
+    log("[MOD-DDS] root=%s file=%s original=%ux%u effective=%ux%u format=%u mips=%u encodedBytes=%zu originalBytes=%zu cap=%u capUnmet=%d vramHint=%s",
       root.u8string().c_str(),declaration.ddsFile.c_str(),original.width,original.height,ddsLayout.width,ddsLayout.height,
-      ddsLayout.format,ddsLayout.mips,ddsLayout.bytes,original.bytes,maxSize,int(aboveLimit));
+      ddsLayout.format,ddsLayout.mips,ddsLayout.bytes,original.bytes,maxSize,int(aboveLimit),
+      ddsLayout.format==4?"uncompressed-rgba32-4x-vram":(ddsLayout.mips==1?"single-mip-no-streaming":"ok"));
   const auto ddsReadOffset=capped?0:ddsLayout.offset;
   auto dds=capped?file->LeaseSnapshot(ddsLayout.offset,ddsLayout.bytes):file->LeaseSnapshot(0,file->Size());
   result->replacement=ddsLayout;
@@ -346,7 +384,8 @@ class Catalog {
   std::map<std::string,std::string> effectPaths_;
   mutable std::mutex mutex_;
   mutable std::map<std::string,std::string> fileStamps_;
-  void CheckAssetFile(const std::string& relative)const{if(relative.empty())return;auto path=AssetPath(root_,relative);
+  mutable std::set<std::string> verifiedDirs_;
+  void CheckAssetFile(const std::string& relative)const{if(relative.empty())return;auto path=AssetPathFast(root_,relative,&verifiedDirs_);
     auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);auto found=fileStamps_.find(relative);
     Require(found==fileStamps_.end()||found->second==stamp,"author resource changed before F10; reload the Mod generation: "+relative);fileStamps_.emplace(relative,std::move(stamp));}
   std::shared_ptr<EiemAnimationSamples::Activity> animationActivity_=std::make_shared<EiemAnimationSamples::Activity>();
@@ -367,12 +406,14 @@ class Catalog {
 public:
   const std::vector<EiemMeshTargetDirectory::Target>& Targets() const{return manifest_.targets;}
   bool HasResource(const std::string& id) const{return manifest_.resources.count(id)!=0;}
+  unsigned TextureMaxSize() const{return textureMaxSize_;}
   struct CacheCounts {size_t meshes=0,textures=0,materials=0,physics=0;};
   explicit Catalog(const std::filesystem::path& root,unsigned textureMaxSize=0,void (*textureLog)(const char*,...)=nullptr)
       :root_(std::filesystem::canonical(root)),manifest_(EiemRuntimeAuthorManifest::Read(root_)),
        textureMaxSize_(textureMaxSize),textureLog_(textureLog) {
     directory_.mod=manifest_.id;
     auto& meshResources=meshResources_;std::set<std::string> effectFiles;
+    std::map<std::string,EiemAuthorResourceMetadata::Effect> decodedEffects;
     std::set<std::string> declaredShapeAnimations,declaredMaterialAnimations,declaredEffectAttachments;
     for(const auto& row:manifest_.resources){const auto& declaration=row.second;
       if(declaration.kind==1){
@@ -401,6 +442,7 @@ public:
         auto effect=EiemAuthorResourceMetadata::DecodeEffect(AuthorMetadata(file,layout));
         Require(layout.payloadBytes==effect.bytes,"format 3 Effect resource extent differs");
         Require(effectPaths_.emplace(effect.file,declaration.path).second,"format 3 Effect source file is declared more than once");
+        decodedEffects.emplace(row.first,std::move(effect));
       }else if(declaration.type=="effect-author"){
         Require(declaration.kind==7,"format 3 Effect author kind differs");
       }else if(declaration.type=="animation-clip"){
@@ -438,6 +480,7 @@ public:
           return ReadAnimationSamples(AssetPath(root_,declaration->second.path));
         },
         [&](const std::string& id){
+          if(auto cached=decodedEffects.find(id);cached!=decodedEffects.end())return cached->second;
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="effect",
             "INI Effect bundle resource is unresolved: "+id);
           auto file=std::make_shared<R::File>(AssetPath(root_,declaration->second.path),0);auto layout=AuthorLayout(file,5);
@@ -448,12 +491,15 @@ public:
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="animation-samples","INI Animation sample resource is unresolved: "+id);
           const auto& relative=declaration->second.path;auto prior=animationSamples_.find(relative);if(prior!=animationSamples_.end())return std::shared_ptr<const EiemAnimationSamples::Source>(prior->second);
           auto source=std::make_shared<EiemAnimationSamples::Source>();if(!manifest_.functional)source->activity=animationActivity_;
-          auto path=root_/std::filesystem::u8path(relative);std::string stamp;
-          if(std::filesystem::is_regular_file(path))stamp=EiemDemandGenerationDiff::FileFingerprint(path);
-          fileStamps_.emplace(relative,stamp);
-          if(!stamp.empty()){
-            R::File file(AssetPath(root_,relative),0);
+          D::Relative(relative);
+          auto candidate=root_/std::filesystem::u8path(relative);
+          const DWORD attr=GetFileAttributesW(candidate.c_str());
+          std::string stamp;
+          if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_DIRECTORY)){
+            auto path=AssetPathFast(root_,relative,&verifiedDirs_);
+            R::File file(path,0);
             Require(file.Size()<=AnimationSampleLimit,"Animation sample file exceeds 64 MiB");
+            stamp=EiemDemandGenerationDiff::FileFingerprintHandle(file.NativeHandle(),relative);
             Bytes prefix(std::min(file.Size(),EiemAuthorControlsIni::AnimationBindingHeader));
             file.ReadAt(0,prefix.data(),prefix.size());
             if(EiemAuthorControlsIni::HasAnimationBindings(prefix)){
@@ -464,8 +510,9 @@ public:
               source->bindings=EiemAuthorControlsIni::DecodeAnimationBindings(prefix);
             }
             file.VerifyStable();
-            Require(EiemDemandGenerationDiff::FileFingerprint(path)==stamp,"Animation samples changed during binding inspection");
+            Require(EiemDemandGenerationDiff::FileFingerprintHandle(file.NativeHandle(),relative)==stamp,"Animation samples changed during binding inspection");
           }
+          fileStamps_.emplace(relative,stamp);
           source->identity=relative+"\n"+stamp;auto root=root_;
           source->read=[root,relative,stamp,bindings=source->bindings](){auto decoded=ReadAnimationSamples(AssetPath(root,relative),stamp);
             Require(decoded.bindings==bindings,"animation binding metadata changed before F10");return decoded;};
@@ -473,9 +520,12 @@ public:
         },
         [&](const std::string& id){
           auto declaration=manifest_.resources.find(id);Require(declaration!=manifest_.resources.end()&&declaration->second.type=="audio","INI Audio resource is unresolved: "+id);
-          auto path=AssetPath(root_,declaration->second.path);
-          Require(std::filesystem::is_regular_file(path)&&std::filesystem::file_size(path)<=256ull*1024*1024,"INI Audio file missing or exceeds 256 MiB: "+id);
+          auto path=AssetPathFast(root_,declaration->second.path,&verifiedDirs_);
+          WIN32_FILE_ATTRIBUTE_DATA fad{};
+          Require(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&fad)&&!(fad.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&
+            ((uint64_t(fad.nFileSizeHigh)<<32)|fad.nFileSizeLow)<=256ull*1024*1024,"INI Audio file missing or exceeds 256 MiB: "+id);
           auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
+          fileStamps_.try_emplace(declaration->second.path,stamp);
           return std::make_pair(std::move(path),std::move(stamp));
         });
       for(const auto& row:directory_.runtime.animations){const auto& clip=row.second;
@@ -601,7 +651,11 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);std::map<std::string,std::string> result;
     auto add=[&](const std::string& relative){
       if(relative.empty())return;
-      auto path=AssetPath(root_,relative);
+      if(auto prior=fileStamps_.find(relative);prior!=fileStamps_.end()&&!prior->second.empty()){
+        result.emplace(relative,prior->second);
+        return;
+      }
+      auto path=AssetPathFast(root_,relative,&verifiedDirs_);
       auto stamp=EiemDemandGenerationDiff::FileFingerprint(path);
       const auto prior=fileStamps_.try_emplace(relative,stamp).first;
       Require(prior->second==stamp,"author resource changed during declaration inspection: "+relative);
@@ -611,6 +665,15 @@ public:
     for(const auto& row:manifest_.resources){
       add(row.second.path);
       add(row.second.dds);
+    }
+    return result;
+  }
+  std::set<std::string> ControlOnlyFiles()const{
+    std::set<std::string> result;
+    for(const auto& [id,resource]:manifest_.resources){
+      // Runtime-streamed animation/audio/actor-prefab resources are never baked into game prefabs.
+      if((resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12)&&!resource.path.empty())
+        result.insert(resource.path);
     }
     return result;
   }
@@ -642,8 +705,12 @@ public:
       normalized.S(target->source.asset);normalized.S(target->bundle);normalized.N(target->skip);
       normalized.Strings(target->partIds);
     }
-    normalized.N(manifest_.resources.size());
+    size_t bakedResourceCount=0;
+    for(const auto& [id,resource]:manifest_.resources)
+      if(resource.kind!=9&&resource.kind!=10&&resource.kind!=11&&resource.kind!=12)++bakedResourceCount;
+    normalized.N(bakedResourceCount);
     for(const auto& [id,resource]:manifest_.resources){
+      if(resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12)continue;
       normalized.S(id);normalized.N(resource.kind);
       if(resource.kind==3){
         const auto& sampler=resource.textureSettings;
@@ -667,7 +734,9 @@ public:
       if(id=="Constants"||Begins(id,"Hierarchy")||Begins(id,"Parameter")||Begins(id,"Action")||Begins(id,"Event")||EiemControlRenderRules::IsSection(id)||EiemControlRenderRules::IsRuleSection(id)||Begins(id,"Binding")||Begins(id,"UI")||Begins(id,"Control")||Begins(id,"ShapeControl")||Begins(id,"Key")||Begins(id,"Animation")||Begins(id,"Audio")||Begins(id,"MaterialTrack"))continue;
       if(manifest_.parts.count(id)||Begins(id,"SourceSlots")||targets.count({id,0}))continue;
       const auto resource=manifest_.resources.find(id);
-      result+="["+id+"]\n";for(const auto& field:section->values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||field.first=="assembly_version"||EiemCustomGui::Declaration::Field(field.first)))continue;
+      if(resource!=manifest_.resources.end()&&
+         (resource->second.kind==9||resource->second.kind==10||resource->second.kind==11||resource->second.kind==12))continue;
+      result+="["+id+"]\n";for(const auto& field:section->values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||field.first=="assembly_version"||field.first=="name"||field.first=="label"||field.first=="author"||field.first=="category"||field.first=="description"||field.first=="version"||EiemCustomGui::Declaration::Field(field.first)))continue;
         if(resource!=manifest_.resources.end()&&resource->second.kind==3&&
             (field.first=="linear"||field.first=="filter"||field.first=="wrap"||field.first=="aniso"||field.first=="mip_bias"))continue;
         // Material templates are owned by their stamped resource file. The
@@ -814,6 +883,10 @@ public:
     materials_[id]=asset;return asset;
   }
   size_t OpenMaterials(){std::lock_guard<std::mutex> lock(mutex_);return materials_.size();}
+  bool HasPhysicsResources()const{
+    for(const auto& row:manifest_.resources)if(row.second.type=="physics")return true;
+    return false;
+  }
   std::vector<std::shared_ptr<const Physics>> GetPhysics(const std::set<Identity>& targets) {
     std::vector<std::shared_ptr<const Physics>> result;std::lock_guard<std::mutex> lock(mutex_);
     for(const auto& row:manifest_.resources){const auto& declaration=row.second;if(declaration.type!="physics")continue;
@@ -846,6 +919,10 @@ public:
   CacheCounts TrimUnusedAssetCaches(){std::lock_guard<std::mutex> lock(mutex_);CacheCounts counts;
     auto trim=[](auto& cache){size_t count=0;for(auto it=cache.begin();it!=cache.end();)if(it->second.use_count()==1){it=cache.erase(it);++count;}else ++it;return count;};
     counts.materials=trim(materials_);counts.meshes=trim(meshes_);trim(meshInputs_);
+    for(auto it=meshSnapshots_.begin();it!=meshSnapshots_.end();){
+      if(!meshInputs_.count(it->first)&&(!it->second.file||it->second.file.use_count()<=1))it=meshSnapshots_.erase(it);
+      else ++it;
+    }
     counts.textures=trim(textures_);counts.physics=trim(physics_);trim(skeletons_);return counts;}
   CacheCounts ClearAssetCaches(){std::lock_guard<std::mutex> lock(mutex_);CacheCounts counts{meshes_.size(),textures_.size(),materials_.size(),physics_.size()};
     meshes_.clear();meshInputs_.clear();textures_.clear();materials_.clear();physics_.clear();return counts;}

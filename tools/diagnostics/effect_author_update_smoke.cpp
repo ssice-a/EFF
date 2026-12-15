@@ -1,6 +1,6 @@
-#include "../../src/eiem_resource_compiler.h"
-#include "../../src/eiem_effect_author_update.h"
-#include "../../src/eiem_compiled_mod_set.h"
+#include "../../src/legacy/eiem_resource_compiler.h"
+#include "../../src/legacy/eiem_effect_author_update.h"
+#include "../../src/legacy/eiem_compiled_mod_set.h"
 #include <iostream>
 using namespace EiemCompiledMod;
 namespace fs=std::filesystem;

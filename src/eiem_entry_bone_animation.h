@@ -1,6 +1,10 @@
 #pragma once
+namespace Entry {
 
 namespace RuntimeGameBones {
+namespace DisplayPose {
+void* InstalledNativeBones(void* renderer) noexcept;
+}
 void Register(void*,const RuntimeControls::Spec&,const EiemAuthorBoneAnimation::Skeleton&,
               const std::vector<std::string>&,const std::set<std::string>&,bool,void* = nullptr);
 void RegisterAnchors(void*,void*);
@@ -32,6 +36,7 @@ struct LiveRotation {
   Rotation sourceRest{};
   std::vector<double> inputs;
   uint64_t checkedRevision=UINT64_MAX;
+  uint64_t checkedPointerRev=UINT64_MAX;
   bool reported=false;
   void* sourceIdentity=nullptr;
   std::shared_ptr<PoseSample> sample;
@@ -39,6 +44,8 @@ struct LiveRotation {
 
 struct Bone {
   Ref transform;
+  Ref anchorGo;
+  void* anchorGoKey = nullptr;
   std::string package;
   BoneTarget target;
   TransformSample rest;
@@ -47,13 +54,31 @@ struct Bone {
   bool failed = false;
   std::optional<LiveRotation> live;
 };
+struct DrivenGroup {
+  Ref anchorGo;
+  std::vector<std::pair<void*,Bone*>> poseBones;
+  std::vector<std::pair<void*,Bone*>> liveRetargets;
+};
 std::map<void*,Bone> bones;
+std::unordered_set<void*> ownedTransforms;
+std::unordered_map<void*,Bone*> drivenByTransform;
+std::unordered_map<void*,DrivenGroup> drivenByAnchor;
+uint64_t ownershipRevision = 0;
 std::map<void*,std::vector<void*>> renderers;
 size_t liveCount = 0;
 std::map<void*,Bone*> poseBones;
 std::map<void*,std::weak_ptr<PoseSample>> poseSamples;
 int lastPoseFrame=-1;
+uint8_t lastPosePassMask=0;
 
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+bool OwnsTransformFast(void* tr) noexcept {
+  return tr && ownedTransforms.count(tr) != 0;
+}
+
+#ifndef EIEM_RUNTIME_BONES_METHODS_DEFINED
 struct Methods {
   void *parent = nullptr, *position = nullptr, *rotation = nullptr, *scale = nullptr;
   void *getRotation = nullptr;
@@ -73,6 +98,7 @@ struct Methods {
   void (*setWorldPosRotIcall)(void*, const float*, const float*) = nullptr;
   void* (*getParentIcall)(void*) = nullptr;
 };
+#endif
 Methods methods;
 void BindMethods() {
   if(methods.parent)return;
@@ -107,7 +133,10 @@ void BindMethods() {
   methods=next;
 }
 
-inline void WriteLocalPosRot(void* transform,const float* pos,const float* rot) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void WriteLocalPosRot(void* transform,const float* pos,const float* rot) {
   if(methods.setLocalPosRotIcall){
     methods.setLocalPosRotIcall(transform,pos,rot);
     return;
@@ -124,7 +153,10 @@ inline void WriteLocalPosRot(void* transform,const float* pos,const float* rot) 
   args[0]=rBuf;Call(methods.rotation,transform,args);
 }
 
-inline void WriteLocalPosRot(void* transform,const TransformSample& sample) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void WriteLocalPosRot(void* transform,const TransformSample& sample) {
   WriteLocalPosRot(transform,sample.data(),sample.data()+3);
 }
 
@@ -142,7 +174,10 @@ inline void WriteLocalScale(void* transform,const float* scale) {
   Call(methods.scale,transform,args);
 }
 
-inline void Write(void* transform,const TransformSample& sample) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void Write(void* transform,const TransformSample& sample) {
   WriteLocalPosRot(transform,sample.data(),sample.data()+3);
   if(methods.getLocalScaleIcall&&methods.setLocalScaleIcall){
     float cur[3];
@@ -154,7 +189,10 @@ inline void Write(void* transform,const TransformSample& sample) {
   WriteLocalScale(transform,sample.data()+7);
 }
 
-inline void WriteRotation(void* transform, Rotation rotation) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void WriteRotation(void* transform, Rotation rotation) {
   if(methods.setLocalRotIcall){methods.setLocalRotIcall(transform,rotation.data());return;}
   void* args[] = {rotation.data()};
   Call(methods.rotation, transform, args);
@@ -178,7 +216,11 @@ inline Rotation ReadLocalRot(void* transform,void* fallbackMethod=nullptr) {
   return RuntimeShapes::Scalar<Rotation>(fallbackMethod?fallbackMethod:methods.getRotation,transform);
 }
 
+#if defined(EIEM_SPLIT_TU_BUILD)
+std::array<float,3> ReadLocalScale(void* transform,void* fallbackMethod) {
+#else
 inline std::array<float,3> ReadLocalScale(void* transform,void* fallbackMethod=nullptr) {
+#endif
   if(methods.getLocalScaleIcall){
     std::array<float,3> out{};
     methods.getLocalScaleIcall(transform,out.data());
@@ -208,7 +250,10 @@ inline TransformSample Read(void* transform) {
   return ReadLocalPose(transform,methods.getPosition,methods.getRotation,methods.getScale);
 }
 
-inline std::array<float,3> ReadWorldPos(void* transform,void* fallbackMethod) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+std::array<float,3> ReadWorldPos(void* transform,void* fallbackMethod) {
   if(methods.getWorldPosIcall){
     std::array<float,3> out{};
     methods.getWorldPosIcall(transform,out.data());
@@ -217,7 +262,10 @@ inline std::array<float,3> ReadWorldPos(void* transform,void* fallbackMethod) {
   return RuntimeShapes::Scalar<std::array<float,3>>(fallbackMethod,transform);
 }
 
-inline Rotation ReadWorldRot(void* transform,void* fallbackMethod) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+Rotation ReadWorldRot(void* transform,void* fallbackMethod) {
   if(methods.getWorldRotIcall){
     Rotation out{};
     methods.getWorldRotIcall(transform,out.data());
@@ -226,7 +274,10 @@ inline Rotation ReadWorldRot(void* transform,void* fallbackMethod) {
   return RuntimeShapes::Scalar<Rotation>(fallbackMethod,transform);
 }
 
-inline void WriteWorldPosRot(void* transform,const std::array<float,3>& pos,const Rotation& rot,
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void WriteWorldPosRot(void* transform,const std::array<float,3>& pos,const Rotation& rot,
                              void* fbPos,void* fbRot) {
   if(methods.setWorldPosRotIcall){
     methods.setWorldPosRotIcall(transform,pos.data(),rot.data());
@@ -242,12 +293,19 @@ inline void WriteWorldPosRot(void* transform,const std::array<float,3>& pos,cons
   args[0]=r.data();Call(fbRot,transform,args);
 }
 
-inline void WriteWorldRot(void* transform,const Rotation& rot,void* fbRot) {
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void WriteWorldRot(void* transform,const Rotation& rot,void* fbRot) {
   if(methods.setWorldRotIcall){methods.setWorldRotIcall(transform,rot.data());return;}
   auto r=rot;void* args[]={r.data()};Call(fbRot,transform,args);
 }
 
+#if defined(EIEM_SPLIT_TU_BUILD)
+void* ReadParent(void* transform,void* fallbackMethod) {
+#else
 inline void* ReadParent(void* transform,void* fallbackMethod=nullptr) {
+#endif
   if(methods.getParentIcall)return methods.getParentIcall(transform);
   return Call(fallbackMethod?fallbackMethod:methods.parent,transform);
 }
@@ -315,6 +373,7 @@ void Forget(void* renderer) noexcept {
   if(found==renderers.end())return;
   for(auto key:found->second){
     auto bone=bones.find(key);
+    if(bone==bones.end())continue;
     if(--bone->second.consumers)continue;
     try{
       auto transform=bone->second.transform.Get();
@@ -328,11 +387,19 @@ void Forget(void* renderer) noexcept {
     }
     if (bone->second.live) {
       auto& live=*bone->second.live;
+      drivenByTransform.erase(key);
+      if(auto gIt=drivenByAnchor.find(bone->second.anchorGoKey);gIt!=drivenByAnchor.end()){
+        auto& vec=live.pose?gIt->second.poseBones:gIt->second.liveRetargets;
+        vec.erase(std::remove_if(vec.begin(),vec.end(),[&](const auto& item){return item.first==key;}),vec.end());
+        if(gIt->second.poseBones.empty()&&gIt->second.liveRetargets.empty())drivenByAnchor.erase(gIt);
+      }
       if(live.pose){
         poseBones.erase(key);
         if(live.sample.use_count()==1)poseSamples.erase(live.sourceIdentity);
       }else --liveCount;
     }
+    ownedTransforms.erase(key);
+    ++ownershipRevision;
     bones.erase(bone);
   }
   renderers.erase(found);
@@ -353,7 +420,8 @@ void BindPalette(void* renderer,const RuntimeControls::Spec& spec,
     }
     if(!hasAnimatedBone)return;
     BindMethods();
-    auto array=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
+    void* nativeBones=RuntimeGameBones::DisplayPose::InstalledNativeBones(renderer);
+    auto array=nativeBones?Ref::Make(nativeBones,false):Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
     auto expected=palette.size();
 #if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
     size_t actual=0;
@@ -395,6 +463,8 @@ void BindPalette(void* renderer,const RuntimeControls::Spec& spec,
       auto found=bones.find(transform);
       if(found==bones.end()){
         std::optional<LiveRotation> live;
+        Ref anchorGo;
+        void* anchorGoKey=nullptr;
         auto mapping = skeleton.retargets.find(entry.first);
         if (mapping != skeleton.retargets.end()) {
           try {
@@ -404,6 +474,14 @@ void BindPalette(void* renderer,const RuntimeControls::Spec& spec,
                                           "UnityEngine.Quaternion", false);
             Require(pose||methods.getRotation, "retarget local rotation API absent");
             auto anchor = SkeletonAnchor(transform, node);
+            if (RuntimeShapes::api.rendererGameObject && RuntimeShapes::Alive(anchor)) {
+              try {
+                if (auto ago = Call(RuntimeShapes::api.rendererGameObject, anchor); RuntimeShapes::Alive(ago)) {
+                  anchorGo = Ref::Make(ago, true);
+                  anchorGoKey = ago;
+                }
+              } catch (...) {}
+            }
             auto foundRoutes = routes.find(anchor);
             if(foundRoutes==routes.end())foundRoutes=routes.emplace(anchor,ReadRoutes(anchor,spec,skeleton)).first;
             auto route = foundRoutes->second.find(entry.first);
@@ -446,11 +524,21 @@ void BindPalette(void* renderer,const RuntimeControls::Spec& spec,
         std::copy(node.position.begin(),node.position.end(),rest.begin());
         std::copy(node.rotation.begin(),node.rotation.end(),rest.begin()+3);
         std::copy(node.scale.begin(),node.scale.end(),rest.begin()+7);
-        found=bones.emplace(transform,Bone{std::move(entry.second),spec.package,std::move(target),rest,
+        found=bones.emplace(transform,Bone{std::move(entry.second),anchorGo,anchorGoKey,spec.package,std::move(target),rest,
                                           {},0,false,std::move(live)}).first;
+        ownedTransforms.insert(transform);
+        ++ownershipRevision;
         if (found->second.live) {
-          if(found->second.live->pose)poseBones.emplace(transform,&found->second);
-          else ++liveCount;
+          drivenByTransform.emplace(transform,&found->second);
+          auto& grp=drivenByAnchor[anchorGoKey];
+          if(!grp.anchorGo.handle&&anchorGo.handle)grp.anchorGo=anchorGo;
+          if(found->second.live->pose){
+            poseBones.emplace(transform,&found->second);
+            grp.poseBones.emplace_back(transform,&found->second);
+          }else{
+            ++liveCount;
+            grp.liveRetargets.emplace_back(transform,&found->second);
+          }
         }
       }else Require(found->second.package==spec.package&&found->second.target==target,
                     "author bone instance has competing Mod or Skeleton ownership: "+node.path);
@@ -508,44 +596,37 @@ void Register(void* renderer,const RuntimeControls::Spec& spec) {
 }
 
 void RefreshControls(const std::set<std::string>& packages) {
-  if(packages.empty())return;
+  // Always forget renderers whose package was removed or disabled by appearance toggle,
+  // and re-register surviving renderers whose package changed on F10!
+  std::vector<void*> deadRenderers;
+  for(const auto& [r,keys]:renderers){
+    if(!RuntimeShapes::Alive(r)){deadRenderers.push_back(r);continue;}
+    for(void* k:keys){
+      auto bIt=bones.find(k);
+      if(bIt!=bones.end()&&(!RuntimeControls::controlOwners.count(bIt->second.package)||
+         RuntimeControls::disabledAppearanceMods.count(bIt->second.package))){
+        deadRenderers.push_back(r);
+        break;
+      }
+    }
+  }
+  for(void* r:deadRenderers)Forget(r);
+
   for(auto& row:RuntimeShapes::bound){
     auto& binding=row.second;
     if(!binding.modelReady)continue;
-    auto spec=RuntimeControls::FindPartSpec(binding.marker);
-    if(!spec||!packages.count(spec->package))continue;
     auto renderer=binding.renderer.Get();
     if(renderer!=row.first)continue;
+    auto spec=RuntimeControls::FindPartSpec(binding.marker);
+    if(!spec||RuntimeControls::disabledAppearanceMods.count(spec->package)){
+      if(renderers.count(renderer))Forget(renderer);
+      continue;
+    }
+    if(!packages.count(spec->package))continue;
     Forget(renderer);
     Register(renderer,*spec);
   }
   RuntimeGameBones::RefreshAnchors(packages);
-}
-
-void ApplyLiveRotation(Bone& bone) {
-  auto& live = *bone.live;
-  auto source = live.source.Get();
-  if (!RuntimeShapes::Alive(source)) {
-    auto transform = bone.transform.Get();
-    if (live.applied && RuntimeShapes::Alive(transform)) WriteRotation(transform, RestRotation(bone));
-    live.applied.reset();
-    bone.failed = true;
-    return;
-  }
-  const auto current = ReadLocalRot(source);
-  const auto rotation = EiemAuthorBoneAnimation::RetargetRotation(live.mapping, current);
-  if (SameRotation(rotation, live.applied.value_or(RestRotation(bone)))) return;
-  auto transform = bone.transform.Get();
-  if (!RuntimeShapes::Alive(transform)) {
-    live.applied.reset();
-    bone.failed = true;
-    return;
-  }
-  const bool firstWrite = !live.applied;
-  live.applied = rotation;
-  WriteRotation(transform, rotation);
-  if (firstWrite)
-    Log("[BONE-RETARGET-ACTIVE] package=%s target=%s", bone.package.c_str(), bone.target.second.c_str());
 }
 
 void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule::Values& values,
@@ -585,143 +666,252 @@ void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule
   }
 }
 
-void ApplyBonePoses(int frame) noexcept {
-  if(poseBones.empty()||lastPoseFrame==frame)return;
-  lastPoseFrame=frame;
+void ApplyBonePoses(int frame,bool postPass) noexcept {
+  const uint8_t passBit=postPass?2u:1u;
+  if(poseBones.empty()||(lastPoseFrame==frame&&(lastPosePassMask&passBit)))return;
+  if(lastPoseFrame!=frame){lastPoseFrame=frame;lastPosePassMask=0;}
+  lastPosePassMask|=passBit;
+  const int sampleKey=(frame<<1)|int(postPass);
   const bool enabled=!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping;
-  for(const auto& [identity,bone]:poseBones){
-    if(bone->failed)continue;
-    auto& live=*bone->live;
-    auto target=bone->transform.Get();
-    try {
-      if(target!=identity||!RuntimeShapes::Alive(target)){
+  // Per-frame small package revision cache avoids repeated std::map<std::string> lookups when
+  // dozens of author mods each drive 10-30 custom bones.
+  struct PkgRevSlot { const std::string* pkg=nullptr; uint64_t rev=0; const EiemVariables* vals=nullptr; };
+  std::array<PkgRevSlot,16> pkgCache{};
+  size_t pkgCacheCount=0;
+  auto lookupPkgRev=[&](const std::string& pkg,const EiemVariables*& outVals) -> uint64_t {
+    for(size_t i=0;i<pkgCacheCount;++i){
+      if(*pkgCache[i].pkg==pkg){outVals=pkgCache[i].vals;return pkgCache[i].rev;}
+    }
+    const uint64_t rev=RuntimeControls::StateRevision(pkg);
+    outVals=nullptr;
+    if(pkgCacheCount<pkgCache.size())pkgCache[pkgCacheCount++]={&pkg,rev,nullptr};
+    return rev;
+  };
+  auto getEffective=[&](const std::string& pkg) -> const EiemVariables& {
+    for(size_t i=0;i<pkgCacheCount;++i){
+      if(*pkgCache[i].pkg==pkg){
+        if(!pkgCache[i].vals)pkgCache[i].vals=&RuntimeControls::EffectiveValues(pkg);
+        return *pkgCache[i].vals;
+      }
+    }
+    return RuntimeControls::EffectiveValues(pkg);
+  };
+  for(const auto& [anchorKey,grp]:drivenByAnchor){
+    if(grp.poseBones.empty())continue;
+    // Skip entire inactive/pooled/hidden character in O(1) (~5ns icall) when mods are enabled,
+    // and invalidate cached poseApplied so pool reactivation always writes fresh transforms.
+    if(enabled&&anchorKey&&grp.anchorGo.handle){
+      void* ago=grp.anchorGo.Get();
+      if(RuntimeShapes::Alive(ago)&&!RuntimeShapes::ActiveInHierarchy(ago)){
+        for(const auto& [id,bone]:grp.poseBones)if(bone&&bone->live)bone->live->poseApplied.reset();
+        continue;
+      }
+    }
+    for(const auto& [identity,bone]:grp.poseBones){
+      if(bone->failed)continue;
+      auto& live=*bone->live;
+      auto target=bone->transform.Get();
+      try {
+        if(target!=identity||!RuntimeShapes::Alive(target)){
+          bone->failed=true;
+          continue;
+        }
+        if(!RuntimeControls::controlOwners.count(bone->package)||
+           RuntimeControls::disabledAppearanceMods.count(bone->package)){
+          if(live.poseApplied)WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest);
+          continue;
+        }
+        auto& sample=*live.sample;
+        if(sample.frame!=sampleKey){
+          sample.frame=sampleKey;
+          sample.sampled=0;
+          const auto source=enabled?live.source.Get():nullptr;
+          sample.source=RuntimeShapes::Alive(source)?source:nullptr;
+        }
+        if(!sample.source){
+          WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest);
+          continue;
+        }
+        const auto& rule=*live.pose;
+        if(!rule.parameters.empty()){
+          const EiemVariables* cachedVals=nullptr;
+          const uint64_t pkgRev=lookupPkgRev(bone->package,cachedVals);
+          const uint64_t ptrRev=RuntimePointer::Revision();
+          if(live.checkedRevision!=pkgRev||live.checkedPointerRev!=ptrRev){
+            const auto& values=cachedVals?*cachedVals:getEffective(bone->package);
+            const auto offset=rule.InputCount();
+            for(size_t i=0;i<rule.parameters.size();++i){
+              const auto& pName=rule.parameters[i];
+              if(EiemPointerInteract::IsPointerOrInteractToken(pName))
+                live.inputs[offset+i]=RuntimePointer::ReadToken(pName);
+              else if(auto vIt=values.find(pName);vIt!=values.end())
+                live.inputs[offset+i]=vIt->second;
+            }
+            live.checkedRevision=pkgRev;
+            live.checkedPointerRev=ptrRev;
+          }
+        }
+        size_t index=0;
+        if(rule.ReadsRotation()){
+          if(!(sample.sampled&1)){
+            sample.rotation=ReadLocalRot(sample.source);
+            sample.sampled|=1;
+          }
+          if(rule.reads&1)live.inputs[index++]=EiemAuthorBoneAnimation::SignedTwistDegrees(
+            sample.rotation,live.sourceRest,rule.sourceAxis);
+        }
+        const auto read=[&](size_t first,bool isPos,std::array<float,3>& value){
+          if(!(sample.sampled&(1u<<first))){
+            value=isPos?ReadLocalPos(sample.source):ReadLocalScale(sample.source);
+            for(auto component:value)Require(std::isfinite(component),"bone pose source is nonfinite");
+            sample.sampled|=1u<<first;
+          }
+          for(size_t axis=0;axis<value.size();++axis)if(rule.reads&(1u<<(first+axis))){
+            live.inputs[index++]=value[axis];
+          }
+        };
+        if(rule.ReadsPosition())read(1,true,sample.position);
+        if(rule.reads&0x70)read(4,false,sample.scale);
+        if(rule.planeTrack){
+          const auto rest=RestRotation(*bone);
+          const auto rotation=rule.condition->EvaluateSlots(live.inputs)?rule.planeTrack->Apply(
+            sample.rotation,sample.position,rest,{bone->rest[0],bone->rest[1],bone->rest[2]},
+            rule.influence->EvaluateSlots(live.inputs)):rest;
+          WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest,&rotation);
+        }else WritePose(*bone,target,rule.Evaluate(live.inputs));
+      }catch(const std::exception& error){
+        try { if(RuntimeShapes::Alive(target))WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest); }catch(...){}
         bone->failed=true;
-        continue;
+        Log("[BONE-POSE-WRITE-GAP] package=%s rule=%s reason=%s",
+            bone->package.c_str(),live.pose->id.c_str(),error.what());
       }
-      auto& sample=*live.sample;
-      if(sample.frame!=frame){
-        sample.frame=frame;
-        sample.sampled=0;
-        const auto source=enabled?live.source.Get():nullptr;
-        sample.source=RuntimeShapes::Alive(source)?source:nullptr;
-      }
-      if(!sample.source){
-        WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest);
-        continue;
-      }
-      const auto& rule=*live.pose;
-      const uint64_t pkgRev=RuntimeControls::StateRevision(bone->package);
-      if(!rule.parameters.empty()&&live.checkedRevision!=pkgRev){
-        const auto& values=RuntimeControls::EffectiveValues(bone->package);
-        const auto offset=rule.InputCount();
-        for(size_t i=0;i<rule.parameters.size();++i)live.inputs[offset+i]=values.at(rule.parameters[i]);
-        live.checkedRevision=pkgRev;
-      }
-      size_t index=0;
-      if(rule.ReadsRotation()){
-        if(!(sample.sampled&1)){
-          sample.rotation=ReadLocalRot(sample.source);
-          sample.sampled|=1;
-        }
-        if(rule.reads&1)live.inputs[index++]=EiemAuthorBoneAnimation::SignedTwistDegrees(
-          sample.rotation,live.sourceRest,rule.sourceAxis);
-      }
-      const auto read=[&](size_t first,bool isPos,std::array<float,3>& value){
-        if(!(sample.sampled&(1u<<first))){
-          value=isPos?ReadLocalPos(sample.source):ReadLocalScale(sample.source);
-          for(auto component:value)Require(std::isfinite(component),"bone pose source is nonfinite");
-          sample.sampled|=1u<<first;
-        }
-        for(size_t axis=0;axis<value.size();++axis)if(rule.reads&(1u<<(first+axis))){
-          live.inputs[index++]=value[axis];
-        }
-      };
-      if(rule.ReadsPosition())read(1,true,sample.position);
-      if(rule.reads&0x70)read(4,false,sample.scale);
-      if(rule.planeTrack){
-        const auto rest=RestRotation(*bone);
-        const auto rotation=rule.condition->EvaluateSlots(live.inputs)?rule.planeTrack->Apply(
-          sample.rotation,sample.position,rest,{bone->rest[0],bone->rest[1],bone->rest[2]},
-          rule.influence->EvaluateSlots(live.inputs)):rest;
-        WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest,&rotation);
-      }else WritePose(*bone,target,rule.Evaluate(live.inputs));
-    }catch(const std::exception& error){
-      try { if(RuntimeShapes::Alive(target))WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest); }catch(...){}
-      bone->failed=true;
-      Log("[BONE-POSE-WRITE-GAP] package=%s rule=%s reason=%s",
-          bone->package.c_str(),live.pose->id.c_str(),error.what());
     }
   }
 }
 
 void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
-                        std::set<void*>& keyedSources) noexcept {
-  if ((bones.empty() && poseBones.empty()) || !RuntimeShapes::managedAlive) return;
+                        std::set<void*>& keyedSources,
+                        std::vector<void*>* displayBoneCache = nullptr,
+                        uint64_t* displayCacheRev = nullptr,
+                        const std::function<void(const std::function<void(void*)>&)>& forEachDisplaySource = nullptr) noexcept {
+  if (drivenByTransform.empty() || !RuntimeShapes::managedAlive) return;
   try { BindMethods(); } catch (...) { return; }
-  if (methods.getRotation && methods.rotation) {
-    for (const auto& [sourceTarget, bone] : bones) {
-      if (!bone.live || bone.live->pose || bone.failed) continue;
-      auto dispTarget = resolveTarget(sourceTarget);
-      if (!RuntimeShapes::Alive(dispTarget)) continue;
-      auto srcSource = bone.live->source.Get();
-      auto dispSource = RuntimeShapes::Alive(srcSource) ? resolveTarget(srcSource) : nullptr;
-      if (!RuntimeShapes::Alive(dispSource)) continue;
-      try {
-        const auto current = ReadLocalRot(dispSource);
-        WriteRotation(dispTarget, EiemAuthorBoneAnimation::RetargetRotation(bone.live->mapping, current));
-        keyedSources.insert(sourceTarget);
-      } catch (...) {}
+
+  // Per-DisplayPose cached driven-bone subset: O(driven_bones_on_THIS_actor) per frame,
+  // completely independent of how many other author mods are loaded in the scene!
+  static thread_local std::vector<void*> fallbackSources;
+  std::vector<void*>* activeSources = nullptr;
+  if (displayBoneCache && displayCacheRev && forEachDisplaySource) {
+    if (*displayCacheRev != ownershipRevision) {
+      displayBoneCache->clear();
+      forEachDisplaySource([&](void* src) {
+        if (drivenByTransform.count(src)) displayBoneCache->push_back(src);
+      });
+      *displayCacheRev = ownershipRevision;
     }
+    activeSources = displayBoneCache;
+  } else {
+    fallbackSources.clear();
+    fallbackSources.reserve(drivenByTransform.size());
+    for (const auto& [src, _bp] : drivenByTransform) fallbackSources.push_back(src);
+    activeSources = &fallbackSources;
   }
-  static thread_local std::vector<double> dispPoseInputs;
-  for (const auto& [sourceTarget, bonePtr] : poseBones) {
-    if (!bonePtr || bonePtr->failed || !bonePtr->live || !bonePtr->live->pose) continue;
+  if (activeSources->empty()) return;
+
+  // Per-character source Transform read cache: if 16 skirt/sleeve drivers share 1 source bone,
+  // ReadLocalRot/Pos/Scale is invoked AT MOST ONCE instead of 16 times!
+  struct DispSrcSample {
+    void* tr = nullptr;
+    unsigned sampled = 0;
+    Rotation rot{};
+    std::array<float, 3> pos{}, scale{};
+  };
+  std::array<DispSrcSample, 16> srcSamples{};
+  size_t srcSampleCount = 0;
+  auto getSrcSample = [&](void* dispSrc) -> DispSrcSample& {
+    for (size_t i = 0; i < srcSampleCount; ++i) {
+      if (srcSamples[i].tr == dispSrc) return srcSamples[i];
+    }
+    if (srcSampleCount < srcSamples.size()) {
+      srcSamples[srcSampleCount] = {dispSrc, 0, {}, {}, {}};
+      return srcSamples[srcSampleCount++];
+    }
+    srcSamples[0] = {dispSrc, 0, {}, {}, {}};
+    return srcSamples[0];
+  };
+
+  for (void* sourceTarget : *activeSources) {
+    auto bIt = drivenByTransform.find(sourceTarget);
+    if (bIt == drivenByTransform.end()) continue;
+    Bone* bonePtr = bIt->second;
+    if (!bonePtr || bonePtr->failed || !bonePtr->live) continue;
     auto dispTarget = resolveTarget(sourceTarget);
     if (!RuntimeShapes::Alive(dispTarget)) continue;
     auto srcSource = bonePtr->live->source.Get();
     auto dispSource = RuntimeShapes::Alive(srcSource) ? resolveTarget(srcSource) : nullptr;
     if (!RuntimeShapes::Alive(dispSource)) continue;
+
+    if (!bonePtr->live->pose) {
+      if (!methods.getRotation && !methods.getLocalRotIcall) continue;
+      if (!methods.rotation && !methods.setLocalRotIcall) continue;
+      try {
+        auto& sm = getSrcSample(dispSource);
+        if (!(sm.sampled & 1)) { sm.rot = ReadLocalRot(dispSource); sm.sampled |= 1; }
+        WriteRotation(dispTarget, EiemAuthorBoneAnimation::RetargetRotation(bonePtr->live->mapping, sm.rot));
+        keyedSources.insert(sourceTarget);
+      } catch (...) {}
+      continue;
+    }
+
     try {
-      const auto& rule = *bonePtr->live->pose;
-      auto& inputs = dispPoseInputs;
-      inputs.assign(rule.InputCount() + rule.parameters.size(), 0.0);
+      auto& live = *bonePtr->live;
+      const auto& rule = *live.pose;
+      auto& inputs = live.inputs;
       if (!rule.parameters.empty()) {
-        const auto& values = RuntimeControls::EffectiveValues(bonePtr->package);
-        const auto offset = rule.InputCount();
-        for (size_t i = 0; i < rule.parameters.size(); ++i) {
-          if (auto vIt = values.find(rule.parameters[i]); vIt != values.end())
-            inputs[offset + i] = vIt->second;
+        const uint64_t pkgRev = RuntimeControls::StateRevision(bonePtr->package);
+        const uint64_t ptrRev = RuntimePointer::Revision();
+        if (live.checkedRevision != pkgRev || live.checkedPointerRev != ptrRev) {
+          const auto& values = RuntimeControls::EffectiveValues(bonePtr->package);
+          const auto offset = rule.InputCount();
+          for (size_t i = 0; i < rule.parameters.size(); ++i) {
+            const auto& pName = rule.parameters[i];
+            if (EiemPointerInteract::IsPointerOrInteractToken(pName))
+              inputs[offset + i] = RuntimePointer::ReadToken(pName);
+            else if (auto vIt = values.find(pName); vIt != values.end())
+              inputs[offset + i] = vIt->second;
+          }
+          live.checkedRevision = pkgRev;
+          live.checkedPointerRev = ptrRev;
         }
       }
+      auto& sm = getSrcSample(dispSource);
       size_t idx = 0;
-      Rotation srcRot{};
-      std::array<float, 3> srcPos{}, srcScale{};
       if (rule.ReadsRotation()) {
         if (!methods.getRotation && !methods.getLocalRotIcall) continue;
-        srcRot = ReadLocalRot(dispSource);
+        if (!(sm.sampled & 1)) { sm.rot = ReadLocalRot(dispSource); sm.sampled |= 1; }
         if (rule.reads & 1) {
           inputs[idx++] = EiemAuthorBoneAnimation::SignedTwistDegrees(
-              srcRot, bonePtr->live->sourceRest, rule.sourceAxis);
+              sm.rot, live.sourceRest, rule.sourceAxis);
         }
       }
       if (rule.ReadsPosition()) {
         if (!methods.getPosition && !methods.getLocalPosIcall) continue;
-        srcPos = ReadLocalPos(dispSource);
+        if (!(sm.sampled & 2)) { sm.pos = ReadLocalPos(dispSource); sm.sampled |= 2; }
         for (size_t a = 0; a < 3; ++a)
-          if (rule.reads & (1u << (1 + a))) inputs[idx++] = srcPos[a];
+          if (rule.reads & (1u << (1 + a))) inputs[idx++] = sm.pos[a];
       }
       if (rule.reads & 0x70) {
         if (!methods.getScale && !methods.getLocalScaleIcall) continue;
-        srcScale = ReadLocalScale(dispSource);
+        if (!(sm.sampled & 4)) { sm.scale = ReadLocalScale(dispSource); sm.sampled |= 4; }
         for (size_t a = 0; a < 3; ++a)
-          if (rule.reads & (1u << (4 + a))) inputs[idx++] = srcScale[a];
+          if (rule.reads & (1u << (4 + a))) inputs[idx++] = sm.scale[a];
       }
       auto outPose = bonePtr->rest;
       if (rule.planeTrack) {
         const auto restRot = RestRotation(*bonePtr);
         const auto tracked = rule.condition->EvaluateSlots(inputs)
                                  ? rule.planeTrack->Apply(
-                                       srcRot, srcPos, restRot,
+                                       sm.rot, sm.pos, restRot,
                                        {bonePtr->rest[0], bonePtr->rest[1], bonePtr->rest[2]},
                                        rule.influence->EvaluateSlots(inputs))
                                  : restRot;
@@ -747,32 +937,95 @@ void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
         }
         if (!valid) continue;
       }
-      Write(dispTarget, outPose);
+      if (rule.writes & 0x70) Write(dispTarget, outPose);
+      else WriteLocalPosRot(dispTarget, outPose);
       keyedSources.insert(sourceTarget);
     } catch (...) {}
   }
 }
 
-void FrameRetargets() {
-  // Update can already have run from the model tick. The source must be read
-  // after the game's LateUpdate even when the shared clip clock has advanced.
-  if (!liveCount || !RuntimeShapes::enabled || !RuntimeShapes::Main()) return;
+void FrameRetargets(bool postPass) {
+  // Run both PreCloth (before ClothManager.ClothUpdate) and Post-IK (in TailGameLoop.LateUpdate)
+  // so retargeted bones never lag cloth by 1 frame and always reflect post-IK source poses.
+  if (!liveCount || !RuntimeShapes::enabled || !RuntimeShapes::Main() ||
+      !active.load(std::memory_order_relaxed) ||
+      RuntimeControls::panel.modsHidden || RuntimeControls::panel.stopping) return;
   static int lastFrame = -1;
-  if (lastFrame == RuntimeShapes::lastFrame) return;
-  lastFrame = RuntimeShapes::lastFrame;
-  for (auto& [transform, bone] : bones) {
-    if (!bone.live || bone.live->pose || bone.failed) continue;
-    try { ApplyLiveRotation(bone); }
-    catch (const std::exception& error) {
-      bone.failed = true;
-      Log("[BONE-RETARGET-WRITE-GAP] package=%s target=%s reason=%s",
-          bone.package.c_str(), bone.target.second.c_str(), error.what());
+  static uint8_t lastPassMask = 0;
+  const uint8_t passBit = postPass ? 2u : 1u;
+  const int curFrame = RuntimeShapes::CurrentFrame();
+  if (lastFrame == curFrame && (lastPassMask & passBit)) return;
+  if (lastFrame != curFrame) { lastFrame = curFrame; lastPassMask = 0; }
+  lastPassMask |= passBit;
+  for (const auto& [anchorKey, grp] : drivenByAnchor) {
+    if (grp.liveRetargets.empty()) continue;
+    if (anchorKey && grp.anchorGo.handle) {
+      void* ago = grp.anchorGo.Get();
+      if (RuntimeShapes::Alive(ago) && !RuntimeShapes::ActiveInHierarchy(ago)) {
+        for (const auto& [_id, bonePtr] : grp.liveRetargets)
+          if (bonePtr && bonePtr->live) bonePtr->live->applied.reset();
+        continue;
+      }
+    }
+    std::array<std::pair<void*, Rotation>, 16> srcRotCache{};
+    size_t srcRotCount = 0;
+    for (const auto& [_identity, bonePtr] : grp.liveRetargets) {
+      auto& bone = *bonePtr;
+      if (!bone.live || bone.live->pose || bone.failed) continue;
+      if (!RuntimeControls::controlOwners.count(bone.package) ||
+          RuntimeControls::disabledAppearanceMods.count(bone.package)) {
+        if (bone.live->applied) {
+          auto transform = bone.transform.Get();
+          if (RuntimeShapes::Alive(transform)) {
+            try { WriteRotation(transform, RestRotation(bone)); } catch (...) {}
+          }
+          bone.live->applied.reset();
+        }
+        continue;
+      }
+      try {
+        auto& live = *bone.live;
+        auto source = live.source.Get();
+        if (!RuntimeShapes::Alive(source)) {
+          auto transform = bone.transform.Get();
+          if (live.applied && RuntimeShapes::Alive(transform)) WriteRotation(transform, RestRotation(bone));
+          live.applied.reset();
+          bone.failed = true;
+          continue;
+        }
+        Rotation current{};
+        bool hit = false;
+        for (size_t ci = 0; ci < srcRotCount; ++ci) {
+          if (srcRotCache[ci].first == source) { current = srcRotCache[ci].second; hit = true; break; }
+        }
+        if (!hit) {
+          current = ReadLocalRot(source);
+          if (srcRotCount < srcRotCache.size()) srcRotCache[srcRotCount++] = {source, current};
+        }
+        const auto rotation = EiemAuthorBoneAnimation::RetargetRotation(live.mapping, current);
+        if (SameRotation(rotation, live.applied.value_or(RestRotation(bone)))) continue;
+        auto transform = bone.transform.Get();
+        if (!RuntimeShapes::Alive(transform)) {
+          live.applied.reset();
+          bone.failed = true;
+          continue;
+        }
+        const bool firstWrite = !live.applied;
+        live.applied = rotation;
+        WriteRotation(transform, rotation);
+        if (firstWrite && settings.DetailedDiagnostics())
+          Log("[BONE-RETARGET-ACTIVE] package=%s target=%s", bone.package.c_str(), bone.target.second.c_str());
+      } catch (const std::exception& error) {
+        bone.failed = true;
+        Log("[BONE-RETARGET-WRITE-GAP] package=%s target=%s reason=%s",
+            bone.package.c_str(), bone.target.second.c_str(), error.what());
+      }
     }
   }
 }
 
 void Frame() {
-  if(bones.empty())return;
+  if(bones.empty()||!active.load(std::memory_order_relaxed)||RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping)return;
   static bool anyAppliedLastFrame=true;
   if(!anyAppliedLastFrame){
     bool anyBoneOutput=false;
@@ -812,4 +1065,7 @@ void Frame() {
   }
   anyAppliedLastFrame=anyAppliedNow;
 }
+bool HasBone(void* tr) noexcept { return bones.count(tr) != 0; }
+bool HasAnyBones() noexcept { return !bones.empty(); }
 } // namespace RuntimeBones
+} // namespace Entry

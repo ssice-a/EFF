@@ -1,4 +1,4 @@
-#include "../../src/eiem_offline_resource_package.h"
+#include "../../src/legacy/eiem_offline_resource_package.h"
 #include <iostream>
 int main(int argc,char** argv){try{
  using namespace EiemDirectory;Require(argc==2,"runtime_controls_package_smoke <mod>");auto p=Load(std::filesystem::u8path(argv[1]));

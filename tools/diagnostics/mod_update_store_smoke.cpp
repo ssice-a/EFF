@@ -1,5 +1,5 @@
-#include "../../src/eiem_mod_update_store.h"
-#include "../../src/eiem_consumer_update_records.h"
+#include "../../src/legacy/eiem_mod_update_store.h"
+#include "../../src/legacy/eiem_consumer_update_records.h"
 #include <iostream>
 using namespace EiemModUpdateStore;
 template<class F> void Reject(F action){bool rejected=false;try{action();}catch(const std::exception&){rejected=true;}Require(rejected,"invalid update accepted");}

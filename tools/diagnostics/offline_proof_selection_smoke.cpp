@@ -12,7 +12,7 @@ void operator delete(void* p,size_t)noexcept{std::free(p);}
 #define main StaticFixtureMain
 #include "static_mesh_assembly_smoke.cpp"
 #undef main
-#include "../../src/eiem_compiled_mod_writer.h"
+#include "../../src/legacy/eiem_compiled_mod_writer.h"
 
 int main(){try{
  Fixture fixture;auto& bundleType=fixture.types[4];auto nameNode=bundleType.nodes.size();

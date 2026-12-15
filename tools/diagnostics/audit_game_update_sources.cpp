@@ -1,5 +1,5 @@
 #include "../eff_author_sources.h"
-#include "../../src/eiem_compiled_mod.h"
+#include "../../src/legacy/eiem_compiled_mod.h"
 #include <iomanip>
 #include <iostream>
 

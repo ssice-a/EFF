@@ -136,6 +136,60 @@ do=track plane
 3. 大腿向后时，Driver 输出会立即回到零或沿角度曲线回零。想让固定根随时间慢慢回落，需要烘焙带回落的动画，或使用能保存上一帧状态的运行时约束。Blender 的普通 Driver 和上面的 INI 姿势绑定都逐次求值。游戏中的活动子骨仍可由物理解算产生滞后。
 4. 游戏里使用 INI 驱动时，填导出的完整骨骼路径和父空间轴，并核对零权重辅助骨随带权重子骨或物理固定根进入已装配层级。先在中立、前抬和后摆三种姿势核对辅助骨方向，再看活动子骨的摆动。
 
+### 全局链式基础姿势轨（`[Collider*]`、`[ChainDriver*]` 与 `do=solve chain_pose`，`script_version=3`）
+
+`eff.dll` 仅提供与具体游戏骨架和部位无关的纯通用链式求解原语；所有具体骨骼名、胶囊尺寸、肢体驱动参数、锚点层级与防穿模策略均在逻辑 Mod 的 INI 中声明（完整示例见 [Skirt-Auxiliary](../examples/EFF-Functions/Skirt-Auxiliary/mod.ini)）：
+
+```ini
+[ColliderThighL]
+group=legs
+bone_a=bip001_l_thigh
+bone_b=bip001_l_calf
+extend_a=-0.045
+radius_a=0.106
+radius_b=0.080
+lever_slope=0.80
+outward_guard=0.45
+
+[ChainDriverLegs]
+frame_root=bip001_pelvis
+frame_left=bip001_l_thigh
+frame_right=bip001_r_thigh
+frame_down_left=bip001_l_calf
+frame_down_right=bip001_r_calf
+limb_left_a=bip001_l_thigh
+limb_left_b=bip001_l_calf
+limb_right_a=bip001_r_thigh
+limb_right_b=bip001_r_calf
+root_share=0.65
+seam_height_range=0.135, 0.160
+seam_bridge_range=0.12, 0.05
+seam_child_split=0.72, 0.28
+directional_lift=true
+ring_coupled=true
+
+[RuleSkirtChainGlobal]
+scope=global
+priority=18
+target=game.character.bone_pose
+match.target=*skirt*, *dress*
+chain.anchor_bones=bip001_pelvis, bip001_spine2
+chain.stop_ancestors=bip001_head, bip001_l_thigh, bip001_r_thigh
+chain.scale_ref=bip001_l_thigh, bip001_l_calf, 0.40
+chain.drivers=ChainDriverLegs
+chain.colliders=torso, legs
+chain.ground=true
+chain.ground_fallback_bones=bip001_l_foot, bip001_r_foot
+chain.gravity=$skirt_gravity
+chain.collider_scale=$rig_collider_scale
+when=$skirt_anticlip && !runtime.story_active && (runtime.custom_animation || target.authored_physics)
+do=solve chain_pose
+```
+
+- **`[Collider*]`（INI 声明的通用锥形胶囊碰撞体）**：`bone_a` / `bone_b`（可选 `fallback_a` / `fallback_b`）指定任意两根骨骼，`extend_a/b` 沿轴向延伸，`radius_a/b` 指定两端半径，`scale_bias` 控制相对 `chain.scale_ref` 的缩放权重（`0` 为等比，`0.55` 为 `0.55+0.45*s`），`lever_slope` 限制链根进入胶囊时的杠杆推角，`outward_guard` 控制前向半球防反穿偏置，`group` 可自定义任意分组名供 `chain.colliders` 批量引用。
+- **`[ChainDriver*]`（INI 声明的通用双侧肢体驱动器）**：由 `frame_root`/`frame_left`/`frame_right`（及 `frame_down_left/right` 或 `frame_up_ref`、`frame_fwd_a/b`）构建参考系，`limb_left/right_a/b`（及可选 `secondary_*`）驱动骨骼链；支持 `gain_scale`、`max_angle_ratio`、`root_share`、`seam_height_range`、`seam_bridge_range`、`seam_child_split`、`directional_lift`、`ring_coupled`、`side_bias/slope`、`eligible_root_range`、`eligible_tip_max`、`eligible_span` 全部在 INI 调参。
+- **拓扑筛选与求解参数**：`chain.anchor_bones` / `chain.stop_ancestors` / `chain.allow_unanchored` 按骨架父子层级精确圈定生效子树；`chain.scale_ref` / `chain.scale_ref_fallback` 按两骨距离自动归一化体型缩放；`chain.cloth_only=true` 仅绑定原生布料链；`chain.split_radial_hubs` 自动拆分 360° 放射容器枢纽骨；所有全局规则自动避让皮肤 Mod 局部 `[Rule…]` 与自定义动画已 K 帧的骨骼。
+
 ## 换装消融
 
 物理快捷键只触发游戏当前正在渲染实例的模型 Mod。同一个 Mod 的实例仍共用换装状态，远近 LOD 和下次进场会读取最近一次切换。独立功能 Mod 的快捷键和 Ins 内的手动操作仍可直接触发。消融只为在渲染中的实例准备临时材质，画面外的实例直接应用最终显隐。
@@ -206,7 +260,49 @@ do=target.per_draw.character_snow = $snow_intensity
 
 这两条规则读取现有的 `[Parameter…]`，因此按键、Ins 和作者面板都使用同一份值。持续覆盖由条件或数值依赖变化、模型就绪及材质换槽驱动。新进场的角色符合条件时自动取得当前值。条件变为假、F11、F10 移除规则或实例退休时，撤回本规则拥有的覆盖，露出尚生效的其他规则或底层游戏值。
 
-`per_draw.character_wetness` 和 `per_draw.character_snow` 是 Renderer 的原生逐绘制通道。DLL 负责识别当前游戏的通道布局和兼容 Renderer。普通 Shader 浮点参数通过材质槽的 `float.<属性名>` 写入。INI 决定写入目标、值和生效条件，材质字段和逐绘制通道都有各自明确的写入类型。
+`per_draw.character_wetness` 和 `per_draw.character_snow` 是 Renderer 的原生逐绘制通道。DLL 负责提供可恢复的底层读写与状态查询原语，而筛选条件、作用对象和生效逻辑由 INI 声明。
+
+### 统一渲染查询与 `target=game.renderers`（`script_version=3`）
+
+在 `script_version=3` 下，全局逻辑 Mod 可使用 `target=game.renderers` 配合 `where=` 声明精确的 Renderer 选择器，且全局规则与 Mod 局部规则（`PartX` / `PartX.material_slots[0]` / `MaterialX`）共享同一套只读查询表达式与可恢复写入原语：
+
+```ini
+[RuleCharacterWetness]
+scope=global
+target=game.renderers
+where=target.has_property("_DisableRainEffectOnMaterial") && !target.has_shader("*/Lit*") && ($include_enemies || target.entity.type != "Enemy") && ($include_stage || !target.is_stage_spawn)
+when=$weather_override && $wetness
+do=target.per_draw.character_wetness = $wetness_intensity
+```
+
+- **目标结构查询（适用于 `where=` / `when=`）**：
+  - `target.name`、`target.path`、`target.shader`、`target.source`（`"part"` / `"ui"` / `"clone"` / `"stage_game"` / `"stage_author"` / `"helper"`）、`target.entity.type`（原生 `ObjectType` 名称如 `"Character"` / `"Enemy"` / `"Npc"` / `"AuthorPrefab"`）、`target.entity.code`、`target.render_helper_type`、`target.layer`、`target.material_count`、`target.is_stage_spawn`
+  - `target.has_property("_Prop")`、`target.all_has_property("_Prop")`、`target.has_shader("*/Lit*")`、`target.has_keyword("_KW")`、`target.slot_shader(i)`，支持字符串通配符运算符 `~=`（`*` / `?`，大小写不敏感）
+- **实时状态与跨部件读取（适用于 `when=` / `do=`）**：
+  - 当前 Renderer：`target.visible`、`target.native_visible`、`target.author_visible`、`target.is_visible`、`target.material.float._Prop`（或 `target.float._Prop`）、`target.material.color._Prop.r/g/b/a`、`target.material.vector._Prop.x/y/z/w`、`target.per_draw.character_wetness/character_snow/character_rain/character_wet_local`
+  - 同实体跨 Mesh：`entity.mesh_visible("Pattern")`、`entity.mesh_exists("Pattern")`、`entity.material_float("Pattern", "_Prop")`、`entity.material_color("Pattern", "_Prop", "r")`、`entity.material_vector("Pattern", "_Prop", "x")`
+  - Mod 局部跨部件/材质：`PartX.visible`、`PartX.native_visible`、`PartX.author_visible`、`PartX.material_slots[0].float._Prop`、`MaterialX.float._Prop`（含 `.color.*.r/g/b/a`、`.vector.*.x/y/z/w`）
+  - 全局游戏状态：`game.in_combat`、`game.in_boss_fight`、`game.in_ui`、`game.in_cutscene`、`game.weather.raining`、`game.weather.rain_intensity`、`game.weather.snowing`、`game.weather.snow_intensity`、`game.frame`、`game.dt`
+- **可恢复写入通道（`do=`，支持多行或 `;` 分隔批量语句，单条规则最多 64 条）**：
+  - `target.per_draw.character_wetness` / `character_snow` / `character_rain` / `character_wet_local`（`0..1`）
+  - `target.material.float._Prop = expr`、`target.material.color._Prop.r/g/b/a = expr`、`target.material.vector._Prop.x/y/z/w = expr`
+  - 整量简写：`target.material.color._Prop = r, g, b[, a]`、`target.material.vector._Prop = x, y, z[, w]`（每分量均为独立表达式，自动展开为 3 或 4 个分量写入）
+  - `target.material.shader = "HGRP/..."`、`target.material.keyword._KW = true/false`（静态规则统一烘焙进**共享克隆材质池**，免 MPB 并保留 SRP Batcher；动态/逐帧规则仅在需要时走隔离 `MaterialPropertyBlock`；关闭/F11/F10 时自动还原）
+  - `target.visible = true/false`（保留底层游戏可见意图并在退出时还原）
+  - 同一批 `where=` / `when=` 条件只需声明并求值一次，将多个材质属性、keyword 与 shader 覆写合并到一个 `do=` 块中即可：
+    ```ini
+    [RuleBatchExample]
+    scope=global
+    target=game.renderers
+    where=target.shader == "HGRP/CharacterNPR_Skin" && !target.has_keyword("_SDFLIGHTMAP")
+    when=$body_water_streaks
+    do=
+        target.material.shader = "HGRP/CharacterNPR"
+        target.material.keyword._CLEARCOAT = true
+        target.material.float._ClearCoatIntensity = 0.0
+        target.material.color._BaseColor = 0.97, 0.97, 0.97, 1.0
+    ```
+  - 旧写法 `target=game.character.renderers` 不带 `where=` 时等价于兼容默认筛选（含 `_DisableRainEffectOnMaterial` 且无 `Lit` Shader），不硬编码排除敌人。
 
 ## 与现有装配和控制衔接
 
@@ -233,7 +329,7 @@ do=play Entry
 - `[Key…]` 和 `[Event…]` 复用输入索引和状态提交，`[Binding…]` 和持续规则复用依赖索引。普通 Mod 不声明规则时可以继续作为全局规则的事件来源，只有该事件存在订阅者时才分发。
 - 使用 `controls=resource` 的旧 Format 3 保持现有读取方式。作者若要在该 Mod 内添加新规则，可先走现有控制数据转换流程，再在 `controls=ini` 中扩展。全局规则继续按运行时事件和已绑定实例工作。
 - F10 编译失败时保留最后一次成功的控制代际。错误包含规则节和行号。只修改规则时复用资源代际。
-- 材质的规则字段目前支持 `float.<属性>`、`color.<属性>.<rgba 分量>` 和 `vector.<属性>.<xyzw 分量>`。形态键使用 `target.shape.<通道>`。局部贴图与 Mesh 资源切换、按 PFB 路径筛选、作者过渡贴图和任意特效对象字段仍待接入。
+- 材质的规则字段支持 `float.<属性>`、`color.<属性>.<rgba 分量>`、`vector.<属性>.<xyzw 分量>`、`keyword.<宏>`、`shader` 以及 `per_draw.*`；形态键使用 `target.shape.<通道>`。表达式内建数学函数支持 `min`、`max`、`clamp`、`lerp`、`abs`、`sqrt`、`smoothstep`。
 
 ## 全局角色骨骼物理
 
@@ -348,3 +444,189 @@ EFF 在启动和 F10 时编译规则。动作执行使用带数字操作数的�
 部件字段继续用已有材质属性块、显隐和形态键适配器。雨雪配置在所属 Mod 的生效状态变化时求值，动画或过渡由现有播放器推进。Blender 作者工具与游戏运行时共用规则编译器。
 
 目前已验证编译和事件提交。比较实机性能时分别记录控制求值、资源首次准备、Renderer 提交和活动过渡，再核对同画面的中位数与 P95 帧耗时。
+
+## 通用音频组件（`script_version=3`）
+
+`[Audio*]` 与 `[AudioBank*]` 不再绑定于舞台/时间轴，可作为独立通用组件在按键、`[Action*]`、部件显隐事件、特效挂载、游戏状态规则与自定义 Lua GUI 中随时触发。底层由统一单线程事件驱动 WASAPI 混音器驱动（自动乘以游戏 `Beyond.GameSetting` 对应通道音量、短音效 96 MiB LRU 零延迟缓存、长音轨低内存流式解码、预渲染 CG 自动挂起）。
+
+```ini
+[ResourceEquipSfx]
+type=audio
+path=assets/equip.wav
+
+[AudioEquip]
+resource=ResourceEquipSfx
+channel=sfx              ; bgm | sfx | voice | timeline
+play_mode=oneshot        ; oneshot | single | sustain（duration 可省略）
+volume=0.85
+pitch=1.0
+pitch_jitter=0.06        ; 0..0.5 随机音高抖动
+fade_in=0.02
+fade_out=0.15
+cooldown=0.12            ; 防连发冷却秒数
+max_voices=4             ; 1..16 同源最大并发声部
+spatial=actor            ; 2d | actor | stage | effect | world
+max_distance=20
+duck_bgm=0.35            ; 0..1 播放时压低背景音乐
+in_story=allow           ; allow | duck | pause | stop（预渲染视频 CG 始终挂起）
+in_menu=pause            ; allow | pause | stop
+
+[AudioBankHit]
+clips=AudioHit1,AudioHit2,AudioHit3
+mode=random_no_repeat    ; random | random_no_repeat | sequence
+channel=sfx
+
+; 1. 部件显隐切换音效（如换装/展开翅膀时触发）
+[RuleWingSfx]
+on=part.visibility.changed(PartWings)
+when=event.visible
+do=play AudioEquip volume=0.9 pitch=1.05
+
+; 2. 游戏状态驱动持续音效/战斗 BGM
+[RuleCombatBgm]
+scope=global
+target=AudioBossBgm
+when=game.in_combat
+do=target.playing = true; target.volume = 0.8
+
+; 3. 特效挂载联动音效（在 [AttachEffect*] / [ReplaceEffect*] 内）
+; audio.spawn=AudioSpark
+; audio.loop=AudioFlameLoop
+; audio.stop=AudioFlameOut
+
+; 4. [Action*] 动作指令与 [UI*] 面板控件
+; play AudioEquip volume=0.8 pitch=1.1
+; stop AudioBossBgm fade=0.5
+; stop_channel sfx fade=0.2
+; [UIAudio] type=audio_controls
+
+; 5. Lua GUI 调用：mod.play_audio("AudioEquip", 0.8, 1.05) / mod.stop_audio("AudioBossBgm", 0.5) / mod.stop_channel("sfx", 0.2)
+```
+
+## 鼠标指针、3D 角色拖拽交互与弹簧物理（`script_version=3`）
+
+在 `script_version=3` 下，EFF 提供完全由 INI 声明的**鼠标指针输入**、**3D 骨骼拖拽手柄（`[Interact*]`）**、**声明式二阶弹簧（`[Spring*]`）**，以及**骨骼拉动（`do=pull`）、视线追踪（`do=look_at`）和物理链吸引子（`chain.interact`）**。
+
+- **零空载开销**：当没有任何启用 Mod 使用 `mouse.*`、`[Interact*]` 或相关交互规则时，运行时完全跳过 Win32 指针采样、相机射线与窗口消息钩子（`0 ns` 开销）。
+- **防卡死仲裁**：F11 隐藏、切窗失焦、文本输入、预渲染 CG、场景加载或 3D 舞台 Gizmo 激活时，自动立即释放鼠标捕获并让所有拖拽偏移通过内置弹簧平滑回弹，绝不吞死游戏输入。
+- **GPU / Shader 联动**：拖拽与射线命中在 CPU 端完成（单角色约 0.01–0.05 ms，无 GPU 回读停顿）；可通过 `target.material.vector.*` 将 `interact.<Name>.world_x/y/z`、`ratio`、`mouse.u/v` 实时写入 Shader Uniform（经由零克隆 `MaterialPropertyBlock` 提交），驱动自定义 Shader 的局部按压、水波纹、光晕与微变形效果。
+
+### 1. 全局只读鼠标字段（`mouse.*`）
+
+可用于 `[Parameter*].value`、`[Binding*]`、`[Action*]`、`[Rule*]`（含材质/表情/音频/骨骼规则）及 `[Spring*].input`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `mouse.u`, `mouse.v` | 归一化视口坐标（左上 `0..1`） |
+| `mouse.x`, `mouse.y` | 游戏客户区像素坐标（左上角原点） |
+| `mouse.dx`, `mouse.dy` | 当帧像素位移增量 |
+| `mouse.wheel` | 当帧滚轮增量（格数，向上为正） |
+| `mouse.lmb`, `mouse.rmb`, `mouse.mmb` | 左/右/中键按下状态（`0` / `1`，自动适配系统左右手键位） |
+| `mouse.cursor_visible` | 系统光标当前是否可见（`0` / `1`，大世界按住 `Alt` 呼出光标或处于 UI 预览界面时为 `1`） |
+| `mouse.over_viewport` | 光标位于游戏视口内且未被 EFF 面板或外部窗口遮挡（`0` / `1`） |
+
+### 2. 3D 角色交互手柄（`[Interact*]`）与事件（`on=interact.*`）
+
+`[Interact<Name>]` 在角色指定骨骼（球体或双骨胶囊）上声明可悬停/拖拽的 3D 热区，大世界、舞台与角色预览界面（含多相机回退）均生效：
+
+```ini
+[InteractHeadPat]
+scope=global                     ; mod（默认，仅命中本 Mod 所属角色）| global（跨角色）
+match.character=chen, pelica     ; 可选，限定角色代号（支持多行缩进）
+bone=Bip001_Head                 ; 或 bone_a / bone_b 构成双骨胶囊（支持通配符）
+offset=0, 0.08, 0                ; 局部偏移（胶囊另有 offset_a / offset_b）
+radius=0.14                      ; 命中半径（米，胶囊另有 radius_b）
+button=left                      ; left | right | middle
+modifiers=                       ; 可选 alt / ctrl / shift / win（省略时允许按住 Alt 显示光标直接拖）
+require_cursor=true              ; 默认 true：仅光标可见时可交互，防止 FPS/视角旋转误触
+capture=drag                     ; none | hover | drag（命中后拦截对应鼠标按键，避免同时触发游戏普攻/转视角）
+drag_space=actor                 ; actor | bone | camera | screen
+max_distance=0.25                ; 最大拖拽位移（米；screen 空间为视口比例）
+spring_stiffness=140             ; 内置 3D 二阶弹簧刚度（释放后自动 Q 弹回弹）
+spring_damping=16                ; 内置 3D 弹簧阻尼
+stroke_decay=1.0                 ; 松手后累计抚摸里程每秒衰减速率
+priority=10                      ; 多个手柄重叠时高值优先
+enabled=$pat_enabled             ; 可选启用条件表达式
+```
+
+声明 `[InteractHeadPat]` 后，自动暴露只读字段 `interact.HeadPat.<field>`（去掉 `Interact` 前缀的短名）：
+
+- 状态：`hovered`、`dragging`、`hit_t`（胶囊轴向命中比例 `0..1`）
+- 弹簧平滑位移：`x`、`y`、`z`、`distance`、`ratio`（`distance / max_distance`、`0..1`）、`speed`
+- 原始位移与速度：`raw_x/y/z`、`vel_x/y/z`
+- 累计里程与世界坐标：`stroke`（累计拖动距离）、`world_x`、`world_y`、`world_z`（当前拖拽点世界坐标，可直接喂给 Shader Uniform）
+
+离散交互事件支持 `on=interact.press(<Name>)`、`release`、`drag`、`hover_enter`、`hover_exit`，在事件 `do=` / `when=` 中额外可读 `event.x`、`event.y`、`event.z`、`event.distance`、`event.ratio`、`event.stroke`：
+
+```ini
+[RuleHeadPatSfx]
+on=interact.press(HeadPat)
+do=play AudioPatSfx
+
+[RuleHeadPatReward]
+on=interact.drag(HeadPat)
+when=event.stroke > 0.4
+do=$happy = 1
+```
+
+### 3. 声明式 1D 弹簧变量（`[Spring*]`）
+
+将任意离散开关、鼠标输入或 `interact.*` 指标平滑为带惯性与弹性回弹的只读 `$var`（可驱动表情、材质、形态键、骨骼规则）：
+
+```ini
+[SpringBlush]
+variable=$blush
+input=smoothstep(0.05, 0.5, interact.HeadPat.stroke)
+stiffness=90
+damping=14
+initial=0
+min=0
+max=1
+public=true
+label=害羞度（弹簧）
+```
+
+### 4. 3D 骨骼拉动、视线追踪与物理链吸引子
+
+三者均声明在 `target=game.character.bone_pose` 规则中，采用无反馈累加姿态合成，自动与原生动画/舞台动画/布料物理叠加并在松手或隐藏时平滑复原：
+
+```ini
+; 1) 拖拽头部/肢体联动（可选 pull.chain_root 启用多骨骼链分布拉动）
+[RulePullHead]
+scope=global
+target=game.character.bone_pose
+match.target=Bip001_Head
+pull.chain_root=Bip001_Neck      ; 可选：多骨链分布跟随
+pull.mode=rotate                 ; rotate | translate | both
+pull.max_angle=28                ; 最大偏转角（度）
+pull.max_translate=0.15          ; translate/both 模式最大位移（米）
+do=pull interact.HeadPat weight=0.85 scale=1.1
+
+; 2) 头部/视线追踪鼠标光标或交互手柄（自动识别骨骼绑定朝向 + 背面自动淡出）
+[RuleLookAtMouse]
+scope=global
+target=game.character.bone_pose
+match.target=Bip001_Head
+look.smoothing=0.18              ; 0..0.95 帧率无关球面平滑
+look.distance=1.8                ; 光标在角色前方的参考焦距（米）
+; look.forward=0, 0, 1           ; 可选，省略时自动从 T-Pose 推导骨骼前向轴
+do=look_at mouse weight=0.65 max_angle=25
+
+; 3) 拖拽吸引发丝/裙摆物理链（仍在胶囊防穿模前求值，拉扯不穿模）
+[RuleHairChainInteract]
+scope=global
+target=game.character.bone_pose
+match.target=*hair*
+chain.interact=HairL, HeadPat    ; 绑定 1..8 个交互手柄作为局部吸引子
+chain.interact_radius=0.35       ; 吸引影响半径（米）
+chain.interact_strength=1.2      ; 吸引强度表达式
+do=solve chain_pose
+
+; 4) 将 3D 拖拽点直接传入 Shader（经由零克隆 MaterialPropertyBlock）
+[RuleSkinTouchUniform]
+scope=global
+target=game.renderers
+where=target.has_property("_TouchPos")
+when=interact.HeadPat.dragging || interact.HeadPat.ratio > 0.01
+do=target.material.vector._TouchPos = interact.HeadPat.world_x, interact.HeadPat.world_y, interact.HeadPat.world_z, interact.HeadPat.ratio
+```

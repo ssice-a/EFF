@@ -8,7 +8,7 @@ if not exist bin\author-assets mkdir bin\author-assets
 set "author_test_suffix="
 if not "%~1"=="" set "author_test_suffix=_%~1"
 if /i "%~2"=="material-only" goto material_only
-cl /nologo /utf-8 /O2 /MT /EHsc /std:c++17 /W4 /Fo"bin\author-assets\directory-smoke%author_test_suffix%.obj" tools\diagnostics\author_asset_directory_smoke.cpp /Fe"bin\author-assets\directory-smoke%author_test_suffix%.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
+cl /nologo /Isrc /Isrc\legacy /utf-8 /O2 /MT /EHsc /std:c++17 /W4 /Fo"bin\author-assets\directory-smoke%author_test_suffix%.obj" tools\diagnostics\author_asset_directory_smoke.cpp /Fe"bin\author-assets\directory-smoke%author_test_suffix%.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
 if errorlevel 1 goto failed
 bin\author-assets\directory-smoke%author_test_suffix%.exe
 if errorlevel 1 goto failed

@@ -1,6 +1,6 @@
-#include "../../src/eiem_resource_catalog_delta.h"
-#include "../../src/eiem_mounted_source_identity.h"
-#include "../../src/eiem_game_update_filter.h"
+#include "../../src/legacy/eiem_resource_catalog_delta.h"
+#include "../../src/probes/eiem_mounted_source_identity.h"
+#include "../../src/legacy/eiem_game_update_filter.h"
 #include <iostream>
 using namespace EiemResourceCatalogDelta;
 template<class F> void Reject(F action){bool rejected=false;try{action();}catch(const std::exception&){rejected=true;}Require(rejected,"invalid catalog accepted");}

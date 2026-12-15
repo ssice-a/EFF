@@ -86,6 +86,7 @@ struct Author {
     }
     package.customGui=catalog->CustomGui();
     package.functional=catalog->Functional();
+    package.requiresMods=catalog->Manifest().requiresMods;
     catalogInstances[catalog->Root()]=package.id;
   }
   void InstallInstance(){EiemComposedPackage::AssignInstalledIdentity(package);catalogInstances[catalog->Root()]=package.id;}
@@ -294,7 +295,8 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
     const RendererMaterialReferences* materials=nullptr,const MaterialPreloadIndex* materialClosures=nullptr,
     const RendererTargetMatches* matchedTargets=nullptr,
     const EiemMaterialSwitch::Consumers* switches=nullptr,uint64_t switchScope=0,
-    const std::function<void(const char*,double)>& cost={}) {
+    const std::function<void(const char*,double)>& cost={},
+    const std::set<RendererMaterialKey>* lazyMaterialParts=nullptr) {
   const auto& cab=transaction.Cab();Consumer result;
   RendererTargetMatches local;
   if(!matchedTargets){local=MatchConsumers(transaction,author,targets);matchedTargets=&local;}
@@ -355,6 +357,7 @@ inline Consumer StageConsumer(EiemNativeEditTransaction::Member& transaction,
   if(materials)builder.SetMaterialReferences(*materials);else builder.UseSourceMaterials();
   if(materialClosures)builder.SetMaterialClosures(*materialClosures);
   if(switches)builder.SetMaterialSwitches(*switches,switchScope);
+  if(lazyMaterialParts&&!lazyMaterialParts->empty())builder.SetLazyMaterialParts(*lazyMaterialParts,switchScope);
   // Physics adds auxiliary components and bones without changing consumer Mesh references.
   result.result=builder.Build(nullptr,nullptr,matchedTargets);transaction.Stage(builder.OutputLayout(),builder.TakeChanges(),builder.TakeAdded());
   if(!result.result.parts.empty()&&hasCloth(true)){

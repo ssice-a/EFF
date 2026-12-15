@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_anim_types.h"
 #include "eiem_resource_directory.h"
 #include "eiem_character_mods.h"
 #include "eiem_shape_animation_player.h"
@@ -49,23 +50,10 @@ inline std::set<std::string> ShapesWithoutKeys(const EiemDirectory::Package& p){
   }
   return shapes;
 }
-struct StageActorChoice {
-  std::string id, label;
-  bool operator==(const StageActorChoice& other) const {
-    return id == other.id && label == other.label;
-  }
-  bool operator!=(const StageActorChoice& other) const { return !(*this == other); }
-};
-struct StageGroupTransform {
-  float dx = 0.f, dy = 0.f, dz = 0.f;
-  float yawDeg = 0.f;
-  bool operator==(const StageGroupTransform& o) const {
-    return dx == o.dx && dy == o.dy && dz == o.dz && yawDeg == o.yawDeg;
-  }
-  bool operator!=(const StageGroupTransform& o) const { return !(*this == o); }
-};
+using StageActorChoice = EiemAnim::StageActorChoice;
+using StageGroupTransform = EiemAnim::StageGroupTransform;
 struct Snapshot {
-  struct Timeline {std::string id;double seconds=0,duration=0;bool paused=false;std::string speedVariable;};
+  struct Timeline {std::string id;double seconds=0,duration=0;bool paused=false;std::string speedVariable;double speed=1.0;};
   struct Playback {
     EiemVariables effective;
     std::string error;
@@ -73,55 +61,52 @@ struct Snapshot {
     std::optional<Timeline> selectedTimeline;
     std::map<std::string,Timeline> timelines;
   };
-  using StageClocks=std::map<std::pair<std::string,std::string>,Timeline>;
+  using StageSessionClocks = std::map<EiemAnim::AnimSessionId, EiemAnim::SessionClockSnapshot>;
   uint64_t revision=0, scope=0;
   std::string character;
   std::map<std::string,bool> keySwitchEnabled;
   std::map<std::string,bool> customGuiEnabled;
-  std::map<std::string,bool> cameraEnabled;
-  std::map<std::string,bool> followMainActor;
-  std::map<std::string,int> stageMode; // 0=Replace (default), 1=Free
-  std::map<std::string,bool> audioEnabled;
-  std::map<std::string,double> audioVolume;
-  int stageAudioMixMode=1;        // 0=mix all, 1=3D distance attenuation, 2=solo latest
-  double stageAudioMaxDist=20.0;  // meters for full attenuation in 3D mode
-  bool stageStandInClothEnabled=true; // allow disabling stand-in cloth physics on 4-7+ actor dances
-  std::shared_ptr<const std::vector<StageActorChoice>> globalStageSquadChoices;
-  std::shared_ptr<const std::vector<StageActorChoice>> globalStageGameChoices;
+  // Unified typed Stage/Session state (replaces 25 scattered string-keyed stage maps).
+  EiemAnim::StageGlobalSettings stageGlobal{};
+  std::map<std::string, EiemAnim::StagePackagePrefs> stagePrefs;
+  EiemAnim::StageDraftState stageDraft{};
+  EiemAnim::StageSlotChoiceCache stageChoices{};
+  std::map<EiemAnim::AnimSessionId, EiemAnim::AnimSession> stageSessions;
   std::shared_ptr<const std::vector<EiemDirectory::Package>> graph;
   std::shared_ptr<const EiemCharacterMods::Groups> characters;
   std::set<std::pair<std::string,std::string>> boundAnimations;
   std::map<std::string,EiemVariables> values;
   std::map<std::string,Playback> playback;
   std::map<std::string,std::string> animationSelection;
-  std::map<std::string,std::string> timelineSelection;
   std::map<std::string,std::string> activeProfiles;
-  std::map<std::pair<std::string,std::string>,std::vector<StageActorChoice>> stageSlotChoices;
-  std::map<std::pair<std::string,std::string>,std::string> stageSlotSelection;
-  std::map<std::pair<std::string,std::string>,std::string> stageDraftSlotSelection; // (pkgId, stageId|slotId) -> pre-selected cast for next extra group
-  std::map<std::pair<std::string,std::string>,std::string> stageSlotProfiles;
-  std::map<std::pair<std::string,std::string>,std::vector<int>> stageExtraGroups; // (pkgId, stageId) -> extra group IDs (1,2,...)
-  std::map<std::pair<std::string,std::string>,std::string> stageGroupTimeline;    // (pkgId, stageId#gN) -> "" (sync) or independent timelineId
-  std::map<std::pair<std::string,std::string>,bool> stageGroupAudioEnabled;       // (pkgId, stageId[#gN]) -> per-group audio on/off
-  std::map<std::pair<std::string,std::string>,double> stageGroupAudioVolume;      // (pkgId, stageId[#gN]) -> per-group audio volume [0..2]
-  StageClocks stageGroupClocks;
-  std::map<std::pair<std::string,std::string>,StageGroupTransform> stageGroupTransforms; // (pkgId, stageId[#gN]) -> manual move/rotate
-  std::map<std::pair<std::string,std::string>,bool> stageWaitingForLead; // (pkgId, stageId[#gN]) -> replace mode lead absent
-  std::pair<std::string,std::string> stageFreeMoveTarget; // active Photo-Mode drag/gizmo target (pkgId, stageId[#gN])
   std::set<std::string> liveCharacters; // active character codes currently rendered in world/squad/UI
   std::shared_ptr<const std::map<std::string,std::string>> displayNames; // shared zero-copy localized names
 };
 struct PlaybackUpdate {
   std::shared_ptr<const Snapshot> base;
   std::map<std::string,std::shared_ptr<const Snapshot::Playback>> rows;
-  std::shared_ptr<const Snapshot::StageClocks> groups;
+  std::shared_ptr<const Snapshot::StageSessionClocks> stageSessionClocks;
 };
 inline const Snapshot::Playback& PlaybackFor(const Snapshot& base,const PlaybackUpdate* update,const std::string& id) {
   if(update&&update->base.get()==&base)
     if(auto row=update->rows.find(id);row!=update->rows.end())return *row->second;
   return base.playback.at(id);
 }
-enum class Action { BrowseCharacter, Appearance, Keyboard, Invoke, Hold, Value, AnimationSelect, AnimationPlay, AnimationPause, AnimationStop, AnimationSpeed, AnimationReset, AnimationSeek, InvokeAction, GuiEnabled, GuiRequests, ExternalInvoke, ExternalValue, StageSlotAssign, StageDraftSlotAssign, StageDraftAutoFill, CameraToggle, StageFollowToggle, StageModeSet, StageGroupAdd, StageGroupRemove, AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageGroupAudioToggle, StageGroupAudioVolume, StageGroupTimelineSelect, StageGroupTransformSet, StageFreeMoveToggle, StagePlaybackGroupCreate, StagePlaybackGroupRemove, StageGroupPauseToggle, StageGroupSeek, StageStandInClothToggle, StageGroupAutoFill };
+enum class Action {
+  BrowseCharacter, Appearance, AppearanceAllCharacters, Keyboard, Invoke, Hold, Value,
+  AnimationSelect, AnimationPlay, AnimationPause, AnimationStop, AnimationSpeed, AnimationReset, AnimationSeek,
+  InvokeAction, GuiEnabled, GuiRequests, ExternalInvoke, ExternalValue,
+  // Typed Stage & Session actions (unified: zero Group-0 vs #gN split)
+  StageSlotAssign, StageSlotVisible,
+  StageDraftSlotAssign, StageDraftSlotVisible, StageDraftAutoFill,
+  StageSessionAutoFill, StageSessionCreate, StageSessionRemove,
+  StageSessionSwitchAction, StageSessionTimelineSelect,
+  StageSessionPauseToggle, StageSessionSeek, StageSessionSpeed,
+  StageSessionAudioToggle, StageSessionAudioVolume, StageSessionTransformSet,
+  StageFreeMoveToggle, StagePlacementConfirm,
+  CameraToggle, CameraSessionLock, StageFollowToggle, StageModeSet,
+  AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageStandInClothToggle
+};
 enum class AppearanceStatus { Ready, Pending, Failed };
 struct Command {
   uint64_t revision=0, scope=0;
@@ -129,6 +114,8 @@ struct Command {
   std::string package, name;
   double value=0;
   EiemCustomGui::Requests requests;
+  bool isInit=false;
+  EiemAnim::CommandPayload payload{};
 };
 struct Shortcut {
   EiemKeyChord chord{};
@@ -158,8 +145,10 @@ public:
   std::atomic_bool open{false}, stopping{false}, failed{false};
   std::atomic_bool editingText{false};
   std::atomic_bool modsHidden{false};
+  std::atomic_bool videoCgActive{false};
   std::atomic<AppearanceStatus> appearanceStatus{AppearanceStatus::Ready};
   std::function<bool(const std::string&,const std::string&,bool)> requestAppearance;
+  std::function<bool(bool)> requestAllCharactersAppearance;
   std::atomic<HWND> window{nullptr}, gameWindow{nullptr};
   std::filesystem::path guiSettingsPath;
   std::string logDirectory;
@@ -229,16 +218,53 @@ public:
     if(!anyCustomOpen)return;
     std::lock_guard<std::mutex> lock(mutex);customOpen.clear();anyCustomOpen=false;
   }
+  static bool CanCoalesce(const Command& prev,const Command& next) noexcept {
+    if(prev.action!=next.action||prev.revision!=next.revision||prev.scope!=next.scope||prev.isInit!=next.isInit)
+      return false;
+    switch(next.action){
+      case Action::Value:
+      case Action::ExternalValue:
+      case Action::AnimationSpeed:
+      case Action::AnimationSeek:
+      case Action::AudioVolume:
+      case Action::AudioMaxDist:
+        return prev.package==next.package&&prev.name==next.name;
+      case Action::StageSessionSeek: {
+        const auto* a=std::get_if<EiemAnim::CmdStageSessionSeek>(&prev.payload);
+        const auto* b=std::get_if<EiemAnim::CmdStageSessionSeek>(&next.payload);
+        return a&&b&&a->session==b->session;
+      }
+      case Action::StageSessionSpeed: {
+        const auto* a=std::get_if<EiemAnim::CmdStageSessionSpeed>(&prev.payload);
+        const auto* b=std::get_if<EiemAnim::CmdStageSessionSpeed>(&next.payload);
+        return a&&b&&a->session==b->session;
+      }
+      case Action::StageSessionAudioVolume: {
+        const auto* a=std::get_if<EiemAnim::CmdStageSessionVolume>(&prev.payload);
+        const auto* b=std::get_if<EiemAnim::CmdStageSessionVolume>(&next.payload);
+        return a&&b&&a->session==b->session;
+      }
+      case Action::StageSessionTransformSet: {
+        const auto* a=std::get_if<EiemAnim::CmdStageTransform>(&prev.payload);
+        const auto* b=std::get_if<EiemAnim::CmdStageTransform>(&next.payload);
+        if(!a||!b||a->session!=b->session||a->op!=b->op)return false;
+        using Op=EiemAnim::StageTransformOp;
+        return b->op==Op::SetDx||b->op==Op::SetDy||b->op==Op::SetDz||b->op==Op::SetYaw;
+      }
+      default:
+        return false;
+    }
+  }
   bool Submit(Command command) {
     std::lock_guard<std::mutex> lock(mutex);
     // A dragged slider replaces its previous queued position, without
-    // crossing a selection command or another action.
+    // crossing a selection command or discrete nudge/one-shot action.
     if (!commands.empty()) {
       auto& last=commands.back();
-      if ((command.action==Action::Value||command.action==Action::ExternalValue||command.action==Action::AnimationSpeed||command.action==Action::AnimationSeek||command.action==Action::StageGroupSeek||command.action==Action::AudioVolume||command.action==Action::AudioMaxDist||(command.action==Action::StageGroupTransformSet&&command.name.find("|nudge_")==std::string::npos)) && last.action==command.action &&
-          last.revision==command.revision && last.scope==command.scope &&
-          last.package==command.package && last.name==command.name) {
-        last.value=command.value;return true;
+      if (CanCoalesce(last,command)) {
+        last.value=command.value;
+        last.payload=std::move(command.payload);
+        return true;
       }
       if(command.action==Action::GuiRequests&&last.action==command.action&&last.revision==command.revision&&last.scope==command.scope&&
          last.package==command.package&&command.requests.size()==1&&last.requests.size()==1&&

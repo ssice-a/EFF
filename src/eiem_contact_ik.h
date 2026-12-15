@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_math_3d.h"
 #include "eiem_rig_profile.h"
 #include <algorithm>
 #include <array>
@@ -19,107 +20,29 @@
 // Zero Unity/Windows dependencies; deterministic and microsecond-fast.
 namespace EiemContactIk {
 
-using Vec3 = std::array<float, 3>;
-using Quat = std::array<float, 4>;  // x, y, z, w
-using Trs = std::array<float, 10>;  // px, py, pz, rx, ry, rz, rw, sx, sy, sz
-
-inline constexpr float kPi = 3.14159265358979323846f;
+using EiemMath3D::Add;
+using EiemMath3D::Cross;
+using EiemMath3D::Dot;
+using EiemMath3D::kPi;
+using EiemMath3D::Length;
+using EiemMath3D::LengthSq;
+using EiemMath3D::NormalizeVec;
+using EiemMath3D::Orthogonal;
+using EiemMath3D::Quat;
+using EiemMath3D::QuatAxisAngle;
+using EiemMath3D::QuatConj;
+using EiemMath3D::QuatFromTo;
+using EiemMath3D::QuatMul;
+using EiemMath3D::QuatNormalize;
+using EiemMath3D::QuatRotate;
+using EiemMath3D::QuatSlerp;
+using EiemMath3D::Scale;
+using EiemMath3D::Sub;
+using EiemMath3D::Trs;
+using EiemMath3D::Vec3;
+using EiemMath3D::YawQuat;
 
 enum class BlendMode { Override, Additive };
-
-inline Vec3 Add(const Vec3& a, const Vec3& b) noexcept {
-  return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
-}
-inline Vec3 Sub(const Vec3& a, const Vec3& b) noexcept {
-  return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
-}
-inline Vec3 Scale(const Vec3& v, float s) noexcept {
-  return {v[0] * s, v[1] * s, v[2] * s};
-}
-inline float Dot(const Vec3& a, const Vec3& b) noexcept {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-inline Vec3 Cross(const Vec3& a, const Vec3& b) noexcept {
-  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
-inline float LengthSq(const Vec3& v) noexcept { return Dot(v, v); }
-inline float Length(const Vec3& v) noexcept { return std::sqrt(LengthSq(v)); }
-inline Vec3 NormalizeVec(const Vec3& v, const Vec3& fallback = {0.f, 1.f, 0.f}) noexcept {
-  const float len = Length(v);
-  if (!(len > 1e-7f) || !std::isfinite(len)) return fallback;
-  return {v[0] / len, v[1] / len, v[2] / len};
-}
-inline Vec3 Orthogonal(const Vec3& n) noexcept {
-  const Vec3 ref = std::fabs(n[1]) < 0.9f ? Vec3{0.f, 1.f, 0.f} : Vec3{1.f, 0.f, 0.f};
-  return NormalizeVec(Cross(n, ref), {1.f, 0.f, 0.f});
-}
-
-inline Quat QuatNormalize(const Quat& q) noexcept {
-  const double n = std::sqrt(double(q[0]) * q[0] + double(q[1]) * q[1] + double(q[2]) * q[2] + double(q[3]) * q[3]);
-  if (!(n > 1e-9) || !std::isfinite(n)) return {0.f, 0.f, 0.f, 1.f};
-  return {float(q[0] / n), float(q[1] / n), float(q[2] / n), float(q[3] / n)};
-}
-inline Quat QuatConj(const Quat& q) noexcept { return {-q[0], -q[1], -q[2], q[3]}; }
-inline Quat QuatMul(const Quat& a, const Quat& b) noexcept {
-  return QuatNormalize({
-      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-      a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-      a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-  });
-}
-inline Vec3 QuatRotate(const Quat& q, const Vec3& v) noexcept {
-  const Vec3 u{q[0], q[1], q[2]};
-  const float s = q[3];
-  const Vec3 t = Scale(Cross(u, v), 2.f);
-  return Add(Add(v, Scale(t, s)), Cross(u, t));
-}
-inline Quat QuatAxisAngle(const Vec3& axis, float radians) noexcept {
-  const Vec3 a = NormalizeVec(axis, {0.f, 1.f, 0.f});
-  const float half = radians * 0.5f;
-  const float s = std::sin(half);
-  return QuatNormalize({a[0] * s, a[1] * s, a[2] * s, std::cos(half)});
-}
-inline Quat YawQuat(float degrees) noexcept {
-  return QuatAxisAngle({0.f, 1.f, 0.f}, degrees * (kPi / 180.f));
-}
-inline Quat QuatFromTo(const Vec3& fromRaw, const Vec3& toRaw) noexcept {
-  const Vec3 from = NormalizeVec(fromRaw, {0.f, 1.f, 0.f});
-  const Vec3 to = NormalizeVec(toRaw, {0.f, 1.f, 0.f});
-  const float d = std::clamp(Dot(from, to), -1.f, 1.f);
-  if (d > 0.999999f) return {0.f, 0.f, 0.f, 1.f};
-  if (d < -0.999999f) return QuatAxisAngle(Orthogonal(from), kPi);
-  const Vec3 c = Cross(from, to);
-  return QuatNormalize({c[0], c[1], c[2], 1.f + d});
-}
-inline Quat QuatSlerp(Quat a, Quat b, float t) noexcept {
-  t = std::clamp(t, 0.f, 1.f);
-  a = QuatNormalize(a);
-  b = QuatNormalize(b);
-  double dot = double(a[0]) * b[0] + double(a[1]) * b[1] + double(a[2]) * b[2] + double(a[3]) * b[3];
-  if (dot < 0.0) {
-    dot = -dot;
-    b = {-b[0], -b[1], -b[2], -b[3]};
-  }
-  if (dot > 0.9995) {
-    return QuatNormalize({
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    });
-  }
-  const double theta = std::acos(std::clamp(dot, -1.0, 1.0));
-  const double sinTheta = std::sin(theta);
-  const float w0 = float(std::sin((1.0 - t) * theta) / sinTheta);
-  const float w1 = float(std::sin(t * theta) / sinTheta);
-  return QuatNormalize({
-      a[0] * w0 + b[0] * w1,
-      a[1] * w0 + b[1] * w1,
-      a[2] * w0 + b[2] * w1,
-      a[3] * w0 + b[3] * w1,
-  });
-}
 
 // Compose a lightweight local bone overlay on top of a base TRS pose.
 // - Override: smoothly blends base -> overlay by weight in [0, 1].
@@ -222,14 +145,18 @@ inline TwoBoneIkResult SolveTwoBoneIK(
     if (LengthSq(proj) > 1e-8f) bendDir = NormalizeVec(proj);
   }
   if (LengthSq(bendDir) <= 1e-8f) {
-    // Derive natural bend direction from current FK triangle (root -> mid -> end).
-    const Vec3 fkProj = Sub(upperVec, Scale(dir, Dot(upperVec, dir)));
-    if (LengthSq(fkProj) > 1e-7f) {
-      bendDir = NormalizeVec(fkProj);
-    } else {
-      const Vec3 planeNormal = Cross(upperVec, lowerVec);
-      if (LengthSq(planeNormal) > 1e-8f) {
-        bendDir = NormalizeVec(Cross(planeNormal, dir));
+    // Derive natural bend direction from the FK triangle plane normal FIRST:
+    // Cross(dir, Cross(upperVec, lowerVec)) matches fkProj on the regular side AND remains
+    // C-infinity continuous right across dir == upperVec (zero 180-deg elbow/knee pole flip!).
+    const Vec3 planeNormal = Cross(upperVec, lowerVec);
+    if (LengthSq(planeNormal) > 1e-8f) {
+      const Vec3 planeBend = Cross(dir, planeNormal);
+      if (LengthSq(planeBend) > 1e-8f) bendDir = NormalizeVec(planeBend);
+    }
+    if (LengthSq(bendDir) <= 1e-8f) {
+      const Vec3 fkProj = Sub(upperVec, Scale(dir, Dot(upperVec, dir)));
+      if (LengthSq(fkProj) > 1e-7f) {
+        bendDir = NormalizeVec(fkProj);
       } else {
         bendDir = Orthogonal(dir);
       }
@@ -259,6 +186,136 @@ inline TwoBoneIkResult SolveTwoBoneIK(
   res.solvedEndPos = solvedEnd;
   res.valid = true;
   return res;
+}
+
+inline Quat QuatClampAngle(Quat q, float maxRadians) noexcept {
+  q = QuatNormalize(q);
+  if (q[3] < 0.f) q = {-q[0], -q[1], -q[2], -q[3]};
+  const float sinHalf = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+  if (!(sinHalf > 1e-6f)) return {0.f, 0.f, 0.f, 1.f};
+  const float angle = 2.f * std::atan2(sinHalf, std::clamp(q[3], -1.f, 1.f));
+  if (angle <= maxRadians) return q;
+  const float half = maxRadians * 0.5f;
+  const float s = std::sin(half) / sinHalf;
+  return QuatNormalize({q[0] * s, q[1] * s, q[2] * s, std::cos(half)});
+}
+
+struct AnchorFrame {
+  Vec3 pos{0.f, 0.f, 0.f};
+  Vec3 right{1.f, 0.f, 0.f};
+  Vec3 up{0.f, 1.f, 0.f};
+  Vec3 forward{0.f, 0.f, 1.f};
+  bool valid = false;
+};
+
+inline Vec3 ApplyAnchorOffset(const AnchorFrame& f, const Vec3& offset) noexcept {
+  return Add(f.pos, Add(Scale(f.right, offset[0]), Add(Scale(f.up, offset[1]), Scale(f.forward, offset[2]))));
+}
+
+// Anatomical pelvic contact frame computed from live L_Thigh, R_Thigh, Spine and optional
+// approach position (automatically scales by hip width across Loli / Girl / Lady / Male skeletons
+// and smoothly adapts between ventral/front entry and dorsal/rear entry!).
+inline AnchorFrame ComputePelvicAnchor(const Vec3& leftThigh, const Vec3& rightThigh,
+                                       const Vec3& spine, const Vec3& bodyForward,
+                                       const Vec3* approachWorldPos = nullptr) noexcept {
+  AnchorFrame f;
+  const Vec3 acrossRaw = Sub(rightThigh, leftThigh);
+  const float width = Length(acrossRaw);
+  if (!(width > 1e-4f) || !std::isfinite(width)) return f;
+  const Vec3 hips = Scale(Add(leftThigh, rightThigh), 0.5f);
+  const Vec3 across = Scale(acrossRaw, 1.f / width);
+  Vec3 upRaw = Sub(spine, hips);
+  upRaw = Sub(upRaw, Scale(across, Dot(upRaw, across)));
+  const float upLen = Length(upRaw);
+  if (!(upLen > 1e-4f) || !std::isfinite(upLen)) return f;
+  const Vec3 up = Scale(upRaw, 1.f / upLen);
+  // In Unity's left-handed coordinate system (Endfield: L_Thigh.x < 0, R_Thigh.x > 0, Spine above hips):
+  // Cross(R_Thigh - L_Thigh, Spine - hips) ALWAYS points true anatomical forward (+Z at rest),
+  // remaining 100% invariant whether the actor is standing, bent over, or lying flat on their back!
+  (void)bodyForward;
+  const Vec3 fwd = NormalizeVec(Cross(across, up), {0.f, 0.f, 1.f});
+  const Vec3 right = NormalizeVec(Cross(up, fwd), across);
+  // Adapt entry anchor between front/ventral approach (+0.27*fwd - 0.24*up, e.g. Grind/Cowgirl/Missionary)
+  // and rear/dorsal gluteal approach (-0.14*fwd - 0.16*up, e.g. Anal/Doggy) smoothly!
+  float fwdCoeff = 0.27f;
+  float upCoeff = -0.24f;
+  if (approachWorldPos) {
+    const Vec3 toApproach = Sub(*approachWorldPos, hips);
+    const float appLen = Length(toApproach);
+    if (appLen > 0.02f) {
+      const float frontDot = Dot(Scale(toApproach, 1.f / appLen), fwd);
+      // frontDot >= +0.15 -> 1.0 (front/ventral), frontDot <= -0.15 -> 0.0 (rear/dorsal)
+      const float u = std::clamp((frontDot + 0.15f) / 0.30f, 0.f, 1.f);
+      const float frontBlend = u * u * (3.f - 2.f * u);
+      fwdCoeff = -0.14f + (0.27f - (-0.14f)) * frontBlend;
+      upCoeff = -0.16f + (-0.24f - (-0.16f)) * frontBlend;
+    }
+  }
+  const Vec3 anchor = Add(hips, Scale(Add(Scale(fwd, fwdCoeff), Scale(up, upCoeff)), width));
+  f = {anchor, right, up, fwd, true};
+  return f;
+}
+
+inline AnchorFrame ComputePalmAnchor(const Vec3& wrist, const Vec3& middle,
+                                     const Vec3& index, const Vec3& little, bool isLeft, bool hasFingers) noexcept {
+  AnchorFrame f;
+  const Vec3 upRaw = Sub(middle, wrist);
+  if (!(Length(upRaw) > 1e-4f)) return f;
+  const Vec3 up = NormalizeVec(upRaw);
+  Vec3 fwd = Orthogonal(up);
+  if (hasFingers) {
+    const Vec3 sideRaw = Sub(little, index);
+    if (Length(sideRaw) > 1e-4f) {
+      fwd = NormalizeVec(Cross(NormalizeVec(sideRaw), up), fwd);
+      if (!isLeft) fwd = Scale(fwd, -1.f);
+    }
+  }
+  const Vec3 right = NormalizeVec(Cross(up, fwd), Orthogonal(up));
+  f = {Add(wrist, Scale(Sub(middle, wrist), 0.55f)), right, up, fwd, true};
+  return f;
+}
+
+inline AnchorFrame ComputeMouthAnchor(const Vec3& head, const Vec3& neck, const Vec3& bodyForward,
+                                      bool hasLips, const Vec3& lipUp, const Vec3& lipDown) noexcept {
+  AnchorFrame f;
+  const Vec3 upRaw = Sub(head, neck);
+  if (!(Length(upRaw) > 1e-4f)) return f;
+  const Vec3 up = NormalizeVec(upRaw);
+  const Vec3 lipMid = hasLips ? Scale(Add(lipUp, lipDown), 0.5f) : Vec3{};
+  Vec3 fwdHint = hasLips ? Sub(lipMid, head) : bodyForward;
+  Vec3 outRaw = Sub(fwdHint, Scale(up, Dot(fwdHint, up)));
+  if (!(Length(outRaw) > 1e-4f)) outRaw = Sub(bodyForward, Scale(up, Dot(bodyForward, up)));
+  const Vec3 out = Length(outRaw) > 1e-4f ? NormalizeVec(outRaw) : Orthogonal(up);
+  const Vec3 right = NormalizeVec(Cross(up, out), Orthogonal(up));
+  const Vec3 pos = hasLips ? lipMid
+                           : Add(head, Sub(Scale(out, 0.075f), Scale(up, 0.013f)));
+  f = {pos, right, up, out, true};
+  return f;
+}
+
+// Anatomical anterior-chest (sternum) contact frame computed from L/R upper-arms and Spine2
+// (scales automatically by shoulder width across Loli / Girl / Lady / Male skeletons and stays
+// orientation-invariant whether standing, kneeling, or supine).
+inline AnchorFrame ComputeChestAnchor(const Vec3& leftShoulder, const Vec3& rightShoulder,
+                                      const Vec3& spine2) noexcept {
+  AnchorFrame f;
+  const Vec3 acrossRaw = Sub(rightShoulder, leftShoulder);
+  const float width = Length(acrossRaw);
+  if (!(width > 1e-4f) || !std::isfinite(width)) return f;
+  const Vec3 across = Scale(acrossRaw, 1.f / width);
+  const Vec3 shMid = Scale(Add(leftShoulder, rightShoulder), 0.5f);
+  Vec3 upRaw = Sub(shMid, spine2);
+  upRaw = Sub(upRaw, Scale(across, Dot(upRaw, across)));
+  const float upLen = Length(upRaw);
+  if (!(upLen > 1e-4f) || !std::isfinite(upLen)) return f;
+  const Vec3 up = Scale(upRaw, 1.f / upLen);
+  // Unity left-handed (L.x < 0, R.x > 0, shoulders above Spine2): Cross(across, up) points forward out of chest.
+  const Vec3 fwd = NormalizeVec(Cross(across, up), {0.f, 0.f, 1.f});
+  const Vec3 right = NormalizeVec(Cross(up, fwd), across);
+  const Vec3 base = Add(spine2, Scale(Sub(shMid, spine2), 0.35f));
+  const Vec3 anchor = Add(base, Scale(fwd, 0.34f * width));
+  f = {anchor, right, up, fwd, true};
+  return f;
 }
 
 }  // namespace EiemContactIk
@@ -688,132 +745,3 @@ inline std::shared_ptr<const Condition> Parse(const std::string& text, const std
 }
 
 }  // namespace EiemStageCondition
-
-// Pure C++ gly-style fixed-root skirt base-pose driver (100% bone-driven, zero blendshapes,
-// zero moving-particle interference, zero singularities):
-//   - Drives ONLY each skirt strand's fixed waist root B_0 around ONE constant Pelvis-space
-//     hinge axis tangent to the waist ring, leaving B_1..B_k untouched for native BeyondBoneCloth!
-//   - Uses a C-infinity-smooth, singularity-free 3D thigh elevation projection:
-//       liftRad = max(0, dot(curDir, outward) * (acos(down) / sin(acos(down))) - bindLift)
-//     which has zero atan2(0,0) discontinuity on side panels during horizontal 90-deg squats/kicks!
-//   - Applies the exact proven gly (endminFsfw) smoothstep lead-in + linear gain + deep-squat
-//     waist-root micro-clearance shift, paired with 360-deg scalar ring continuity on B_0.
-namespace EiemSkirtCapsule {
-using EiemContactIk::Add;
-using EiemContactIk::Cross;
-using EiemContactIk::Dot;
-using EiemContactIk::Length;
-using EiemContactIk::NormalizeVec;
-using EiemContactIk::Quat;
-using EiemContactIk::QuatAxisAngle;
-using EiemContactIk::QuatConj;
-using EiemContactIk::QuatMul;
-using EiemContactIk::QuatNormalize;
-using EiemContactIk::QuatRotate;
-using EiemContactIk::Scale;
-using EiemContactIk::Sub;
-using EiemContactIk::Vec3;
-using EiemContactIk::kPi;
-
-struct RootSpec {
-  Quat restLocalRot{0.f, 0.f, 0.f, 1.f};
-  Vec3 restLocalPos{0.f, 0.f, 0.f};
-  Vec3 outwardPelvis{0.f, 0.f, 1.f};
-  Vec3 hingeParentLocal{-1.f, 0.f, 0.f};     // constant waist-tangent hinge axis in B_0's parent local space
-  Vec3 outwardParentLocal{0.f, 0.f, 1.f};    // constant outward radial axis in B_0's parent local space
-  Vec3 upParentLocal{0.f, 1.f, 0.f};         // constant pelvis-up axis in B_0's parent local space
-  float frontness = 1.f;
-  float rightness = 0.f;
-  float wL = 1.f;
-  float wR = 1.f;
-  float legScale = 1.f;
-  float parentPosUnitScale = 1.f;            // meters -> parent local position units (1.0 on standard Unity rigs)
-};
-
-struct FrameSpec {
-  Vec3 pelvisUpPelvis{0.f, 1.f, 0.f};
-  Vec3 bindLThighDir{0.f, -1.f, 0.f};
-  Vec3 bindRThighDir{0.f, -1.f, 0.f};
-  Vec3 curLThighDir{0.f, -1.f, 0.f};
-  Vec3 curRThighDir{0.f, -1.f, 0.f};
-  float frontLift = 1.f;
-  float backLift = 1.f;
-  float sideLift = 1.f;
-  float followRatio = 1.12f;      // linear thigh-follow gain (gly=1.12)
-  float leadInDeg = 8.0f;         // smoothstep lead-in clearance angle over 0..16 deg (gly=6..10 deg)
-  float clearanceShift = 0.020f;  // deep-squat waist-root outward+upward shift in meters over 45..90 deg (gly=0.022m)
-  float maxAngleDeg = 128.f;
-};
-
-inline float DirectionStrength(const RootSpec& spec, const FrameSpec& frame) noexcept {
-  const float wF = (std::max)(0.f, spec.frontness) * (std::max)(0.f, spec.frontness);
-  const float wB = (std::max)(0.f, -spec.frontness) * (std::max)(0.f, -spec.frontness);
-  const float wS = spec.rightness * spec.rightness;
-  return (std::max)(0.f, wF * frame.frontLift + wB * frame.backLift + wS * frame.sideLift);
-}
-
-// Singularity-free, C-infinity-smooth 3D thigh elevation projection toward outwardPelvis:
-//   elevToward(d) = max(0, dot(d, outward)) * (theta / sin(theta)), where theta = acos(dot(d, down)).
-// Guaranteed 0.0 at standing rest, smooth cos(phi) falloff at 90-deg horizontal squats,
-// and exact monotonic elevation up to 170+ deg with ZERO atan2(0,0) side-panel flips!
-inline float SingularityFreeLiftRad(const Vec3& curDir, const Vec3& bindDir,
-                                    const Vec3& outwardPelvis, const Vec3& pelvisDownP) noexcept {
-  auto elevToward = [&](const Vec3& d) noexcept -> float {
-    const float down = std::clamp(Dot(d, pelvisDownP), -1.f, 1.f);
-    const float theta = std::acos(down);
-    const float sinT = std::sqrt((std::max)(0.f, 1.f - down * down));
-    const float scale = (sinT > 1e-4f) ? (theta / sinT) : 1.f;
-    return (std::max)(0.f, Dot(d, outwardPelvis)) * scale;
-  };
-  return (std::max)(0.f, elevToward(curDir) - elevToward(bindDir));
-}
-
-// Computes raw target outward hinge rotation angle (radians) for a single skirt root B_0.
-inline float ComputeRawRootLiftRad(const RootSpec& spec, const FrameSpec& frame) noexcept {
-  const float dirStrength = DirectionStrength(spec, frame);
-  if (dirStrength <= 1e-4f) return 0.f;
-  const Vec3 pelvisDownP = Scale(frame.pelvisUpPelvis, -1.f);
-  const float liftL = SingularityFreeLiftRad(frame.curLThighDir, frame.bindLThighDir, spec.outwardPelvis, pelvisDownP);
-  const float liftR = SingularityFreeLiftRad(frame.curRThighDir, frame.bindRThighDir, spec.outwardPelvis, pelvisDownP);
-  const float liftDeg = (std::max)(spec.wL * liftL, spec.wR * liftR) * (180.f / kPi);
-  if (liftDeg <= 1e-4f) return 0.f;
-
-  // Proven gly (endminFsfw) smoothstep lead-in + linear gain:
-  //   angle = (followRatio * lift + leadInDeg * smoothstep(lift / 16)) * dirStrength
-  const float t = std::clamp(liftDeg / 16.f, 0.f, 1.f);
-  const float smoothT = t * t * (3.f - 2.f * t);
-  const float gain = std::clamp(frame.followRatio, 0.f, 2.0f);
-  const float lead = std::clamp(frame.leadInDeg, 0.f, 35.f);
-  const float maxDeg = std::clamp(frame.maxAngleDeg, 5.f, 145.f);
-  const float outDeg = std::clamp((gain * liftDeg + lead * smoothT) * dirStrength, 0.f, maxDeg);
-  return outDeg * (kPi / 180.f);
-}
-
-// Converts a final (ring-coupled & smoothed) root lift angle into B_0's exact local TRS
-// around its constant parent-space hinge axis, plus gly-style deep-squat root clearance shift.
-inline void BuildRootPose(const RootSpec& spec, const FrameSpec& frame, float finalAngleRad,
-                          Quat& outLocalRot, Vec3& outLocalPos, bool& outMoved) noexcept {
-  const float maxRad = std::clamp(frame.maxAngleDeg, 5.f, 145.f) * (kPi / 180.f);
-  const float ang = std::clamp(finalAngleRad, 0.f, maxRad);
-  if (ang <= 0.002f) {
-    outLocalRot = spec.restLocalRot;
-    outLocalPos = spec.restLocalPos;
-    outMoved = false;
-    return;
-  }
-  outLocalRot = QuatMul(QuatAxisAngle(spec.hingeParentLocal, ang), spec.restLocalRot);
-  // Deep-squat waist-root clearance shift (gly: 0.020m smoothstep over 45..90 deg).
-  const float gainDenom = (std::max)(0.5f, frame.followRatio);
-  const float eqLiftDeg = (ang * (180.f / kPi)) / gainDenom;
-  const float cU = std::clamp((eqLiftDeg - 45.f) / 45.f, 0.f, 1.f);
-  const float rise = cU * cU * (3.f - 2.f * cU);
-  const float dirStrength = std::clamp(DirectionStrength(spec, frame), 0.f, 1.5f);
-  const float shiftLocal = std::clamp(frame.clearanceShift, 0.f, 0.08f) *
-                           spec.legScale * spec.parentPosUnitScale * rise * dirStrength;
-  outLocalPos = Add(spec.restLocalPos,
-                    Add(Scale(spec.outwardParentLocal, shiftLocal),
-                        Scale(spec.upParentLocal, shiftLocal * 0.45f)));
-  outMoved = true;
-}
-
-}  // namespace EiemSkirtCapsule

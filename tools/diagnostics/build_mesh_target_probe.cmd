@@ -9,7 +9,7 @@ if errorlevel 1 goto mesh_probe_failed
 if not exist bin\mesh-target-probe mkdir bin\mesh-target-probe
 call tools\build_imgui.cmd static
 if errorlevel 1 goto mesh_probe_failed
-cl /nologo /utf-8 /O2 /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 /DEIEM_MESH_TARGET_PROBE=1 /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include /Fo"bin\mesh-target-probe\entry.obj" /Fd"bin\mesh-target-probe\compile.pdb" src\eiem_resource_entry.cpp deps\minhook_lib\lib\libMinHook.x64.lib /Fe"bin\mesh-target-probe\eff.dll" /link /DLL /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT bcrypt.lib user32.lib /PDB:"bin\mesh-target-probe\eff.pdb"
+cl /nologo /Isrc /Isrc\legacy /Isrc\probes /utf-8 /O2 /Zi /MT /LD /EHsc /std:c++17 /bigobj /W4 /DEIEM_MESH_TARGET_PROBE=1 /DEIEM_STATIC_RUNTIME=1 /Ideps\minhook_lib\include /Fo"bin\mesh-target-probe\entry.obj" /Fd"bin\mesh-target-probe\compile.pdb" src\eiem_resource_entry.cpp deps\minhook_lib\lib\libMinHook.x64.lib /Fe"bin\mesh-target-probe\eff.dll" /link /DLL /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT bcrypt.lib user32.lib /PDB:"bin\mesh-target-probe\eff.pdb"
 set "mesh_probe_result=%errorlevel%"
 popd
 exit /b %mesh_probe_result%

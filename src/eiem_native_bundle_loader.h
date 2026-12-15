@@ -2,6 +2,7 @@
 #include "eiem_input_span_view.h"
 #include <functional>
 #include <optional>
+namespace Entry {
 
 // Public AssetBundle bindings and file ownership used by the generation
 // transaction. Disk preparation never submits a native load; the caller owns
@@ -9,6 +10,7 @@
 namespace NativeBundle {
 using RuntimeShapes::Ref;
 using FileHold=EiemNativeInput::FileHold;
+#ifndef EIEM_NATIVE_BUNDLE_API_DEFINED
 struct Api {
   void *load = nullptr, *done = nullptr, *bundle = nullptr, *assetLoad = nullptr;
   void *result = nullptr, *unload = nullptr;
@@ -17,9 +19,11 @@ struct Api {
   void *nativeStreamClass=nullptr,*nativeStreamCtor=nullptr;
   using StreamFn=void*(*)(void*,uint32_t,uint32_t);
   StreamFn streamIcall=nullptr,streamAsyncIcall=nullptr;
-} api;
-std::atomic<bool> enabled{false};
+};
 using Handoff = std::function<bool(void* request,void* bundle)>;
+#endif
+Api api;
+std::atomic<bool> enabled{false};
 struct MemoryRequest {
  Ref request,stream;
  std::shared_ptr<const void> owner;
@@ -38,10 +42,35 @@ std::map<void*,MemoryRequest> memoryRequests;
 std::map<void*,MemoryBundle> memoryBundles;
 std::map<void*,MemoryUnload> memoryUnloads;
 std::atomic<bool> memoryWork{false};
+std::atomic<bool> hasMemoryBundles{false};
+std::atomic<bool> hasMemoryRequests{false};
+struct PtrBloom {
+  static constexpr size_t kWords=64;
+  std::array<std::atomic<uint64_t>,kWords> bits{};
+  static uint64_t Mix(uint64_t x) noexcept {
+    x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;x^=x>>31;return x;
+  }
+  void Add(const void* p) noexcept {
+    const uint64_t k=reinterpret_cast<uintptr_t>(p);
+    const uint64_t h1=Mix(k),h2=Mix(k^0x9e3779b97f4a7c15ULL);
+    bits[(h1>>6)&(kWords-1)].fetch_or(1ULL<<(h1&63),std::memory_order_release);
+    bits[(h2>>6)&(kWords-1)].fetch_or(1ULL<<(h2&63),std::memory_order_release);
+  }
+  bool MayContain(const void* p) const noexcept {
+    const uint64_t k=reinterpret_cast<uintptr_t>(p);
+    const uint64_t h1=Mix(k);
+    if(!(bits[(h1>>6)&(kWords-1)].load(std::memory_order_acquire)&(1ULL<<(h1&63))))return false;
+    const uint64_t h2=Mix(k^0x9e3779b97f4a7c15ULL);
+    return (bits[(h2>>6)&(kWords-1)].load(std::memory_order_acquire)&(1ULL<<(h2&63)))!=0;
+  }
+};
+PtrBloom memoryBundleFilter,memoryRequestFilter;
 using UnloadFn=void(*)(void*,bool);
 using UnloadAsyncFn=void*(*)(void*,bool);
+using UnloadAllFn=void(*)(bool);
 UnloadFn originalUnload=nullptr;
 UnloadAsyncFn originalUnloadAsync=nullptr;
+UnloadAllFn originalUnloadAll=nullptr;
 using StreamReadFn=void(*)(void*,int32_t,int32_t,void*,void*,void*);
 using StreamSeekFn=void(*)(int64_t,uint32_t,void*,void*,void*);
 using StreamLengthFn=void(*)(void*,void*,void*);
@@ -73,15 +102,22 @@ void StreamLength(void* stream,void* result,void* info){
  int64_t length=view->Length();if(result)std::memcpy(result,&length,sizeof(length));
 }
 std::shared_ptr<uint32_t> MemoryIdentity(void* bundle){
+ if(!bundle||!hasMemoryBundles.load(std::memory_order_acquire)||!memoryBundleFilter.MayContain(bundle))return {};
  std::lock_guard<std::mutex> lock(memoryMutex);auto found=memoryBundles.find(bundle);
  return found==memoryBundles.end()?std::shared_ptr<uint32_t>{}:found->second.bundle.handle;
 }
 void ReleasedMemory(void* bundle,const std::shared_ptr<uint32_t>& identity){
  if(!identity)return;std::lock_guard<std::mutex> lock(memoryMutex);auto found=memoryBundles.find(bundle);
- if(found!=memoryBundles.end()&&found->second.bundle.handle==identity)memoryBundles.erase(found);
+ if(found!=memoryBundles.end()&&found->second.bundle.handle==identity){memoryBundles.erase(found);hasMemoryBundles.store(!memoryBundles.empty(),std::memory_order_release);}
 }
 void Unload(void* bundle,bool destroy){
  auto identity=MemoryIdentity(bundle);originalUnload(bundle,destroy);ReleasedMemory(bundle,identity);
+}
+void UnloadAll(bool destroy){
+ if(originalUnloadAll)originalUnloadAll(destroy);
+ std::lock_guard<std::mutex> lock(memoryMutex);
+ memoryBundles.clear();
+ hasMemoryBundles.store(false,std::memory_order_release);
 }
 size_t UnloadIdentity(const std::string& fileIdentity){
  if(fileIdentity.empty())return 0;std::vector<void*> bundles;
@@ -99,23 +135,37 @@ void* UnloadAsync(void* bundle,bool destroy){
 }
 void RetainMemory(void* request,const Ref& stream,std::shared_ptr<const void> owner={},std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
  auto rooted=Ref::Make(request,false);std::lock_guard<std::mutex> lock(memoryMutex);
+ memoryRequestFilter.Add(request);
  memoryRequests.emplace(request,MemoryRequest{std::move(rooted),stream,std::move(owner),std::move(view),{},
   std::move(completed),std::move(fileIdentity),std::move(handoff),std::nullopt});
+ hasMemoryRequests.store(true,std::memory_order_release);
  memoryWork=true;
 }
 void DeliverMemory(const MemoryRequest& load){
  auto request=load.request.Get();
- if(GetTickCount64()<load.handoffDeadline){
-  try{if(!load.handoff(request,load.loaded->Get()))return;}
-  catch(...){Log("[NATIVE-BUNDLE-HANDOFF-FAILED] request=%p",request);}
- }else Log("[NATIVE-BUNDLE-HANDOFF-EXPIRED] request=%p",request);
- std::lock_guard<std::mutex> lock(memoryMutex);
- auto found=memoryRequests.find(request);
- if(found!=memoryRequests.end()&&found->second.request.handle==load.request.handle&&found->second.loaded)
-  memoryRequests.erase(found);
- memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
+ void* loadedBundle=load.loaded?load.loaded->Get():nullptr;
+ try{
+  // Never forcibly Unload(loadedBundle, true) on an arbitrary wall-clock timer:
+  // DeliverSharedRequest returns true as soon as the proxy finishes, fails, is
+  // recycled, or is GC'd, and returns false ONLY while the live BundleProxy is
+  // still actively waiting on this exact AssetBundleCreateRequest (e.g. >5s load).
+  if(!load.handoff(request,loadedBundle))return;
+ }catch(...){Log("[NATIVE-BUNDLE-HANDOFF-FAILED] request=%p",request);}
+ {
+  std::lock_guard<std::mutex> lock(memoryMutex);
+  auto found=memoryRequests.find(request);
+  if(found!=memoryRequests.end()&&found->second.request.handle==load.request.handle&&found->second.loaded)
+   memoryRequests.erase(found);
+  hasMemoryRequests.store(!memoryRequests.empty(),std::memory_order_release);
+  memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
+ }
 }
+#ifndef EIEM_NATIVE_BUNDLE_API_DEFINED
 void CompleteMemory(void* request,void* bundle,bool fromGetter=false){
+#else
+void CompleteMemory(void* request,void* bundle,bool fromGetter){
+#endif
+ if(!request||!hasMemoryRequests.load(std::memory_order_acquire)||!memoryRequestFilter.MayContain(request))return;
  std::function<void(void*)> completed;
  {
   std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryRequests.find(request);if(it==memoryRequests.end()||it->second.loaded)return;
@@ -124,7 +174,9 @@ void CompleteMemory(void* request,void* bundle,bool fromGetter=false){
   if(!bundle&&load.handoff&&fromGetter)return;
   Ref bundleRef;
   if(bundle){bundleRef=Ref::Make(bundle,false);
-   memoryBundles.emplace(bundle,MemoryBundle{bundleRef,std::move(load.stream),std::move(load.owner),std::move(load.view),std::move(load.bytes),load.fileIdentity});}
+   memoryBundleFilter.Add(bundle);
+   memoryBundles.insert_or_assign(bundle,MemoryBundle{bundleRef,std::move(load.stream),std::move(load.owner),std::move(load.view),std::move(load.bytes),load.fileIdentity});
+   hasMemoryBundles.store(true,std::memory_order_release);}
   else Log("[ENTRY-RULE-LOAD-FAILED] request=%p archiveStream=1 nativeBundleNull=1",request);
   completed=std::move(load.completed);
   if(load.handoff){
@@ -134,6 +186,7 @@ void CompleteMemory(void* request,void* bundle,bool fromGetter=false){
    load.handoffDeadline=GetTickCount64()+5000;
    load.stream={};load.owner.reset();load.view.reset();load.bytes.reset();
   }else memoryRequests.erase(it);
+  hasMemoryRequests.store(!memoryRequests.empty(),std::memory_order_release);
   memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();
  }
  if(completed)try{completed(bundle);}catch(...){Log("[NATIVE-BUNDLE-COMPLETION-CALLBACK-FAILED] request=%p",request);}
@@ -152,14 +205,24 @@ void CollectMemory(){
  auto& requests=scratch.requests;auto& unloads=scratch.unloads;
  {std::lock_guard<std::mutex> lock(memoryMutex);requests.reserve(memoryRequests.size());unloads.reserve(memoryUnloads.size());
   for(const auto& item:memoryRequests)requests.push_back(item);for(const auto& item:memoryUnloads)unloads.push_back(item);}
- for(const auto& item:requests){const auto& load=item.second;auto request=load.request.Get();
-  if(load.loaded)DeliverMemory(load);
-  else if(RuntimeShapes::Scalar<unsigned char>(api.done,request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
+ for(const auto& item:requests){
+  try{
+   const auto& load=item.second;auto request=load.request.Get();
+   if(!request)continue;
+   if(load.loaded)DeliverMemory(load);
+   else if(RuntimeShapes::Scalar<unsigned char>(api.done,request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
+  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-COLLECT-GAP] request=%p reason=%s",item.first,e.what());}
+  catch(...){}
  }
- for(const auto& item:unloads)if(RuntimeShapes::Scalar<unsigned char>(api.done,item.second.request.Get())){
-  ReleasedMemory(item.second.bundle,item.second.identity);
-  std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryUnloads.find(item.first);
-  if(it!=memoryUnloads.end()&&it->second.request.handle==item.second.request.handle)memoryUnloads.erase(it);
+ for(const auto& item:unloads){
+  try{
+   if(RuntimeShapes::Scalar<unsigned char>(api.done,item.second.request.Get())){
+    ReleasedMemory(item.second.bundle,item.second.identity);
+    std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryUnloads.find(item.first);
+    if(it!=memoryUnloads.end()&&it->second.request.handle==item.second.request.handle)memoryUnloads.erase(it);
+   }
+  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-UNLOAD-GAP] request=%p reason=%s",item.first,e.what());}
+  catch(...){}
  }
  {std::lock_guard<std::mutex> lock(memoryMutex);memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();}
 }
@@ -197,7 +260,10 @@ void* SubmitStream(Ref stream,std::shared_ptr<const void> owner,uint32_t crc,boo
  // LoadFromMemory eagerly decompresses through a different game reader.
  auto result=icall?icall(stream.Get(),crc,bufferSize):RuntimeShapes::Call(asynchronous?api.streamAsync:api.stream,nullptr,args);
  if(result){if(asynchronous)RetainMemory(result,stream,std::move(owner),std::move(view),std::move(completed),std::move(fileIdentity),std::move(handoff));else{
-  auto rooted=Ref::Make(result,false);std::lock_guard<std::mutex> lock(memoryMutex);memoryBundles.emplace(result,MemoryBundle{std::move(rooted),std::move(stream),std::move(owner),std::move(view),{},std::move(fileIdentity)});
+  auto rooted=Ref::Make(result,false);std::lock_guard<std::mutex> lock(memoryMutex);
+  memoryBundleFilter.Add(result);
+  memoryBundles.emplace(result,MemoryBundle{std::move(rooted),std::move(stream),std::move(owner),std::move(view),{},std::move(fileIdentity)});
+  hasMemoryBundles.store(true,std::memory_order_release);
  }}return result;
 }
 void* LoadMemory(void* array,uint32_t crc,bool asynchronous){
@@ -206,7 +272,11 @@ void* LoadMemory(void* array,uint32_t crc,bool asynchronous){
  bool writable=false;void* constructor[]={array,&writable};RuntimeShapes::Call(api.streamCtor,stream.Get(),constructor);
  return SubmitStream(std::move(stream),{},crc,asynchronous);
 }
+#ifndef EIEM_NATIVE_BUNDLE_API_DEFINED
 void* LoadView(const std::shared_ptr<const EiemInputSpanView::View>& view,uint32_t crc,bool asynchronous,std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
+#else
+void* LoadView(const std::shared_ptr<const EiemInputSpanView::View>& view,uint32_t crc,bool asynchronous,std::function<void(void*)> completed,std::string fileIdentity,Handoff handoff){
+#endif
  Require(viewCallbacksReady&&view&&view->Size()&&api.streamClass&&api.streamCtor&&il2cpp_object_new,"compiled native view stream bindings absent");
  // The facade is an empty readable MemoryStream. A missed callback returns
  // EOF, rather than exposing fabricated native pointers or a giant allocation.
@@ -235,7 +305,7 @@ void* LoadBytes(const unsigned char* data,size_t size,std::shared_ptr<const void
 void* LoadBytes(const std::shared_ptr<const EiemNativeInput::Bytes>& bytes,uint32_t crc,bool asynchronous){
  Require(bytes!=nullptr,"rule native stream byte owner absent");auto result=LoadBytes(bytes->data(),bytes->size(),std::shared_ptr<const void>(bytes),crc,asynchronous);if(result){std::lock_guard<std::mutex> lock(memoryMutex);if(asynchronous){auto it=memoryRequests.find(result);if(it!=memoryRequests.end())it->second.bytes=bytes;}else{auto it=memoryBundles.find(result);if(it!=memoryBundles.end())it->second.bytes=bytes;}}return result;
 }
-inline uint64_t Clock() {
+uint64_t Clock() {
   LARGE_INTEGER value{};
   QueryPerformanceCounter(&value);
   return uint64_t(value.QuadPart);
@@ -274,6 +344,10 @@ void Install(void** assemblies, size_t count) {
     };
     bindUnload("UnityEngine.AssetBundle::Unload(System.Boolean)",(void*)Unload,(void**)&originalUnload);
     bindUnload("UnityEngine.AssetBundle::UnloadAsync(System.Boolean)",(void*)UnloadAsync,(void**)&originalUnloadAsync);
+    if(il2cpp_resolve_icall){
+      if(auto unloadAll=il2cpp_resolve_icall("UnityEngine.AssetBundle::UnloadAllAssetBundles(System.Boolean)"))
+        Entry::InstallAddress(unloadAll,"UnityEngine.AssetBundle::UnloadAllAssetBundles(System.Boolean)",(void*)UnloadAll,(void**)&originalUnloadAll);
+    }
     auto helpers=FindClass("UnityEngine","ManagedStreamHelpers",assemblies,count);
     viewCallbacksReady=Entry::Install(helpers,"ManagedStreamRead",{"System.Byte[]","System.Int32","System.Int32","System.IO.Stream","System.IntPtr"},"System.Void",true,(void*)StreamRead,(void**)&originalStreamRead)&&
      Entry::Install(helpers,"ManagedStreamSeek",{"System.Int64","System.UInt32","System.IO.Stream","System.IntPtr"},"System.Void",true,(void*)StreamSeek,(void**)&originalStreamSeek)&&
@@ -284,3 +358,4 @@ void Install(void** assemblies, size_t count) {
   });
 }
 } // namespace NativeBundle
+} // namespace Entry

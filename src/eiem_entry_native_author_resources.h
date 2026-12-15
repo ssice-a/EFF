@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_runtime_resource_payload.h"
 #include "eiem_entry_author_materials.h"
+namespace Entry {
 
 // Creates independent native objects through metadata-bound Unity APIs. No
 // consumer serialization, private native layout, compiler, or Bundle replay.
@@ -13,6 +14,7 @@ struct Api {
  void *textureCtor=nullptr,*textureCtor6=nullptr,*textureRaw=nullptr,*textureApply=nullptr,*filter=nullptr,*wrap=nullptr,*aniso=nullptr,*bias=nullptr;
  void *attributeCount=nullptr,*attribute=nullptr,*textureWidth=nullptr,*textureHeight=nullptr,*textureMips=nullptr;
 } api;
+#ifndef EIEM_NATIVE_AUTHOR_BOUNDS_DEFINED
 inline void* InheritedMethod(void* klass,const char* name,std::initializer_list<const char*> parameters,const char* returns){
  for(auto current=klass;current;current=il2cpp_class_get_parent(current))if(auto method=Exact(current,name,parameters,returns,false))return method;
  return nullptr;
@@ -21,6 +23,7 @@ inline void* LocalBoundsSetter(void* klass){
  auto method=InheritedMethod(klass,"set_localBounds",{"UnityEngine.Bounds"},"System.Void");
  return method?method:InheritedMethod(klass,"set_localBounds_Injected",{"UnityEngine.Bounds&"},"System.Void");
 }
+#endif
 inline void DescribeAvailableMethods(){
  const std::set<std::string> names={".ctor","SetIndices","SetIndicesImpl","set_subMeshCount","set_indexFormat","set_bounds","set_bindposes","AddBlendShapeFrame","get_vertexAttributeCount","GetVertexAttribute","LoadRawTextureData","LoadRawTextureDataImpl","Apply","ApplyImpl","SetTexture","HasProperty"};
  for(auto klass:{api.meshClass,api.textureClass,AuthorMaterials::api.klass}){if(!klass)continue;void* iterator=nullptr;while(auto m=il2cpp_class_get_methods(klass,&iterator)){auto name=il2cpp_method_get_name(m);if(!name||!names.count(name))continue;std::string signature=il2cpp_class_get_name(klass);signature+="::";signature+=name;signature+='(';auto count=il2cpp_method_get_param_count(m);for(uint32_t i=0;i<count;++i){if(i)signature+=',';signature+=StartupDependencies::TypeName(il2cpp_method_get_param(m,i));}signature+=")->";signature+=StartupDependencies::TypeName(il2cpp_method_get_return_type(m));Log("[MESH-NATIVE-AVAILABLE-API] signature=%s",signature.c_str());}}
@@ -104,3 +107,4 @@ inline Ref CreateTexture(const Payload::Texture& data,const std::string& name){
  Require(Scalar<int>(api.textureWidth,object)==width&&Scalar<int>(api.textureHeight,object)==height&&Scalar<int>(api.textureMips,object)==mips,"created Texture dimensions/mips differ");owned.accepted=true;return owned.object;
 }
 } // namespace NativeAuthorResources
+} // namespace Entry

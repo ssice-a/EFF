@@ -14,6 +14,11 @@ inline bool SameInput(const EiemNativeStandaloneInput::Input& left,const EiemNat
     left.asset==right.asset&&left.origin==right.origin&&left.dependencies==right.dependencies&&left.view&&right.view&&
     (left.view==right.view||EiemInputSpanView::SameBytes(*left.view,*right.view));
 }
+inline bool SameTexture(const EiemDemandAuthorResources::Texture& left,const EiemDemandAuthorResources::Texture& right){
+  return left.cab==right.cab&&left.id==right.id&&
+    ((!left.contentHash.empty()&&left.contentHash==right.contentHash)||
+     (left.input&&right.input&&(left.input==right.input||EiemInputSpanView::SameBytes(*left.input,*right.input))));
+}
 struct Use {
   RendererMaterialKey key;
   std::string material;
@@ -37,7 +42,9 @@ inline std::optional<int32_t> LegacyShadowQueue(int32_t editedQueue,int32_t sour
 }
 inline std::vector<Use> CollectUses(const N::Author& author,const RendererTargetMatches& matches,
     EiemNativeEditTransaction::Member* transaction=nullptr,const MatchMaterial& matchMaterial={},
-    const EiemMaterialSwitch::Consumers* switches=nullptr) {
+    const EiemMaterialSwitch::Consumers* switches=nullptr,bool allowLazyParts=false,
+    std::set<RendererMaterialKey>* lazyPartsOut=nullptr,
+    const std::function<bool(const std::string&,const Part&)>& isInitiallyVisible={}) {
   std::vector<Use> result;
   for(const auto& consumer:matches.consumers){
     const EiemMaterialSwitch::Assembly* switchGroup=nullptr;
@@ -49,6 +56,9 @@ inline std::vector<Use> CollectUses(const N::Author& author,const RendererTarget
     Require(ruleId!=author.package.targetIndex.end(),"native Material consumer target has no author rule: "+identity->second.path+" / "+identity->second.asset);
     auto rule=author.package.rules.find(ruleId->second);
     Require(rule!=author.package.rules.end(),"native Material consumer author rule is absent: "+ruleId->second);
+    const EiemMaterialSwitch::Assembly* targetSwitchPlan=nullptr;
+    if(auto sp=author.materialSwitches.find(identity->second);sp!=author.materialSwitches.end())
+      targetSwitchPlan=&sp->second;
     std::optional<bool> shadowsOnly;
     std::optional<std::vector<NativeReference>> slots;
     auto sourceSlot=[&](unsigned slot){
@@ -81,6 +91,20 @@ inline std::vector<Use> CollectUses(const N::Author& author,const RendererTarget
         if(binding!=declaration.materialBindings.end()){
           const auto slot=sourceSlot(declaration.materialSlot);
           if(!slot.second||!matchMaterial||!matchMaterial(slot,binding->second))continue;
+        }
+      }
+      // Defer ONLY initially-hidden conditional Parts (and hidden ShadowsOnly
+      // MaterialSwitch parts) to on-demand async loading so hidden alternate outfits
+      // consume 0 bytes of texture VRAM at spawn, while every initially-visible Part
+      // is baked eagerly into the Prefab's m_Materials[0] before deserialize.
+      const bool shadowSwitchLeak=shadowsOnly.value_or(false)&&targetSwitchPlan&&
+        targetSwitchPlan->parts.count(part)&&(scope==MaterialScope::Legacy||scope==MaterialScope::All);
+      if(allowLazyParts&&lazyPartsOut&&
+         (shadowSwitchLeak||EiemMaterialSwitch::IsLazyMaterialPart(author.package,part,declaration))){
+        if(!(isInitiallyVisible&&isInitiallyVisible(part,declaration))&&
+           (!transaction||sourceSlot(declaration.materialSlot).second)){
+          lazyPartsOut->emplace(consumer.renderer,part);
+          continue;
         }
       }
       const bool needsShadowQueue=shadowsOnly.value_or(false)&&
@@ -135,7 +159,7 @@ inline Shared PrepareShared(const N::Author& author,const std::vector<Use>& uses
       const NativeReference dependency{texture->cab,texture->id};
       if(!texture->input||!input.dependencies.count(dependency))continue;
       auto inserted=result.textures.inputs.emplace(texture->cab,texture);
-      Require(inserted.second||inserted.first->second==texture,"native author Texture CAB collision");
+      Require(inserted.second||inserted.first->second==texture||SameTexture(*inserted.first->second,*texture),"native author Texture CAB collision");
       result.textures.references.emplace(texture->cab+":"+std::to_string(texture->id),dependency);
     }
   }
@@ -147,7 +171,7 @@ inline void Merge(Shared& destination,Shared source) {
   for(auto& row:source.inputs){auto prior=destination.inputs.find(row.first);if(prior==destination.inputs.end())destination.inputs.emplace(row.first,row.second);
     else Require(SameInput(prior->second,row.second),"native Material CAB collision across dependency groups");}
   for(auto& row:source.textures.references){auto prior=destination.textures.references.emplace(row.first,row.second);Require(prior.second||prior.first->second==row.second,"native Texture id resolves to multiple CAB/PathID pairs");}
-  for(auto& row:source.textures.inputs){auto prior=destination.textures.inputs.emplace(row.first,row.second);Require(prior.second||prior.first->second==row.second,"native author Texture CAB collision across dependency groups");}
+  for(auto& row:source.textures.inputs){auto prior=destination.textures.inputs.emplace(row.first,row.second);Require(prior.second||prior.first->second==row.second||SameTexture(*prior.first->second,*row.second),"native author Texture CAB collision across dependency groups");}
   for(auto& row:source.closures){auto prior=destination.closures.emplace(row.first,row.second);Require(prior.second||prior.first->second==row.second,"native Material closure differs across dependency groups");}
   destination.variants+=source.variants;destination.cacheHits+=source.cacheHits;
 }

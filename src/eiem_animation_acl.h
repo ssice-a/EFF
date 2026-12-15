@@ -2,6 +2,16 @@
 #include "eiem_animation_samples.h"
 #include "eiem_runtime_author_directory.h"
 
+namespace EiemAnimationAcl {
+inline constexpr char Format[] = "EFF_ANIMATION_ACL/1";
+inline constexpr size_t MaxValues = 32 * 1024 * 1024;
+inline constexpr size_t MaxFile = 64 * 1024 * 1024;
+#if defined(EIEM_SPLIT_TU_BUILD) && !defined(EIEM_IMPL_AUDIO_ANIM_MATH)
+EiemAnimationSamples::Data Decode(EiemRuntimeAuthorDirectory::Reader& reader);
+}
+#else
+}
+
 #pragma warning(push, 0)
 #include <acl/core/ansi_allocator.h>
 #include <acl/core/variable_bit_rates.h>
@@ -12,10 +22,6 @@ namespace EiemAnimationAcl {
 using namespace EiemDirectory;
 namespace D = EiemRuntimeAuthorDirectory;
 using acl::acl_impl::k_bit_rate_num_bits;
-
-inline constexpr char Format[] = "EFF_ANIMATION_ACL/1";
-inline constexpr size_t MaxValues = 32 * 1024 * 1024;
-inline constexpr size_t MaxFile = 64 * 1024 * 1024;
 
 inline void CheckDimensions(size_t bones, size_t scalars, size_t frames) {
  Require(bones <= 16384 && scalars <= 65535 && (bones || scalars) && frames >= 2 &&
@@ -185,7 +191,11 @@ inline void DecodeBuffer(const Buffer& buffer, size_t frames, Writer& writer) {
  }
 }
 
+#if defined(EIEM_SPLIT_TU_BUILD)
+EiemAnimationSamples::Data Decode(D::Reader& reader) {
+#else
 inline EiemAnimationSamples::Data Decode(D::Reader& reader) {
+#endif
  const auto frames = reader.N();
  const auto scalar = reader.N();
  const auto bone = reader.N();
@@ -214,3 +224,4 @@ inline EiemAnimationSamples::Data Decode(D::Reader& reader) {
  return result;
 }
 }
+#endif

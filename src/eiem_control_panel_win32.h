@@ -45,8 +45,22 @@ class Window {
   const Snapshot::Playback& Playback(const std::string& id) const {
     return PlaybackFor(*view,playbackUpdate.get(),id);
   }
-  const Snapshot::StageClocks& GroupClocks() const {
-    return playbackUpdate&&playbackUpdate->groups?*playbackUpdate->groups:view->stageGroupClocks;
+  EiemAnim::SessionClockSnapshot SessionClock(const EiemAnim::AnimSession& session) const {
+    if(playbackUpdate&&playbackUpdate->stageSessionClocks){
+      if(auto it=playbackUpdate->stageSessionClocks->find(session.id);it!=playbackUpdate->stageSessionClocks->end())
+        return it->second;
+    }
+    const EiemAnim::AnimSession* eff=&session;
+    if(session.syncMaster&&view){
+      if(auto it=view->stageSessions.find(*session.syncMaster);it!=view->stageSessions.end())
+        eff=&it->second;
+    }
+    return {eff->timelineId,eff->clock.time,eff->clock.duration,eff->clock.speed,eff->clock.paused};
+  }
+  const EiemAnim::StagePackagePrefs* StagePrefs(const std::string& pkgId) const noexcept {
+    if(!view)return nullptr;
+    auto it=view->stagePrefs.find(pkgId);
+    return it==view->stagePrefs.end()?nullptr:&it->second;
   }
   std::weak_ptr<const std::vector<EiemDirectory::Package>> shapeVisibilityGraph;
   std::map<std::string,std::set<std::string>> shapeVisibility;
@@ -88,7 +102,12 @@ class Window {
   char appearanceFilter[128]{};
   char parameterFilter[128]{};
   char actionSelectorFilter[96]{};
+  std::string actionSelectorPackFilter;
+  std::map<EiemAnim::AnimSessionId,std::string> groupCollectionFilter;
   char stageTimelineFilter[96]{};
+  std::map<EiemAnim::AnimSessionId,bool> groupCardOpen;
+  std::map<EiemAnim::StageKey,uint64_t> lastAutoFillDraftRev;
+  std::map<std::string,std::array<char,96>> pickerFilters;
   bool onlyLiveCharacters=false;
   int effectsFilterMode=0;
   bool effectsIncludeBundled=false;
@@ -187,30 +206,26 @@ class Window {
     }
     ImGui::LoadIniSettingsFromMemory(data.data(),data.size());
     customState.RememberLoadedWindowSettings();
-    if(hasSavedAudioMixMode)store.Submit({0,0,Action::AudioMixMode,{},"init",double(savedAudioMixMode)});
-    if(hasSavedAudioMaxDist)store.Submit({0,0,Action::AudioMaxDist,{},"init",savedAudioMaxDist});
-    if(hasSavedStandInCloth)store.Submit({0,0,Action::StageStandInClothToggle,{},"init",savedStandInCloth?1.0:0.0});
+    auto submitInit=[&](Action act,double val){
+      Command cmd;
+      cmd.action=act;
+      cmd.value=val;
+      cmd.isInit=true;
+      store.Submit(std::move(cmd));
+    };
+    if(hasSavedAudioMixMode)submitInit(Action::AudioMixMode,double(savedAudioMixMode));
+    if(hasSavedAudioMaxDist)submitInit(Action::AudioMaxDist,savedAudioMaxDist);
+    if(hasSavedStandInCloth)submitInit(Action::StageStandInClothToggle,savedStandInCloth?1.0:0.0);
     store.Report("stage=gui-settings-loaded bytes="+std::to_string(data.size()));
   }
   void SaveGuiSettings(){
     if(!gui||store.guiSettingsPath.empty())return;
     ImGui::GetIO().WantSaveIniSettings=false;
     saveLayoutAt=0;
-    std::filesystem::path temporary;
     try{
-      temporary=store.guiSettingsPath;
-      temporary+=L".tmp-"+std::to_wstring(GetCurrentProcessId());
       size_t size=0;const char* data=ImGui::SaveIniSettingsToMemory(&size);
-      {
-        std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
-        output.write(data,static_cast<std::streamsize>(size));output.flush();
-        if(!output)throw std::runtime_error("temporary settings write failed");
-      }
-      if(!MoveFileExW(temporary.c_str(),store.guiSettingsPath.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("settings replace failed win32="+std::to_string(GetLastError()));
+      EiemFileIo::WriteTextAtomic(store.guiSettingsPath, std::string_view(data ? data : "", size));
     }catch(const std::exception& error){
-      std::error_code ignored;
-      if(!temporary.empty())std::filesystem::remove(temporary,ignored);
       store.Report(std::string("stage=gui-settings-save reason=")+error.what());
     }
   }
@@ -279,7 +294,29 @@ class Window {
   }
   bool Send(Action action,const std::string& package,const std::string& name={},double value=0) {
     if(!view)return false;
-    if(store.Submit({view->revision,view->scope,action,package,name,value}))return true;
+    Command cmd;
+    cmd.revision=view->revision;
+    cmd.scope=view->scope;
+    cmd.action=action;
+    cmd.package=package;
+    cmd.name=name;
+    cmd.value=value;
+    if(store.Submit(std::move(cmd)))return true;
+    QueueFull(insQueueNoticeUntil,"insMod=",package);
+    return false;
+  }
+  bool SendPayload(Action action,EiemAnim::CommandPayload payload,const std::string& package={},
+                   const std::string& name={},double value=0) {
+    if(!view)return false;
+    Command cmd;
+    cmd.revision=view->revision;
+    cmd.scope=view->scope;
+    cmd.action=action;
+    cmd.package=package;
+    cmd.name=name;
+    cmd.value=value;
+    cmd.payload=std::move(payload);
+    if(store.Submit(std::move(cmd)))return true;
     QueueFull(insQueueNoticeUntil,"insMod=",package);
     return false;
   }
@@ -505,8 +542,9 @@ class Window {
   }
   void Parameter(const EiemDirectory::Package& p,const EiemControlProgram::Parameter& d,const std::string& type,const std::string& label){
     double actual=Playback(p.id).effective.at(d.variable);
-    double value=d.computed?actual:view->values.at(p.id).at(d.variable);
-    ImGui::BeginDisabled(bool(d.computed));bool changed=false;
+    const bool readOnly=d.IsReadOnly();
+    double value=readOnly?actual:view->values.at(p.id).at(d.variable);
+    ImGui::BeginDisabled(readOnly);bool changed=false;
     if(type=="checkbox"||(type.empty()&&d.type==EiemControlProgram::Type::Boolean)){bool b=value!=0;changed=CheckboxWrapped(d.variable.c_str(),label.c_str(),&b);value=b?1:0;}
     else if(type=="number"){ImGui::TextWrapped("%s",label.c_str());ImGui::SetNextItemWidth(-1);changed=ImGui::InputDouble("##value",&value,0,0,"%.6g");}
     else changed=SliderWithNumber(label.c_str(),value,d.softMin,d.softMax,"%.4g",Action::Value,p.id,d.variable);
@@ -521,6 +559,7 @@ class Window {
       ImGui::Text(Localized(u8"设定值: %.6g","Set value: %.6g"),view->values.at(p.id).at(d.variable));
       ImGui::Text(Localized(u8"生效值: %.6g","Effective value: %.6g"),actual);
       if(d.computed)ImGui::TextUnformatted(Localized(u8"由表达式计算（只读）","Computed from an expression (read-only)"));
+      else if(d.springDriven)ImGui::TextUnformatted(Localized(u8"由弹簧物理驱动（只读）","Driven by [Spring] dynamics (read-only)"));
       else {
         const auto& animation=Playback(p.id).clips;
         for(const auto& clip:p.shapeAnimations)
@@ -531,42 +570,47 @@ class Window {
       ImGui::PopTextWrapPos();
       ImGui::EndTooltip();
     }
-    if(d.computed||actual!=view->values.at(p.id).at(d.variable)){
+    if(readOnly||actual!=view->values.at(p.id).at(d.variable)){
       char effBuf[160];
       std::snprintf(effBuf,sizeof(effBuf),Localized(u8"生效值: %.6g%s","Effective value: %.6g%s"),actual,
-        d.computed?Localized(u8"（表达式）"," (expression)"):Localized(u8"（动画）"," (animation)"));
+        d.computed?Localized(u8"（表达式）"," (expression)"):(d.springDriven?Localized(u8"（弹簧）"," (spring)"):Localized(u8"（动画）"," (animation)")));
       TextDisabledWrapped(effBuf);
     }
   }
   int StageRuntimeMode(const EiemDirectory::Package& p,const std::string& stageId) const {
-    if(auto it=view->stageMode.find(p.id);it!=view->stageMode.end())
-      return it->second==1?1:0;
+    if(const auto* pr=StagePrefs(p.id);pr&&pr->hasModeOverride)
+      return pr->nextGroupMode==EiemAnim::StageMode::Free?1:0;
+    if(view&&view->stageGlobal.defaultStageMode==EiemAnim::StageMode::Free)return 1;
     if(p.program&&!stageId.empty()){
       if(auto st=p.program->stages.find(stageId);st!=p.program->stages.end())
         return st->second.mode==EiemControlProgram::Program::Stage::Mode::Free?1:0;
     }
     return 0;
   }
-  bool StageAllowsTransform(const EiemDirectory::Package& p,const std::string& stageId) const {
-    const bool isReplace=(StageRuntimeMode(p,stageId)==0);
-    if(p.program&&!stageId.empty()){
-      if(auto st=p.program->stages.find(stageId);st!=p.program->stages.end())
+  bool SessionAllowsTransform(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session) const {
+    if(!session.stage)return false;
+    const bool isReplace=(session.stage->mode==EiemAnim::StageMode::Replace);
+    if(p.program){
+      if(auto st=p.program->stages.find(session.stage->stageId);st!=p.program->stages.end())
         return st->second.EffectiveAllowTransform(isReplace);
     }
     return !isReplace;
   }
-  void DrawGroupReplaceStatus(const EiemDirectory::Package& p,const std::string& stageId,
-                              const std::string& vStageKey,bool playing){
-    if(StageRuntimeMode(p,stageId)!=0)return;
-    auto waitIt=view->stageWaitingForLead.find({p.id,vStageKey});
-    if(waitIt!=view->stageWaitingForLead.end()&&waitIt->second){
+  bool SlotDefaultVisible(const EiemDirectory::Package& p,const EiemControlProgram::Program::ActorSlot& slotDef) const {
+    if(!slotDef.visible)return true;
+    try{return slotDef.visible->Evaluate(Playback(p.id).effective)!=0.0;}
+    catch(...){return true;}
+  }
+  void DrawSessionReplaceStatus(const EiemAnim::AnimSession& session){
+    if(!session.stage||session.stage->mode!=EiemAnim::StageMode::Replace)return;
+    if(session.stage->waitingForLead){
       TextColoredWrapped(ImVec4(1.0f,0.78f,0.30f,1.0f),Localized(
-          u8"等待主角色入场：当前场景未找到所选主角色，请切换为带 [在场] 标记的角色，或切换至自由模式。",
-          "Waiting for lead character: selected main actor is not in the current scene; pick a [Live] actor or switch to Free Mode."));
-    }else if(playing&&waitIt!=view->stageWaitingForLead.end()){
+          u8"等待目标入场：当前场景未命中该角色（支持主控/小队/NPC/剧情/UI，角色加载或入场后将自动原位替换），也可切换至自由模式。",
+          "Waiting for target: actor not yet in scene (auto-replaces Squad/World/NPC/Story/UI on hit), or switch to Free Mode."));
+    }else{
       TextColoredWrapped(ImVec4(0.45f,0.92f,0.58f,1.0f),Localized(
-          u8"已命中在场主角色（原位替换播放中）",
-          "Live lead matched (in-place replace active)"));
+          u8"已命中在场目标（主控/NPC/UI 同步原位替换播放中）",
+          "Target matched (live World/NPC/UI in-place replace active)"));
     }
   }
   void DrawStageModeSelector(const EiemDirectory::Package& p,const std::string& stageId){
@@ -580,23 +624,20 @@ class Window {
     FlowSameLine(CalcRadioWidth(freeLbl));
     if(ImGui::RadioButton(freeLbl,mode==1))nextMode=1;
     Item(Action::StageModeSet,p.id,"free");
-    if(nextMode!=mode)Send(Action::StageModeSet,p.id,stageId,double(nextMode));
+    if(nextMode!=mode){
+      const auto m=nextMode==1?EiemAnim::StageMode::Free:EiemAnim::StageMode::Replace;
+      SendPayload(Action::StageModeSet,EiemAnim::CmdStageModeSet{m},p.id,stageId,double(nextMode));
+    }
     if(mode==0){
       TextDisabledWrapped(Localized(
-          u8"替换模式：命中场景中主槽角色后原地替换并跟随移动；主角色不在场景时不播放。",
-          "Replace Mode: replaces & follows the live main-slot character; stays idle when the lead is absent."));
-      auto waitIt=view->stageWaitingForLead.find({p.id,stageId});
-      if(waitIt!=view->stageWaitingForLead.end()&&waitIt->second){
-        TextColoredWrapped(ImVec4(1.0f,0.78f,0.30f,1.0f),Localized(
-            u8"等待主角色入场：主槽角色未在当前场景中，入场后将自动开始替换播放。",
-            "Waiting for lead character: main-slot actor is not in the current scene; playback will start once present."));
-      }
+          u8"下一组使用替换模式：命中在场主角色后原位替换并跟随移动（修改此处不影响下方正在播放的组）。",
+          "Next group uses Replace Mode: replaces & follows live lead (changing this never affects active groups)."));
     }else{
       TextDisabledWrapped(Localized(
-          u8"自由模式：独立生成自由舞台与多组播放，不跟随主角色，可用 3D 拖动/旋转环任意摆放。",
-          "Free Mode: spawns independent playback groups without following the main character; move/rotate freely with the 3D gizmo."));
+          u8"下一组使用自由模式：独立生成自由舞台并开启 3D 轴向/旋转环摆位（修改此处不影响下方正在播放的组）。",
+          "Next group uses Free Mode: spawns independent actors with 3D gizmo placement (never affects active groups)."));
     }
-    bool standInCloth=view->stageStandInClothEnabled;
+    bool standInCloth=view->stageGlobal.standInClothEnabled;
     if(CheckboxWrapped("standin_cloth",Localized(u8"启用替身布料物理（4~7人编舞关闭可提帧）","Enable Stand-In Cloth Physics (disable for 4-7+ actor FPS)"),&standInCloth)){
       savedStandInCloth=standInCloth;hasSavedStandInCloth=true;saveLayoutAt=GetTickCount64()+500;
       Send(Action::StageStandInClothToggle,{},{},standInCloth?1.0:0.0);
@@ -627,13 +668,16 @@ class Window {
     }
     return false;
   }
-  void DrawStageGroupTransformControls(const EiemDirectory::Package& p,const std::string& stageId,int groupId){
-    if(!StageAllowsTransform(p,stageId))return;
-    const std::string vStageKey=groupId<=0?stageId:(stageId+"#g"+std::to_string(groupId));
-    const std::pair<std::string,std::string> key{p.id,vStageKey};
-    StageGroupTransform tf;
-    if(auto it=view->stageGroupTransforms.find(key);it!=view->stageGroupTransforms.end())tf=it->second;
-    const bool freeActive=(view->stageFreeMoveTarget==key);
+  void DrawStageSessionTransformControls(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session){
+    if(!session.stage||!SessionAllowsTransform(p,session))return;
+    const auto sid=session.id;
+    const std::string sidTag="s"+std::to_string(sid.value);
+    const auto tf=session.stage->transform;
+    const bool freeActive=(view->stageGlobal.gizmoTarget&&*view->stageGlobal.gizmoTarget==sid);
+    using Op=EiemAnim::StageTransformOp;
+    auto sendTf=[&](Op op,double v){
+      SendPayload(Action::StageSessionTransformSet,EiemAnim::CmdStageTransform{sid,op,v},p.id,sidTag,v);
+    };
     ImGui::PushID("group_tf");
     char hdr[112];
     if(freeActive)
@@ -642,102 +686,91 @@ class Window {
       std::snprintf(hdr,sizeof(hdr),"%s",Localized(u8"微调位置与朝向###tf_hdr","Fine-Tune Position & Rotation###tf_hdr"));
     if(ImGui::TreeNode(hdr)){
       bool wantFree=freeActive;
-      if(CheckboxWrapped("free_move",Localized(u8"开启 3D 鼠标拖动与旋转环（自适应地形）","Enable 3D Mouse Drag & Yaw Ring (Terrain Snap)"),&wantFree))
-        Send(Action::StageFreeMoveToggle,p.id,vStageKey,wantFree?1.0:0.0);
-      Item(Action::StageFreeMoveToggle,p.id,vStageKey);
+      if(CheckboxWrapped("free_move",Localized(u8"开启 3D 轴向与旋转环（自适应地形）","Enable 3D Axes & Yaw Ring (Terrain Snap)"),&wantFree))
+        SendPayload(Action::StageFreeMoveToggle,EiemAnim::CmdStageSessionToggle{sid,wantFree},p.id,sidTag,wantFree?1.0:0.0);
+      Item(Action::StageFreeMoveToggle,p.id,sidTag);
       if(TooltipHovered())
         WrappedTooltip(Localized(
-            u8"像游戏拍照模式一样操作：\n• 鼠标左键拖动角色/圆环内部：在地面自由平移并自动贴合地形高度\n• 鼠标左键拖动脚底圆环：旋转整组朝向\n• 鼠标右键短按或 Esc：退出拖动模式（按住右键可正常转游戏镜头）\n• 键盘备用：方向键/IJKL平移 · U/O旋转 · PgUp/PgDn升降 · Home移至镜头前 · End重置",
-            "Photo-Mode style 3D manipulation:\n• Left-drag character / inside ring: move with automatic terrain height snap\n• Left-drag ground ring: rotate group yaw\n• Short right-click or Esc: exit gizmo (hold RMB to orbit camera)\n• Keyboard fallback: Arrows/IJKL move, U/O rotate, PgUp/PgDn height, Home front, End reset"));
+            u8"3D 舞台精确摆放操作：\n• 鼠标左键拖红(X)/蓝(Z)轴：沿单轴平移（贴地保持当前离地高度）\n• 鼠标左键拖绿(Y)轴：自由垂直升降（支持摆放到高台/台阶/空中）\n• 鼠标左键拖角色/中心圆环内：贴地自由平移\n• 鼠标左键拖脚底发光圆环：旋转整组朝向\n• 短按右键 / Enter / Esc：确认退出（按住右键可正常转游戏镜头）\n• 键盘备用：方向键/IJKL平移 · U/O旋转 · PgUp/PgDn升降 · Home移至镜头前 · End重置",
+            "3D Stage Placement Gizmo:\n• Left-drag Red(X)/Blue(Z) axes: single-axis slide (terrain-adaptive)\n• Left-drag Green(Y) axis: free vertical lift/lower\n• Left-drag actor / center ring: ground-snapped free move\n• Left-drag ground ring: rotate group yaw\n• Short RMB / Enter / Esc: confirm & exit (hold RMB to orbit camera)\n• Keyboard fallback: Arrows/IJKL move, U/O rotate, PgUp/PgDn height, Home front, End reset"));
 
       const char* bFwd=Localized(u8"↑前","Fwd");
       const char* bBack=Localized(u8"↓后","Back");
       const char* bLeft=Localized(u8"←左","Left");
       const char* bRight=Localized(u8"→右","Right");
+      const char* bGround=Localized(u8"贴地","Snap Ground");
       const char* bFront=Localized(u8"移至镜头前","Snap Front");
       const char* bReset=Localized(u8"重置","Reset");
-      if(ImGui::SmallButton(bFwd))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|nudge_fwd",0.25);
+      if(ImGui::SmallButton(bFwd))sendTf(Op::NudgeForward,0.25);
       FlowSameLine(CalcButtonWidth(bBack,true));
-      if(ImGui::SmallButton(bBack))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|nudge_fwd",-0.25);
+      if(ImGui::SmallButton(bBack))sendTf(Op::NudgeForward,-0.25);
       FlowSameLine(CalcButtonWidth(bLeft,true));
-      if(ImGui::SmallButton(bLeft))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|nudge_right",-0.25);
+      if(ImGui::SmallButton(bLeft))sendTf(Op::NudgeRight,-0.25);
       FlowSameLine(CalcButtonWidth(bRight,true));
-      if(ImGui::SmallButton(bRight))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|nudge_right",0.25);
+      if(ImGui::SmallButton(bRight))sendTf(Op::NudgeRight,0.25);
+      FlowSameLine(CalcButtonWidth(bGround,true));
+      if(ImGui::SmallButton(bGround))sendTf(Op::SnapGround,0.0);
       FlowSameLine(CalcButtonWidth(bFront,true));
-      if(ImGui::SmallButton(bFront))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|front",2.6);
+      if(ImGui::SmallButton(bFront))sendTf(Op::SnapFront,2.6);
       FlowSameLine(CalcButtonWidth(bReset,true));
-      if(ImGui::SmallButton(bReset))Send(Action::StageGroupTransformSet,p.id,vStageKey+"|reset",0.0);
+      if(ImGui::SmallButton(bReset))sendTf(Op::Reset,0.0);
 
       double yaw=tf.yawDeg;
       ImGui::PushID("tf_yaw");
       if(SliderWithNumber(Localized(u8"朝向旋转 (°)","Rotation Yaw (°)"),yaw,-180.0,180.0,"%.1f°",
-                          Action::StageGroupTransformSet,p.id,vStageKey+"|yaw"))
-        Send(Action::StageGroupTransformSet,p.id,vStageKey+"|yaw",yaw);
+                          Action::StageSessionTransformSet,p.id,sidTag+"_yaw"))
+        sendTf(Op::SetYaw,yaw);
       ImGui::PopID();
 
       double dy=tf.dy;
       ImGui::PushID("tf_dy");
       if(SliderWithNumber(Localized(u8"高度偏移 Y (m)","Height Y (m)"),dy,-2.0,5.0,"%.2f m",
-                          Action::StageGroupTransformSet,p.id,vStageKey+"|dy"))
-        Send(Action::StageGroupTransformSet,p.id,vStageKey+"|dy",dy);
+                          Action::StageSessionTransformSet,p.id,sidTag+"_dy"))
+        sendTf(Op::SetDy,dy);
       ImGui::PopID();
 
       double dx=tf.dx, dz=tf.dz;
       ImGui::PushID("tf_dx");
       if(SliderWithNumber(Localized(u8"水平偏移 X (m)","Offset X (m)"),dx,-15.0,15.0,"%.2f m",
-                          Action::StageGroupTransformSet,p.id,vStageKey+"|dx"))
-        Send(Action::StageGroupTransformSet,p.id,vStageKey+"|dx",dx);
+                          Action::StageSessionTransformSet,p.id,sidTag+"_dx"))
+        sendTf(Op::SetDx,dx);
       ImGui::PopID();
       ImGui::PushID("tf_dz");
       if(SliderWithNumber(Localized(u8"水平偏移 Z (m)","Offset Z (m)"),dz,-15.0,15.0,"%.2f m",
-                          Action::StageGroupTransformSet,p.id,vStageKey+"|dz"))
-        Send(Action::StageGroupTransformSet,p.id,vStageKey+"|dz",dz);
+                          Action::StageSessionTransformSet,p.id,sidTag+"_dz"))
+        sendTf(Op::SetDz,dz);
       ImGui::PopID();
 
       ImGui::TreePop();
     }
     ImGui::PopID();
   }
-  void DrawActorPicker(const EiemDirectory::Package& p,const std::string& slotId,
-                       const std::string& label,const std::string& description={},
-                       bool isDraft=false,const std::string& draftStageId={}){
+  template<typename EmitFn>
+  void DrawActorPickerCore(const EiemDirectory::Package& p,const std::string& baseSlotId,
+                           const std::string& pickerKey,const std::string& currentSrc,
+                           const std::string& rigProfileBadge,bool isDraft,
+                           Action assignAct,const std::string& itemTag,
+                           const std::string& label,const std::string& description,
+                           EmitFn&& emitAssign){
     const auto& program=*p.program;
-    const auto hashPos=slotId.find('#');
-    const std::string baseSlotId=hashPos==std::string::npos?slotId:slotId.substr(0,hashPos);
-    const std::pair<std::string,std::string> slotKey=isDraft
-        ?std::make_pair(p.id,draftStageId+"|"+baseSlotId)
-        :std::make_pair(p.id,slotId);
-    const std::pair<std::string,std::string> baseKey{p.id,baseSlotId};
     const auto slotDefIt=program.actorSlots.find(baseSlotId);
     const std::string defaultSrc=slotDefIt!=program.actorSlots.end()?slotDefIt->second.defaultSource:std::string{};
     const bool allowSquad=slotDefIt!=program.actorSlots.end()&&slotDefIt->second.allowSquad;
     const bool allowGame=slotDefIt!=program.actorSlots.end()&&slotDefIt->second.allowGame;
     const auto* namesMap=(view&&view->displayNames)?view->displayNames.get():nullptr;
-    std::string currentSrc;
-    if(isDraft){
-      auto selIt=view->stageDraftSlotSelection.find(slotKey);
-      if(selIt!=view->stageDraftSlotSelection.end())currentSrc=selIt->second;
-    }else{
-      auto selIt=view->stageSlotSelection.find(slotKey);
-      currentSrc=selIt!=view->stageSlotSelection.end()?selIt->second:defaultSrc;
-    }
+
     const std::vector<StageActorChoice>* perSlotChoices=nullptr;
-    if(!isDraft){
-      if(auto cIt=view->stageSlotChoices.find(slotKey);cIt!=view->stageSlotChoices.end()&&!cIt->second.empty()){
-        perSlotChoices=&cIt->second;
-      }else if(baseKey!=slotKey&&view->stageSlotChoices.count(baseKey)&&!view->stageSlotChoices.at(baseKey).empty()){
-        perSlotChoices=&view->stageSlotChoices.at(baseKey);
-      }
-    }else if(auto cIt=view->stageSlotChoices.find(baseKey);cIt!=view->stageSlotChoices.end()&&!cIt->second.empty()){
+    if(auto cIt=view->stageChoices.perSlotOverrides.find({p.id,baseSlotId});
+       cIt!=view->stageChoices.perSlotOverrides.end()&&!cIt->second.empty()){
       perSlotChoices=&cIt->second;
     }
-    const auto* globalSquad=(!perSlotChoices&&allowSquad&&view->globalStageSquadChoices)?view->globalStageSquadChoices.get():nullptr;
-    const auto* globalGame=(!perSlotChoices&&allowGame&&view->globalStageGameChoices)?view->globalStageGameChoices.get():nullptr;
+    const auto* globalSquad=(!perSlotChoices&&allowSquad&&view->stageChoices.squadChoices)?view->stageChoices.squadChoices.get():nullptr;
+    const auto* globalGame=(!perSlotChoices&&allowGame&&view->stageChoices.gameChoices)?view->stageChoices.gameChoices.get():nullptr;
 
     auto findPreview=[&]()->std::string{
       if(currentSrc.empty()){
-        return isDraft?std::string(Localized(u8"自动分配（未占用角色）","Auto-pick (unused actor)"))
-                      :std::string(Localized(u8"选择干员","Select operator"));
+        return isDraft?std::string(Localized(u8"自动分配","Auto-pick"))
+                      :std::string(Localized(u8"选择角色","Select actor"));
       }
       if(currentSrc=="none"||currentSrc=="hidden")return std::string(Localized(u8"隐藏","Hidden"));
       if(perSlotChoices){
@@ -751,28 +784,22 @@ class Window {
       return currentSrc;
     };
     std::string preview=findPreview();
-    if(!isDraft&&!program.rigProfiles.empty()){
-      auto profIt=view->stageSlotProfiles.find(slotKey);
-      if(profIt!=view->stageSlotProfiles.end()&&!profIt->second.empty())
-        preview+="  ["+profIt->second+"]";
-    }
-    const Action assignAct=isDraft?Action::StageDraftSlotAssign:Action::StageSlotAssign;
-    const std::string assignPrefix=isDraft?(draftStageId+"|"+baseSlotId+"|"):(slotId+"|");
-    const std::string pushId=isDraft?("draft_"+draftStageId+"_"+baseSlotId):slotId;
-    ImGui::PushID(pushId.c_str());
+    if(!isDraft&&!rigProfileBadge.empty())preview+="  ["+rigProfileBadge+"]";
+
+    ImGui::PushID(pickerKey.c_str());
     ImGui::TextWrapped("%s",label.c_str());
     ImGui::SetNextItemWidth(-1);
     const bool opened=ImGui::BeginCombo("##actor_picker",preview.c_str());
-    Item(assignAct,p.id,isDraft?(draftStageId+"|"+baseSlotId):slotId);
+    Item(assignAct,p.id,itemTag);
     if(opened){
-      static std::map<std::pair<std::string,std::string>,std::array<char,96>> pickerFilters;
-      auto& filterBuf=pickerFilters[slotKey];
+      if(pickerFilters.size()>256&&!pickerFilters.count(pickerKey))pickerFilters.clear();
+      auto& filterBuf=pickerFilters[pickerKey];
       const size_t approxCount=perSlotChoices?perSlotChoices->size():
           (1+(globalSquad?globalSquad->size():0)+(globalGame?globalGame->size():0));
       if(approxCount>6||allowGame){
         ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##actor_filter",
-            Localized(u8"搜索中文名或代号 (如 莱万汀 / endminf)...","Search name or operator ID..."),
+            Localized(u8"搜索名称或角色代号...","Search name or actor ID..."),
             filterBuf.data(),filterBuf.size());
       }else{
         filterBuf[0]='\0';
@@ -792,13 +819,12 @@ class Window {
         }
         ImGui::PushID(cid.empty()?"__auto__":cid.c_str());
         const bool selected=cid==currentSrc;
-        if(ImGui::Selectable(clbl.c_str(),selected)&&!selected)
-          Send(assignAct,p.id,assignPrefix+cid);
-        Item(assignAct,p.id,assignPrefix+cid);
+        if(ImGui::Selectable(clbl.c_str(),selected)&&!selected)emitAssign(cid);
+        Item(assignAct,p.id,itemTag+":"+cid);
         if(selected)ImGui::SetItemDefaultFocus();
         ImGui::PopID();
       };
-      if(isDraft)drawChoice("",Localized(u8"自动分配（未占用角色）","Auto-pick (unused actor)"));
+      if(isDraft)drawChoice("",Localized(u8"自动分配","Auto-pick"));
       if(perSlotChoices){
         for(const auto& ch:*perSlotChoices)drawChoice(ch.id,ch.label);
       }else{
@@ -823,10 +849,10 @@ class Window {
         const std::string customId="game:"+needle;
         const std::string customLabel=std::string(Localized(u8"按代号加载干员: ","Load operator by ID: "))+needle;
         if(ImGui::Selectable(customLabel.c_str(),false)){
-          Send(assignAct,p.id,assignPrefix+customId);
+          emitAssign(customId);
           filterBuf[0]='\0';
         }
-        Item(assignAct,p.id,assignPrefix+customId);
+        Item(assignAct,p.id,itemTag+":"+customId);
       }
       ImGui::EndCombo();
     }
@@ -834,8 +860,61 @@ class Window {
       WrappedTooltip(description.c_str());
     ImGui::PopID();
   }
+  void DrawDraftActorPicker(const EiemDirectory::Package& p,const std::string& stageId,
+                            const std::string& baseSlotId,const std::string& label,
+                            const std::string& description={}){
+    const EiemAnim::StageDraftSlotKey dk{p.id,stageId,baseSlotId};
+    std::string cur;
+    if(auto it=view->stageDraft.slots.find(dk);it!=view->stageDraft.slots.end())cur=it->second.source;
+    const std::string pKey="draft_"+p.id+"_"+stageId+"_"+baseSlotId;
+    const std::string tag=stageId+"/"+baseSlotId;
+    DrawActorPickerCore(p,baseSlotId,pKey,cur,{},true,Action::StageDraftSlotAssign,tag,label,description,
+        [&](const std::string& cid){
+          SendPayload(Action::StageDraftSlotAssign,EiemAnim::CmdStageDraftAssign{dk,cid},p.id,tag);
+        });
+  }
+  void DrawSessionActorPicker(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session,
+                              const std::string& baseSlotId,const std::string& label,
+                              const std::string& description={}){
+    const auto& program=*p.program;
+    const auto defIt=program.actorSlots.find(baseSlotId);
+    std::string cur=defIt!=program.actorSlots.end()?defIt->second.defaultSource:std::string{};
+    std::string prof;
+    if(session.stage){
+      if(auto it=session.stage->slots.find(baseSlotId);it!=session.stage->slots.end()){
+        if(!it->second.source.empty())cur=it->second.source;
+        if(!program.rigProfiles.empty())prof=it->second.rigProfile;
+      }
+    }
+    const EiemAnim::StageSlotKey sk{session.id,baseSlotId};
+    const std::string pKey="sess_"+std::to_string(session.id.value)+"_"+baseSlotId;
+    const std::string tag="s"+std::to_string(session.id.value)+"/"+baseSlotId;
+    DrawActorPickerCore(p,baseSlotId,pKey,cur,prof,false,Action::StageSlotAssign,tag,label,description,
+        [&](const std::string& cid){
+          SendPayload(Action::StageSlotAssign,EiemAnim::CmdStageSlotAssign{sk,cid},p.id,tag);
+        });
+  }
   void DrawDraftSlotPickers(const EiemDirectory::Package& p,const EiemControlProgram::Program::Stage& stage){
     const auto& program=*p.program;
+    std::vector<std::string> actorSlots,extraAttachSlots;
+    bool anyEmptyActor=false;
+    for(const auto& sId:stage.slots){
+      auto defIt=program.actorSlots.find(sId);
+      if(defIt==program.actorSlots.end())continue;
+      if(!defIt->second.IsHumanActor()){
+        extraAttachSlots.push_back(sId);
+      }else{
+        actorSlots.push_back(sId);
+        auto dIt=view->stageDraft.slots.find({p.id,stage.id,sId});
+        if(dIt==view->stageDraft.slots.end()||dIt->second.source.empty())anyEmptyActor=true;
+      }
+    }
+    // Automatically pre-fill multi-actor slots from INI [ActorPool*] rules on first display.
+    const EiemAnim::StageKey fillKey{p.id,stage.id};
+    if(anyEmptyActor&&(!lastAutoFillDraftRev.count(fillKey)||lastAutoFillDraftRev[fillKey]!=view->revision)){
+      lastAutoFillDraftRev[fillKey]=view->revision;
+      SendPayload(Action::StageDraftAutoFill,EiemAnim::CmdStageDraftAutoFill{fillKey,false},p.id,stage.id,0.0);
+    }
     auto slotRoleLabel=[&](size_t i,const std::string& slotId){
       auto slotIt=program.actorSlots.find(slotId);
       std::string roleLabel=slotIt!=program.actorSlots.end()&&!slotIt->second.label.empty()?
@@ -843,63 +922,114 @@ class Window {
       if(i==0)roleLabel+=Localized(u8"（主角色）"," (Main)");
       return roleLabel;
     };
-    if(!stage.slots.empty()){
-      DrawActorPicker(p,stage.slots[0],slotRoleLabel(0,stage.slots[0]),{},true,stage.id);
+    auto drawDraftVisToggle=[&](const std::string& slotId,const std::string& chkLbl,const char* tip){
+      auto slotIt=program.actorSlots.find(slotId);
+      if(slotIt==program.actorSlots.end())return;
+      const EiemAnim::StageDraftSlotKey dk{p.id,stage.id,slotId};
+      const std::string tag=stage.id+"/"+slotId;
+      bool vis=SlotDefaultVisible(p,slotIt->second);
+      if(auto vIt=view->stageDraft.slots.find(dk);vIt!=view->stageDraft.slots.end()&&vIt->second.visible.has_value())
+        vis=*vIt->second.visible;
+      ImGui::PushID(("dvis_"+tag).c_str());
+      if(CheckboxWrapped("v",chkLbl.c_str(),&vis))
+        SendPayload(Action::StageDraftSlotVisible,EiemAnim::CmdStageDraftVisible{dk,vis},p.id,tag,vis?1.0:0.0);
+      Item(Action::StageDraftSlotVisible,p.id,tag);
+      if(tip&&tip[0]&&TooltipHovered())WrappedTooltip(tip);
+      ImGui::PopID();
+    };
+    if(!actorSlots.empty()){
+      char hdr[128];
+      std::snprintf(hdr,sizeof(hdr),
+                    Localized(u8"角色预设（%zu 人）","Cast Setup (%zu actors)"),
+                    actorSlots.size());
+      ImGui::TextColored(ImVec4(0.75f,0.92f,1.0f,1.0f),"%s",hdr);
+      const char* fillLbl=Localized(u8"刷新角色预设","Refresh Cast");
+      FlowSameLine(CalcButtonWidth(fillLbl,true));
+      if(ImGui::SmallButton(fillLbl))
+        SendPayload(Action::StageDraftAutoFill,EiemAnim::CmdStageDraftAutoFill{fillKey,true},p.id,stage.id,1.0);
+      Item(Action::StageDraftAutoFill,p.id,stage.id);
+      if(TooltipHovered())
+        WrappedTooltip(Localized(
+            u8"按 INI 角色池规则自动重新填满全部槽位（优先未占用的在场角色，多人自动分配不重复；仅影响下一组）。",
+            "Re-fill all actor slots using INI ActorPool rules (unused live actors first); only affects the next group."));
     }
-    if(stage.slots.size()<=1)return;
-    if(ImGui::SmallButton(Localized(u8"一键填入未占用在场角色","Auto-Fill Unused Live Actors")))
-      Send(Action::StageDraftAutoFill,p.id,stage.id);
-    Item(Action::StageDraftAutoFill,p.id,stage.id);
-    if(TooltipHovered())
-      WrappedTooltip(Localized(
-          u8"优先挑选尚未在其它播放组起舞的在场干员填入下一组槽位，不会提前生成角色。",
-          "Pre-fill the next group's slots with live actors not already dancing in other groups, without spawning yet."));
-    const size_t companionCount=stage.slots.size()-1;
-    if(stage.slots.size()>3){
-      char compHdr[96];
+    auto drawOneDraftActor=[&](size_t idx,const std::string& slotId){
+      DrawDraftActorPicker(p,stage.id,slotId,slotRoleLabel(idx,slotId));
+      auto slotIt=program.actorSlots.find(slotId);
+      if(slotIt!=program.actorSlots.end()&&slotIt->second.visible){
+        drawDraftVisToggle(slotId,
+            std::string(Localized(u8"显示主体：","Show body: "))+slotRoleLabel(idx,slotId),
+            Localized(u8"关闭时仅隐藏此角色模型渲染，骨架与挂接的额外软体模型继续同步驱动（仅影响下一组）。",
+                      "Hide only this actor's body mesh while keeping its skeleton & attached models active (next group only)."));
+      }
+    };
+    if(actorSlots.size()>4){
+      char compHdr[128];
       std::snprintf(compHdr,sizeof(compHdr),
-                    Localized(u8"预选伴舞槽位（共 %zu 人）###draft_comp_slots","Pre-select Companions (%zu actors)###draft_comp_slots"),
-                    companionCount);
-      if(ImGui::TreeNode(compHdr)){
-        for(size_t i=1;i<stage.slots.size();++i)
-          DrawActorPicker(p,stage.slots[i],slotRoleLabel(i,stage.slots[i]),{},true,stage.id);
+                    Localized(u8"全部 %zu 个角色槽位###draft_all_slots","All %zu Actor Slots###draft_all_slots"),
+                    actorSlots.size());
+      if(ImGui::TreeNodeEx(compHdr,ImGuiTreeNodeFlags_DefaultOpen)){
+        for(size_t i=0;i<actorSlots.size();++i)drawOneDraftActor(i,actorSlots[i]);
         ImGui::TreePop();
       }
     }else{
-      for(size_t i=1;i<stage.slots.size();++i)
-        DrawActorPicker(p,stage.slots[i],slotRoleLabel(i,stage.slots[i]),{},true,stage.id);
+      for(size_t i=0;i<actorSlots.size();++i)drawOneDraftActor(i,actorSlots[i]);
+    }
+    if(!extraAttachSlots.empty()){
+      ImGui::Spacing();
+      for(const auto& slotId:extraAttachSlots){
+        auto slotIt=program.actorSlots.find(slotId);
+        if(slotIt==program.actorSlots.end())continue;
+        std::string lbl=slotIt->second.label.empty()?slotId:slotIt->second.label;
+        std::string parentLbl=slotIt->second.parentSlot;
+        if(auto pIt=program.actorSlots.find(slotIt->second.parentSlot);
+           pIt!=program.actorSlots.end()&&!pIt->second.label.empty())
+          parentLbl=pIt->second.label;
+        drawDraftVisToggle(slotId,
+            std::string(Localized(u8"显示额外模型：","Show extra model: "))+lbl+
+            (parentLbl.empty()?std::string{}:(" ("+parentLbl+")")),
+            Localized(u8"勾选显示 / 取消隐藏此额外挂接模型（仅作用于即将创建的下一组，绝不影响正在播放的动画）。",
+                      "Show or hide this attached extra model for the next created group only (never affects running groups)."));
+      }
     }
   }
-  void DrawGroupAudioControls(const EiemDirectory::Package& p,const std::string& vStageKey,const std::string& tlId,
-                              bool sameLineAfter=false){
-    if(tlId.empty()||!TimelineHasAudio(p,tlId))return;
-    const std::pair<std::string,std::string> gKey{p.id,vStageKey};
-    auto audIt=view->stageGroupAudioEnabled.find(gKey);
-    bool grpOn=audIt==view->stageGroupAudioEnabled.end()||audIt->second;
-    auto pkgAudIt=view->audioEnabled.find(p.id);
-    const bool pkgOn=pkgAudIt==view->audioEnabled.end()||pkgAudIt->second;
+  void DrawSessionAudioControls(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session,
+                                const std::string& tlId,bool sameLineAfter=false){
+    if(session.syncMaster.has_value()||tlId.empty()||!TimelineHasAudio(p,tlId))return;
+    const auto sid=session.id;
+    const std::string sidTag="s"+std::to_string(sid.value);
+    bool grpOn=session.audioEnabled;
+    const auto* pr=StagePrefs(p.id);
+    const bool pkgOn=!pr||pr->audioEnabled;
     const char* audLbl=pkgOn?Localized(u8"本组音轨","Group audio")
                             :Localized(u8"本组音轨（总音轨静音中）","Group audio (mod muted)");
     if(sameLineAfter)FlowSameLine(CalcCheckboxWidth(audLbl));
     if(CheckboxWrapped("grp_aud",audLbl,&grpOn))
-      Send(Action::StageGroupAudioToggle,p.id,vStageKey,grpOn?1.0:0.0);
-    Item(Action::StageGroupAudioToggle,p.id,vStageKey);
+      SendPayload(Action::StageSessionAudioToggle,EiemAnim::CmdStageSessionToggle{sid,grpOn},p.id,sidTag,grpOn?1.0:0.0);
+    Item(Action::StageSessionAudioToggle,p.id,sidTag);
     if(TooltipHovered())
       WrappedTooltip(Localized(
           u8"单独开关此播放组的音轨（不影响主时钟同步）；同动作新建组默认静音以防重音，可随时勾选开启。",
           "Independently toggle this group's audio track without stalling clock sync; duplicate-action groups start muted to prevent echo."));
-    auto volIt=view->stageGroupAudioVolume.find(gKey);
-    double grpVol=(volIt==view->stageGroupAudioVolume.end()?1.0:volIt->second)*100.0;
+    double grpVol=std::clamp(session.audioVolume,0.0,2.0)*100.0;
     ImGui::PushID("grp_aud_vol");
     if(SliderWithNumber(Localized(u8"本组音量","Group Volume"),grpVol,0.0,200.0,"%.0f%%",
-                        Action::StageGroupAudioVolume,p.id,vStageKey))
-      Send(Action::StageGroupAudioVolume,p.id,vStageKey,grpVol/100.0);
+                        Action::StageSessionAudioVolume,p.id,sidTag))
+      SendPayload(Action::StageSessionAudioVolume,EiemAnim::CmdStageSessionVolume{sid,grpVol/100.0},p.id,sidTag,grpVol/100.0);
     ImGui::PopID();
   }
-  void DrawGroupSlotPickers(const EiemDirectory::Package& p,const EiemControlProgram::Program::Stage& stage,
-                            int groupId,bool anchorHint){
+  void DrawSessionSlotPickers(const EiemDirectory::Package& p,const EiemControlProgram::Program::Stage& stage,
+                              const EiemAnim::AnimSession& session,bool anchorHint){
     const auto& program=*p.program;
-    const bool isPrimary=(groupId<=0);
+    const auto sid=session.id;
+    const std::string sidTag="s"+std::to_string(sid.value);
+    std::vector<std::string> actorSlots,extraAttachSlots;
+    for(const auto& sId:stage.slots){
+      auto defIt=program.actorSlots.find(sId);
+      if(defIt==program.actorSlots.end())continue;
+      if(!defIt->second.IsHumanActor())extraAttachSlots.push_back(sId);
+      else actorSlots.push_back(sId);
+    }
     auto slotRoleLabel=[&](size_t i,const std::string& slotId){
       auto slotIt=program.actorSlots.find(slotId);
       std::string roleLabel=slotIt!=program.actorSlots.end()&&!slotIt->second.label.empty()?
@@ -908,40 +1038,57 @@ class Window {
                                    :Localized(u8"（主角色）"," (Main)");
       return roleLabel;
     };
-    if(!stage.slots.empty()){
-      const auto& s0=stage.slots[0];
-      const std::string v0=isPrimary?s0:(s0+"#g"+std::to_string(groupId));
-      DrawActorPicker(p,v0,slotRoleLabel(0,s0));
-    }
-    if(stage.slots.size()<=1)return;
-    const std::string autoFillArg=stage.id+"|"+std::to_string(groupId);
-    if(ImGui::SmallButton(Localized(u8"一键填入在场角色","Auto-Fill Live Actors")))
-      Send(Action::StageGroupAutoFill,p.id,autoFillArg);
-    Item(Action::StageGroupAutoFill,p.id,autoFillArg);
-    if(TooltipHovered())
-      WrappedTooltip(Localized(
-          u8"保持主角色不变，自动使用当前场景在场干员/小队成员填满其余伴舞槽位（避免重复选人）。",
-          "Keep the lead actor and automatically fill all companion slots with distinct live actors from the current scene."));
-    const size_t companionCount=stage.slots.size()-1;
-    if(stage.slots.size()>3){
-      char compHdr[96];
-      std::snprintf(compHdr,sizeof(compHdr),
-                    Localized(u8"伴舞槽位（共 %zu 人）###comp_slots","Companion Slots (%zu actors)###comp_slots"),
-                    companionCount);
-      if(ImGui::TreeNode(compHdr)){
-        for(size_t i=1;i<stage.slots.size();++i){
-          const auto& slotId=stage.slots[i];
-          const std::string vSlot=isPrimary?slotId:(slotId+"#g"+std::to_string(groupId));
-          DrawActorPicker(p,vSlot,slotRoleLabel(i,slotId));
+    auto drawLiveVisToggle=[&](const std::string& baseSlotId,const std::string& chkLbl){
+      auto slotIt=program.actorSlots.find(baseSlotId);
+      if(slotIt==program.actorSlots.end())return;
+      bool vis=SlotDefaultVisible(p,slotIt->second);
+      if(session.stage){
+        if(auto stIt=session.stage->slots.find(baseSlotId);
+           stIt!=session.stage->slots.end()&&stIt->second.hasVisibilityOverride)
+          vis=stIt->second.visible;
+      }
+      const std::string tag=sidTag+"/"+baseSlotId;
+      ImGui::PushID(("lvis_"+tag).c_str());
+      if(CheckboxWrapped("v",chkLbl.c_str(),&vis))
+        SendPayload(Action::StageSlotVisible,EiemAnim::CmdStageSlotVisible{{sid,baseSlotId},vis},p.id,tag,vis?1.0:0.0);
+      Item(Action::StageSlotVisible,p.id,tag);
+      ImGui::PopID();
+    };
+    auto drawOneLiveActor=[&](size_t i,const std::string& slotId){
+      DrawSessionActorPicker(p,session,slotId,slotRoleLabel(i,slotId));
+      auto slotIt=program.actorSlots.find(slotId);
+      if(slotIt!=program.actorSlots.end()&&slotIt->second.visible){
+        drawLiveVisToggle(slotId,std::string(Localized(u8"本组显示主体：","Show body: "))+slotRoleLabel(i,slotId));
+      }
+    };
+    if(!actorSlots.empty())drawOneLiveActor(0,actorSlots[0]);
+    if(actorSlots.size()>1){
+      if(ImGui::SmallButton(Localized(u8"一键填入角色","Auto-Fill Actors")))
+        SendPayload(Action::StageSessionAutoFill,EiemAnim::CmdStageSessionAutoFill{sid},p.id,sidTag);
+      Item(Action::StageSessionAutoFill,p.id,sidTag);
+      if(TooltipHovered())
+        WrappedTooltip(Localized(
+            u8"保持主角色不变，按 INI 角色池规则自动填满本组其余槽位（仅影响本组，避免重复选人）。",
+            "Keep the lead actor and auto-fill remaining companion slots using INI ActorPool rules (this group only)."));
+      const size_t companionCount=actorSlots.size()-1;
+      if(actorSlots.size()>3){
+        char compHdr[96];
+        std::snprintf(compHdr,sizeof(compHdr),
+                      Localized(u8"本组伴舞槽位（共 %zu 人）###comp_slots","Group Companions (%zu actors)###comp_slots"),
+                      companionCount);
+        if(ImGui::TreeNode(compHdr)){
+          for(size_t i=1;i<actorSlots.size();++i)drawOneLiveActor(i,actorSlots[i]);
+          ImGui::TreePop();
         }
-        ImGui::TreePop();
+      }else{
+        for(size_t i=1;i<actorSlots.size();++i)drawOneLiveActor(i,actorSlots[i]);
       }
-    }else{
-      for(size_t i=1;i<stage.slots.size();++i){
-        const auto& slotId=stage.slots[i];
-        const std::string vSlot=isPrimary?slotId:(slotId+"#g"+std::to_string(groupId));
-        DrawActorPicker(p,vSlot,slotRoleLabel(i,slotId));
-      }
+    }
+    for(const auto& slotId:extraAttachSlots){
+      auto slotIt=program.actorSlots.find(slotId);
+      if(slotIt==program.actorSlots.end())continue;
+      std::string lbl=slotIt->second.label.empty()?slotId:slotIt->second.label;
+      drawLiveVisToggle(slotId,std::string(Localized(u8"本组显示额外模型：","Show extra model: "))+lbl);
     }
   }
   void DrawAudioMixControls(const char* comboId,const char* distId){
@@ -950,7 +1097,7 @@ class Window {
       Localized(u8"3D 距离衰减（推荐多舞台）","3D Distance Attenuation"),
       Localized(u8"仅独奏最新播放","Solo Latest Active")
     };
-    int curMode=std::clamp(view->stageAudioMixMode,0,2);
+    int curMode=std::clamp(view->stageGlobal.audioMixMode,0,2);
     ImGui::TextWrapped("%s",Localized(u8"多舞台音频策略","Multi-Stage Audio"));
     ImGui::SetNextItemWidth(-1);
     if(ImGui::Combo(comboId,&curMode,mixModes,3)){
@@ -958,7 +1105,7 @@ class Window {
       Send(Action::AudioMixMode,{},{},double(curMode));
     }
     if(curMode==1){
-      double maxDist=view->stageAudioMaxDist;
+      double maxDist=view->stageGlobal.audioMaxDist;
       ImGui::PushID(distId);
       if(SliderWithNumber(Localized(u8"听觉衰减半径 (m)","Audio Falloff Radius (m)"),maxDist,5.0,60.0,"%.0f m",Action::AudioMaxDist,{},{})){
         savedAudioMaxDist=maxDist;hasSavedAudioMaxDist=true;saveLayoutAt=GetTickCount64()+500;
@@ -973,6 +1120,7 @@ class Window {
     std::string itemId;
     std::string stageId;
     std::string label;
+    std::string collection; // Author-defined INI collection (empty = standalone / ungrouped)
     bool playing=false;
     bool paused=false;
   };
@@ -980,6 +1128,35 @@ class Window {
   mutable const EiemCharacterMods::Group* cachedActionsGroup=nullptr;
   mutable const EiemDirectory::Package* cachedActionsFallback=nullptr;
   mutable std::vector<ActionEntry> cachedActionEntries;
+  mutable const Snapshot* cachedAllStageActionsSnap=nullptr;
+  mutable std::vector<ActionEntry> cachedAllStageActions;
+  static size_t CountHumanStageSlots(const EiemControlProgram::Program& program,
+                                     const EiemControlProgram::Program::Stage& stage) noexcept {
+    size_t count=0;
+    for(const auto& slotId:stage.slots){
+      auto it=program.actorSlots.find(slotId);
+      if(it!=program.actorSlots.end()&&it->second.IsHumanActor())++count;
+    }
+    return count;
+  }
+  bool IsCameraEnabled(const std::string& pkgId) const noexcept {
+    if(!view)return true;
+    if(const auto* pr=StagePrefs(pkgId);pr&&pr->hasCameraOverride)return pr->cameraEnabled;
+    return view->stageGlobal.defaultCameraEnabled;
+  }
+  std::pair<bool,bool> StageTimelinePlayState(const std::string& pkgId,const std::string& tlId) const noexcept {
+    bool playing=false,allPaused=true;
+    if(!view)return {false,false};
+    for(const auto& [sid,s]:view->stageSessions){
+      if(s.kind!=EiemAnim::SessionKind::StageGroup||!s.stage||s.package!=pkgId)continue;
+      const auto clk=SessionClock(s);
+      if(clk.timelineId==tlId){
+        playing=true;
+        if(!clk.paused)allPaused=false;
+      }
+    }
+    return {playing,playing&&allPaused};
+  }
   const std::vector<ActionEntry>& CollectActionEntries(const EiemDirectory::Package& fallbackPkg) const {
     if(view&&cachedActionsSnap==view.get()&&cachedActionsGroup==activeActionsGroup&&cachedActionsFallback==&fallbackPkg)
       return cachedActionEntries;
@@ -1013,28 +1190,27 @@ class Window {
         const auto& timelines=Playback(pkg->id).timelines;
         for(const auto& [tlId,def]:pkg->program->timelines){
           std::string stageId=(!def.stage.empty()&&pkg->program->stages.count(def.stage))?def.stage:std::string{};
-          auto live=timelines.find(tlId);
-          bool playing=live!=timelines.end();
-          bool paused=playing&&live->second.paused;
-          if(!playing&&!stageId.empty()){
-            if(auto egIt=view->stageExtraGroups.find({pkg->id,stageId});egIt!=view->stageExtraGroups.end()){
-              for(int g:egIt->second){
-                auto gtIt=view->stageGroupTimeline.find({pkg->id,stageId+"#g"+std::to_string(g)});
-                if(gtIt!=view->stageGroupTimeline.end()&&gtIt->second==tlId){playing=true;break;}
-              }
-            }
+          bool playing=false,paused=false;
+          if(!stageId.empty()){
+            std::tie(playing,paused)=StageTimelinePlayState(pkg->id,tlId);
+          }else{
+            auto live=timelines.find(tlId);
+            playing=live!=timelines.end();
+            paused=playing&&live->second.paused;
           }
           const std::string base=!def.label.empty()?def.label:tlId.substr(8);
           std::string full=(multiPkg&&modLabel!=base)?(modLabel+" · "+base):base;
           if(!stageId.empty()){
-            const size_t nSlots=pkg->program->stages.at(stageId).slots.size();
+            const size_t nSlots=CountHumanStageSlots(*pkg->program,pkg->program->stages.at(stageId));
             if(nSlots>1){
               char badge[32];
               std::snprintf(badge,sizeof(badge),english?" [%zuP]":u8" [%zu人]",nSlots);
               full+=badge;
             }
           }
-          entries.push_back({pkg,true,tlId,std::move(stageId),std::move(full),playing,paused});
+          std::string col=def.collection;
+          if(col.empty()&&!stageId.empty())col=pkg->program->stages.at(stageId).collection;
+          entries.push_back({pkg,true,tlId,std::move(stageId),std::move(full),std::move(col),playing,paused});
         }
       }
       for(const auto& [clipId,clip]:pkg->shapeAnimations){
@@ -1049,10 +1225,42 @@ class Window {
         }
         const std::string base=clip.key.vk?clip.label+"  ["+EiemFormatKeyChord(clip.key)+"]":clip.label;
         const std::string full=(multiPkg&&modLabel!=clip.label)?(modLabel+" · "+base):base;
-        entries.push_back({pkg,false,clipId,{},full,playing,paused});
+        entries.push_back({pkg,false,clipId,{},full,{},playing,paused});
       }
     }
     return entries;
+  }
+  const std::vector<ActionEntry>& CollectAllStageActionEntries() const {
+    if(view&&cachedAllStageActionsSnap==view.get())return cachedAllStageActions;
+    cachedAllStageActionsSnap=view.get();
+    cachedAllStageActions.clear();
+    if(!view||!view->graph)return cachedAllStageActions;
+    std::vector<const EiemDirectory::Package*> sources;
+    for(const auto& pkg:*view->graph){
+      if(pkg.program&&!pkg.program->timelines.empty()&&!pkg.program->stages.empty())
+        sources.push_back(&pkg);
+    }
+    const bool multiPkg=sources.size()>1;
+    for(const auto* pkg:sources){
+      const std::string modLabel=Label(*pkg);
+      for(const auto& [tlId,def]:pkg->program->timelines){
+        if(def.stage.empty()||!pkg->program->stages.count(def.stage))continue;
+        if(pkg->program->stages.at(def.stage).global)continue;
+        auto [playing,paused]=StageTimelinePlayState(pkg->id,tlId);
+        const std::string base=!def.label.empty()?def.label:tlId.substr(8);
+        std::string full=(multiPkg&&modLabel!=base)?(modLabel+" · "+base):base;
+        const size_t nSlots=CountHumanStageSlots(*pkg->program,pkg->program->stages.at(def.stage));
+        if(nSlots>1){
+          char badge[32];
+          std::snprintf(badge,sizeof(badge),english?" [%zuP]":u8" [%zu人]",nSlots);
+          full+=badge;
+        }
+        std::string col=def.collection;
+        if(col.empty())col=pkg->program->stages.at(def.stage).collection;
+        cachedAllStageActions.push_back({pkg,true,tlId,def.stage,std::move(full),std::move(col),playing,paused});
+      }
+    }
+    return cachedAllStageActions;
   }
   bool ResolveActiveAction(const EiemDirectory::Package& fallbackPkg,
                            const std::vector<ActionEntry>*& entriesOut,ActionEntry& chosen){
@@ -1073,8 +1281,8 @@ class Window {
     if(it==entries.end()){
       for(auto cand=entries.begin();cand!=entries.end();++cand){
         if(cand->isTimeline){
-          auto sIt=view->timelineSelection.find(cand->pkg->id);
-          if(sIt!=view->timelineSelection.end()&&sIt->second==cand->itemId){it=cand;break;}
+          const auto* pr=StagePrefs(cand->pkg->id);
+          if(pr&&pr->selectedTimeline==cand->itemId){it=cand;break;}
         }else{
           auto sIt=view->animationSelection.find(cand->pkg->id);
           if(sIt!=view->animationSelection.end()&&sIt->second==cand->itemId){it=cand;break;}
@@ -1086,6 +1294,120 @@ class Window {
     selectedActionPackage=chosen.pkg->id;
     selectedActionItem=chosen.itemId;
     return true;
+  }
+  static const std::string& CollectionBucketKey(const ActionEntry& e) noexcept {
+    static const std::string kUngroupedKey="\x01__ungrouped__";
+    return e.collection.empty()?kUngroupedKey:e.collection;
+  }
+  // Shared INI-driven collection filter combo: groups actions purely by INI `collection=`.
+  // Returns true when `filterKey` changed to a non-empty bucket.
+  bool DrawCollectionFilterCombo(const std::vector<ActionEntry>& entries,std::string& filterKey,
+                                 const char* comboId,const char* zhHeader,const char* enHeader,
+                                 bool& outActiveFilter){
+    outActiveFilter=false;
+    struct Bucket { std::string key; std::string label; size_t count; bool ungrouped; };
+    std::vector<Bucket> buckets;
+    std::map<std::string,size_t> byKey;
+    bool hasNamed=false;
+    for(const auto& e:entries){
+      if(!e.collection.empty())hasNamed=true;
+      const std::string& k=CollectionBucketKey(e);
+      auto it=byKey.find(k);
+      if(it==byKey.end()){
+        byKey.emplace(k,buckets.size());
+        const bool ungrp=e.collection.empty();
+        buckets.push_back({k,ungrp?std::string(Localized(u8"未分组 / 独立动作","Standalone Actions")):e.collection,1,ungrp});
+      }else{
+        ++buckets[it->second].count;
+      }
+    }
+    if(!hasNamed||buckets.size()<2){filterKey.clear();return false;}
+    std::stable_sort(buckets.begin(),buckets.end(),[](const Bucket& a,const Bucket& b){
+      if(a.ungrouped!=b.ungrouped)return a.ungrouped;
+      return a.label<b.label;
+    });
+    byKey.clear();
+    for(size_t i=0;i<buckets.size();++i)byKey.emplace(buckets[i].key,i);
+    if(!filterKey.empty()&&!byKey.count(filterKey))filterKey.clear();
+    char hdr[128];
+    std::snprintf(hdr,sizeof(hdr),english?enHeader:zhHeader,buckets.size());
+    ImGui::TextUnformatted(hdr);
+    char allBuf[128];
+    std::snprintf(allBuf,sizeof(allBuf),Localized(u8"全部动作（共 %zu 个）","All Actions (%zu)"),entries.size());
+    std::string preview=allBuf;
+    if(!filterKey.empty()){
+      const auto& bk=buckets[byKey.at(filterKey)];
+      char oneBuf[192];
+      std::snprintf(oneBuf,sizeof(oneBuf),english?"%s (%zu)":u8"%s（%zu 个动作）",bk.label.c_str(),bk.count);
+      preview=oneBuf;
+    }
+    bool changed=false;
+    ImGui::SetNextItemWidth(-1);
+    if(ImGui::BeginCombo(comboId,preview.c_str())){
+      if(ImGui::Selectable(allBuf,filterKey.empty()))filterKey.clear();
+      for(const auto& bk:buckets){
+        char itemBuf[192];
+        std::snprintf(itemBuf,sizeof(itemBuf),english?"%s (%zu)":u8"%s（%zu 个动作）",bk.label.c_str(),bk.count);
+        const bool sel=(filterKey==bk.key);
+        ImGui::PushID(bk.key.c_str());
+        if(ImGui::Selectable(itemBuf,sel)){filterKey=bk.key;changed=true;}
+        if(sel)ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+    outActiveFilter=!filterKey.empty();
+    return changed;
+  }
+  void DrawSessionActionSwitcher(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session,
+                                 const std::string& curTlId,const std::string& previewLabel,
+                                 const std::vector<ActionEntry>& allStageActions,
+                                 bool includeSyncOption){
+    if(allStageActions.size()<=1||!session.stage)return;
+    const auto sid=session.id;
+    const std::string& stageId=session.stage->stageId;
+    const std::string sidTag="s"+std::to_string(sid.value);
+    std::string curBucket;
+    for(const auto& act:allStageActions){
+      if(act.pkg->id==p.id&&act.stageId==stageId&&act.itemId==curTlId){curBucket=CollectionBucketKey(act);break;}
+    }
+    std::string& colFilter=groupCollectionFilter.emplace(sid,curBucket).first->second;
+    bool filterByCol=false;
+    DrawCollectionFilterCombo(allStageActions,colFilter,"##grp_col",
+                              u8"本组合集（共 %zu 个分组）","Group Collection (%zu groups)",filterByCol);
+    size_t visibleCount=0;
+    for(const auto& act:allStageActions){
+      if(!filterByCol||CollectionBucketKey(act)==colFilter)++visibleCount;
+    }
+    ImGui::TextWrapped("%s",Localized(u8"本组动作（可任意跨动作/跨Mod切换）","Group Action (switch to any action/Mod)"));
+    ImGui::SetNextItemWidth(-1);
+    if(ImGui::BeginCombo("##grp_tl",previewLabel.c_str())){
+      if(visibleCount>6){
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##grp_tl_filter",Localized(u8"搜索动作名称...","Search actions..."),
+                                 stageTimelineFilter,sizeof(stageTimelineFilter));
+      }else stageTimelineFilter[0]='\0';
+      if(includeSyncOption){
+        if(ImGui::Selectable(Localized(u8"跟随主组同步","Sync with Primary Group"),session.syncMaster.has_value()))
+          SendPayload(Action::StageSessionTimelineSelect,EiemAnim::CmdStageTimelineSelect{sid,{}},p.id,sidTag);
+      }
+      for(const auto& act:allStageActions){
+        if(filterByCol&&CollectionBucketKey(act)!=colFilter)continue;
+        if(stageTimelineFilter[0]&&!ContainsInsensitive(act.label,stageTimelineFilter))continue;
+        const bool selected=(!session.syncMaster.has_value()&&act.pkg->id==p.id&&act.stageId==stageId&&act.itemId==curTlId);
+        ImGui::PushID(act.pkg->id.c_str());
+        ImGui::PushID(act.itemId.c_str());
+        if(ImGui::Selectable(act.label.c_str(),selected)&&!selected){
+          SendPayload(Action::StageSessionSwitchAction,
+                      EiemAnim::CmdStageSessionSwitch{sid,{act.pkg->id,act.stageId},act.itemId},
+                      p.id,sidTag);
+        }
+        if(selected)ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
   }
   void DrawStandaloneClipControls(const EiemDirectory::Package& p,const std::string& clipId){
     auto current=p.shapeAnimations.find(clipId);
@@ -1133,9 +1455,301 @@ class Window {
     }
     ImGui::PopID();
   }
+  void DrawPlaybackSessionCard(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session,
+                               size_t displayOrdinal,bool showProfile,bool showSpeed,
+                               bool showCamera,bool showAudio,bool showModPrefix,
+                               bool collapsible,bool defaultOpen,bool allowCameraPin=false){
+    if(!session.stage||!p.program||!p.program->stages.count(session.stage->stageId))return;
+    const auto& program=*p.program;
+    const std::string& stageId=session.stage->stageId;
+    const auto& stage=program.stages.at(stageId);
+    const auto sid=session.id;
+    const std::string sidTag="s"+std::to_string(sid.value);
+    const auto liveClk=SessionClock(session);
+    const std::string& tlId=liveClk.timelineId;
+    const bool gizmoOn=(view->stageGlobal.gizmoTarget&&*view->stageGlobal.gizmoTarget==sid);
+
+    std::string tlLabel=tlId;
+    if(!tlId.empty()&&program.timelines.count(tlId)){
+      const auto& d=program.timelines.at(tlId);
+      tlLabel=!d.label.empty()?d.label:tlId.substr(8);
+    }else if(session.syncMaster.has_value()){
+      tlLabel=Localized(u8"跟随主组同步","Synced with Primary");
+    }
+    std::string fullTitle=tlLabel;
+    if(showModPrefix){
+      const std::string modLabel=Label(p);
+      if(!modLabel.empty()&&modLabel!=tlLabel)fullTitle=modLabel+" · "+tlLabel;
+    }
+    const bool pendingPlace=session.stage->pendingPlacement;
+    const bool paused=liveClk.paused;
+    const bool grpIsReplace=(session.stage->mode==EiemAnim::StageMode::Replace);
+    const char* modeTag=grpIsReplace?Localized(u8"替换","Replace"):Localized(u8"自由","Free");
+
+    ImGui::PushID(int(sid.value&0x7FFFFFFFu));
+    ImGui::Separator();
+
+    char titleBuf[256];
+    std::snprintf(titleBuf,sizeof(titleBuf),
+                  pendingPlace?Localized(u8"播放组 #%zu [%s] · %s [摆放中]","Group #%zu [%s] · %s [Placing]")
+                  :(paused?Localized(u8"播放组 #%zu [%s] · %s [已暂停]","Group #%zu [%s] · %s [Paused]")
+                          :Localized(u8"播放组 #%zu [%s] · %s","Group #%zu [%s] · %s")),
+                  displayOrdinal,modeTag,fullTitle.c_str());
+
+    const char* removeLbl=Localized(u8"移除播放组","Remove Group");
+    bool bodyOpen=true;
+    if(collapsible){
+      bool& openState=groupCardOpen.emplace(sid,defaultOpen||gizmoOn||pendingPlace).first->second;
+      if(pendingPlace)openState=true;
+      const char* foldBtn=openState?Localized(u8"▼ 收起","v Hide"):Localized(u8"▶ 展开","> Show");
+      if(ImGui::SmallButton(foldBtn))openState=!openState;
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Text,openState?ImVec4(0.92f,0.96f,1.0f,1.0f):ImVec4(0.72f,0.78f,0.86f,1.0f));
+      if(ImGui::Selectable(titleBuf,false,ImGuiSelectableFlags_AllowOverlap,{std::max(80.f,ImGui::GetContentRegionAvail().x-CalcButtonWidth(removeLbl,true)-12.f),0.f}))
+        openState=!openState;
+      ImGui::PopStyleColor();
+      bodyOpen=openState;
+    }else{
+      ImGui::TextWrapped("%s",titleBuf);
+    }
+    FlowSameLine(CalcButtonWidth(removeLbl,true));
+    ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.68f,0.22f,0.22f,0.88f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.82f,0.28f,0.28f,1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(0.55f,0.16f,0.16f,1.0f));
+    if(ImGui::SmallButton(removeLbl)){
+      groupCardOpen.erase(sid);
+      groupCollectionFilter.erase(sid);
+      SendPayload(Action::StageSessionRemove,EiemAnim::CmdStageSessionRemove{sid},p.id,sidTag);
+    }
+    Item(Action::StageSessionRemove,p.id,sidTag);
+    ImGui::PopStyleColor(3);
+    if(TooltipHovered())
+      WrappedTooltip(Localized(
+          u8"停止此播放组并立即清理其生成的所有角色、镜头与音轨（不影响其他播放组）。",
+          "Stop this playback group and cleanly remove its actors, camera and audio without affecting other groups."));
+
+    if(bodyOpen){
+      ImGui::Indent(8.f);
+      DrawSessionReplaceStatus(session);
+      bool hasPrevBtn=false;
+      if(pendingPlace){
+        const char* confirmLbl=Localized(u8"✓ 确认摆放并开始播放","Confirm Placement & Play");
+        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.16f,0.62f,0.34f,0.96f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.22f,0.74f,0.42f,1.0f));
+        if(ImGui::SmallButton(confirmLbl))
+          SendPayload(Action::StagePlacementConfirm,EiemAnim::CmdStageSessionToggle{sid,true},p.id,sidTag,1.0);
+        Item(Action::StagePlacementConfirm,p.id,sidTag);
+        ImGui::PopStyleColor(2);
+        hasPrevBtn=true;
+      }else{
+        if(ImGui::SmallButton(paused?Localized(u8"继续","Resume"):Localized(u8"暂停","Pause")))
+          SendPayload(Action::StageSessionPauseToggle,EiemAnim::CmdStageSessionToggle{sid,!paused},p.id,sidTag);
+        Item(Action::StageSessionPauseToggle,p.id,sidTag);
+        hasPrevBtn=true;
+      }
+      const bool allowTransform=SessionAllowsTransform(p,session);
+      if(allowTransform){
+        using Op=EiemAnim::StageTransformOp;
+        if(stage.gizmo){
+          const char* gizmoLbl=gizmoOn
+              ?Localized(u8"退出 3D 轴向/环","Exit 3D Gizmo")
+              :Localized(u8"3D 轴向与旋转环","3D Axes & Ring");
+          if(hasPrevBtn)FlowSameLine(CalcButtonWidth(gizmoLbl,true));
+          if(gizmoOn){
+            ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.58f,0.82f,0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.24f,0.68f,0.94f,1.0f));
+          }
+          if(ImGui::SmallButton(gizmoLbl))
+            SendPayload(Action::StageFreeMoveToggle,EiemAnim::CmdStageSessionToggle{sid,!gizmoOn},p.id,sidTag,gizmoOn?0.0:1.0);
+          Item(Action::StageFreeMoveToggle,p.id,sidTag);
+          if(gizmoOn)ImGui::PopStyleColor(2);
+          if(TooltipHovered())
+            WrappedTooltip(Localized(
+                u8"拖红(X)/蓝(Z)轴单轴平移（贴地）· 拖绿(Y)轴自由升降 · 拖角色/中心贴地平移 · 拖外环旋转朝向（拖动时自动屏蔽游戏镜头移动）· 短按右键/Enter/Esc确认退出（按住右键正常转视角）。",
+                "Drag Red(X)/Blue(Z) axes (terrain-snapped), Green(Y) axis for vertical height, actor/center for free ground drag, ring to rotate yaw (game camera input blocked during drag); short RMB/Enter/Esc to confirm & exit."));
+          hasPrevBtn=true;
+        }
+        const char* groundLbl=Localized(u8"贴地","Snap Ground");
+        if(hasPrevBtn)FlowSameLine(CalcButtonWidth(groundLbl,true));
+        if(ImGui::SmallButton(groundLbl))
+          SendPayload(Action::StageSessionTransformSet,EiemAnim::CmdStageTransform{sid,Op::SnapGround,0.0},p.id,sidTag);
+        const char* snapLbl=Localized(u8"移至镜头前","Snap Front");
+        FlowSameLine(CalcButtonWidth(snapLbl,true));
+        if(ImGui::SmallButton(snapLbl))
+          SendPayload(Action::StageSessionTransformSet,EiemAnim::CmdStageTransform{sid,Op::SnapFront,2.6},p.id,sidTag,2.6);
+        const char* resetLbl=Localized(u8"重置位置","Reset Pos");
+        FlowSameLine(CalcButtonWidth(resetLbl,true));
+        if(ImGui::SmallButton(resetLbl))
+          SendPayload(Action::StageSessionTransformSet,EiemAnim::CmdStageTransform{sid,Op::Reset,0.0},p.id,sidTag);
+
+        if(pendingPlace){
+          TextColoredWrapped(ImVec4(0.45f,0.95f,0.62f,1.0f),Localized(
+              u8"摆放预览中（第 0 帧定格）：拖红X/绿Y/蓝Z轴或拖角色贴地摆位 · 拖外环转朝向 · 短按右键 / Enter / 点击确认开始同步播放",
+              "Placement preview (paused at frame 0): drag X/Y/Z axes or actor (ground snap), drag ring to rotate; short RMB / Enter / Confirm to start playback"));
+        }else if(gizmoOn){
+          TextColoredWrapped(ImVec4(0.42f,0.86f,1.0f,1.0f),Localized(
+              u8"3D 摆放中（已锁定游标拖动不干扰镜头）：红X/蓝Z单轴 · 绿Y升降 · 中心/角色贴地平移 · 地环旋转 · 短按右键/Esc退出",
+              "3D Gizmo active (camera isolated during drag): Red X / Blue Z axes · Green Y height · Actor/center ground snap · Ring rotate · Short RMB/Esc exit"));
+        }
+      }
+
+      if(showProfile&&!program.rigProfiles.empty()){
+        std::string badge;
+        for(const auto& slotId:stage.slots){
+          const auto slotDefIt=program.actorSlots.find(slotId);
+          const std::string slotLabel=slotDefIt!=program.actorSlots.end()?slotDefIt->second.label:slotId;
+          std::string prof;
+          if(auto slIt=session.stage->slots.find(slotId);slIt!=session.stage->slots.end())
+            prof=slIt->second.rigProfile;
+          if(prof.empty())prof=Localized(u8"默认","Default");
+          if(!badge.empty())badge+=" | ";
+          badge+=slotLabel+":"+prof;
+        }
+        if(!badge.empty()){
+          std::string wrappedBadge="["+badge+"]";
+          TextDisabledWrapped(wrappedBadge.c_str());
+        }
+      }
+
+      const auto& allStageActions=CollectAllStageActionEntries();
+      if(allStageActions.size()>1){
+        DrawSessionActionSwitcher(p,session,tlId,fullTitle,allStageActions,false);
+      }
+
+      bool hasPrevChk=false;
+      const bool hasCam=TimelineHasCamera(p,tlId);
+      if(showCamera&&hasCam){
+        bool camOn=IsCameraEnabled(p.id);
+        const char* camLbl=Localized(u8"舞台镜头","Stage camera");
+        if(CheckboxWrapped("free_cam",camLbl,&camOn))
+          Send(Action::CameraToggle,p.id,{},camOn?1.0:0.0);
+        Item(Action::CameraToggle,p.id);
+        hasPrevChk=true;
+        if(allowCameraPin&&camOn){
+          bool pinned=(view->stageGlobal.cameraSessionOverride&&*view->stageGlobal.cameraSessionOverride==sid);
+          const char* pinLbl=Localized(u8"锁定镜头到此组","Lock camera here");
+          FlowSameLine(CalcCheckboxWidth(pinLbl));
+          if(CheckboxWrapped("pin_cam",pinLbl,&pinned)){
+            std::optional<EiemAnim::AnimSessionId> nextLock=pinned?std::optional<EiemAnim::AnimSessionId>{sid}:std::nullopt;
+            SendPayload(Action::CameraSessionLock,EiemAnim::CmdCameraSessionLock{nextLock},p.id,sidTag);
+          }
+          Item(Action::CameraSessionLock,p.id,sidTag);
+        }
+      }
+      if(!tlId.empty()&&TimelineHasAudio(p,tlId)){
+        DrawSessionAudioControls(p,session,tlId,hasPrevChk);
+      }
+      (void)showAudio;
+
+      // Uniform progress scrubber & speed slider (every AnimSession owns its clock — zero Group-0 branching!).
+      if(liveClk.duration>0.0){
+        double t=liveClk.seconds;
+        char progLbl[96];
+        std::snprintf(progLbl,sizeof(progLbl),Localized(u8"独立进度（%.6g 秒）","Progress (%.6g s)"),liveClk.duration);
+        ImGui::PushID("grp_seek");
+        if(SliderWithNumber(progLbl,t,0.0,liveClk.duration,"%.2f s",Action::StageSessionSeek,p.id,sidTag))
+          SendPayload(Action::StageSessionSeek,EiemAnim::CmdStageSessionSeek{sid,t},p.id,sidTag,t);
+        ImGui::PopID();
+      }
+      if(showSpeed){
+        double speed=liveClk.speed>0.0?liveClk.speed:1.0;
+        ImGui::PushID("grp_speed");
+        if(SliderWithNumber(Localized(u8"独立速度倍率","Playback speed"),speed,.1,4.0,"%.2fx",Action::StageSessionSpeed,p.id,sidTag)&&
+           std::isfinite(speed)&&speed>0)
+          SendPayload(Action::StageSessionSpeed,EiemAnim::CmdStageSessionSpeed{sid,speed},p.id,sidTag,speed);
+        ImGui::PopID();
+      }
+
+      DrawSessionSlotPickers(p,stage,session,false);
+      DrawStageSessionTransformControls(p,session);
+      ImGui::Unindent(8.f);
+    }
+    ImGui::PopID();
+  }
+
+  void DrawGlobalActivePlaybackGroups(bool showProfile,bool showSpeed,bool showCamera,bool showAudio,bool showMix,
+                                      const std::string& skipPkgId={},const std::string& skipStageId={}){
+    if(!view||!view->graph)return;
+    std::map<std::string,const EiemDirectory::Package*> pkgById;
+    for(const auto& pkg:*view->graph)pkgById.emplace(pkg.id,&pkg);
+
+    struct ActiveItem {
+      const EiemDirectory::Package* pkg;
+      const EiemAnim::AnimSession* session;
+    };
+    std::vector<ActiveItem> active;
+    std::set<std::string> activePkgs;
+    bool anyAudio=false;
+    size_t camSessionCount=0;
+    for(const auto& [sid,session]:view->stageSessions){
+      if(session.kind!=EiemAnim::SessionKind::StageGroup||!session.stage)continue;
+      if(!skipPkgId.empty()&&session.package==skipPkgId&&session.stage->stageId==skipStageId)continue;
+      auto pIt=pkgById.find(session.package);
+      if(pIt==pkgById.end()||!pIt->second->program||!pIt->second->program->stages.count(session.stage->stageId))continue;
+      active.push_back({pIt->second,&session});
+      activePkgs.insert(session.package);
+      const auto clk=SessionClock(session);
+      if(!clk.timelineId.empty()){
+        if(TimelineHasAudio(*pIt->second,clk.timelineId))anyAudio=true;
+        if(TimelineHasCamera(*pIt->second,clk.timelineId))++camSessionCount;
+      }
+    }
+    if(showMix&&anyAudio){
+      DrawAudioMixControls("##global_mix_mode","stage_audio_dist");
+    }
+    if(active.empty()){
+      if(skipPkgId.empty()){
+        ImGui::Spacing();
+        TextDisabledWrapped(Localized(
+            u8"暂无运行中的播放组。可在上方选择任意动作（支持跨动作/跨 Mod 混搭）、预选角色后点击「+ 新建播放组」同时独立播放。",
+            "No active playback groups. Pick any action above (even across different actions or Mods) and click '+ New Playback Group' to run independent timelines simultaneously."));
+      }
+      return;
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    char deckHdr[160];
+    std::snprintf(deckHdr,sizeof(deckHdr),
+                  Localized(u8"运行中的播放组（共 %zu 组 · 各自独立时间轴）","Active Playback Groups (%zu · independent timelines)"),
+                  active.size());
+    ImGui::TextColored(ImVec4(0.55f,0.88f,1.0f,1.0f),"%s",deckHdr);
+    bool anyOpen=false;
+    for(const auto& item:active){
+      auto it=groupCardOpen.find(item.session->id);
+      if(it==groupCardOpen.end()||it->second){anyOpen=true;break;}
+    }
+    const char* foldAllLbl=anyOpen?Localized(u8"全部折叠","Collapse All"):Localized(u8"全部展开","Expand All");
+    FlowSameLine(CalcButtonWidth(foldAllLbl,true));
+    if(ImGui::SmallButton(foldAllLbl)){
+      for(const auto& item:active)groupCardOpen[item.session->id]=!anyOpen;
+    }
+    if(active.size()>=2){
+      const char* stopAllLbl=Localized(u8"全部移除","Remove All");
+      FlowSameLine(CalcButtonWidth(stopAllLbl,true));
+      ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.62f,0.18f,0.18f,0.88f));
+      if(ImGui::SmallButton(stopAllLbl)){
+        for(const auto& item:active){
+          const auto sid=item.session->id;
+          groupCardOpen.erase(sid);
+          groupCollectionFilter.erase(sid);
+          SendPayload(Action::StageSessionRemove,EiemAnim::CmdStageSessionRemove{sid},
+                      item.pkg->id,"s"+std::to_string(sid.value));
+        }
+      }
+      ImGui::PopStyleColor();
+    }
+    const bool multiMod=activePkgs.size()>1;
+    for(size_t i=0;i<active.size();++i){
+      const auto& item=active[i];
+      DrawPlaybackSessionCard(*item.pkg,*item.session,i+1,showProfile,showSpeed,showCamera,showAudio,
+                              multiMod,true,true,camSessionCount>1);
+    }
+  }
+
   void DrawFreeStageWorkspace(const EiemDirectory::Package& p,const std::string& stageId,
                               const std::string& preferredTl,bool showProfile,bool showSpeed,
-                              bool showCamera=true,bool showAudio=true,bool showMix=true){
+                              bool showCamera=true,bool showAudio=true,bool showMix=true,
+                              bool renderActiveCards=true){
     if(!p.program||stageId.empty()||!p.program->stages.count(stageId))return;
     const auto& program=*p.program;
     const auto& stage=program.stages.at(stageId);
@@ -1154,28 +1768,17 @@ class Window {
     if(std::find(stageTimelines.begin(),stageTimelines.end(),createTl)==stageTimelines.end())
       createTl=stageTimelines.front();
 
-    // Detect active primary group (Group 0) and active extra groups (#g1..#g4).
-    std::string activePrimaryTl;
-    const EiemControlPanel::Snapshot::Timeline* primaryLive=nullptr;
-    const auto& timelines=Playback(p.id).timelines;
-    for(const auto& tid:stageTimelines){
-      if(auto it=timelines.find(tid);it!=timelines.end()){
-        activePrimaryTl=tid;
-        primaryLive=&it->second;
-        break;
-      }
+    std::vector<const EiemAnim::AnimSession*> stageSessions;
+    for(const auto& [sid,s]:view->stageSessions){
+      if(s.kind==EiemAnim::SessionKind::StageGroup&&s.stage&&s.package==p.id&&s.stage->stageId==stageId)
+        stageSessions.push_back(&s);
     }
-    std::vector<int> extraGroups;
-    if(auto eIt=view->stageExtraGroups.find({p.id,stageId});eIt!=view->stageExtraGroups.end())
-      extraGroups=eIt->second;
-
-    const size_t activeGroupCount=(primaryLive?1u:0u)+extraGroups.size();
+    const size_t activeGroupCount=stageSessions.size();
     const bool unlimitedGroups=stage.maxGroups==0;
     const bool canCreate=unlimitedGroups||activeGroupCount<size_t(stage.maxGroups);
 
     ImGui::PushID(stageId.c_str());
-    // Creator bar: pick action (when >1) + pre-creation cast picker + prominent "+ 新建播放组" button
-    if(stageTimelines.size()>1){
+    if(renderActiveCards&&stageTimelines.size()>1){
       const auto& def=program.timelines.at(createTl);
       const std::string preview=!def.label.empty()?def.label:createTl.substr(8);
       ImGui::TextWrapped("%s",Localized(u8"新建组动作","New Group Action"));
@@ -1197,69 +1800,45 @@ class Window {
       }
     }
     if(canCreate&&!stage.slots.empty()){
-      if(!primaryLive){
-        const ImGuiTreeNodeFlags flags=(activeGroupCount==0)?ImGuiTreeNodeFlags_DefaultOpen:0;
-        const char* hdr=(activeGroupCount==0)
-            ?Localized(u8"初始角色配置（创建前预选，自动记忆）###pre_cast",
-                       "Initial Cast (pick before creating, saved)###pre_cast")
-            :Localized(u8"新建组角色预选（主组配置，自动记忆）###pre_cast",
-                       "Pre-select Cast (Primary Group, saved)###pre_cast");
-        if(ImGui::TreeNodeEx(hdr,flags)){
-          DrawGroupSlotPickers(p,stage,0,true);
-          ImGui::TreePop();
-        }
-      }else{
-        size_t draftedCount=0;
-        for(const auto& sId:stage.slots){
-          if(auto dIt=view->stageDraftSlotSelection.find({p.id,stageId+"|"+sId});
-             dIt!=view->stageDraftSlotSelection.end()&&!dIt->second.empty())
-            ++draftedCount;
-        }
-        char draftHdr[128];
-        if(draftedCount>0){
-          std::snprintf(draftHdr,sizeof(draftHdr),
-                        Localized(u8"下一组角色预选（已自选 %zu 槽）###next_cast",
-                                  "Next Group Cast Pre-select (%zu custom)###next_cast"),
-                        draftedCount);
-        }else{
-          std::snprintf(draftHdr,sizeof(draftHdr),"%s",
-                        Localized(u8"下一组角色预选（创建前可选，留空自动分配）###next_cast",
-                                  "Next Group Cast Pre-select (optional)###next_cast"));
-        }
-        if(ImGui::TreeNode(draftHdr)){
-          DrawDraftSlotPickers(p,stage);
-          ImGui::TreePop();
-        }
-      }
+      DrawDraftSlotPickers(p,stage);
     }
     ImGui::BeginDisabled(!canCreate);
-    const std::string createArg=stageId+"|"+createTl;
-    char createBtnBuf[128];
-    if(activeGroupCount>0&&!unlimitedGroups){
+    const auto& createDef=program.timelines.at(createTl);
+    const std::string createName=!createDef.label.empty()?createDef.label:createTl.substr(8);
+    const char* nextModeTag=(StageRuntimeMode(p,stageId)==0)
+        ?Localized(u8"替换模式","Replace")
+        :Localized(u8"自由模式","Free");
+    char createBtnBuf[240];
+    if(!renderActiveCards){
       std::snprintf(createBtnBuf,sizeof(createBtnBuf),
-                    Localized(u8"+ 新建播放组（%zu/%u）","+ New Playback Group (%zu/%u)"),
-                    activeGroupCount,stage.maxGroups);
+                    Localized(u8"+ 新建播放组：%s（%s）","+ New Group: %s (%s)"),
+                    createName.c_str(),nextModeTag);
+    }else if(activeGroupCount>0&&!unlimitedGroups){
+      std::snprintf(createBtnBuf,sizeof(createBtnBuf),
+                    Localized(u8"+ 新建播放组（%s · %zu/%u）","+ New Group (%s · %zu/%u)"),
+                    nextModeTag,activeGroupCount,stage.maxGroups);
     }else{
-      std::snprintf(createBtnBuf,sizeof(createBtnBuf),"%s",
-                    Localized(u8"+ 新建播放组（立即播放）","+ New Playback Group (Play Now)"));
+      std::snprintf(createBtnBuf,sizeof(createBtnBuf),
+                    Localized(u8"+ 新建播放组（%s · 立即播放）","+ New Group (%s · Play Now)"),
+                    nextModeTag);
     }
-    if(ImGui::Button(createBtnBuf,{-1,0}))
-      Send(Action::StagePlaybackGroupCreate,p.id,createArg);
-    Item(Action::StagePlaybackGroupCreate,p.id,createArg);
+    const std::string createTag=stageId+"/"+createTl;
+    if(ImGui::Button(createBtnBuf,{-1,0})){
+      SendPayload(Action::StageSessionCreate,
+                  EiemAnim::CmdStageSessionCreate{{p.id,stageId},createTl,false},
+                  p.id,createTag);
+    }
+    Item(Action::StageSessionCreate,p.id,createTag);
     ImGui::EndDisabled();
     if(TooltipHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-      if(unlimitedGroups){
-        WrappedTooltip(Localized(
-            u8"按上方预选角色新建一个独立播放组并立即开始播放（当前舞台不限并发组数）；\n点击组卡片上的「移除播放组」即停止播放并彻底清理该组角色。",
-            "Create a new independent playback group using the pre-selected cast above (unlimited concurrent groups).\nClick 'Remove Group' on any card to stop playback and cleanly despawn its actors."));
-      }else{
-        char tipBuf[256];
-        std::snprintf(tipBuf,sizeof(tipBuf),Localized(
-            u8"按上方预选角色新建一个独立播放组并立即开始播放（当前舞台最多同时运行 %u 组）；\n点击组卡片上的「移除播放组」即停止播放并彻底清理该组角色。",
-            "Create a new independent playback group using the pre-selected cast above (up to %u concurrent groups).\nClick 'Remove Group' on any card to stop playback and cleanly despawn its actors."),
-            stage.maxGroups);
-        WrappedTooltip(tipBuf);
-      }
+      WrappedTooltip(Localized(
+          u8"为当前所选动作新建一个完全独立的播放组（独立时间轴、独立速度与音轨，不会停止或干扰其他正在播放的动作）；\n点击下方组卡片上的「移除播放组」即停止并彻底清理该组角色。",
+          "Create a completely independent playback group for the selected action (own timeline, speed & audio; never stops other running actions).\nClick 'Remove Group' on any card below to stop and despawn its actors."));
+    }
+
+    if(!renderActiveCards){
+      ImGui::PopID();
+      return;
     }
 
     if(showMix&&anyAudio){
@@ -1275,302 +1854,9 @@ class Window {
       return;
     }
 
-    size_t displayOrdinal=0;
-    auto drawGroupCard=[&](int groupId,const std::string& tlId,const EiemControlPanel::Snapshot::Timeline* liveClk){
-      ++displayOrdinal;
-      const bool isPrimary=(groupId<=0);
-      const std::string vStageKey=isPrimary?stageId:(stageId+"#g"+std::to_string(groupId));
-      const std::pair<std::string,std::string> stageKey{p.id,vStageKey};
-      const bool gizmoOn=(view->stageFreeMoveTarget==stageKey);
-      std::string tlLabel=tlId;
-      if(!tlId.empty()&&program.timelines.count(tlId)){
-        const auto& d=program.timelines.at(tlId);
-        tlLabel=!d.label.empty()?d.label:tlId.substr(8);
-      }else if(!isPrimary&&tlId.empty()){
-        tlLabel=Localized(u8"跟随主组同步","Synced with Primary");
-      }
-
-      ImGui::PushID(groupId);
-      ImGui::Separator();
-      char titleBuf[160];
-      std::snprintf(titleBuf,sizeof(titleBuf),Localized(u8"播放组 #%zu · %s","Playback Group #%zu · %s"),
-                    displayOrdinal,tlLabel.c_str());
-      const char* removeLbl=Localized(u8"移除播放组","Remove Group");
-      ImGui::TextWrapped("%s",titleBuf);
-      FlowSameLine(CalcButtonWidth(removeLbl,true));
-      ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.68f,0.22f,0.22f,0.88f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.82f,0.28f,0.28f,1.0f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(0.55f,0.16f,0.16f,1.0f));
-      const std::string removeArg=stageId+"|"+std::to_string(groupId);
-      if(ImGui::SmallButton(removeLbl))
-        Send(Action::StagePlaybackGroupRemove,p.id,removeArg);
-      Item(Action::StagePlaybackGroupRemove,p.id,removeArg);
-      ImGui::PopStyleColor(3);
-      if(TooltipHovered())
-        WrappedTooltip(Localized(
-            u8"停止此播放组并立即清理其生成的所有角色、镜头与音轨。",
-            "Stop this playback group and cleanly remove all of its spawned actors, camera and audio."));
-      DrawGroupReplaceStatus(p,stageId,vStageKey,liveClk!=nullptr);
-
-      // Row 1: Pause/Resume + Photo-Mode 3D Drag & Yaw Ring toggle!
-      const bool paused=liveClk&&liveClk->paused;
-      bool hasPrevBtn=false;
-      if(isPrimary){
-        const auto act=paused?Action::AnimationPlay:Action::AnimationPause;
-        if(ImGui::SmallButton(paused?Localized(u8"继续","Resume"):Localized(u8"暂停","Pause")))
-          Send(act,p.id,tlId);
-        Item(act,p.id,tlId);
-        hasPrevBtn=true;
-      }else if(liveClk){
-        if(ImGui::SmallButton(paused?Localized(u8"继续","Resume"):Localized(u8"暂停","Pause")))
-          Send(Action::StageGroupPauseToggle,p.id,vStageKey);
-        Item(Action::StageGroupPauseToggle,p.id,vStageKey);
-        hasPrevBtn=true;
-      }
-      const bool allowTransform=StageAllowsTransform(p,stageId);
-      if(allowTransform){
-        if(stage.gizmo){
-          const char* gizmoLbl=gizmoOn
-              ?Localized(u8"退出拖动/旋转环","Exit Drag/Ring")
-              :Localized(u8"拖动与旋转环","Drag & Rotate Ring");
-          if(hasPrevBtn)FlowSameLine(CalcButtonWidth(gizmoLbl,true));
-          if(gizmoOn){
-            ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.58f,0.82f,0.95f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.24f,0.68f,0.94f,1.0f));
-          }
-          if(ImGui::SmallButton(gizmoLbl))
-            Send(Action::StageFreeMoveToggle,p.id,vStageKey,gizmoOn?0.0:1.0);
-          Item(Action::StageFreeMoveToggle,p.id,vStageKey);
-          if(gizmoOn)ImGui::PopStyleColor(2);
-          if(TooltipHovered())
-            WrappedTooltip(Localized(
-                u8"在游戏画面中直接用鼠标拖动角色平移（自动贴合地形），拖动脚底发光圆环旋转朝向；短按右键或 Esc 退出（按住右键可正常转视角）。",
-                "Drag the actor in-world with the mouse (auto terrain-adaptive height), drag the ground ring to rotate yaw; short right-click or Esc to exit (hold RMB to orbit camera)."));
-          hasPrevBtn=true;
-        }
-        const char* snapLbl=Localized(u8"移至镜头前","Snap Front");
-        if(hasPrevBtn)FlowSameLine(CalcButtonWidth(snapLbl,true));
-        if(ImGui::SmallButton(snapLbl))
-          Send(Action::StageGroupTransformSet,p.id,vStageKey+"|front",2.6);
-        const char* resetLbl=Localized(u8"重置位置","Reset Pos");
-        FlowSameLine(CalcButtonWidth(resetLbl,true));
-        if(ImGui::SmallButton(resetLbl))
-          Send(Action::StageGroupTransformSet,p.id,vStageKey+"|reset",0.0);
-
-        if(gizmoOn){
-          TextColoredWrapped(ImVec4(0.42f,0.86f,1.0f,1.0f),Localized(
-              u8"拖动模式中：左键拖角色平移（自动贴地）· 左键拖地环旋转 · 短按右键/Esc退出",
-              "Gizmo active: LMB drag actor (terrain snap) · LMB drag ring to rotate · Short RMB/Esc exit"));
-        }
-      }
-
-      // Profile badge
-      if(showProfile&&!program.rigProfiles.empty()){
-        std::string badge;
-        for(const auto& slotId:stage.slots){
-          const std::string vSlot=isPrimary?slotId:(slotId+"#g"+std::to_string(groupId));
-          const auto slotDefIt=program.actorSlots.find(slotId);
-          const std::string slotLabel=slotDefIt!=program.actorSlots.end()?slotDefIt->second.label:slotId;
-          auto spIt=view->stageSlotProfiles.find({p.id,vSlot});
-          const std::string prof=(spIt!=view->stageSlotProfiles.end()&&!spIt->second.empty())?
-            spIt->second:std::string(Localized(u8"默认","Default"));
-          if(!badge.empty())badge+=" | ";
-          badge+=slotLabel+":"+prof;
-        }
-        if(!badge.empty()){
-          std::string wrappedBadge="["+badge+"]";
-          TextDisabledWrapped(wrappedBadge.c_str());
-        }
-      }
-
-      // Action switcher if multiple timelines exist on this stage
-      if(stageTimelines.size()>1){
-        ImGui::TextWrapped("%s",Localized(u8"切换动作","Switch Action"));
-        ImGui::SetNextItemWidth(-1);
-        if(ImGui::BeginCombo("##grp_tl",tlLabel.c_str())){
-          if(stageTimelines.size()>6){
-            ImGui::SetNextItemWidth(-1);
-            ImGui::InputTextWithHint("##grp_tl_filter",Localized(u8"搜索动作名称...","Search actions..."),
-                                     stageTimelineFilter,sizeof(stageTimelineFilter));
-          }else stageTimelineFilter[0]='\0';
-          for(const auto& tid:stageTimelines){
-            const auto& d=program.timelines.at(tid);
-            const std::string lbl=!d.label.empty()?d.label:tid.substr(8);
-            if(stageTimelineFilter[0]&&!ContainsInsensitive(lbl,stageTimelineFilter))continue;
-            if(ImGui::Selectable(lbl.c_str(),tid==tlId)&&tid!=tlId){
-              if(isPrimary)Send(Action::AnimationPlay,p.id,tid);
-              else Send(Action::StageGroupTimelineSelect,p.id,vStageKey+"|"+tid);
-            }
-          }
-          ImGui::EndCombo();
-        }
-      }
-
-      // Group options: Camera (primary only) + per-group independent Audio (every active group!)
-      bool hasPrevChk=false;
-      if(isPrimary&&showCamera&&TimelineHasCamera(p,tlId)){
-        auto camIt=view->cameraEnabled.find(p.id);
-        bool camOn=camIt==view->cameraEnabled.end()||camIt->second;
-        const char* camLbl=Localized(u8"舞台镜头","Stage camera");
-        if(CheckboxWrapped("free_cam",camLbl,&camOn))
-          Send(Action::CameraToggle,p.id,{},camOn?1.0:0.0);
-        Item(Action::CameraToggle,p.id);
-        hasPrevChk=true;
-      }
-      if(!tlId.empty()&&TimelineHasAudio(p,tlId)){
-        DrawGroupAudioControls(p,vStageKey,tlId,hasPrevChk);
-      }
-      (void)showAudio;
-
-      // Progress scrubber
-      if(liveClk&&liveClk->duration>0.0){
-        double t=liveClk->seconds;
-        char progLbl[96];
-        std::snprintf(progLbl,sizeof(progLbl),Localized(u8"进度（%.6g 秒）","Progress (%.6g s)"),liveClk->duration);
-        ImGui::PushID("grp_seek");
-        if(isPrimary){
-          if(SliderWithNumber(progLbl,t,0.0,liveClk->duration,"%.2f s",Action::AnimationSeek,p.id,tlId))
-            Send(Action::AnimationSeek,p.id,tlId,t);
-        }else{
-          if(SliderWithNumber(progLbl,t,0.0,liveClk->duration,"%.2f s",Action::StageGroupSeek,p.id,vStageKey))
-            Send(Action::StageGroupSeek,p.id,vStageKey,t);
-        }
-        ImGui::PopID();
-      }
-      if(isPrimary&&showSpeed&&liveClk&&!liveClk->speedVariable.empty()){
-        auto pkgVals=view->values.find(p.id);
-        if(pkgVals!=view->values.end()&&pkgVals->second.count(liveClk->speedVariable)){
-          double speed=pkgVals->second.at(liveClk->speedVariable);
-          ImGui::PushID("grp_speed");
-          if(SliderWithNumber(Localized(u8"速度倍率","Playback speed"),speed,.1,4.0,"%.2fx",Action::AnimationSpeed,p.id,tlId)&&
-             std::isfinite(speed)&&speed>0)
-            Send(Action::AnimationSpeed,p.id,tlId,speed);
-          ImGui::PopID();
-        }
-      }
-
-      // Role cast pickers for this playback group (lead always shown, 4+ companions collapsible + auto-fill)
-      DrawGroupSlotPickers(p,stage,groupId,false);
-
-      DrawStageGroupTransformControls(p,stageId,groupId);
-      ImGui::PopID();
-    };
-
-    if(primaryLive)drawGroupCard(0,activePrimaryTl,primaryLive);
-    for(int g:extraGroups){
-      const std::string vStageKey=stageId+"#g"+std::to_string(g);
-      std::string gTl;
-      if(auto tIt=view->stageGroupTimeline.find({p.id,vStageKey});tIt!=view->stageGroupTimeline.end())
-        gTl=tIt->second;
-      const EiemControlPanel::Snapshot::Timeline* gClk=nullptr;
-      if(auto cIt=GroupClocks().find({p.id,vStageKey});cIt!=GroupClocks().end())
-        gClk=&cIt->second;
-      else if(gTl.empty()&&primaryLive)
-        gClk=primaryLive;
-      drawGroupCard(g,gTl,gClk);
-    }
-    ImGui::PopID();
-  }
-  void DrawStageCast(const EiemDirectory::Package& p,const std::string& stageId,bool includePrimary=true){
-    if(!p.program||stageId.empty()||!p.program->stages.count(stageId))return;
-    const auto& program=*p.program;
-    const auto& stage=program.stages.at(stageId);
-    const auto extraIt=view->stageExtraGroups.find({p.id,stageId});
-    const bool hasExtra=extraIt!=view->stageExtraGroups.end()&&!extraIt->second.empty();
-    ImGui::PushID(stageId.c_str());
-    if(includePrimary){
-      ImGui::Separator();
-      ImGui::TextWrapped("%s",hasExtra
-          ?Localized(u8"演出组 #1（主舞台）","Stage Group #1 (Primary)")
-          :Localized(u8"演出角色配置（可随时切换干员）","Stage Cast (switch operators anytime)"));
-      if(hasExtra){
-        std::string primaryTl;
-        const auto& timelines=Playback(p.id).timelines;
-        for(const auto& [tid,tdef]:program.timelines){
-          if(tdef.stage==stageId&&timelines.count(tid)){primaryTl=tid;break;}
-        }
-        if(!primaryTl.empty()&&TimelineHasAudio(p,primaryTl))
-          DrawGroupAudioControls(p,stageId,primaryTl,false);
-      }
-      DrawGroupSlotPickers(p,stage,0,true);
-      DrawStageGroupTransformControls(p,stageId,0);
-    }
-    if(hasExtra){
-      for(size_t idx=0;idx<extraIt->second.size();++idx){
-        const int g=extraIt->second[idx];
-        const std::string vStageKey=stageId+"#g"+std::to_string(g);
-        ImGui::PushID(g);
-        ImGui::Separator();
-        char hdr[64];
-        std::snprintf(hdr,sizeof(hdr),Localized(u8"演出组 #%zu","Stage Group #%zu"),idx+2);
-        const char* remLbl=Localized(u8"移除该组","Remove group");
-        ImGui::TextWrapped("%s",hdr);
-        FlowSameLine(CalcButtonWidth(remLbl,true));
-        const std::string removeArg=stageId+"|"+std::to_string(g);
-        if(ImGui::SmallButton(remLbl))
-          Send(Action::StageGroupRemove,p.id,removeArg);
-        Item(Action::StageGroupRemove,p.id,removeArg);
-        DrawGroupReplaceStatus(p,stageId,vStageKey,true);
-        std::string curTl;
-        if(auto tIt=view->stageGroupTimeline.find({p.id,vStageKey});tIt!=view->stageGroupTimeline.end())
-          curTl=tIt->second;
-        std::vector<std::pair<std::string,const EiemControlProgram::Program::Timeline*>> stageTimelines;
-        for(const auto& [tid,tdef]:program.timelines){
-          if(tdef.stage==stageId)stageTimelines.emplace_back(tid,&tdef);
-        }
-        if(stageTimelines.size()>1){
-          std::string tlPreview=curTl.empty()?std::string(Localized(u8"跟随主组同步","Sync with Primary Group")):curTl;
-          if(!curTl.empty()&&program.timelines.count(curTl)){
-            const auto& d=program.timelines.at(curTl);
-            tlPreview=!d.label.empty()?d.label:curTl.substr(8);
-          }
-          ImGui::TextWrapped("%s",Localized(u8"本组动作","Group Action"));
-          ImGui::SetNextItemWidth(-1);
-          if(ImGui::BeginCombo("##grp_tl",tlPreview.c_str())){
-            if(stageTimelines.size()>6){
-              ImGui::SetNextItemWidth(-1);
-              ImGui::InputTextWithHint("##cast_tl_filter",Localized(u8"搜索动作名称...","Search actions..."),
-                                       stageTimelineFilter,sizeof(stageTimelineFilter));
-            }else stageTimelineFilter[0]='\0';
-            if(ImGui::Selectable(Localized(u8"跟随主组同步","Sync with Primary Group"),curTl.empty()))
-              Send(Action::StageGroupTimelineSelect,p.id,vStageKey+"|");
-            for(const auto& [tid,tdefPtr]:stageTimelines){
-              const std::string tLabel=!tdefPtr->label.empty()?tdefPtr->label:tid.substr(8);
-              if(stageTimelineFilter[0]&&!ContainsInsensitive(tLabel,stageTimelineFilter))continue;
-              if(ImGui::Selectable(tLabel.c_str(),curTl==tid))
-                Send(Action::StageGroupTimelineSelect,p.id,vStageKey+"|"+tid);
-            }
-            ImGui::EndCombo();
-          }
-        }
-        if(!curTl.empty()&&TimelineHasAudio(p,curTl))
-          DrawGroupAudioControls(p,vStageKey,curTl,false);
-        DrawGroupSlotPickers(p,stage,g,false);
-        DrawStageGroupTransformControls(p,stageId,g);
-        ImGui::PopID();
-      }
-    }
-    const bool unlimitedGroups=stage.maxGroups==0;
-    const size_t maxExtra=stage.maxGroups>1?size_t(stage.maxGroups-1):0;
-    const size_t extraCount=hasExtra?extraIt->second.size():0;
-    const bool canAddExtra=unlimitedGroups||(extraCount<maxExtra);
-    if(unlimitedGroups||maxExtra>0){
-      ImGui::Spacing();
-      if(canAddExtra&&!stage.slots.empty()){
-        if(ImGui::TreeNode(Localized(u8"下一组角色预选（添加前可选，留空自动分配）###cast_next","Next Group Cast Pre-select (optional)###cast_next"))){
-          DrawDraftSlotPickers(p,stage);
-          ImGui::TreePop();
-        }
-      }
-      ImGui::BeginDisabled(!canAddExtra);
-      if(ImGui::Button(Localized(u8"+ 添加一组主角色（多组同跳）","+ Add main actor group"),{-1,0}))
-        Send(Action::StageGroupAdd,p.id,stageId);
-      Item(Action::StageGroupAdd,p.id,stageId);
-      ImGui::EndDisabled();
-      if(TooltipHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        WrappedTooltip(Localized(
-            u8"让多组主角色同时播放同一支动画：主角色在场时直接在其位置起舞，否则在主舞台旁自动排开（共享同一份内存样本）。",
-            "Play the same animation on multiple main-actor groups simultaneously (anchors to each live main character or spaces side-by-side)."));
+    for(size_t i=0;i<stageSessions.size();++i){
+      DrawPlaybackSessionCard(p,*stageSessions[i],i+1,showProfile,showSpeed,showCamera,showAudio,
+                              false,true,true,stageSessions.size()>1);
     }
     ImGui::PopID();
   }
@@ -1581,30 +1867,12 @@ class Window {
     const auto& program=*p.program;
     if(!heading.empty())ImGui::TextWrapped("%s",heading.c_str());
     if(showProfile&&!program.rigProfiles.empty()){
-      if(!stageId.empty()&&program.stages.count(stageId)){
-        const auto& stage=program.stages.at(stageId);
-        std::string badge;
-        for(const auto& slotId:stage.slots){
-          const auto slotDefIt=program.actorSlots.find(slotId);
-          const std::string slotLabel=slotDefIt!=program.actorSlots.end()?slotDefIt->second.label:slotId;
-          auto spIt=view->stageSlotProfiles.find({p.id,slotId});
-          const std::string prof=(spIt!=view->stageSlotProfiles.end()&&!spIt->second.empty())?
-            spIt->second:std::string(Localized(u8"默认","Default"));
-          if(!badge.empty())badge+=" | ";
-          badge+=slotLabel+":"+prof;
-        }
-        if(!badge.empty()){
-          std::string wrappedBadge="["+badge+"]";
-          TextDisabledWrapped(wrappedBadge.c_str());
-        }
-      }else{
-        auto prof=view->activeProfiles.find(p.id);
-        const std::string profileName=(prof!=view->activeProfiles.end()&&!prof->second.empty())?
-          prof->second:std::string(Localized(u8"默认","Default"));
-        char profBuf[128];
-        std::snprintf(profBuf,sizeof(profBuf),Localized(u8"[体型: %s]","[Profile: %s]"),profileName.c_str());
-        TextDisabledWrapped(profBuf);
-      }
+      auto prof=view->activeProfiles.find(p.id);
+      const std::string profileName=(prof!=view->activeProfiles.end()&&!prof->second.empty())?
+        prof->second:std::string(Localized(u8"默认","Default"));
+      char profBuf[128];
+      std::snprintf(profBuf,sizeof(profBuf),Localized(u8"[体型: %s]","[Profile: %s]"),profileName.c_str());
+      TextDisabledWrapped(profBuf);
     }
     if(timelineId.empty()||!program.timelines.count(timelineId)){
       TextDisabledWrapped(Localized(u8"未选择动作组","No action group selected"));
@@ -1626,37 +1894,20 @@ class Window {
     if(ImGui::Button(stopLbl))Send(Action::AnimationStop,p.id,timelineId);
     Item(Action::AnimationStop,p.id,timelineId);
     ImGui::EndDisabled();
-    if(!stageId.empty()&&program.stages.count(stageId)&&program.stages.at(stageId).gizmo&&playing&&StageAllowsTransform(p,stageId)){
-      const std::pair<std::string,std::string> stageKey{p.id,stageId};
-      const bool gizmoOn=(view->stageFreeMoveTarget==stageKey);
-      const char* gizmoLbl=gizmoOn
-          ?Localized(u8"退出拖动/旋转环","Exit Drag/Ring")
-          :Localized(u8"拖动与旋转环","Drag & Rotate Ring");
-      FlowSameLine(CalcButtonWidth(gizmoLbl));
-      if(gizmoOn){
-        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.58f,0.82f,0.95f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.24f,0.68f,0.94f,1.0f));
-      }
-      if(ImGui::Button(gizmoLbl))
-        Send(Action::StageFreeMoveToggle,p.id,stageId,gizmoOn?0.0:1.0);
-      Item(Action::StageFreeMoveToggle,p.id,stageId);
-      if(gizmoOn)ImGui::PopStyleColor(2);
-    }
     if(showCamera&&TimelineHasCamera(p,timelineId)){
       const char* camLbl=Localized(u8"启用舞台镜头","Use stage camera");
       FlowSameLine(CalcCheckboxWidth(camLbl));
-      auto camIt=view->cameraEnabled.find(p.id);
-      bool camOn=camIt==view->cameraEnabled.end()||camIt->second;
+      bool camOn=IsCameraEnabled(p.id);
       if(CheckboxWrapped("bar_cam",camLbl,&camOn))
         Send(Action::CameraToggle,p.id,{},camOn?1.0:0.0);
       Item(Action::CameraToggle,p.id);
     }
     const bool hasAudio=TimelineHasAudio(p,timelineId);
     bool hasRowChk=false;
+    const auto* pr=StagePrefs(p.id);
     if(showAudio&&hasAudio){
       const char* audLbl=Localized(u8"启用音轨","Enable audio");
-      auto audIt=view->audioEnabled.find(p.id);
-      bool audOn=audIt==view->audioEnabled.end()||audIt->second;
+      bool audOn=!pr||pr->audioEnabled;
       if(CheckboxWrapped("bar_aud",audLbl,&audOn))
         Send(Action::AudioToggle,p.id,{},audOn?1.0:0.0);
       Item(Action::AudioToggle,p.id);
@@ -1669,8 +1920,7 @@ class Window {
     if(showFollow&&!stageId.empty()&&StageRuntimeMode(p,stageId)==0){
       const char* folLbl=Localized(u8"跟随主角色移动","Follow main actor");
       if(hasRowChk)FlowSameLine(CalcCheckboxWidth(folLbl));
-      auto folIt=view->followMainActor.find(p.id);
-      bool folOn=folIt==view->followMainActor.end()||folIt->second;
+      bool folOn=!pr||pr->followMainActor;
       if(CheckboxWrapped("bar_fol",folLbl,&folOn))
         Send(Action::StageFollowToggle,p.id,{},folOn?1.0:0.0);
       Item(Action::StageFollowToggle,p.id);
@@ -1681,8 +1931,7 @@ class Window {
     }
     if(hasAudio){
       if(showAudio){
-        auto volIt=view->audioVolume.find(p.id);
-        double vol=(volIt==view->audioVolume.end()?1.0:volIt->second)*100.0;
+        double vol=(pr?pr->audioVolume:1.0)*100.0;
         ImGui::PushID("bar_audio_vol");
         if(SliderWithNumber(Localized(u8"音轨音量","Track Volume"),vol,0.0,200.0,"%.0f%%",Action::AudioVolume,p.id,timelineId))
           Send(Action::AudioVolume,p.id,{},vol/100.0);
@@ -1768,7 +2017,29 @@ class Window {
       (void)param;
     }
     else if(u.type=="actor_picker"){
-      DrawActorPicker(p,u.slot,u.label,u.description);
+      std::string targetStage=u.stage;
+      const EiemAnim::AnimSession* liveSession=nullptr;
+      for(const auto& [sid,s]:view->stageSessions){
+        if(s.kind!=EiemAnim::SessionKind::StageGroup||!s.stage||s.package!=p.id)continue;
+        if(!targetStage.empty()&&s.stage->stageId!=targetStage)continue;
+        if(auto stIt=program.stages.find(s.stage->stageId);stIt!=program.stages.end()&&
+           std::find(stIt->second.slots.begin(),stIt->second.slots.end(),u.slot)!=stIt->second.slots.end()){
+          liveSession=&s;
+          targetStage=s.stage->stageId;
+          break;
+        }
+      }
+      if(targetStage.empty()){
+        for(const auto& [stId,stDef]:program.stages){
+          if(stDef.global)continue;
+          if(std::find(stDef.slots.begin(),stDef.slots.end(),u.slot)!=stDef.slots.end()){
+            targetStage=stId;
+            break;
+          }
+        }
+      }
+      if(liveSession)DrawSessionActorPicker(p,*liveSession,u.slot,u.label,u.description);
+      else if(!targetStage.empty())DrawDraftActorPicker(p,targetStage,u.slot,u.label,u.description);
     }
     else if(u.type=="action_selector"){
       const std::vector<ActionEntry>* entriesPtr=nullptr;
@@ -1777,10 +2048,30 @@ class Window {
         TextDisabledWrapped(Localized(u8"暂无已启用的动作 Mod","No enabled action Mods"));
       }else{
         const auto& entries=*entriesPtr;
-        const std::string heading=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"动作选择","Action"));
-        if(entries.size()>1){
+        bool filterByCollection=false;
+        if(u.grouped&&DrawCollectionFilterCombo(entries,actionSelectorPackFilter,"##ActionPackSelector",
+                                                u8"动作合集（共 %zu 个分组）","Action Collection (%zu groups)",
+                                                filterByCollection)){
+          if(CollectionBucketKey(cur)!=actionSelectorPackFilter){
+            for(const auto& e:entries){
+              if(CollectionBucketKey(e)==actionSelectorPackFilter){
+                selectedActionPackage=e.pkg->id;
+                selectedActionItem=e.itemId;
+                Send(Action::AnimationSelect,e.pkg->id,e.itemId);
+                break;
+              }
+            }
+          }
+        }
+        size_t visibleCount=0;
+        for(const auto& e:entries){
+          if(!filterByCollection||CollectionBucketKey(e)==actionSelectorPackFilter)
+            ++visibleCount;
+        }
+        const std::string heading=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"新建播放组 · 动作选择（仅设置下一组）","Next Group Action (does not alter running groups)"));
+        if(visibleCount>1){
           char hdrBuf[128];
-          std::snprintf(hdrBuf,sizeof(hdrBuf),english?"%s (%zu)":u8"%s（共 %zu 个）",heading.c_str(),entries.size());
+          std::snprintf(hdrBuf,sizeof(hdrBuf),english?"%s (%zu)":u8"%s（共 %zu 个）",heading.c_str(),visibleCount);
           ImGui::TextUnformatted(hdrBuf);
         }else{
           ImGui::TextUnformatted(heading.c_str());
@@ -1791,16 +2082,18 @@ class Window {
         const bool opened=ImGui::BeginCombo("##ActionSelector",preview.c_str());
         Item(Action::AnimationSelect,cur.pkg->id);
         if(opened){
-          if(entries.size()>6){
+          if(visibleCount>6){
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##action_filter",
-                Localized(u8"搜索动作名称、Mod 或人数 (如 桃源 / 3人)...","Search action, mod, or slot count..."),
+                Localized(u8"搜索动作名称、Mod 或人数...","Search action, mod, or slot count..."),
                 actionSelectorFilter,sizeof(actionSelectorFilter));
           }else{
             actionSelectorFilter[0]='\0';
           }
           for(size_t i=0;i<entries.size();++i){
             const auto& e=entries[i];
+            if(filterByCollection&&CollectionBucketKey(e)!=actionSelectorPackFilter)
+              continue;
             if(actionSelectorFilter[0]&&!ContainsInsensitive(e.label,actionSelectorFilter)&&
                !ContainsInsensitive(e.pkg->id,actionSelectorFilter))
               continue;
@@ -1845,11 +2138,10 @@ class Window {
           }
         }
         const bool hasStage=!u.stage.empty()&&program.stages.count(u.stage)!=0;
-        if(hasStage&&StageRuntimeMode(p,u.stage)==1){
+        if(hasStage){
           DrawFreeStageWorkspace(p,u.stage,targetTimeline,u.showProfile,u.showSpeed,u.showCamera,u.showAudio,u.showMix);
         }else{
           DrawTimelineBar(p,targetTimeline,{},u.showProfile,u.showSpeed,u.stage,u.showCamera,u.showAudio,u.showMix,u.showFollow);
-          if(hasStage)DrawStageCast(p,u.stage,true);
         }
       }else{
         const std::vector<ActionEntry>* entriesPtr=nullptr;
@@ -1859,11 +2151,11 @@ class Window {
           ImGui::PushID(cur.itemId.c_str());
           if(cur.isTimeline){
             const bool hasStage=!cur.stageId.empty()&&cur.pkg->program&&cur.pkg->program->stages.count(cur.stageId)!=0;
-            if(hasStage&&StageRuntimeMode(*cur.pkg,cur.stageId)==1){
-              DrawFreeStageWorkspace(*cur.pkg,cur.stageId,cur.itemId,u.showProfile,u.showSpeed,u.showCamera,u.showAudio,u.showMix);
+            if(hasStage){
+              // Unified top creator for BOTH Replace Mode & Free Mode — never alters running groups below!
+              DrawFreeStageWorkspace(*cur.pkg,cur.stageId,cur.itemId,u.showProfile,u.showSpeed,u.showCamera,u.showAudio,u.showMix,false);
             }else{
               DrawTimelineBar(*cur.pkg,cur.itemId,{},u.showProfile,u.showSpeed,cur.stageId,u.showCamera,u.showAudio,u.showMix,u.showFollow);
-              if(hasStage)DrawStageCast(*cur.pkg,cur.stageId,true);
             }
           }else{
             DrawStandaloneClipControls(*cur.pkg,cur.itemId);
@@ -1871,18 +2163,71 @@ class Window {
           ImGui::PopID();
           ImGui::PopID();
         }
+        // Always show ALL active playback groups (both Replace & Free Mode) across ALL actions & Mods below!
+        DrawGlobalActivePlaybackGroups(u.showProfile,u.showSpeed,u.showCamera,u.showAudio,u.showMix);
       }
     }
     else if(u.type=="stage_camera_toggle"){
       const std::vector<ActionEntry>* entriesPtr=nullptr;
       ActionEntry cur;
-      if(ResolveActiveAction(p,entriesPtr,cur)&&cur.isTimeline&&TimelineHasCamera(*cur.pkg,cur.itemId)){
-        auto camIt=view->cameraEnabled.find(cur.pkg->id);
-        bool camOn=camIt==view->cameraEnabled.end()||camIt->second;
-        const std::string lbl=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"启用舞台镜头","Use stage camera"));
+      const bool hasCur=ResolveActiveAction(p,entriesPtr,cur)&&cur.isTimeline&&TimelineHasCamera(*cur.pkg,cur.itemId);
+      std::string targetPkgId;
+      bool activeCamLive=false;
+      if(view->graph){
+        std::map<std::string,const EiemDirectory::Package*> pkgById;
+        for(const auto& pkg:*view->graph)pkgById.emplace(pkg.id,&pkg);
+        // Priority 1: any active StageGroup AnimSession with a camera track (ALL sessions #1..#N!).
+        for(const auto& [sid,s]:view->stageSessions){
+          if(s.kind!=EiemAnim::SessionKind::StageGroup||!s.stage)continue;
+          auto pIt=pkgById.find(s.package);
+          if(pIt==pkgById.end())continue;
+          const auto clk=SessionClock(s);
+          if(!clk.timelineId.empty()&&TimelineHasCamera(*pIt->second,clk.timelineId)){
+            targetPkgId=s.package;
+            activeCamLive=true;
+            break;
+          }
+        }
+        // Priority 2: any currently playing non-stage camera timeline.
+        if(!activeCamLive){
+          for(const auto& pkg:*view->graph){
+            if(!pkg.program)continue;
+            const auto& pb=PlaybackFor(*view,playbackUpdate.get(),pkg.id);
+            for(const auto& [tlId,tl]:pb.timelines){
+              if(!tl.id.empty()&&TimelineHasCamera(pkg,tlId)){
+                targetPkgId=pkg.id;
+                activeCamLive=true;
+                break;
+              }
+            }
+            if(activeCamLive)break;
+          }
+        }
+        // Priority 3: currently selected action in the top dropdown.
+        if(targetPkgId.empty()&&hasCur)targetPkgId=cur.pkg->id;
+        // Priority 4: any installed action Mod that defines at least one camera timeline.
+        if(targetPkgId.empty()){
+          for(const auto& pkg:*view->graph){
+            if(!pkg.program)continue;
+            for(const auto& [tlId,_tl]:pkg.program->timelines){
+              if(TimelineHasCamera(pkg,tlId)){
+                targetPkgId=pkg.id;
+                break;
+              }
+            }
+            if(!targetPkgId.empty())break;
+          }
+        }
+      }else if(hasCur){
+        targetPkgId=cur.pkg->id;
+      }
+      if(!targetPkgId.empty()){
+        bool camOn=IsCameraEnabled(targetPkgId);
+        std::string lbl=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"启用舞台镜头","Use stage camera"));
+        if(activeCamLive&&camOn)lbl+=Localized(u8"（镜头接管中）"," (Camera active)");
         if(CheckboxWrapped("stg_cam",lbl.c_str(),&camOn))
-          Send(Action::CameraToggle,cur.pkg->id,{},camOn?1.0:0.0);
-        Item(Action::CameraToggle,cur.pkg->id);
+          Send(Action::CameraToggle,targetPkgId,{},camOn?1.0:0.0);
+        Item(Action::CameraToggle,targetPkgId);
         if(!u.description.empty()&&TooltipHovered())
           WrappedTooltip(u.description.c_str());
       }
@@ -1891,8 +2236,8 @@ class Window {
       const std::vector<ActionEntry>* entriesPtr=nullptr;
       ActionEntry cur;
       if(ResolveActiveAction(p,entriesPtr,cur)&&cur.isTimeline&&!cur.stageId.empty()&&StageRuntimeMode(*cur.pkg,cur.stageId)==0){
-        auto folIt=view->followMainActor.find(cur.pkg->id);
-        bool folOn=folIt==view->followMainActor.end()||folIt->second;
+        const auto* pr=StagePrefs(cur.pkg->id);
+        bool folOn=!pr||pr->followMainActor;
         const std::string lbl=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"跟随主角色移动","Follow main actor"));
         if(CheckboxWrapped("stg_fol",lbl.c_str(),&folOn))
           Send(Action::StageFollowToggle,cur.pkg->id,{},folOn?1.0:0.0);
@@ -1903,12 +2248,25 @@ class Window {
               "Continuously anchor stage choreography to the live main character's root position and heading while moving."));
       }
     }
+    else if(u.type=="audio_controls"){
+      const auto* pr=StagePrefs(p.id);
+      bool audOn=!pr||pr->audioEnabled;
+      const std::string lbl=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"启用音频","Enable audio"));
+      if(CheckboxWrapped("mod_aud",lbl.c_str(),&audOn))
+        Send(Action::AudioToggle,p.id,{},audOn?1.0:0.0);
+      Item(Action::AudioToggle,p.id);
+      double vol=(pr?pr->audioVolume:1.0)*100.0;
+      ImGui::PushID("mod_audio_vol");
+      if(SliderWithNumber(Localized(u8"音量","Volume"),vol,0.0,200.0,"%.0f%%",Action::AudioVolume,p.id,u.id))
+        Send(Action::AudioVolume,p.id,{},vol/100.0);
+      ImGui::PopID();
+    }
     else if(u.type=="stage_audio_controls"){
       const std::vector<ActionEntry>* entriesPtr=nullptr;
       ActionEntry cur;
       if(ResolveActiveAction(p,entriesPtr,cur)&&cur.isTimeline&&TimelineHasAudio(*cur.pkg,cur.itemId)){
-        auto audIt=view->audioEnabled.find(cur.pkg->id);
-        bool audOn=audIt==view->audioEnabled.end()||audIt->second;
+        const auto* pr=StagePrefs(cur.pkg->id);
+        bool audOn=!pr||pr->audioEnabled;
         const std::string lbl=(u.label!=u.id&&!u.label.empty())?u.label:std::string(Localized(u8"启用动作音轨","Enable audio track"));
         if(CheckboxWrapped("stg_aud",lbl.c_str(),&audOn))
           Send(Action::AudioToggle,cur.pkg->id,{},audOn?1.0:0.0);
@@ -1917,8 +2275,7 @@ class Window {
           WrappedTooltip(Localized(
               u8"本动作 Mod 的总音轨开关；各播放组卡片内也可单独静音与调节各自音量。",
               "Master audio toggle for this action Mod; individual playback group cards also provide per-group mute and volume controls."));
-        auto volIt=view->audioVolume.find(cur.pkg->id);
-        double vol=(volIt==view->audioVolume.end()?1.0:volIt->second)*100.0;
+        double vol=(pr?pr->audioVolume:1.0)*100.0;
         ImGui::PushID("stg_audio_vol");
         if(SliderWithNumber(Localized(u8"音轨音量","Track Volume"),vol,0.0,200.0,"%.0f%%",Action::AudioVolume,cur.pkg->id,cur.itemId))
           Send(Action::AudioVolume,cur.pkg->id,{},vol/100.0);
@@ -1958,19 +2315,12 @@ class Window {
       }
       const bool hasStage=!u.stage.empty()&&program.stages.count(u.stage)!=0;
       if(hasStage)DrawStageModeSelector(p,u.stage);
-      if(hasStage&&StageRuntimeMode(p,u.stage)==1){
+      if(hasStage){
         DrawFreeStageWorkspace(p,u.stage,targetTimeline,u.showProfile,u.showSpeed,u.showCamera,u.showAudio,u.showMix);
       }else{
         DrawTimelineBar(p,targetTimeline,heading,u.showProfile,u.showSpeed,u.stage,u.showCamera,u.showAudio,u.showMix,u.showFollow);
         if(!u.description.empty()&&TooltipHovered())
           WrappedTooltip(u.description.c_str());
-        if(hasStage){
-          bool hasExplicitPickers=false;
-          for(const auto& [uiId,uiNode]:program.ui){
-            if(uiNode.type=="actor_picker"){hasExplicitPickers=true;break;}
-          }
-          DrawStageCast(p,u.stage,!hasExplicitPickers);
-        }
       }
     }
     else if(u.type=="text"){if(u.variable.empty())ImGui::TextWrapped("%s",u.label.c_str());else ImGui::TextWrapped("%s: %.6g",u.label.c_str(),values.at(u.variable));}
@@ -2112,12 +2462,22 @@ class Window {
     // Determine currently selected Timeline (action group) if this Mod declares timelines.
     std::string selectedTl;
     if(hasTimelines){
-      if(const auto& timelines=Playback(p.id).timelines;!timelines.empty())
-        selectedTl=timelines.begin()->first;
+      for(const auto& [sid,s]:view->stageSessions){
+        if(s.kind==EiemAnim::SessionKind::StageGroup&&s.package==p.id){
+          const auto clk=SessionClock(s);
+          if(!clk.timelineId.empty()&&p.program->timelines.count(clk.timelineId)){
+            selectedTl=clk.timelineId;
+            break;
+          }
+        }
+      }
       if(selectedTl.empty()){
-        if(auto selIt=view->timelineSelection.find(p.id);
-           selIt!=view->timelineSelection.end()&&p.program->timelines.count(selIt->second))
-          selectedTl=selIt->second;
+        if(const auto& timelines=Playback(p.id).timelines;!timelines.empty())
+          selectedTl=timelines.begin()->first;
+      }
+      if(selectedTl.empty()){
+        if(const auto* pr=StagePrefs(p.id);pr&&!pr->selectedTimeline.empty()&&p.program->timelines.count(pr->selectedTimeline))
+          selectedTl=pr->selectedTimeline;
       }
       if(selectedTl.empty())selectedTl=p.program->timelines.begin()->first;
     }
@@ -2144,8 +2504,8 @@ class Window {
       if(hasTimelines)for(const auto& [id,group]:p.program->timelines){
         ImGui::PushID(id.c_str());
         std::string label=!group.label.empty()?group.label:id.substr(8);
-        if(Playback(p.id).timelines.count(id))
-          label+=Localized(u8"（播放中）"," (playing)");
+        const bool tlPlaying=Playback(p.id).timelines.count(id)!=0||StageTimelinePlayState(p.id,id).first;
+        if(tlPlaying)label+=Localized(u8"（播放中）"," (playing)");
         const bool isSel=(id==selectedTl&&current==p.shapeAnimations.end());
         if(ImGui::Selectable(label.c_str(),isSel))Send(Action::AnimationSelect,p.id,id);
         Item(Action::AnimationSelect,p.id,id);
@@ -2171,17 +2531,16 @@ class Window {
       ImGui::EndCombo();
     }
 
-    // Stage Action Group view: Replace Mode (default) vs Free Mode selector!
+    // Unified Stage Action Group view (same AnimSession deck for both Replace & Free Mode!).
     if(!selectedTl.empty()&&current==p.shapeAnimations.end()){
       const auto& def=p.program->timelines.at(selectedTl);
       ImGui::PushID(selectedTl.c_str());
       const bool hasStage=!def.stage.empty()&&p.program->stages.count(def.stage)!=0;
-      if(hasStage)DrawStageModeSelector(p,def.stage);
-      if(hasStage&&StageRuntimeMode(p,def.stage)==1){
+      if(hasStage){
+        DrawStageModeSelector(p,def.stage);
         DrawFreeStageWorkspace(p,def.stage,selectedTl,true,true);
       }else{
         DrawTimelineBar(p,selectedTl,{},true,true,def.stage);
-        if(hasStage)DrawStageCast(p,def.stage,true);
       }
       ImGui::PopID();
       return;
@@ -2212,7 +2571,7 @@ class Window {
       if(control==p.controls.end()||values==view->values.end()||!values->second.count(effect.variable))continue;
       if(p.program){
         auto param=p.program->parameters.find(effect.variable);
-        if(param!=p.program->parameters.end()&&(!param->second.exposed||param->second.computed))continue;
+        if(param!=p.program->parameters.end()&&(!param->second.exposed||param->second.IsReadOnly()))continue;
       }
       bool enabled=values->second.at(effect.variable)>=.5;
       ImGui::PushID(effect.variable.c_str());
@@ -2418,6 +2777,9 @@ class Window {
     Item(Action::BrowseCharacter,"settings","en");
     if(english!=nextEnglish){
       english=nextEnglish;
+      cachedActionsSnap=nullptr;
+      cachedAllStageActionsSnap=nullptr;
+      cachedAllStageActions.clear();
       UpdateWindowTitle();
       saveLayoutAt=GetTickCount64();
     }
@@ -2581,7 +2943,60 @@ class Window {
         const char* scopeTitle=currentCat==Cat::Characters?Localized(u8"角色","Character")
             :currentCat==Cat::Weapons?Localized(u8"武器","Weapon")
             :Localized(u8"目标","Target");
-        ImGui::TextUnformatted(scopeTitle);ImGui::SetNextItemWidth(-1);
+        ImGui::TextUnformatted(scopeTitle);
+        if(currentCat==Cat::Characters){
+          const auto appChoices=store.Appearance();
+          size_t totalCharApp=0,disabledCharApp=0;
+          for(const auto& cid:catIds){
+            const auto& cg=groups.at(cid);
+            const bool hasBase=std::any_of(cg.members.begin(),cg.members.end(),
+                [](const EiemCharacterMods::Member& m){return m.appearance;});
+            if(!hasBase)continue;
+            ++totalCharApp;
+            if(appChoices){
+              if(auto it=appChoices->find(cid);it!=appChoices->end()&&it->second.empty())
+                ++disabledCharApp;
+            }
+          }
+          if(totalCharApp>0){
+            const auto appStatus=store.appearanceStatus.load();
+            const bool busy=(appStatus==AppearanceStatus::Pending||!store.requestAllCharactersAppearance||store.modsHidden.load());
+            ImGui::BeginDisabled(busy);
+            if(disabledCharApp<totalCharApp){
+              const char* offLbl=Localized(u8"关闭所有角色 Mod","Disable All Character Mods");
+              FlowSameLine(CalcButtonWidth(offLbl,true));
+              ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.55f,0.22f,0.22f,1.0f));
+              ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.68f,0.28f,0.28f,1.0f));
+              if(ImGui::SmallButton(offLbl))Send(Action::AppearanceAllCharacters,{},{},0);
+              ImGui::PopStyleColor(2);
+              Item(Action::AppearanceAllCharacters,"","disable_all_characters");
+              if(TooltipHovered())WrappedTooltip(Localized(
+                  u8"一键将所有角色恢复原版外观（仅关闭角色外观 Mod，不影响动作、武器、特效与全局功能 Mod），并保存至 eff_appearance.ini。",
+                  "Switch every character to Original appearance in one click (character skin Mods only; keeps Actions, Weapons, Effects & Global Functions)."));
+            }
+            if(disabledCharApp>0){
+              const char* onLbl=Localized(u8"恢复角色 Mod","Restore Character Mods");
+              FlowSameLine(CalcButtonWidth(onLbl,true));
+              ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.20f,0.48f,0.34f,1.0f));
+              ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0.26f,0.58f,0.42f,1.0f));
+              if(ImGui::SmallButton(onLbl))Send(Action::AppearanceAllCharacters,{},{},1);
+              ImGui::PopStyleColor(2);
+              Item(Action::AppearanceAllCharacters,"","restore_all_characters");
+              if(TooltipHovered())WrappedTooltip(Localized(
+                  u8"恢复已关闭的角色外观 Mod（优先恢复关闭前各角色所选的外观）。",
+                  "Restore disabled character appearance Mods (restores previous per-character selections when available)."));
+            }
+            ImGui::EndDisabled();
+            if(disabledCharApp>0){
+              char stBuf[96];
+              std::snprintf(stBuf,sizeof(stBuf),
+                            Localized(u8"已关闭 %zu/%zu 个角色外观 Mod","%zu/%zu character Mods disabled"),
+                            disabledCharApp,totalCharApp);
+              TextDisabledWrapped(stBuf);
+            }
+          }
+        }
+        ImGui::SetNextItemWidth(-1);
         std::string curPreview=(IsCharacterLive(character)?std::string(u8"★ "):std::string{})+GroupDisplayLabel(character);
         if(const auto& cg=groups.at(character);cg.members.size()>1)
           curPreview+="  ["+std::to_string(cg.members.size())+"]";
@@ -2621,6 +3036,10 @@ class Window {
       const auto& group=groups.at(character);
       if(shapeVisibilityGraph.lock()!=view->graph){
         shapeVisibility.clear();
+        pickerFilters.clear();
+        groupCollectionFilter.clear();
+        groupCardOpen.clear();
+        lastAutoFillDraftRev.clear();
         shapeVisibilityGraph=view->graph;
       }
       auto drawMembers=[&](auto include,auto draw,bool allowFold=true){
@@ -2820,8 +3239,21 @@ class Window {
   }
   void Visible(bool visible) {
     if(shown==visible)return;shown=visible;
-    if(visible){ClipCursor(nullptr);ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);}
-    else{StopHold();ShowWindow(hwnd,SW_HIDE);}
+    if(visible){
+      if(authorOnly){
+        // Author Lua HUDs must NEVER break game cursor lock or steal combat keyboard/mouse focus.
+        ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+      }else{
+        ClipCursor(nullptr);ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);
+      }
+    }else{
+      const bool hadFocus=(GetForegroundWindow()==hwnd);
+      StopHold();ShowWindow(hwnd,SW_HIDE);
+      if(hadFocus){
+        HWND game=store.gameWindow.load();
+        if(game&&IsWindow(game)&&!IsIconic(game))SetForegroundWindow(game);
+      }
+    }
   }
 public:
   explicit Window(Store& store):store(store){}
@@ -2910,7 +3342,11 @@ public:
     if(view&&next&&(view->scope!=next->scope||view->revision!=next->revision))StopHold();
     if(reload&&!custom.empty())SaveGuiSettings();
     if(reload){custom.clear();customImages.Clear();customErrors.clear();insQueueNoticeUntil=0;}
-    if(view!=next||playbackUpdate!=update)cachedActionsSnap=nullptr;
+    if(view!=next){
+      cachedActionsSnap=nullptr;
+      cachedAllStageActionsSnap=nullptr;
+      cachedAllStageActions.clear();
+    }
     view=std::move(next);
     playbackUpdate=std::move(update);
     auto open=store.OpenGuis();
@@ -2931,7 +3367,8 @@ public:
     if(retained.size()!=previousCustomCount&&!reload)SaveGuiSettings();
     customState.Collect(retained);
     SetAuthorOnly(!store.open&&!open.empty());
-    bool wanted=(store.open||!open.empty())&&IsWindow(game)&&!IsIconic(game);
+    const bool cgBlocked=store.videoCgActive.load(std::memory_order_relaxed);
+    bool wanted=!cgBlocked&&(store.open||!open.empty())&&IsWindow(game)&&!IsIconic(game);
     const bool visible=wanted&&bool(view);
     const bool firstFrame=visible&&!shown;
     if(firstFrame)store.Report("stage=window-show");
@@ -2942,6 +3379,8 @@ public:
       pendingTooltip=false;
       if(!store.Visible()){
         cachedActionsSnap=nullptr;
+        cachedAllStageActionsSnap=nullptr;
+        cachedAllStageActions.clear();
         view.reset();playbackUpdate.reset();insQueueNoticeUntil=0;
       }
       return;
@@ -2995,14 +3434,18 @@ public:
     auto& store=*static_cast<Store*>(arg);
     std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;auto preferred=D3D_DRIVER_TYPE_WARP;
     uint64_t lastFullVer=0,lastPlaybackVer=0;
+    ULONGLONG lastPlaybackRenderAt=0;
     auto lastAppearanceStatus=AppearanceStatus::Ready;
     bool lastModsHidden=false;
+    bool lastVideoCg=false;
+    unsigned consecutiveFailures=0;
     int settleFrames=0;
     while(!store.stopping){
       bool hadMsg=false;
       while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){hadMsg=true;TranslateMessage(&message);DispatchMessageW(&message);}
       try{
-        const bool wantVisible=store.Visible();
+        const bool videoCg=store.videoCgActive.load(std::memory_order_relaxed);
+        const bool wantVisible=!videoCg&&store.Visible();
         if(!panel){
           if(!wantVisible||GetTickCount64()<retryAt){Sleep(80);continue;}
           panel=std::make_unique<Window>(store);
@@ -3012,7 +3455,7 @@ public:
         }
         // A final hidden Tick releases closed Lua sessions and the rendered snapshot.
         if(!wantVisible&&!panel->shown&&!panel->saveLayoutAt&&!hadMsg&&panel->custom.empty()&&!panel->view&&!panel->playbackUpdate){
-          lastFullVer=0;lastPlaybackVer=0;
+          lastFullVer=0;lastPlaybackVer=0;lastVideoCg=videoCg;
           Sleep(80);
           continue;
         }
@@ -3023,39 +3466,49 @@ public:
         const auto appearanceStatus=store.appearanceStatus.load();
         const bool modsHidden=store.modsHidden.load();
         const bool fullChanged=curFullVer!=lastFullVer||
-          appearanceStatus!=lastAppearanceStatus||modsHidden!=lastModsHidden;
+          appearanceStatus!=lastAppearanceStatus||modsHidden!=lastModsHidden||videoCg!=lastVideoCg;
         const bool playbackChanged=curPlaybackVer!=lastPlaybackVer;
         HWND curGame=store.gameWindow.load();
         const bool gameReady=IsWindow(curGame)&&!IsIconic(curGame);
         const auto now=GetTickCount64();
         const bool noticeExpired=panel->insQueueNoticeUntil&&now>=panel->insQueueNoticeUntil;
         if(noticeExpired)panel->insQueueNoticeUntil=0;
-        const bool restoreDue=store.open&&gameReady&&!panel->showSettings&&panel->restoreCharacter&&
+        const bool restoreDue=store.open&&!videoCg&&gameReady&&!panel->showSettings&&panel->restoreCharacter&&
           panel->view&&panel->view->characters&&!panel->view->characters->empty()&&now>=panel->nextCharacterRestoreAt;
-        const bool needsContinuous=store.HasOpenGuis()||store.editingText||panel->saveLayoutAt!=0||panel->pendingTooltip||
+        const bool needsContinuous=(!videoCg&&store.HasOpenGuis())||store.editingText||panel->saveLayoutAt!=0||panel->pendingTooltip||
                                    (wantVisible&&gameReady)!=panel->shown||(!wantVisible&&(!panel->custom.empty()||bool(panel->view)));
-        if(hadMsg||fullChanged||needsContinuous||noticeExpired||restoreDue){
+        const bool activeDrive=hadMsg||fullChanged||needsContinuous||noticeExpired||restoreDue;
+        if(activeDrive){
           settleFrames=3;
-        }else if(playbackChanged&&settleFrames<1){
+        }else if(playbackChanged&&settleFrames<1&&(now-lastPlaybackRenderAt>=100)){
           settleFrames=1;
         }
         if(settleFrames>0){
           panel->Tick(nullptr);
+          consecutiveFailures=0;
           lastFullVer=curFullVer;
           lastPlaybackVer=curPlaybackVer;
+          if(playbackChanged)lastPlaybackRenderAt=now;
           lastAppearanceStatus=appearanceStatus;
           lastModsHidden=modsHidden;
+          lastVideoCg=videoCg;
           if(ImGui::GetCurrentContext()&&(ImGui::IsAnyItemActive()||ImGui::IsMouseDown(0)||ImGui::IsMouseDown(1)))
             settleFrames=2;
           else
             --settleFrames;
-          Sleep(wantVisible?16:60);
+          Sleep(wantVisible?(activeDrive?16:33):60);
         }else{
           Sleep(33);
         }
       }catch(const std::exception& error){
         store.Report(std::string("retryMs=3000 ")+error.what());store.failed=true;
-        if(panel&&panel->rendererReady)preferred=OtherDriver(panel->graphicsDriver);
+        ++consecutiveFailures;
+        // Require 3 consecutive failures before switching hardware DX11 -> software WARP
+        // so a transient Alt-Tab / GDI paint hiccup never permanently degrades panel rendering.
+        if(panel&&panel->rendererReady&&consecutiveFailures>=3){
+          preferred=OtherDriver(panel->graphicsDriver);
+          consecutiveFailures=0;
+        }
         panel.reset();lastFullVer=0;lastPlaybackVer=0;retryAt=GetTickCount64()+3000;
       }
     }

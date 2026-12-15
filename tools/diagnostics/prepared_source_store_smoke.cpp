@@ -1,9 +1,9 @@
 // Exercise new UI/NPC sources through explicit bindings and the shared schema
 // dictionary. All writes stay in an isolated diagnostic store.
-#include "../../src/eiem_prepared_prefab_compiler.h"
-#include "../../src/eiem_compiled_prefab_update.h"
-#include "../../src/eiem_published_compiled_mod.h"
-#include "../../src/eiem_prepared_export_carryover.h"
+#include "../../src/legacy/eiem_prepared_prefab_compiler.h"
+#include "../../src/legacy/eiem_compiled_prefab_update.h"
+#include "../../src/legacy/eiem_published_compiled_mod.h"
+#include "../../src/legacy/eiem_prepared_export_carryover.h"
 #include <iostream>
 using namespace EiemCompiledMod;
 namespace fs=std::filesystem;

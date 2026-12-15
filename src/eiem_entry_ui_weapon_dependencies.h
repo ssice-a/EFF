@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry { namespace FullResourceReload {
 // Included inside FullResourceReload. A UI weapon owns a raw prefab handle
 // independently of the world's BaseModelViewPart. Its native bundle list is
 // authoritative even while its GameObject is hidden or not parented yet.
@@ -69,3 +70,4 @@ std::vector<PrefabDependency> UIWeaponDependencies(void* root){
  }
  return result;
 }
+} } // namespace Entry::FullResourceReload

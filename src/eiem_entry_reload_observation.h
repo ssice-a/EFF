@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <exception>
+namespace Entry {
 // Optional observation only. Exact managed signatures; every intercepted
 // operation calls its original exactly once with unchanged arguments/MethodInfo.
 // No resource reload, release, model change, or Renderer write is initiated here.
@@ -231,9 +232,7 @@ void Unload(void* self,bool destroy,void* info) {
   Observe([&]{LoadingObservation::Unloaded(self);});
 }
 void Asset(void* bundle,void* name,void* result,uint64_t begin) {
-  {std::lock_guard<std::mutex> lock(submissionMutex);if(!submittedBundles.count(bundle))return;}
-  if(!Budget(assets,128))return;
-  Log("[RELOAD-PROBE-ASSET] bundle=%p name=%s object=%p elapsedMs=%.6f generation=%u pointerReuseIsNotCacheProof=1",bundle,String(name).c_str(),result,Milliseconds(begin,Clock()),generation.load());
+  (void)bundle;(void)name;(void)result;(void)begin;
 }
 struct FrameWindow {
   uint64_t previous=0;std::array<double,120> gaps{};size_t count=0;unsigned blocks=0,request=0;
@@ -249,7 +248,9 @@ void Frame(int frame) {
   auto sorted=window.gaps;std::sort(sorted.begin(),sorted.end());double sum=0;for(auto value:sorted)sum+=value;
   unsigned over33=0,over50=0;for(auto value:sorted){over33+=value>33.333;over50+=value>50.0;}
   ++window.blocks;window.count=0;
-  Log("[RELOAD-PROBE-FRAMES] block=%u frame=%d generation=%u request=%u samples=%zu callbackGapMeanMs=%.6f callbackGapP95Ms=%.6f callbackGapMaxMs=%.6f over33ms=%u over50ms=%u gpuTiming=0 liveRenderers=%zu captureGroups=%zu",window.blocks,frame,generation.load(),requests.load(),sorted.size(),sum/sorted.size(),sorted[113],sorted.back(),over33,over50,RuntimeShapes::bound.size(),RuntimeShapes::groups.size());
+  size_t cachedShapes=0,captureGroups=0,liveSnaps=0;
+  RuntimeShapes::TelemetryCounts(cachedShapes,captureGroups,liveSnaps);
+  Log("[RELOAD-PROBE-FRAMES] block=%u frame=%d generation=%u request=%u samples=%zu callbackGapMeanMs=%.6f callbackGapP95Ms=%.6f callbackGapMaxMs=%.6f over33ms=%u over50ms=%u gpuTiming=0 liveRenderers=%zu captureGroups=%zu",window.blocks,frame,generation.load(),requests.load(),sorted.size(),sum/sorted.size(),sorted[113],sorted.back(),over33,over50,RuntimeShapes::bound.size(),captureGroups);
 }
 void Prepared(bool accepted,uint64_t start,const char* error) {
   if(!enabled)return;
@@ -257,7 +258,9 @@ void Prepared(bool accepted,uint64_t start,const char* error) {
 }
 void Committed(uint64_t start,bool accepted) {
   if(!enabled)return;
-  Log("[RELOAD-PROBE-COMMIT] accepted=%d elapsedMs=%.6f frame=%d generation=%u resourcesChanged=0 liveRenderers=%zu captureGroups=%zu",int(accepted),Milliseconds(start,Clock()),observedFrame.load(),generation.load(),RuntimeShapes::bound.size(),RuntimeShapes::groups.size());
+  size_t cachedShapes=0,captureGroups=0,liveSnaps=0;
+  RuntimeShapes::TelemetryCounts(cachedShapes,captureGroups,liveSnaps);
+  Log("[RELOAD-PROBE-COMMIT] accepted=%d elapsedMs=%.6f frame=%d generation=%u resourcesChanged=0 liveRenderers=%zu captureGroups=%zu",int(accepted),Milliseconds(start,Clock()),observedFrame.load(),generation.load(),RuntimeShapes::bound.size(),captureGroups);
 }
 void InventoryType(void* klass,const char* label) {
   if(!klass){Log("[RELOAD-PROBE-META] class=%s missing=1",label);return;}
@@ -322,3 +325,4 @@ void InstallOptional(void** assemblies,size_t count) {
   }catch(const std::exception& e){Log("[RELOAD-PROBE-UNAVAILABLE] reason=%s productionPreserved=1",e.what());}
 }
 } // namespace ReloadObservation
+} // namespace Entry

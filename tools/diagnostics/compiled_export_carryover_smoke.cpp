@@ -1,6 +1,6 @@
-#include "../../src/eiem_prepared_prefab_compiler.h"
-#include "../../src/eiem_compiled_prefab_update.h"
-#include "../../src/eiem_prepared_export_carryover.h"
+#include "../../src/legacy/eiem_prepared_prefab_compiler.h"
+#include "../../src/legacy/eiem_compiled_prefab_update.h"
+#include "../../src/legacy/eiem_prepared_export_carryover.h"
 #include <iostream>
 #include <process.h>
 using namespace EiemCompiledMod;

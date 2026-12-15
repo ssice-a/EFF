@@ -1,5 +1,5 @@
-#include "../../src/eiem_compiled_mod_writer.h"
-#include "../../src/eiem_published_compiled_mod.h"
+#include "../../src/legacy/eiem_compiled_mod_writer.h"
+#include "../../src/legacy/eiem_published_compiled_mod.h"
 #include <psapi.h>
 #include <condition_variable>
 #include <iostream>

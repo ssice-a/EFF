@@ -35,7 +35,7 @@ inline int Material(lua_State* L,MaterialOp op,const EiemControlProgram::Program
   if(op==TweenMaterial&&(seconds<=0||seconds>60))
     return luaL_error(L,"material tween duration must be greater than 0 and at most 60 seconds");
   const auto variable=op==SetMaterial?EiemControlProgram::WritableMaterialVariable(*binding):nullptr;
-  if(op==SetMaterial&&(!variable||!program->parameters.count(*variable)||program->parameters.at(*variable).computed))
+  if(op==SetMaterial&&(!variable||!program->parameters.count(*variable)||program->parameters.at(*variable).IsReadOnly()))
     return luaL_error(L,"material binding requires a writable parameter: %s",id);
   if(requests.size()>=64)return luaL_error(L,"too many Mod operations in Lua callback");
   using Request=EiemCustomGui::Operation;

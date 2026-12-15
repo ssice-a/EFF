@@ -33,6 +33,7 @@ struct Target {
 struct Mod {
   std::string root;
   std::map<std::string, std::string> files;
+  std::set<std::string> controlOnlyFiles;
   std::set<Target> targets;
   std::string resourceDeclarations;
 
@@ -41,6 +42,18 @@ struct Mod {
            targets == other.targets;
   }
 };
+
+inline bool PrefabFilesEqual(const Mod& a, const Mod& b) {
+  auto filter = [](const Mod& m) {
+    std::map<std::string, std::string> out;
+    for (const auto& [k, v] : m.files) {
+      if (k == "mod.ini" || m.controlOnlyFiles.count(k)) continue;
+      out.emplace(k, v);
+    }
+    return out;
+  };
+  return filter(a) == filter(b);
+}
 
 using Snapshot = std::map<std::string, Mod>;
 
@@ -66,12 +79,7 @@ inline USN ReadFileUsn(HANDLE file) {
   return usn;
 }
 
-inline std::string FileFingerprint(const std::filesystem::path& path) {
-  HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE)
-    throw std::runtime_error("cannot fingerprint declared resource file: " + path.u8string());
+inline std::string FileFingerprintHandle(HANDLE file, const std::string& label) {
   BY_HANDLE_FILE_INFORMATION info{};
   const bool regular = GetFileInformationByHandle(file, &info) &&
       !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
@@ -81,9 +89,8 @@ inline std::string FileFingerprint(const std::filesystem::path& path) {
   const bool hasChangeTime = regular &&
       GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic));
   const USN usn = regular ? ReadFileUsn(file) : 0;
-  CloseHandle(file);
   if (!regular)
-    throw std::runtime_error("declared resource is not a regular file: " + path.u8string());
+    throw std::runtime_error("declared resource is not a regular file: " + label);
   auto number = [](DWORD high, DWORD low) {
     return std::to_string((uint64_t(high) << 32) | low);
   };
@@ -93,6 +100,16 @@ inline std::string FileFingerprint(const std::filesystem::path& path) {
       number(info.nFileIndexHigh, info.nFileIndexLow) + "/" +
       std::to_string(hasChangeTime ? basic.ChangeTime.QuadPart : 0) + "/" +
       std::to_string(usn);
+}
+
+inline std::string FileFingerprint(const std::filesystem::path& path) {
+  HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    throw std::runtime_error("cannot fingerprint declared resource file: " + path.u8string());
+  struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{file};
+  return FileFingerprintHandle(file, path.u8string());
 }
 
 struct Delta {
@@ -141,8 +158,8 @@ inline Delta Compare(const Snapshot& previous, const Snapshot& next) {
       delta.changed = true;
       delta.packages.insert(oldMod->first);
       delta.modifiedPackages.insert(oldMod->first);
-      auto oldFiles=oldMod->second.files,newFiles=newMod->second.files;oldFiles.erase("mod.ini");newFiles.erase("mod.ini");
-      if(!oldMod->second.resourceDeclarations.empty()&&oldMod->second.root==newMod->second.root&&oldFiles==newFiles&&
+      if(!oldMod->second.resourceDeclarations.empty()&&oldMod->second.root==newMod->second.root&&
+         PrefabFilesEqual(oldMod->second,newMod->second)&&
          oldMod->second.targets==newMod->second.targets&&oldMod->second.resourceDeclarations==newMod->second.resourceDeclarations)
         delta.controlOnlyPackages.insert(oldMod->first);
       if (oldMod->second.targets != newMod->second.targets) {

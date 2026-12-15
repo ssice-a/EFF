@@ -7,7 +7,7 @@ if errorlevel 1 for /f "usebackq tokens=*" %%i in (`"%eff_identity_vswhere%" -la
 where cl >nul 2>nul
 if errorlevel 1 goto failed
 if not exist bin\generation-native-identity mkdir bin\generation-native-identity
-cl /nologo /utf-8 /O2 /MT /EHsc /std:c++17 /bigobj /W4 /Fo"bin\generation-native-identity\smoke.obj" tools\diagnostics\generation_native_identity_smoke.cpp /Fe"bin\generation-native-identity\smoke.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
+cl /nologo /Isrc /Isrc\legacy /utf-8 /O2 /MT /EHsc /std:c++17 /bigobj /W4 /Fo"bin\generation-native-identity\smoke.obj" tools\diagnostics\generation_native_identity_smoke.cpp /Fe"bin\generation-native-identity\smoke.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
 if errorlevel 1 goto failed
 bin\generation-native-identity\smoke.exe
 set "eff_identity_result=%errorlevel%"

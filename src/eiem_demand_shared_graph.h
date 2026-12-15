@@ -39,9 +39,14 @@ struct Input {
   std::shared_ptr<const EiemInputSpanView::View> view;
   std::vector<uint64_t> dependencies;
   bool versionedRoot=false;
-  // Original range view stays available for same-generation preparation cache
-  // validation. The submitted view has independent SerializedFile identities.
-  std::shared_ptr<const EiemInputSpanView::View> sourceView;
+  // Weak reference to the pre-isolation range view (kept alive while `view`
+  // wraps it in its read callback or while material/texture caches retain it).
+  // Avoids pinning a duplicate strong View + snapshot HANDLE after retirement.
+  std::weak_ptr<const EiemInputSpanView::View> sourceViewWeak;
+  std::shared_ptr<const EiemInputSpanView::View> SourceView()const{
+    auto locked=sourceViewWeak.lock();
+    return locked?locked:view;
+  }
   bool generationIsolated=false;
   std::map<std::string,std::string> memberNames;
   std::set<uint64_t> isolatedNativeSources;
@@ -58,6 +63,8 @@ struct Input {
 class Graph {
   mutable std::mutex mutex_;
   uint64_t revision_=0;
+  std::atomic<bool> hasEdges_{false};
+  std::atomic<bool> hasReverse_{false};
   std::map<uint64_t,Input> inputs_;
   std::map<std::string,uint64_t> names_;
   EiemBundleDependencies::Keys edges_;
@@ -161,6 +168,8 @@ public:
     for(auto& row:stagedReverse){auto current=reverse_.find(row.first);if(current!=reverse_.end())current->second.swap(row.second);}
     reverse_.merge(newReverse);
     native_.merge(stagedNative);
+    hasEdges_.store(!edges_.empty(),std::memory_order_release);
+    hasReverse_.store(!reverse_.empty(),std::memory_order_release);
     ++revision_;
   }
   bool Find(uint64_t key,Input& output)const {
@@ -168,6 +177,21 @@ public:
   }
   bool Contains(uint64_t key)const {
     std::lock_guard<std::mutex> lock(mutex_);return inputs_.count(key)!=0;
+  }
+  bool IsReachableFrom(uint64_t target,const std::vector<uint64_t>& roots)const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!inputs_.count(target))return false;
+    std::set<uint64_t> seen;std::vector<uint64_t> work=roots;
+    for(size_t i=0;i<work.size();++i){
+      const auto key=work[i];
+      if(key==target)return true;
+      if(!seen.insert(key).second)continue;
+      if(auto edges=edges_.find(key);edges!=edges_.end())
+        work.insert(work.end(),edges->second.begin(),edges->second.end());
+      if(auto native=native_.find(key);native!=native_.end())
+        work.insert(work.end(),native->second.begin(),native->second.end());
+    }
+    return false;
   }
   bool FindAndObserveReadiness(uint64_t key,bool ready,Input& output,bool& changed) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -203,8 +227,13 @@ public:
     if(prior!=native_.end()){Require(prior->second==dependencies,"native dependency set changed within one manifest generation");return;}
     EiemBundleDependencies::Keys staged{{key,dependencies}};ValidateAcyclic({},staged);native_.merge(staged);++revision_;
   }
+  bool HasAnyEdges()const noexcept {return hasEdges_.load(std::memory_order_acquire);}
+  bool HasAnyReverse()const noexcept {return hasReverse_.load(std::memory_order_acquire);}
   std::vector<uint64_t> Reverse(uint64_t key)const {
-    std::lock_guard<std::mutex> lock(mutex_);std::vector<uint64_t> work{key},result;std::set<uint64_t> seen{key};
+    if(!hasReverse_.load(std::memory_order_acquire))return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!reverse_.count(key))return {};
+    std::vector<uint64_t> work{key},result;std::set<uint64_t> seen{key};
     for(size_t i=0;i<work.size();++i){auto found=reverse_.find(work[i]);if(found==reverse_.end())continue;
       for(auto parent:found->second)if(seen.insert(parent).second){result.push_back(parent);work.push_back(parent);}}
     return result;
@@ -232,6 +261,8 @@ public:
     for(auto it=native_.begin();it!=native_.end();)if(!reachable.count(it->first)){it=native_.erase(it);++result.dependencyNodes;}else ++it;
     if(result.inputs||result.dependencyNodes){
       reverse_.swap(stagedReverse);
+      hasEdges_.store(!edges_.empty(),std::memory_order_release);
+      hasReverse_.store(!reverse_.empty(),std::memory_order_release);
       ++revision_;
     }
     return result;
@@ -251,6 +282,10 @@ public:
     auto found=entries_.find({key,direct});
     if(found==entries_.end()||found->second.original!=original)return false;
     added=found->second.added;return true;
+  }
+  void Clear(){
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
   }
   void Store(uint64_t revision,uint64_t key,bool direct,const std::vector<uint64_t>& original,const std::vector<uint64_t>& added){
     std::lock_guard<std::mutex> lock(mutex_);

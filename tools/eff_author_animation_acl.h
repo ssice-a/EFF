@@ -68,7 +68,7 @@ inline Bytes Encode(const EiemAnimationSamples::Data& data, float rate) {
    acl::track_desc_transformf desc;
    desc.output_index = uint32_t(i);
    desc.precision = 0.0001F;
-   desc.shell_distance = 0.1F;
+   desc.shell_distance = 0.5F;
    auto track = acl::track_qvvf::make_reserve(desc, allocator, uint32_t(frames), rate);
    for (size_t frame = 0; frame < frames; ++frame) {
     const auto& v = values[frame];

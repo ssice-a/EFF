@@ -1,7 +1,7 @@
 // Read-only survey of compiled consumers and original selected game inputs.
 // This never materializes a replacement or loads a Unity asset.
-#include "../../src/eiem_compiled_mod.h"
-#include "../../src/eiem_static_resource_sources.h"
+#include "../../src/legacy/eiem_compiled_mod.h"
+#include "../../src/legacy/eiem_static_resource_sources.h"
 #include <iostream>
 
 using namespace EiemCompiledMod;

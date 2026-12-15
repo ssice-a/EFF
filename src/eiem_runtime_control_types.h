@@ -1,4 +1,5 @@
 #pragma once
+namespace EiemDirectory {
 // Included in EiemDirectory, after Package and the resource block helpers.
 struct MaterialTrack {
  std::string material,property,kind;
@@ -13,7 +14,7 @@ struct AuthorTransformNode {std::string path,label;std::array<float,3> position{
 struct AuthorTransformHierarchy {std::string id;std::vector<AuthorTransformNode> nodes;};
 struct EffectLodTarget {std::string renderer,path,asset;std::vector<std::string> bones;};
 struct EffectLodAnchor {std::string path;std::vector<AuthorTransformNode> nodes;};
-struct EffectAttachment {std::string id,label,part,bone,variable;bool autoplay=true;std::array<float,3> position{0,0,0},scale{1,1,1};std::array<float,4> rotation{0,0,0,1};std::shared_ptr<const EiemEffectNative::Manifest> native;std::string targetPrefab,rendererPath,targetPath,targetAsset;std::vector<std::string> targetBones;std::vector<EffectLodTarget> lodTargets;std::shared_ptr<const EffectLodAnchor> lodAnchor;std::shared_ptr<const AuthorTransformHierarchy> hierarchy;std::string node;};
+struct EffectAttachment {std::string id,label,part,bone,variable;bool autoplay=true;std::array<float,3> position{0,0,0},scale{1,1,1};std::array<float,4> rotation{0,0,0,1};std::shared_ptr<const EiemEffectNative::Manifest> native;std::string targetPrefab,rendererPath,targetPath,targetAsset;std::vector<std::string> targetBones;std::vector<EffectLodTarget> lodTargets;std::shared_ptr<const EffectLodAnchor> lodAnchor;std::shared_ptr<const AuthorTransformHierarchy> hierarchy;std::string node;std::string audioSpawn,audioLoop,audioStop;};
 inline std::string EffectLodIdentity(const EffectAttachment& e){std::string key;for(const auto& t:e.lodTargets){for(const auto& s:{t.renderer,t.path,t.asset})key+=std::to_string(s.size())+":"+s;for(const auto& s:t.bones)key+=std::to_string(s.size())+":"+s;key+=';';}if(e.lodAnchor){key+="@"+e.lodAnchor->path;for(const auto& n:e.lodAnchor->nodes){key.append(reinterpret_cast<const char*>(n.position.data()),sizeof(n.position));key.append(reinterpret_cast<const char*>(n.rotation.data()),sizeof(n.rotation));key.append(reinterpret_cast<const char*>(n.scale.data()),sizeof(n.scale));}}return key;}
 inline bool IsGamePrefabReplacement(const EffectAttachment& effect){return !effect.targetPrefab.empty()&&effect.targetPath.empty()&&effect.targetAsset.empty();}
 struct ControlReader {
@@ -46,3 +47,4 @@ inline std::pair<std::string,EffectAttachment> DecodeEffectAttachment(const Reso
   auto hash=Sha(b.data,b.size);Require(Hex(hash.data(),hash.size())==b.hash&&EiemEffectNative::InterchangeArchive(b.data,b.size),"effect archive bytes/digest differ");m->bundles.push_back(std::move(b));}
  Require(r.p==r.end,"effect attachment trailing bytes");e.native=std::move(m);return {names[0],std::move(e)};
 }
+} // namespace EiemDirectory

@@ -1,7 +1,7 @@
 # 终末地特效查看器与编辑器设计
 
 > [!NOTE]
-> 2026-12-10 更新。本文记录功能范围、数据契约、框架、调查结果和实施前条件。事实附来源及样本范围，社区资料注明版本，新增接口、时间语义和性能预算均作为设计提案。
+> 2026-12-13 决策定稿更新（基于 2026-12-10 预研基线）。本文记录功能范围、数据契约、引擎对标 UI 设计、已确认决策与实施顺序。事实附来源及样本范围，社区资料注明版本，新增接口、时间语义和性能预算在实测中校准。
 > 动作事件、Timeline 序列文档与 EFF 发布契约的预研设计见 [动作特效编辑器方案](endfield-effect-editor-design.md)。
 
 ## 1. 目标
@@ -210,12 +210,13 @@ HG 枫叶计算程序含原子分配，同一输入下的粒子槽位顺序和�
 
 ### 3.5 编辑操作与 EFF 发布
 
-| 编辑操作 | 发布约定与待验证内容 |
+| 编辑操作 | 发布约定与边界（2026-12-13 确认） |
 |---|---|
-| 修改已有 Prefab | 通过现有编辑格式重建原生资源。使用 `ReplaceEffect` 时明确目标逻辑 Prefab 的全部调用都会受到影响 |
+| 修改已有 Prefab | 通过现有 `.effedit.json` 重建原生资源。使用 `ReplaceEffect` 时明确目标逻辑 Prefab 的全部调用都会受到影响 |
 | 装配和骨骼挂载 | 通过 `AttachEffect` 对应目标 Mesh、Part 或作者 Empty，核对挂点、空间、显隐和生命周期 |
 | 新建特效 | 覆盖对象图初始化、材质绑定、游戏逻辑依赖、原生构建、保存重开与真实游戏可见性 |
-| 修改动作事件 | 由 R3 确认游戏配置写回或 EFF 动作事件播放能力，工程记录编辑结果的发布支持状态 |
+| 动作触发与替换时机 | **运行期动作检测与触发控制全部由 EFF 负责**（利用既有或后续扩展的动作/状态检测钩子）。查看器只读取 `SkillData` / 动作数据做时间轴逻辑对齐与预览，不写回或篡改原生 `SkillData` 文件 |
+| 角色动画 | **只读预览，不编辑、不重导游戏原生 `AnimationClip`**；同时支持加载 EFF 自己导出的 `.effanim`（`EFF_ANIMATION_ACL/1`）动作包，与特效同轴预览 |
 
 构建与资源装配沿用现有 AnimeStudio / EFF 链路。具体规则见 [特效资源装配](effect-resource-architecture-audit-20261115.md) 和 [新建特效与往返](effect-roundtrip-architecture-review-20261107.md)。
 
@@ -229,29 +230,55 @@ HG 枫叶计算程序含原子分配，同一输入下的粒子槽位顺序和�
 | LOD | 已有来源 LOD 与 all-LOD 策略。编辑器展示实际发布覆盖范围 |
 | 原生重建 | 当前构建器处理完整小端 v22 来源，重建后逐对象、逐 Bundle 成员重新读取并校验内容，输出 `build.json` |
 | 常驻挂载与原效果替换 | 复用 `AttachEffect`、`ReplaceEffect` 及既有 Format 3 装配。实际 owner、挂点、热重载和卸载继续沿资源生命周期契约验收 |
-| 单次动作改时机、新增视觉事件 | 需要源配置写回适配或 EFF 动作事件播放能力。序列文档保留作者编辑与对应发布状态 |
+| 按动作触发新特效 / 改时机 | **不改写游戏原生配置**，由 EFF 侧在游戏内检测角色动作/状态并调度触发（缺口能力后续在 EFF 补齐）；查看器仅记录时间轴对齐预览 |
 
 来源包中的 `capabilities` 是来源导出阶段的记录，界面结合当前构建器与适配器版本计算操作能力。界面逐条展示发布差异和受影响范围，构建成功、安装成功、实机画面通过各有独立状态。现有回执已含 `offlineVerified`、`installed`、`gameVerified`。[构建器](../tools/AnimeStudio/AnimeStudio.GUI/EiemEffectBuildCommand.cs) · [Emitter 编辑](../tools/AnimeStudio/AnimeStudio.GUI/EiemEffectEmitterEdits.cs) · [游戏引用](../tools/AnimeStudio/AnimeStudio.GUI/EiemEffectGameReferences.cs)
 
-### 3.6 工程、编辑命令与界面
+### 3.6 工程、编辑命令与界面（对标成熟引擎特效工作台）
 
-提议工程入口为版本化 `project.json`，保存资源包相对路径与摘要、角色和武器实例、Clip 及骨架绑定、作者轨道、事件证据、预览条件、环境、种子与编辑器状态。来源包和 `.effedit.json` 仍使用已有格式。保存由临时文件替换完成，撤销命令记录对象身份、字段路径、旧值、新值和依赖变化。
+提议工程入口为版本化 `project.json`，保存资源包相对路径与摘要、角色和武器实例、只读动作绑定（游戏采样动画或 EFF `.effanim`）、作者预览条件、环境预设、种子与编辑器状态。来源包和 `.effedit.json` 仍使用已有格式。保存由临时文件替换完成，撤销命令记录对象身份、字段路径、旧值、新值和依赖变化。
 
 共享资源字段编辑作用于资源本身，实例参数覆盖作用于指定实例。需要局部派生时提供复制为作者资源的命令，并显示新增依赖和发布支持。源文件更新时核对摘要，按原生身份和字段差异尝试重放编辑，冲突保留给用户审阅。
 
-界面提议采用左侧资源与实例树、中央 Vulkan 视口、右侧组件属性与诊断、底部轨道和曲线编辑。TypeTree 提供字段结构，曲线、渐变、MinMax、引用和模块使用专用控件。每项属性可查看来源、覆盖值、模拟支持和构建能力。导入技能轨道可跳转到配置字节范围、对象引用及实机事件证据。
+#### 3.6.1 界面工作区与交互规范（参考 Unity Shuriken + Unreal Niagara / Sequencer）
 
-### 3.7 角色、动画与挂点
+放弃类似 Blender Properties 窄栏嵌套的交互，直接采用成熟游戏引擎特效编辑器的经典五区停靠布局（ImGui Docking + ImPlot + ImGuizmo）：
 
-角色资源按 3.2.4 导出骨架、各来源姿态、Renderer 骨骼、bindpose、Avatar TOS 与路径 hash、generic bindings、压缩通道及常量映射。官方 ACL 已完成样本解码，正式接入时复用已验证版本。缓存可以保留定率采样，缓存键包含采样、插值及人形求值约定。
+1. **左上：层级大纲（Hierarchy / Layer Outliner）**
+   - 按原 `GameObject` 父子树展示节点（以 `cab:pathId` 区分重名节点），支持关键词过滤和只看 Emitter 切换。
+   - **每行右侧常驻三枚独立开关**：**👁 视口显隐**（仅屏蔽绘制、不中断模拟与时序）、**S 独显 Solo**、**☑ 原生激活 `m_IsActive`**（用醒目色彩区分，表明会写入导出文件）。
+   - 行内显示渲染模式徽标（Billboard / Mesh / Trail / HG GPU）与当前存活粒子数。
+2. **左下：资产抽屉（Asset & Preset Browser）**
+   - 浏览已导出的 `.efffx` 来源、角色/武器模型、只读动作片段（游戏采样或 EFF `.effanim`）、纹理缩略图与材质资产；支持按角色/动作快速过滤并触发 AnimeStudio 按需导出。
+3. **中上：3D Vulkan 视口（Viewport）**
+   - 顶部工具条：播放/暂停、单帧步进（30/60fps）、时间码（`秒 + 30fps 技能帧` 双显）、倍速（`0.1x–2.0x`）、固定/随机种子切换。
+   - 环境预设下拉：纯黑棚 / 灰棚 / 白昼地面 / 战斗逆光（避免加法混合与微弱透明在单一背景色下失真）。
+   - 调试可视化：Shape 发射范围线框、`bboxMin/Max` 包围盒、Overdraw 热力图、Depth/Alpha 通道直视、3D Transform / Shape Gizmo。
+   - 右上角：**EFF 一键构建与热重载状态胶囊**（无改动 / 已改 N 项 / 构建中 / 已部署待游戏 F10），直接点击触发 `--build-eff-effects` 与包部署。
+4. **中下：多轨道时间轴与曲线工作区（Sequencer + Curve/Gradient 面板）**
+   - **Timeline 切页（参考 Unreal Sequencer）**：
+     - 顶轨：角色只读动作轨（`PlayAnimation`、武器显隐、挂点切换、`SkillData` 触发区间与事件标记点）与条件模拟勾选条（命中/距离/主控状态，用于预览不同分支）。
+     - 控制轨：`EffectSetting` 整体延迟（`delay`）、周期（`duration`）、淡出与 `lodSetting` 激活区间。
+     - 发射器轨：每个节点的甘特条，直观画出 `startDelay` 虚线、循环节拍线、`m_Bursts` 爆发菱形标记、SubEmitter 触发连线与内部 `EffectAnimation` 区间；可直接拖拽修改 `startDelay` / `lengthInSec` / Burst 时刻。
+   - **Curve & Gradient 切页（参考 Unity Curve Editor）**：
+     - 点击任意参数旁的缩略曲线/渐变条即可在此全宽展开，支持多条曲线同屏叠加对比（如同时看 `Size` 与 `Color.Alpha`）、X 轴在 `0..1 寿命` 与 `真实秒` 间切换、Y 轴显示乘以 `scalar`/角度转换后的实数、拖拽切线手柄、以及常用曲线预设；渐变条直接支持拖动 RGB 色标和 Alpha 标，无需手动换算 `0–65535`。
+5. **右侧：堆叠式模块检查器（Module Stack Inspector，参考 Unity Shuriken + Unreal Niagara Details）**
+   - **选中节点即单栏到底，禁止跳转到外部空对象**：顶部为节点基础（Transform + 挂载骨骼/挂点 + 原生 `m_IsActive`）→ `ParticleSystem` 系统字段 → **可勾选启停/可折叠的模块栈**（`Initial`、`Emission`、`Shape`、`Velocity`、`Color`、`Size`、`Rotation`、`UV`、`CustomData`、`SubModule`、`Trail` 等），保留 Unity 原生“单行常量/双常量+右侧模式下拉切曲线/双曲线”的紧凑控件。
+   - **Renderer 折叠块**：解码 `m_VertexStreams` 二进制字节为可读的顶点流勾选列表（如 `Position / Normal / Color / UV / UV2 / Custom1.xy`）。
+   - **Material 内嵌面板**：由 `Shader.m_PropInfo` 自动驱动属性顺序、Range 滑条、`[HDR]` 颜色与强度滑条、**浮点开关（如 `_UseDissolve`）自动联动 `m_ValidKeywords`**、贴图槽缩略图及 RGBA 单通道预览。
+   - **脚本与字段置信度标签**：所有字段按 **`[已验证]`** / **`[近似]`** / **`[只读原值]`** 显式标注；检查器顶部提供搜索框、**`Modified Only`（仅看已改项）**过滤开关与一键还原原版。
+   - **安全告警**：当 `VFXAutoEmissiveRate` 覆盖 `rateOverTime`、或 `maxNumParticles` 截断存活粒子、或 `scalar == 0` 时直接在对应模块头高亮提示。
 
-求值链拟为 ACL 解码、binding 与常量展开、直接 Transform 求值、人形肌肉到骨骼求值、缺省姿态与动画层合成、根运动策略、约束/IK/附属物更新、层级全局变换、挂点、蒙皮与效果输入。层合成、根运动和约束的实际执行顺序按游戏取证后落实。Attack05 已完成轨道/binding/骨骼索引的静态映射，全部动画姿态与游戏的比较仍是独立验收。蒙皮矩阵结合 Renderer 空间、骨骼全局矩阵及 bindpose，用已知顶点与姿态核对。
+### 3.7 角色、动画与挂点（2026-12-13 定稿：只读消费 + 统一采样）
 
-根运动提供按源轨迹移动和原地查看两种作者预览设置，保存采用的模式与外部轨迹。挂点记录目标实例、Transform 身份、骨骼路径、局部 TRS、空间及跟随规则。武器独立骨架、动作层、遮罩与交叉淡化按实际配置适配。人形重定向、IK、约束和物理附属骨骼的支持范围由代表性角色取证后登记。
+**边界确认**：当前没有修改游戏原生 `AnimationClip` 的需求，EFF 自身已有作者动画导出（`.effanim` / `EFF_ANIMATION_ACL/1`）与播放管线。因此查看器内的角色与武器动画定位为**只读骨骼姿态驱动与挂点基准**，不构建原生 `AnimationClip` 编辑器。
 
-当前 metadata 已核对 `MountPoint.VBHit=52`、`MountPoint.WepR=63`，Attack05 主效果使用前者，武器效果和 `bash` 使用后者。正式导出需携带枚举声明与实际目标实例、挂点解析结果、Transform 身份及回退规则，继续核验角色/武器配置中的映射、位置/旋转参照和偏移合成。枚举名与来源字段已取得，所选 Transform 和运行姿态通过实机记录验收。[枚举与字段类型契约](../bin/vfx-research-20261210/config-current/effect-enum-contract.json)
+角色与动作数据由两类只读输入统一提供给 C++ 端：
 
-当前研究用人形求值器能产生可重复的完整采样，骨骼与游戏姿态对照仍待完成。AnimeStudio 烘焙和 C++ 动态求值的选择需要比较姿态误差、混合能力、输出体积和运行成本，详见 5.5。角色 shader 的还原范围见 D6。
+1. **游戏原生动作（AnimeStudio 离线采样导出）**：AnimeStudio 端在导出角色/技能包时，完成 ACL 解码、binding/常量展开、直接 Transform 通道与人形肌肉到骨骼的合成（按 5.5 节实测确认两者互不重叠，必须合并输出），输出统一的 60Hz 骨骼局部 TRS 采样轨 + rootMotion 轨 + 骨架/TOS/bindpose/Renderer 骨骼槽数据。C++ 查看器无需内嵌复杂的 Unity Humanoid 重定向/肌肉求解器，也不引入额外 AGPL 人形逻辑。
+2. **EFF 作者动作（直读 `.effanim` / `EFF_ANIMATION_ACL/1`）**：查看器支持直接加载 EFF 导出的 `.effanim` 动画样本（沿用仓库既有的 [eiem_animation_acl.h](../src/eiem_animation_acl.h) 格式），用于预览作者自制动作与特效挂点的配合。
+
+C++ 运行时只需一条精简的骨架求值链：**统一 TRS 采样与帧间插值 →（可选）根运动应用（支持原地查看 / 沿源轨迹移动切换）→ 层级全局矩阵 → 挂点变换（`MountPoint.VBHit=52`、`MountPoint.WepR=63` 及自定义骨骼）→ 蒙皮与特效发射空间输入**。特效内部自带的 `EffectAnimation`（`start/loop/endAnimationClip`，仅涉及局部 Transform 与材质 float 曲线）仍保留在 `.efffx` 内只读求值并作为时间轴轨道展示。角色 shader 的还原范围见 D6。
 
 ### 3.8 导出、后台任务与运行调度
 
@@ -313,18 +340,16 @@ HG 枫叶计算程序含原子分配，同一输入下的粒子槽位顺序和�
 
 **D5 采用导出文件接入**。资源检索和按需导出可通过调用 AnimeStudio 命令完成，接口能力列入 R6。运行时的数据布局、线程模型与 CPU / GPU 分工依据样本确定。
 
-### D4 界面库与构建框架
+### D4 界面库与构建框架（2026-12-13 定稿）
 
-- **Dear ImGui（当前倾向，C++ 原生）**：支持停靠窗口，有 ImGuizmo、ImPlot、节点编辑器等扩展，适合工具类编辑器；EFF 面板也用它。具体扩展和依赖版本待确定。
-- WPF / Avalonia：更适合传统表单，时间轴和曲线编辑要自己画，嵌入 Vulkan 视口麻烦。
+- **主选：Dear ImGui（Docking 分支） + ImPlot + ImGuizmo，C++20 + CMake + Ninja/MSVC + GLFW/Win32 + Vulkan**。
+- UI 交互范式直接对标成熟游戏引擎特效工具（Unity Shuriken 模块栈/曲线渐变编辑器 + Unreal Niagara 五区停靠与 Sequencer 时间轴），详细布局见 3.6.1。
 
-具体框架提议为 Windows/Win32、C++、原生 Vulkan、Dear ImGui docking、CMake 与 MSVC。Win32 管窗口、输入、文件对话框与进程，Vulkan 管离屏视口与交换链，ImGui 提供停靠、属性和自绘时间轴，C++ 文档与求值层提供 UI 调用的命令和快照。曲线、轨道、Gizmo 按实际交互需求实现或选择兼容扩展。
+仓库现有 `deps/imgui` 为 `1.92.9 WIP`，头文件缺少 docking API，构建脚本使用 Win32/DX11 backend。新查看器工程应**独立建于 `tools/EffectViewer/`**，通过 CMake 固定拉取匹配的 ImGui Docking 提交、ImPlot、ImGuizmo、GLFW 3.4 与 `nlohmann_json`，并与 `deps/imgui` 隔离，不破坏主 DLL 的 Win32/DX11 面板。[现有 ImGui](../deps/imgui/imgui.h) · [现有 UI 构建](../tools/build_imgui.cmd)
 
-仓库现有 `deps/imgui` 为 `1.92.9 WIP`，头文件缺少 docking API，构建脚本使用 Win32/DX11 backend。查看器需要固定一组匹配的 docking 核心和 Vulkan backend。当前仓库主构建使用 C++17，查看器可从该标准评估依赖。根目录 CMake 项目需要新增，具体目录及依赖版本留待实施确定。[现有 ImGui](../deps/imgui/imgui.h) · [现有 UI 构建](../tools/build_imgui.cmd)
+本机已核验 VS Community 2022 `17.14.30`（`E:/VisualStudio`）、CMake `3.31.6-msvc6`、Ninja `1.12.1` 与 `D:/DevEnv/Vulkan` SDK `1.4.350`；同时可抽取复用同机已有渲染工程 `E:/vscode/Vulkan_endfield` 中经过抓帧校验的 Vulkan 上下文、DynamicBufferArena、Reverse-Z 深度预通道、ShadowAtlas、ToneMapPass 与部分 Set 0 全局契约。
 
-本机已核验 VS Community 2022 `17.14.30`，安装根为 `E:/VisualStudio`，包含 MSVC `14.38.33130` 与 `14.44.35207`。VS 自带 CMake `3.31.6-msvc6`、Ninja `1.12.1`，`D:/DevEnv/Vulkan` 的 SDK headers 为 `1.4.350`。这些工具可用于后续构建验证，实际选用的编译器、SDK、ImGui docking 提交和 JSON 依赖仍需固定。已有工具安装记录与查看器构建验收分别保存。
-
-依赖优先复用 ACL/RTM 及已有可独立使用的解析、数学和格式逻辑。SMOL-V、LZ4/Zstandard、SPIR-V 验证及反射的研究结果由 AnimeStudio 正式导出适配消费，C++ 热路径读取准备好的数据。JSON 依赖需验证 int64、浮点和字段保留约定，Vulkan 内存与描述符管理按首个样本的需求实现。每项第三方依赖记录版本、许可证和使用范围。
+依赖优先复用 ACL/RTM（仅用于读取 EFF `.effanim` 与必要曲线）及既有可独立使用的数学/格式逻辑。SMOL-V、LZ4/Zstandard、SPIR-V 反射与人形动作采样由 AnimeStudio 正式导出适配消费，C++ 热路径直接读取准备好的数据。每项第三方依赖记录版本、许可证和使用范围。
 
 ### D5 数据接入
 
@@ -332,9 +357,10 @@ HG 枫叶计算程序含原子分配，同一输入下的粒子槽位顺序和�
 
 进程内直接调用与独立资源服务保留为先前讨论记录，后续按实际检索体验和导出成本评估。
 
-### D6 角色着色器范围
+### D6 角色着色器范围（2026-12-13 定稿：分阶段）
 
-角色材质还原范围待定。可提出首个动作验收使用基础蒙皮展示的阶段目标，同时保留原材质资源和后续原始 shader 接入。完整角色画面需要独立核对皮肤、头发、眼睛、描边、阴影、光照和后处理。社区 HGRP 与角色还原作为输入语义和算法参考，依来源许可及本机效果核对。当前特效 shader 的采样结果覆盖见 5.1–5.3，角色画面保真度另行验收。[社区资料与已有研究](endfield-effect-editor-design.md)
+- **第 1 阶段（P0–P1）**：角色与武器使用轻量化可辨识着色器（基础漫反射/法线贴图 + 深度正确写入），重点确保骨骼姿态、武器挂点、角色与特效之间的空间遮挡与软粒子深度裁切准确。
+- **第 2 阶段（P2）**：参考 `E:/vscode/Vulkan_endfield` 已还原的 `luoxi` G-Buffer / LateOpaque / Outline / DeferredComposition / ToneMap 管线，按需接入角色原始 SPIR-V 材质。[社区资料与已有研究](endfield-effect-editor-design.md)
 
 ## 5. 定案前调研与已有抓帧证据
 
@@ -607,19 +633,23 @@ global-metadata.dat
 
 本次研究探针与回执位于本机忽略目录 `bin/vfx-research-20261210/`，文档记录了路径与关键结果。进入可复现的正式工具时，将必要的版本、输入摘要、解析边界、命令和可再生成回执纳入相应适配器的验收资料。
 
-## 6. 决策状态
+## 6. 决策状态（2026-12-13 全部定稿）
 
-| 决策 | 当前状态与依据 |
+| 决策 | 最终状态与依据 |
 |---|---|
-| D1 原始 SPIR-V | 已记录为主路线。已验证样本的程序取得、两个绘制的字节匹配与一个材质 UBO 布局，后续运行输入和渲染调度按样本验证 |
-| D2 Vulkan | 已记录为主路线。C++ 使用原生接口消费游戏阶段程序，设备能力与 Pass 实现仍有工作 |
-| D3 C++ | 用户已选择。性能通过完整链路采样衡量，布局、SIMD 和并行范围按实测推进 |
-| D4 Dear ImGui | 提案。本机 VS/MSVC、CMake、Ninja 和 Vulkan SDK 已核验可用。docking 核心、Vulkan backend、JSON 依赖和实际构建组合仍需固定 |
-| D5 AnimeStudio 导出 | 用户已认可数据入口。复用来源与构建契约，补齐类型化预览、动画和动作证据 |
-| D6 角色材质 | 待定。角色动作与完整角色渲染分别有验收目标，首阶段展示范围需要明确 |
-| 人形动画求值位置 | 待定。比较 AnimeStudio 导出已合成骨骼采样与 C++ 动态人形求值。两路均需通过游戏姿态和蒙皮顶点对照，再衡量任意时刻插值、混合/IK、输出体积、求值耗时及依赖复用方式 |
-| 时间轴及缓存 | 第 3 节为提案。1/60 步长、0.5 秒检查点和线程划分需要测量及行为对照 |
-| 性能预算 | 第 8 节为初始目标提案。已有实测集中在资源索引、来源加载与解码 |
+| D1 着色器策略 | **已定：S1 原始 SPIR-V 直跑**。已验证程序取得、实机字节匹配与 `UnityPerMaterial` 布局，反编译用于理解全局输入、关键字与属性说明 |
+| D2 图形 API | **已定：原生 Vulkan 1.1+**。C++ 消费游戏 SPIR-V；优先抽取复用 `E:/vscode/Vulkan_endfield` 已验证的设备、Reverse-Z 深度、Set 0 环境与后处理框架 |
+| D3 语言与工程 | **已定：C++20 + CMake + MSVC + Win32/GLFW**（新建于 `tools/EffectViewer/`） |
+| D4 界面库与交互 | **已定：Dear ImGui（Docking）+ ImPlot + ImGuizmo**。UI 交互对标 Unity Shuriken + Unreal Niagara / Sequencer 五区停靠工作台（见 3.6.1） |
+| D5 数据接入 | **已定：AnimeStudio 导出包（`.efffx` + 扩展 `runtime/` 载荷）**。查看器读取导出目录，也可后台调用 AnimeStudio CLI 按需导出与构建 |
+| D6 角色着色器 | **已定：分阶段**。首阶段基础可辨识蒙皮/深度参与特效遮挡；后续按需对齐 HGRP 角色 NPR 管线 |
+| 角色动作与人形求值 | **已定：只读消费，不修改原生 `AnimationClip`**。游戏原生动作由 AnimeStudio 离线合成输出统一 60Hz 骨骼 TRS 采样；同时支持加载 EFF 自有 `.effanim` 动作包 |
+| 动作触发与替换 | **已定：由 EFF 负责运行时动作检测与触发调度**。查看器只读解析 `SkillData` / `AnimationConfig` 用于时间轴逻辑理解与预览，不写回原生配置 |
+| 时间轴与回溯 | **已定：1/60s 固定步长 + 事件点分段 + 0.5s 检查点**。视口眼睛/Solo 仅作绘制筛选，不中断模拟 |
+| 性能预算 | 第 8 节为初始验收目标，随样本实测逐步校准 |
+
+> [!NOTE]
+> `5.9` 与第 7–9 节中引用的 `../bin/vfx-research-20261210/` 临时研究目录目前已不在本机磁盘上（因 `bin/` 忽略），后续进入对应步骤实施时，需将关键契约测试/生成脚本固化至 `tools/` 与 `tests/`。
 
 先前 `.NET 9 + 进程内直连 AnimeStudio` 的方案作为讨论记录保留，5.3 的资源侧测量继续使用其原始条件。
 

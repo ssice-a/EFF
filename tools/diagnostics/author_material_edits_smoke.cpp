@@ -3,7 +3,7 @@
 #undef main
 #include "../../src/eiem_demand_material_build.h"
 #include "../../src/eiem_demand_material_assembly.h"
-#include "../../src/eiem_offline_resource_package.h"
+#include "../../src/legacy/eiem_offline_resource_package.h"
 #include <iostream>
 
 using namespace EiemNativeInput;

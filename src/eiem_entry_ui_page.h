@@ -1,4 +1,5 @@
 #pragma once
+namespace Entry { namespace FullResourceReload {
 // The loader callback resumes a one-shot coroutine. Bind the existing page
 // item through its own API instead; do not replay that coroutine or replace
 // the Lua item which the page, formation cache and tick closures reference.
@@ -141,7 +142,7 @@ return function(loader, oldGo)
                 item.uiModelMono:ChangeLayer(layer)
                 item.uiModelMono:LoadDecoItems()
                 item:ReloadWeapon(true)
-                if lightGroup then item.uiModelMono:InitLightFollower(lightGroup.go.transform) end
+                if lightGroup and NotNull(lightGroup.go) then item.uiModelMono:InitLightFollower(lightGroup.go.transform) end
                 if view and not usePageController then
                     if view.weaponState then item:SwitchWeaponState(view.weaponState, view.ignoreStatic) end
                     if view.integerName then item:SetInteger(view.integerName, view.integer) end
@@ -163,7 +164,7 @@ return function(loader, oldGo)
                     target.speed = speed
                     target:Update(0)
                 end
-                go.transform:SetParent(parent, false)
+                if NotNull(parent) then go.transform:SetParent(parent, false) end
                 go.transform.localPosition, go.transform.localRotation, go.transform.localScale = pos, rot, scale
                 go.transform:SetSiblingIndex(sibling)
                 go.name = name
@@ -198,6 +199,7 @@ return function(loader, oldGo)
 end
 )EFF_UI_PAGE";
 Ref uiPageFactory;
+Ref uiPageFactoryManager;
 void BindUIPageApi(void* managerClass,void* functionClass,void* arrayClass,void* objectClass,void* exceptionClass){
  Require(objectClass,"UI page object structure unavailable");
  auto arraySet=Method(arrayClass,"SetValue",{"System.Object","System.Int32"},"System.Void",false);
@@ -229,8 +231,12 @@ Ref CallUILua(const Ref& function,const std::vector<void*>& values){
 }
 Ref CaptureUIPage(void* loader,void* root){
  Require(api.uiLuaInstance&&api.uiLuaDo&&api.uiLuaCall&&api.uiArraySet&&api.uiObjectClass&&api.uiLuaKey&&api.uiLuaEncode&&api.uiLuaDecode&&api.uiLuaCodeEquals,"game UI page API unavailable; original model retained");
+ auto manager=Ref::Make(Call(api.uiLuaInstance),false);Require(manager.Get(),"game LuaManager instance unavailable");
+ if(uiPageFactory.Get()&&uiPageFactoryManager.Get()!=manager.Get()){
+  uiPageFactory={};
+  uiPageFactoryManager={};
+ }
  if(!uiPageFactory.Get()){
-  auto manager=Ref::Make(Call(api.uiLuaInstance),false);Require(manager.Get(),"game LuaManager instance unavailable");
   // This game's loadbuffer always passes long chunks through LuaCypher. Use
   // its current key and codec; no fixed key, decryption hook or script files.
   auto code=Ref::Make(il2cpp_string_new(UIPageFactorySource),false);
@@ -239,7 +245,7 @@ Ref CaptureUIPage(void* loader,void* root){
   void* args[]={encoded.Get()};auto decoded=Ref::Make(Call(api.uiLuaDecode,nullptr,args),false);
   void* equalArgs[]={code.Get(),decoded.Get()};Require(RuntimeShapes::Scalar<unsigned char>(api.uiLuaCodeEquals,nullptr,equalArgs)!=0,"game UI page adapter codec round trip differs");
   auto output=Ref::Make(Call(api.uiLuaDo,manager.Get(),args),false);Require(output.Get(),"game Lua loader returned no page adapter values");
-  auto result=ReferenceArray(output.Get());Require(result.size()==1&&result.front(),"game UI page adapter unavailable");uiPageFactory=Ref::Make(result.front(),false);
+  auto result=ReferenceArray(output.Get());Require(result.size()==1&&result.front(),"game UI page adapter unavailable");uiPageFactory=Ref::Make(result.front(),false);uiPageFactoryManager=Ref::Make(manager.Get(),true);
   Log("[FULL-RELOAD-UI-PAGE-LOAD] gameCodec=1 roundTripVerified=1 factoryReturned=1");
  }
  auto output=CallUILua(uiPageFactory,{loader,root});Require(output.Get(),"UI page lookup returned no values");auto result=ReferenceArray(output.Get());Require(result.size()==1&&result.front(),"UI loader instance has no game page item binding");
@@ -252,3 +258,4 @@ bool BindUIPage(const Ref& binding,void* root=nullptr,bool releasing=false){
  auto klass=il2cpp_object_get_class(result.front());Require(klass&&strcmp(il2cpp_class_get_name(klass),"Boolean")==0&&strcmp(il2cpp_class_get_namespace(klass),"System")==0,"UI page binding returned a different type");
  unsigned char accepted=0;Require(CopyRaw(il2cpp_object_unbox(result.front()),&accepted,sizeof(accepted)),"UI page binding result unavailable");return accepted!=0;
 }
+} } // namespace Entry::FullResourceReload

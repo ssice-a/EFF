@@ -1,7 +1,7 @@
 #define NOMINMAX
 #include "../../src/eiem_native_random_access.h"
 #include "../../src/eiem_renderer_input_builder.h"
-#include "../../src/eiem_vfs_catalog.h"
+#include "../../src/legacy/eiem_vfs_catalog.h"
 #include "../../src/eiem_demand_native_assembly.h"
 #include "../../src/eiem_demand_target_lookup.h"
 #include "../eff_author_sources.h"

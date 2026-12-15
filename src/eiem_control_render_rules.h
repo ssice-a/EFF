@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_expression.h"
 #include "eiem_file_io.h"
+#include "eiem_renderer_query.h"
 #include <array>
 #include <cfloat>
 #include <map>
@@ -45,6 +46,116 @@ struct CharacterSurface {
 struct SurfaceValues {
   std::optional<float> wetness,snow;
 };
+struct RendererRule {
+  enum class ActionKind {
+    PerDrawWetness,
+    PerDrawSnow,
+    PerDrawRain,
+    PerDrawWetLocal,
+    MaterialFloat,
+    MaterialColorComp,
+    MaterialVectorComp,
+    MaterialKeyword,
+    MaterialShader,
+    Visible,
+  };
+  struct Action {
+    ActionKind kind = ActionKind::PerDrawWetness;
+    std::string property;    // shader property or keyword symbol for Material* actions
+    std::string stringValue; // literal string target for MaterialShader action
+    unsigned component = 0;  // 0..3 for color/vector component writes
+    std::shared_ptr<const EiemRendererQuery::Expr> valueExpr;
+
+    bool IsPerDraw() const noexcept {
+      return kind == ActionKind::PerDrawWetness || kind == ActionKind::PerDrawSnow ||
+             kind == ActionKind::PerDrawRain || kind == ActionKind::PerDrawWetLocal;
+    }
+    bool IsMaterialWrite() const noexcept {
+      return kind == ActionKind::MaterialFloat || kind == ActionKind::MaterialColorComp ||
+             kind == ActionKind::MaterialVectorComp || kind == ActionKind::MaterialKeyword ||
+             kind == ActionKind::MaterialShader;
+    }
+  };
+  std::string id;
+  std::string partId;      // non-empty for mod-local PartX / PartX.material_slots[0]
+  std::string materialId;  // non-empty for mod-local MaterialX / PartX.material_slots[0]
+  std::string property;    // primary action property (mirrored from actions[0])
+  std::string stringValue; // primary action literal string (mirrored from actions[0])
+  ActionKind action = ActionKind::PerDrawWetness;
+  unsigned component = 0;  // primary action component (0..3)
+  std::vector<Action> actions; // 1..64 batched actions evaluated under shared where=/when=
+  bool global = true;
+  bool legacyCharacterDefault = false;  // target=game.character.renderers without explicit where=
+  int priority = 0;
+  std::shared_ptr<const EiemRendererQuery::Expr> whereExpr;
+  std::shared_ptr<const EiemRendererQuery::Expr> whenExpr;
+  std::shared_ptr<const EiemRendererQuery::Expr> valueExpr;
+
+  void SyncPrimaryFromActions() {
+    if (!actions.empty()) {
+      action = actions.front().kind;
+      property = actions.front().property;
+      stringValue = actions.front().stringValue;
+      component = actions.front().component;
+      valueExpr = actions.front().valueExpr;
+    }
+  }
+  void EnsureActions() {
+    if (actions.empty()) {
+      actions.push_back({action, property, stringValue, component, valueExpr});
+    }
+  }
+  bool UsesDynamic() const noexcept {
+    if ((whereExpr && whereExpr->usesDynamic) || (whenExpr && whenExpr->usesDynamic) ||
+        (valueExpr && valueExpr->usesDynamic)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesDynamic) return true;
+    return false;
+  }
+  bool UsesGameState() const noexcept {
+    if ((whereExpr && whereExpr->usesGameState) || (whenExpr && whenExpr->usesGameState) ||
+        (valueExpr && valueExpr->usesGameState)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesGameState) return true;
+    return false;
+  }
+  bool UsesPointer() const noexcept {
+    if ((whereExpr && whereExpr->usesPointer) || (whenExpr && whenExpr->usesPointer) ||
+        (valueExpr && valueExpr->usesPointer)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesPointer) return true;
+    return false;
+  }
+  bool UsesMouse() const noexcept {
+    if ((whereExpr && whereExpr->usesMouse) || (whenExpr && whenExpr->usesMouse) ||
+        (valueExpr && valueExpr->usesMouse)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesMouse) return true;
+    return false;
+  }
+  bool UsesMouseWheel() const noexcept {
+    if ((whereExpr && whereExpr->usesMouseWheel) || (whenExpr && whenExpr->usesMouseWheel) ||
+        (valueExpr && valueExpr->usesMouseWheel)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesMouseWheel) return true;
+    return false;
+  }
+  bool UsesInteract() const noexcept {
+    if ((whereExpr && whereExpr->usesInteract) || (whenExpr && whenExpr->usesInteract) ||
+        (valueExpr && valueExpr->usesInteract)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesInteract) return true;
+    return false;
+  }
+  bool HasVisibleAction() const noexcept {
+    if (action == ActionKind::Visible) return true;
+    for (const auto& a : actions) if (a.kind == ActionKind::Visible) return true;
+    return false;
+  }
+  bool IsPerDraw() const noexcept {
+    return action == ActionKind::PerDrawWetness || action == ActionKind::PerDrawSnow ||
+           action == ActionKind::PerDrawRain || action == ActionKind::PerDrawWetLocal;
+  }
+  bool IsMaterialWrite() const noexcept {
+    return action == ActionKind::MaterialFloat || action == ActionKind::MaterialColorComp ||
+           action == ActionKind::MaterialVectorComp || action == ActionKind::MaterialKeyword ||
+           action == ActionKind::MaterialShader;
+  }
+};
 inline bool IsSection(const std::string& id) {
   return id.rfind("Dissolve",0)==0||id.rfind("CharacterSurface",0)==0;
 }
@@ -53,7 +164,10 @@ inline bool IsRuleSection(const std::string& id) {
          id.rfind("Bone",0)==0||id.rfind("Timeline",0)==0||
          id.rfind("RigProfile",0)==0||id.rfind("Variant",0)==0||
          id.rfind("Stage",0)==0||id.rfind("ActorSlot",0)==0||
-         id.rfind("ActorPrefab",0)==0||id.rfind("Contact",0)==0;
+         id.rfind("ActorPrefab",0)==0||id.rfind("ActorPool",0)==0||
+         id.rfind("Contact",0)==0||id.rfind("Anchor",0)==0||
+         id.rfind("Collider",0)==0||id.rfind("ChainDriver",0)==0||
+         id.rfind("Interact",0)==0||id.rfind("Spring",0)==0;
 }
 inline int Priority(const std::string& input) {
   double number=0;
@@ -63,16 +177,32 @@ inline int Priority(const std::string& input) {
 }
 inline std::vector<std::string> List(const std::string& text) {
   std::vector<std::string> items;
+  const bool multiline = text.find('\n') != text.npos || text.find('\r') != text.npos;
+  if (!multiline) {
+    size_t start=0;
+    do {
+      const auto end=text.find(',',start);
+      auto item=text.substr(start,end==text.npos?end:end-start);
+      const auto first=item.find_first_not_of(" \t");
+      if(first==item.npos)throw std::runtime_error("empty list element");
+      items.push_back(item.substr(first,item.find_last_not_of(" \t")-first+1));
+      if(end==text.npos)break;
+      start=end+1;
+    }while(true);
+    return items;
+  }
   size_t start=0;
-  do {
-    const auto end=text.find(',',start);
+  while(start<text.size()) {
+    const auto end=text.find_first_of(",\r\n",start);
     auto item=text.substr(start,end==text.npos?end:end-start);
-    const auto first=item.find_first_not_of(" \t");
-    if(first==item.npos)throw std::runtime_error("empty list element");
-    items.push_back(item.substr(first,item.find_last_not_of(" \t")-first+1));
+    const auto first=item.find_first_not_of(" \t\r\n");
+    if(first!=item.npos) {
+      items.push_back(item.substr(first,item.find_last_not_of(" \t\r\n")-first+1));
+    }
     if(end==text.npos)break;
     start=end+1;
-  }while(true);
+  }
+  if(items.empty())throw std::runtime_error("empty list element");
   return items;
 }
 inline float Float(const std::string& text) {

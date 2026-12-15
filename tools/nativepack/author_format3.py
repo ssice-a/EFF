@@ -463,6 +463,29 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
     for source in bone_animations:
         identity = _identifier(source["id"])
         skeleton = _identifier(source["skeleton"])
+        pre_acl = source.get('preencoded_acl')
+        if pre_acl is not None:
+            speed = float(source.get("speed", 1.0))
+            key = source.get("key", "")
+            autoplay = bool(source.get("autoplay", False))
+            sample_count = int(pre_acl['sample_count'])
+            bone_paths = list(pre_acl.get('bone_paths', ()))
+            face_ctrls = list(pre_acl.get('face_controls', ()))
+            require(bone_paths or face_ctrls, 'Animation has no bone or facial channels: ' + identity)
+            require(identity not in animations, 'preencoded ACL clip cannot merge mixed tracks: ' + identity)
+            animation = merge_animation(identity, source.get("label", identity), key,
+                float(source["duration"]), speed, bool(source["loop"]), autoplay,
+                sample_count, source.get("speedVariable"),
+                int(source["sample_rate"]), source.get('_groupIdentity'))
+            clock = source.get('clock', 'eff')
+            require(clock in ('eff', 'game', 'clip'), 'invalid playback clock: ' + identity)
+            animation['clock'] = clock
+            animation['preencodedAcl'] = bytes(pre_acl['acl_bytes'])
+            animation['boneTracks'] = [dict(skeleton=skeleton, path=bp) for bp in bone_paths]
+            if face_ctrls:
+                require(len(face_ctrls) <= 128, 'Too many facial channels: ' + identity)
+                animation['faceTracks'] = [dict(skeleton=skeleton, control=ctrl) for ctrl in face_ctrls]
+            continue
         face = source.get('face_tracks', {})
         decoded = (_decode_bone_animation_payload(source["data"], source["id"]) if source.get("data")
                    else dict(id=identity, skeleton=skeleton, tracks=[], duration=source['duration'],
@@ -561,15 +584,39 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
 
     for source in camera_animations:
         identity = _identifier(source['id'])
+        space = source.get('space', 'stage')
+        height_ref = float(source.get('height_ref', 0.0))
+        height_scale_mode = source.get('height_scale_mode', 'uniform')
+        require((space in ('stage', 'actor') or (isinstance(space, str) and space.startswith('ActorSlot') and len(space) > 9)) and
+                math.isfinite(height_ref) and (height_ref == 0.0 or 0.0 < height_ref < 10.0) and
+                height_scale_mode in ('uniform', 'y_only'),
+                'Camera animation space/height_ref/height_scale_mode invalid: ' + identity)
+        curve = source.get('curve')
+        if curve is not None:
+            keys = curve['keys']
+            require(len(keys) >= 1 and curve['fps'] >= 1.0 and curve['scale'] > 0.0 and
+                    curve['end_frame'] >= curve['start_frame'],
+                    'Camera curve metadata invalid: ' + identity)
+            for idx, k in enumerate(keys):
+                require(math.isfinite(k['frame']) and len(k['target']) == 3 and len(k['rot']) == 3 and
+                        math.isfinite(k['distance']) and 1.0 <= k['fov'] <= 179.0 and
+                        len(k['bezier']) == 24 and (idx == 0 or k['frame'] > keys[idx - 1]['frame']),
+                        'Camera curve keyframe invalid: ' + identity)
+            animation = merge_animation(
+                identity, source.get('label', identity), source.get('key', ''),
+                float(source['duration']), float(source.get('speed', 1.0)),
+                bool(source.get('loop', True)), bool(source.get('autoplay', False)),
+                max(2, len(keys)),
+                source.get('speedVariable') if identity not in animations else None,
+                source.get('sample_rate') or 60, source.get('_groupIdentity'))
+            require('camera' not in animation, 'duplicate Camera track on Animation: ' + identity)
+            animation['camera'] = dict(curve=curve, space=space, height_ref=height_ref,
+                                       height_scale_mode=height_scale_mode)
+            continue
         transforms = source['transforms']
         fovs = source['fovs']
         nears = source.get('nears')
-        space = source.get('space', 'stage')
-        height_ref = float(source.get('height_ref', 0.0))
         cuts = [int(c) for c in source.get('cuts', ())]
-        require((space in ('stage', 'actor') or (isinstance(space, str) and space.startswith('ActorSlot') and len(space) > 9)) and
-                math.isfinite(height_ref) and (height_ref == 0.0 or 0.0 < height_ref < 10.0),
-                'Camera animation space/height_ref invalid: ' + identity)
         require(len(transforms) >= 2 and len(fovs) == len(transforms) and
                 (nears is None or len(nears) == len(transforms)),
                 'Camera animation sample counts differ: ' + identity)
@@ -594,7 +641,8 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             source.get('sample_rate'), source.get('_groupIdentity'))
         require('camera' not in animation, 'duplicate Camera track on Animation: ' + identity)
         animation['camera'] = dict(transforms=transforms, fovs=fovs, nears=nears,
-                                   space=space, height_ref=height_ref, cuts=cuts)
+                                   space=space, height_ref=height_ref,
+                                   height_scale_mode=height_scale_mode, cuts=cuts)
 
     audio_entries = {}
     for source in audio_tracks:
@@ -1173,10 +1221,45 @@ def _animation_bindings(data):
     return bindings, data[12 + size:]
 
 
+def decode_camera_curve_samples(data):
+    _, data = _animation_bindings(data)
+    reader = _MetadataReader(data)
+    require(reader.string() == 'EFF_CAMERA_VMD_CURVES/1', 'camera curve structure differs')
+    require(len(data) - reader.offset >= 32, 'camera curve header truncated')
+    fps, scale, start_frame, end_frame = struct.unpack_from('<4d', data, reader.offset)
+    reader.offset += 32
+    require(math.isfinite(fps) and fps > 0 and math.isfinite(scale) and scale > 0 and
+            math.isfinite(start_frame) and math.isfinite(end_frame) and end_frame >= start_frame,
+            'camera curve timing parameters invalid')
+    count = reader.integer()
+    require(1 <= count <= 1_000_000 and count <= (len(data) - reader.offset) // 61,
+            'camera curve keyframe extent differs')
+    keys = []
+    for _ in range(count):
+        vals = struct.unpack_from('<9f24sB', data, reader.offset)
+        reader.offset += 61
+        require(all(math.isfinite(v) for v in vals[:9]), 'camera curve float is nonfinite')
+        keys.append(dict(
+            frame=vals[0],
+            target=list(vals[1:4]),
+            rot=list(vals[4:7]),
+            distance=vals[7],
+            fov=vals[8],
+            bezier=vals[9],
+            flags=vals[10],
+        ))
+    reader.end()
+    return dict(fps=fps, scale=scale, start_frame=start_frame, end_frame=end_frame, keys=keys)
+
+
 def decode_animation_samples(data, native_library=None):
     _, data = _animation_bindings(data)
     reader = _MetadataReader(data)
     structure = reader.string()
+    if structure == 'EFF_CAMERA_VMD_CURVES/1':
+        # Curve payload has no dense scalar/bone channels; validate its layout cleanly.
+        decode_camera_curve_samples(data)
+        return [], []
     number, width_bytes = 'd', 8
     if structure == 'EFF_ANIMATION_ACL/1':
         from . import animation_acl
@@ -1246,12 +1329,13 @@ def read_controls_ini(root, ini, native_library=None):
     if script_version or any(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI',
                          'Dissolve', 'CharacterSurface', 'Rule', 'Transition', 'ClothProfile',
                          'Bone', 'Timeline', 'Audio', 'RigProfile', 'Variant',
-                         'Stage', 'ActorSlot', 'ActorPrefab', 'Contact')) for s in ini.sections()):
+                         'Stage', 'ActorSlot', 'ActorPrefab', 'ActorPool', 'Contact',
+                         'Anchor', 'Collider', 'ChainDriver')) for s in ini.sections()):
         from .control_program import describe
         source = (root / 'mod.ini').read_text(encoding='utf-8-sig')
         program = describe(source, native_library)
         defaults.update(program['defaults'])
-        speeds = {ini[s]['speed_variable'] for s in ini.sections() if s.startswith('Animation')}
+        speeds = {ini[s]['speed_variable'] for s in ini.sections() if s.startswith('Animation') and 'speed_variable' in ini[s]}
         for item in program['parameters']:
             if item['persist']:
                 persistent.add(item['variable'])
@@ -1310,6 +1394,7 @@ def read_controls_ini(root, ini, native_library=None):
         elif section.startswith('Animation'):
             identity = _identifier(section[len('Animation'):])
             source=row.get('samples')
+            sample_data=None
             if source:
                 require(source in ini and ini[source].get('type') == 'animation-samples', 'animation sample resource is unresolved')
                 sample_data = file(ini[source]['path']).read_bytes()
@@ -1323,56 +1408,70 @@ def read_controls_ini(root, ini, native_library=None):
                 prefix='native.'+str(i)+'.';h=row[prefix+'hierarchy'];r=row[prefix+'resource'];a=row[prefix+'asset']
                 require(h in hierarchies and r in ini and ini[r].get('type')=='animation-clip' and _logical_source_path(a), 'native Animation output unresolved')
                 file(ini[r]['path']);outputs.append(dict(hierarchy=h,resource=r,asset=a))
-            require(scalar or bone or outputs,'Animation has no outputs')
+            camera_keys = {k for k in row if k.startswith('camera.')}
+            is_camera_curve = boolean(row['camera.curve']) if 'camera.curve' in row else False
+            require(scalar or bone or outputs or is_camera_curve,'Animation has no outputs')
             duration, speed = number(row['duration']), number(row['speed'])
             variable = row['speed_variable']
             require(duration > 0 and speed > 0 and variable not in controls and variable in persistent and
                     defaults[variable] == speed, 'INI animation timing/control differs')
             if row.get('key'):
                 _key_chord(row['key'])
-            camera_keys = {k for k in row if k.startswith('camera.')}
             camera_data = None
             camera_scalar_indices = set()
             camera_bone_indices = set()
             if camera_keys:
                 require(script_version_int >= 3, 'Camera animation requires script_version=3')
-                allowed_cam = {'camera.transform', 'camera.fov', 'camera.near', 'camera.space', 'camera.height_ref', 'camera.cuts'}
-                require(camera_keys <= allowed_cam and 'camera.transform' in row and 'camera.fov' in row,
-                        'INI camera fields invalid or incomplete: ' + section)
-                cam_tr = int(row['camera.transform'])
-                cam_fov = int(row['camera.fov'])
-                cam_near = int(row['camera.near']) if 'camera.near' in row else None
-                require(0 <= cam_tr < len(bone) and 0 <= cam_fov < len(scalar) and
-                        (cam_near is None or (0 <= cam_near < len(scalar) and cam_near != cam_fov)),
-                        'INI camera channel index out of range: ' + section)
-                camera_bone_indices.add(cam_tr)
-                camera_scalar_indices.add(cam_fov)
-                if cam_near is not None:
-                    camera_scalar_indices.add(cam_near)
+                allowed_cam = {'camera.transform', 'camera.fov', 'camera.near', 'camera.space',
+                               'camera.height_ref', 'camera.height_scale_mode', 'camera.cuts', 'camera.curve'}
+                require(camera_keys <= allowed_cam, 'INI camera fields invalid: ' + section)
                 cam_space = row.get('camera.space', 'stage')
                 cam_height_ref = number(row['camera.height_ref']) if 'camera.height_ref' in row else 0.0
+                cam_height_scale_mode = row.get('camera.height_scale_mode', 'uniform')
                 require((cam_space in ('stage', 'actor') or (cam_space.startswith('ActorSlot') and len(cam_space) > 9)) and
-                        (('camera.height_ref' not in row) or (0.0 < cam_height_ref < 10.0)),
-                        'INI camera space or height_ref invalid: ' + section)
-                cam_cuts = []
-                if row.get('camera.cuts'):
-                    for token in row['camera.cuts'].split(','):
-                        token = token.strip()
-                        require(token.isdecimal(), 'INI camera.cuts invalid: ' + section)
-                        cam_cuts.append(int(token))
-                tr_vals = bone[cam_tr]
-                fov_vals = scalar[cam_fov]
-                near_vals = scalar[cam_near] if cam_near is not None else None
-                require(all(abs(sum(v * v for v in s[3:7]) - 1) <= .001 for s in tr_vals),
-                        'INI camera transform rotation differs: ' + section)
-                require(all(1.0 <= v <= 179.0 for v in fov_vals), 'INI camera FOV outside [1, 179]: ' + section)
-                if near_vals is not None:
-                    require(all(v > 0.0 for v in near_vals), 'INI camera near clip must be positive: ' + section)
-                for idx, cut in enumerate(cam_cuts):
-                    require(0 <= cut < len(tr_vals) - 1 and (idx == 0 or cut > cam_cuts[idx - 1]),
-                            'INI camera cut frame invalid: ' + section)
-                camera_data = dict(transforms=tr_vals, fovs=fov_vals, nears=near_vals,
-                                   space=cam_space, height_ref=cam_height_ref, cuts=cam_cuts)
+                        (('camera.height_ref' not in row) or (0.0 < cam_height_ref < 10.0)) and
+                        (cam_height_scale_mode in ('uniform', 'y_only')),
+                        'INI camera space, height_ref, or height_scale_mode invalid: ' + section)
+                if is_camera_curve:
+                    require(sample_data is not None and 'camera.transform' not in row and
+                            'camera.fov' not in row and 'camera.near' not in row,
+                            'INI camera.curve=1 uses native VMD curve payload without sampled channels: ' + section)
+                    curve = decode_camera_curve_samples(sample_data)
+                    camera_data = dict(curve=curve, space=cam_space, height_ref=cam_height_ref,
+                                       height_scale_mode=cam_height_scale_mode, cuts=[])
+                else:
+                    require('camera.transform' in row and 'camera.fov' in row,
+                            'INI camera fields invalid or incomplete: ' + section)
+                    cam_tr = int(row['camera.transform'])
+                    cam_fov = int(row['camera.fov'])
+                    cam_near = int(row['camera.near']) if 'camera.near' in row else None
+                    require(0 <= cam_tr < len(bone) and 0 <= cam_fov < len(scalar) and
+                            (cam_near is None or (0 <= cam_near < len(scalar) and cam_near != cam_fov)),
+                            'INI camera channel index out of range: ' + section)
+                    camera_bone_indices.add(cam_tr)
+                    camera_scalar_indices.add(cam_fov)
+                    if cam_near is not None:
+                        camera_scalar_indices.add(cam_near)
+                    cam_cuts = []
+                    if row.get('camera.cuts'):
+                        for token in row['camera.cuts'].split(','):
+                            token = token.strip()
+                            require(token.isdecimal(), 'INI camera.cuts invalid: ' + section)
+                            cam_cuts.append(int(token))
+                    tr_vals = bone[cam_tr]
+                    fov_vals = scalar[cam_fov]
+                    near_vals = scalar[cam_near] if cam_near is not None else None
+                    require(all(abs(sum(v * v for v in s[3:7]) - 1) <= .001 for s in tr_vals),
+                            'INI camera transform rotation differs: ' + section)
+                    require(all(1.0 <= v <= 179.0 for v in fov_vals), 'INI camera FOV outside [1, 179]: ' + section)
+                    if near_vals is not None:
+                        require(all(v > 0.0 for v in near_vals), 'INI camera near clip must be positive: ' + section)
+                    for idx, cut in enumerate(cam_cuts):
+                        require(0 <= cut < len(tr_vals) - 1 and (idx == 0 or cut > cam_cuts[idx - 1]),
+                                'INI camera cut frame invalid: ' + section)
+                    camera_data = dict(transforms=tr_vals, fovs=fov_vals, nears=near_vals,
+                                       space=cam_space, height_ref=cam_height_ref,
+                                       height_scale_mode=cam_height_scale_mode, cuts=cam_cuts)
             face_indices = {int(k.split('.')[1]) for k in row if k.startswith('face.')}
             require(not (face_indices & camera_scalar_indices) and
                     len(face_indices) <= 128 and face_indices <= set(range(len(scalar))) and
@@ -1451,7 +1550,7 @@ def read_controls_ini(root, ini, native_library=None):
                                 all(v > 0 for v in sample[7:]) for sample in values), 'INI author Transform sample differs')
                     transforms.append(dict(hierarchy=hierarchy, path=path, samples=values))
             counts = {len(v) for v in scalar + bone}
-            require(len(counts)<=1 and bool(scalar or bone or outputs), 'animation channels do not share a timeline')
+            require(len(counts)<=1 and bool(scalar or bone or outputs or is_camera_curve), 'animation channels do not share a timeline')
             require(not ({o['hierarchy'] for o in outputs} &
                          {track['hierarchy'] for track in transforms}),
                     'Animation hierarchy cannot mix native Clip and sampled Transform outputs')
@@ -1743,12 +1842,8 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
         'animations','.ab')
     skeleton_nodes = {}
     for identity, clip in sorted(state['animations'].items()):
-        writer = _ControlWriter()
-        writer.string('EFF_ANIMATION_SAMPLES/1')
         faces = clip.get('faceTracks', ())
         cam = clip.get('camera')
-        cam_scalars = (1 + (1 if cam.get('nears') is not None else 0)) if cam else 0
-        writer.integer(len(clip['tracks']) + len(faces) + cam_scalars)
         values = dict(label=clip['label'] or identity, duration=_number(clip['duration']),
                       speed_variable=clip['speedVariable'], speed=_number(clip['speed']),
                       loop=str(int(clip['loop'])), autoplay=str(int(clip['autoplay'])),
@@ -1758,71 +1853,118 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             values['key'] = clip['key']
         if clip.get('clock') in ('game', 'clip'):
             values['clock'] = clip['clock']
-        for index, (variable, samples) in enumerate(sorted(clip['tracks'].items())):
-            values['track.' + str(index)] = variable
-            writer.integer(len(samples))
-            writer.data.extend(struct.pack(f'<{len(samples)}d', *samples))
-        for index, track in enumerate(faces, len(clip['tracks'])):
-            prefix = 'face.' + str(index) + '.'
-            values[prefix+'skeleton'] = track['skeleton']
-            values[prefix+'control'] = track['control']
-            writer.integer(len(track['samples']))
-            writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
-        if cam:
-            fov_channel = len(clip['tracks']) + len(faces)
-            values['camera.fov'] = str(fov_channel)
-            writer.integer(len(cam['fovs']))
-            writer.data.extend(struct.pack(f"<{len(cam['fovs'])}d", *cam['fovs']))
-            if cam.get('nears') is not None:
-                near_channel = fov_channel + 1
-                values['camera.near'] = str(near_channel)
-                writer.integer(len(cam['nears']))
-                writer.data.extend(struct.pack(f"<{len(cam['nears'])}d", *cam['nears']))
-        writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())) + (1 if cam else 0))
-        for index, track in enumerate(clip['boneTracks']):
-            writer.integer(len(track['samples']))
-            for sample in track['samples']:
-                writer.data.extend(struct.pack('<10d', *sample))
-        transform_offset = len(clip['boneTracks'])
-        for index, track in enumerate(clip.get('transformTracks', ())):
-            channel = transform_offset + index
-            values['transform.' + str(channel) + '.hierarchy'] = track['hierarchy']
-            values['transform.' + str(channel) + '.path'] = track['path']
-            writer.integer(len(track['samples']))
-            for sample in track['samples']:
-                writer.data.extend(struct.pack('<10d', *sample))
-        if cam:
-            cam_channel = transform_offset + len(clip.get('transformTracks', ()))
-            values['camera.transform'] = str(cam_channel)
+        if clip.get('preencodedAcl') is not None:
+            for index, track in enumerate(faces):
+                prefix = 'face.' + str(index) + '.'
+                values[prefix + 'skeleton'] = track['skeleton']
+                values[prefix + 'control'] = track['control']
+            relative = paths[identity]
+            sample_id = 'ResourceSamples_' + _identifier(identity)
+            path = Path(root) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sample_bytes = clip['preencodedAcl']
+        elif cam and cam.get('curve') is not None:
+            curve = cam['curve']
+            writer = _ControlWriter()
+            writer.string('EFF_CAMERA_VMD_CURVES/1')
+            writer.data.extend(struct.pack('<4d', float(curve['fps']), float(curve['scale']),
+                                           float(curve['start_frame']), float(curve['end_frame'])))
+            keys = curve['keys']
+            writer.integer(len(keys))
+            for k in keys:
+                tx, ty, tz = k['target']
+                rx, ry, rz = k['rot']
+                bz = bytes(k['bezier'])
+                require(len(bz) == 24, 'camera curve bezier must be 24 bytes')
+                writer.data.extend(struct.pack('<9f24sB',
+                    float(k['frame']), float(tx), float(ty), float(tz),
+                    float(rx), float(ry), float(rz), float(k['distance']), float(k['fov']),
+                    bz, int(k['flags']) & 0xFF))
+            values['camera.curve'] = '1'
             values['camera.space'] = cam['space']
             if cam.get('height_ref', 0.0) > 0.0:
                 values['camera.height_ref'] = _number(cam['height_ref'])
-            if cam.get('cuts'):
-                values['camera.cuts'] = ','.join(str(int(c)) for c in cam['cuts'])
-            writer.integer(len(cam['transforms']))
-            for sample in cam['transforms']:
-                writer.data.extend(struct.pack('<10d', *sample))
-        for index, output in enumerate(clip.get('nativeOutputs', ())):
-            prefix='native.'+str(index)+'.'
-            resource='ResourceNativeAnimation_'+_identifier(identity)+'_'+_identifier(output['hierarchy'])
-            relative=native_paths[resource]
-            target=Path(root)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(output['data'])
-            ini[resource]={'type':'animation-clip','path':relative}
-            values.update({prefix+'hierarchy':output['hierarchy'],prefix+'resource':resource,prefix+'asset':output['asset']})
-        if not clip['tracks'] and not clip['boneTracks'] and not clip.get('transformTracks') and not faces and not cam:
-            ini['Animation'+_identifier(identity)]=values
-            continue
-        relative = paths[identity]
-        sample_id = 'ResourceSamples_' + _identifier(identity)
-        path = Path(root) / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        sample_bytes = writer.finish()
-        if animation_library:
-            from . import animation_acl
-            # Sampling is uniform over the exact INI duration. The requested
-            # UI rate may have been rounded up to an integer number of intervals.
-            rate = max(1.0, (clip['sampleCount'] - 1) / clip['duration'])
-            sample_bytes = animation_acl.encode(sample_bytes, rate, animation_library)
+            if cam.get('height_scale_mode', 'uniform') != 'uniform':
+                values['camera.height_scale_mode'] = cam['height_scale_mode']
+            relative = paths[identity]
+            sample_id = 'ResourceSamples_' + _identifier(identity)
+            path = Path(root) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sample_bytes = writer.finish()
+        else:
+            writer = _ControlWriter()
+            writer.string('EFF_ANIMATION_SAMPLES/1')
+            cam_scalars = (1 + (1 if cam.get('nears') is not None else 0)) if cam else 0
+            writer.integer(len(clip['tracks']) + len(faces) + cam_scalars)
+            for index, (variable, samples) in enumerate(sorted(clip['tracks'].items())):
+                values['track.' + str(index)] = variable
+                writer.integer(len(samples))
+                writer.data.extend(struct.pack(f'<{len(samples)}d', *samples))
+            for index, track in enumerate(faces, len(clip['tracks'])):
+                prefix = 'face.' + str(index) + '.'
+                values[prefix+'skeleton'] = track['skeleton']
+                values[prefix+'control'] = track['control']
+                writer.integer(len(track['samples']))
+                writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
+            if cam:
+                fov_channel = len(clip['tracks']) + len(faces)
+                values['camera.fov'] = str(fov_channel)
+                writer.integer(len(cam['fovs']))
+                writer.data.extend(struct.pack(f"<{len(cam['fovs'])}d", *cam['fovs']))
+                if cam.get('nears') is not None:
+                    near_channel = fov_channel + 1
+                    values['camera.near'] = str(near_channel)
+                    writer.integer(len(cam['nears']))
+                    writer.data.extend(struct.pack(f"<{len(cam['nears'])}d", *cam['nears']))
+            writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())) + (1 if cam else 0))
+            for index, track in enumerate(clip['boneTracks']):
+                writer.integer(len(track['samples']))
+                for sample in track['samples']:
+                    writer.data.extend(struct.pack('<10d', *sample))
+            transform_offset = len(clip['boneTracks'])
+            for index, track in enumerate(clip.get('transformTracks', ())):
+                channel = transform_offset + index
+                values['transform.' + str(channel) + '.hierarchy'] = track['hierarchy']
+                values['transform.' + str(channel) + '.path'] = track['path']
+                writer.integer(len(track['samples']))
+                for sample in track['samples']:
+                    writer.data.extend(struct.pack('<10d', *sample))
+            if cam:
+                cam_channel = transform_offset + len(clip.get('transformTracks', ()))
+                values['camera.transform'] = str(cam_channel)
+                values['camera.space'] = cam['space']
+                if cam.get('height_ref', 0.0) > 0.0:
+                    values['camera.height_ref'] = _number(cam['height_ref'])
+                if cam.get('height_scale_mode', 'uniform') != 'uniform':
+                    values['camera.height_scale_mode'] = cam['height_scale_mode']
+                if cam.get('cuts'):
+                    values['camera.cuts'] = ','.join(str(int(c)) for c in cam['cuts'])
+                writer.integer(len(cam['transforms']))
+                for sample in cam['transforms']:
+                    writer.data.extend(struct.pack('<10d', *sample))
+            for index, output in enumerate(clip.get('nativeOutputs', ())):
+                prefix='native.'+str(index)+'.'
+                resource='ResourceNativeAnimation_'+_identifier(identity)+'_'+_identifier(output['hierarchy'])
+                relative=native_paths[resource]
+                target=Path(root)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(output['data'])
+                ini[resource]={'type':'animation-clip','path':relative}
+                values.update({prefix+'hierarchy':output['hierarchy'],prefix+'resource':resource,prefix+'asset':output['asset']})
+            if not clip['tracks'] and not clip['boneTracks'] and not clip.get('transformTracks') and not faces and not cam:
+                ini['Animation'+_identifier(identity)]=values
+                continue
+            relative = paths[identity]
+            sample_id = 'ResourceSamples_' + _identifier(identity)
+            path = Path(root) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sample_bytes = writer.finish()
+            # Keep camera animations lossless (ACL's small shell_distance causes 5-16px telephoto jitter
+            # and hard-cut segment bleed!).
+            if animation_library and not cam:
+                from . import animation_acl
+                # Sampling is uniform over the exact INI duration. The requested
+                # UI rate may have been rounded up to an integer number of intervals.
+                rate = max(1.0, (clip['sampleCount'] - 1) / clip['duration'])
+                sample_bytes = animation_acl.encode(sample_bytes, rate, animation_library)
         if clip['boneTracks']:
             bindings = _ControlWriter()
             bindings.integer(len(clip['boneTracks']))
@@ -2244,7 +2386,7 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     target_identities = set()
     for rule in rules:
         base = min(rule["targets"], key=lambda row: row["level"])
-        section = _identifier("Replace" + base["sourceAsset"])
+        section = _identifier("Replace" + re.sub(r"[^A-Za-z0-9_.-]+", "_", str(base["sourceAsset"])))
         rule_base_ids[id(rule)] = (section, base)
         base_counts[section] = base_counts.get(section, 0) + 1
         for target in rule["targets"]:
@@ -2488,10 +2630,12 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
         extra = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         extra.optionxform = str
         extra.read_string(text)
-        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline', 'Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'Contact'))
+        has_actor_prefab_decl = any(s.startswith('ActorPrefab') for s in extra.sections())
+        require(all(s.startswith(('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline', 'Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'ActorPool', 'Contact', 'Anchor', 'Collider', 'ChainDriver'))
                     or (s.startswith('Resource') and extra[s].get('type') == 'actor-prefab')
+                    or (has_actor_prefab_decl and s.startswith(('Texture', 'Material', 'Mesh', 'Part')))
                     for s in extra.sections()),
-                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile/Bone/Timeline/Audio/RigProfile/Variant/Stage/ActorSlot/ActorPrefab/Contact or actor-prefab Resource sections')
+                'Control program text may only declare Parameter/Action/Event/Binding/UI/Rule/Transition/ClothProfile/Bone/Timeline/Audio/RigProfile/Variant/Stage/ActorSlot/ActorPrefab/ActorPool/Contact/Anchor/Collider/ChainDriver or actor-prefab Resource/Mesh/Material/Texture/Part sections')
         require(not set(extra.sections()) & set(ini.sections()), 'Control program section ID collision')
         occupied.update(extra.sections())
         text = _widget_control_program_source(text, extra, state)
@@ -3252,10 +3396,10 @@ def read_format3_directory(root, native_library=None):
         if section.startswith(('Dissolve', 'CharacterSurface')):
             require(mod_type == 'logic', 'global render rules require a functional Mod: ' + section)
             continue
-        if section.startswith(('Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline')):
+        if section.startswith(('Rule', 'Transition', 'ClothProfile', 'Bone', 'Timeline', 'Collider', 'ChainDriver')):
             require(ini['Mod'].get('controls', 'ini') == 'ini', 'Rules require controls=ini: ' + section)
             continue
-        if section.startswith(('Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'Contact')):
+        if section.startswith(('Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'ActorPool', 'Contact', 'Anchor')):
             require(ini['Mod'].get('controls', 'ini') == 'ini' and
                     int(ini.get('Mod', 'script_version', fallback='0') or '0') >= 3,
                     'v3 section requires controls=ini and script_version=3: ' + section)
@@ -3286,10 +3430,15 @@ def read_format3_directory(root, native_library=None):
             require(expected_kind is not None, "format-3 Resource type is invalid: " + section)
         require(expected_kind is not None, "unknown format-3 resource section: " + section)
         path = ini[section].get("path")
+        has_prefab_decl = mod_type == 'logic' and any(s.startswith('ActorPrefab') for s in ini.sections())
+        if expected_kind == 2 and not path and has_prefab_decl:
+            # Standalone Format 3 ActorPrefab Material with texture bindings only (no game template path).
+            continue
         if expected_kind == 3 and not path:
             values = ini[section]
-            require(_logical_source_path(values.get("source.path", "")),
-                    "DDS Texture requires a logical source template: " + section)
+            if not has_prefab_decl:
+                require(_logical_source_path(values.get("source.path", "")),
+                        "DDS Texture requires a logical source template: " + section)
             dds = values.get("dds", "")
             if not dds:
                 continue
@@ -3368,8 +3517,10 @@ def read_format3_directory(root, native_library=None):
     effect_authors = {}
     for section in ini.sections():
         if section.startswith("Material") and not section.startswith(("MaterialTrack", "MaterialAnimation")):
-            _validate_material_resource(root, ini[section]["path"], section, ini,
-                                        resource_metadata[ini[section]["path"]][1])
+            mat_path = ini[section].get("path", "")
+            if mat_path:
+                _validate_material_resource(root, mat_path, section, ini,
+                                            resource_metadata[mat_path][1])
         elif section.startswith("Resource") and ini[section].get("type") == "physics":
             _validate_physics_resource(root, ini[section]["path"], section, ini,
                                        resource_metadata[ini[section]["path"]][1])

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <list>
 #include <optional>
+#include <winioctl.h>
 
 // No game objects, author indexes or consumer lists. A source is only the
 // file range/stream the game is actually asking to load. Untouched data blocks
@@ -37,18 +38,43 @@ struct Statistics {
   size_t pinnedBytes = 0;
 };
 class File {
+public:
+  using SnapshotKey = std::array<uint64_t,9>;
+private:
   HANDLE handle_ = INVALID_HANDLE_VALUE;
   uint64_t offset_ = 0;
   size_t available_ = 0;
   BY_HANDLE_FILE_INFORMATION stamp_{};
   std::mutex mutex_;
   bool frozen_ = false;
+  bool hasSnapshotKey_ = false;
+  SnapshotKey snapshotKey_{};
   struct SourceHandle {
     HANDLE value;
     ~SourceHandle() { CloseHandle(value); }
   };
-  using SnapshotKey = std::array<uint64_t,8>;
   static constexpr size_t snapshotChunkBytes = 256 * 1024;
+  static uint64_t QueryUsn(HANDLE file) noexcept {
+    READ_FILE_USN_DATA versions{2, 3};
+    alignas(USN_RECORD_V3) BYTE record[1024];
+    DWORD bytes = 0;
+    if (!DeviceIoControl(file, FSCTL_READ_FILE_USN_DATA, &versions, sizeof(versions),
+                         record, sizeof(record), &bytes, nullptr) ||
+        bytes < sizeof(USN_RECORD_COMMON_HEADER))
+      return 0;
+    USN_RECORD_COMMON_HEADER header{};
+    std::memcpy(&header, record, sizeof(header));
+    size_t off = 0;
+    switch (header.MajorVersion) {
+      case 2: off = offsetof(USN_RECORD_V2, Usn); break;
+      case 3: off = offsetof(USN_RECORD_V3, Usn); break;
+      default: return 0;
+    }
+    USN usn = 0;
+    if (header.RecordLength <= bytes && header.RecordLength >= off + sizeof(usn))
+      std::memcpy(&usn, record + off, sizeof(usn));
+    return uint64_t(usn);
+  }
   File() = default;
 public:
   File(const std::filesystem::path& path, uint64_t offset, bool immutableAuthor = false) : offset_(offset) {
@@ -68,6 +94,7 @@ public:
   ~File() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
   File(const File&) = delete;
   size_t Size() const { return available_; }
+  HANDLE NativeHandle() const noexcept { return handle_; }
   // A retained handle survives rename/delete, but does not isolate in-place
   // writes. Only actual author payload demands freeze their backing bytes.
   // Metadata-only catalog reads and original game ranges stay lazy. The copy
@@ -86,6 +113,30 @@ public:
     Require(start <= available_ && length <= available_ - start, "author snapshot range exceeds source");
     return CopyRange(start, length);
   }
+  Bytes ReadAllProtected() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto source = ProtectSource();
+    VerifyStable();
+    Bytes bytes(available_);
+    if (!bytes.empty()) {
+      SeekSnapshotSource(source.value, 0);
+      for (size_t at = 0; at < bytes.size();) {
+        const auto count = DWORD(std::min(bytes.size() - at, snapshotChunkBytes));
+        EiemLoadPerformance::Scope performance(EiemLoadPerformance::NativeRead);
+        performance.hit = true;
+        ReadSnapshotSource(source.value, bytes.data() + at, count);
+        EiemLoadPerformance::Bytes(EiemLoadPerformance::NativeRead, count);
+        at += count;
+      }
+    }
+    VerifyStable();
+    return bytes;
+  }
+  bool GetSnapshotKey(SnapshotKey& out) const noexcept {
+    if (!hasSnapshotKey_) return false;
+    out = snapshotKey_;
+    return true;
+  }
   std::shared_ptr<File> LeaseSnapshot(size_t start, size_t length) {
     std::lock_guard<std::mutex> lock(mutex_);
     Require(start <= available_ && length <= available_ - start, "author snapshot range exceeds source");
@@ -95,12 +146,11 @@ public:
     if (!GetFileInformationByHandleEx(source.value, FileBasicInfo, &info, sizeof(info)) ||
         !info.ChangeTime.QuadPart || (!stamp_.nFileIndexHigh && !stamp_.nFileIndexLow))
       return CopyRangeFrom(source.value, start, length);
+    const uint64_t usn = QueryUsn(source.value);
     const SnapshotKey key{stamp_.dwVolumeSerialNumber,
       (uint64_t(stamp_.nFileIndexHigh) << 32) | stamp_.nFileIndexLow,
       uint64_t(offset_ + available_), uint64_t(info.CreationTime.QuadPart),
-      uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length};
-    // Timestamps can collide after in-place edits. Use them to find a live
-    // candidate, not as proof that the protected source still has its bytes.
+      uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length, usn};
     static std::mutex indexMutex;
     static std::map<SnapshotKey,std::weak_ptr<File>> snapshots;
     std::shared_ptr<File> candidate;
@@ -112,8 +162,15 @@ public:
         if (!candidate) snapshots.erase(found);
       }
     }
-    if (candidate && MatchesSnapshot(source.value, start, length, *candidate)) return candidate;
+    // On NTFS with a valid non-zero USN, (vol, fileId, size, timestamps, range, USN) under
+    // ProtectSource() proves the bytes are identical without re-reading tens of MiB synchronously.
+    // On filesystems without USN support (usn == 0), fall back to byte comparison.
+    if (candidate && candidate->Size() == length &&
+        (usn != 0 || MatchesSnapshot(source.value, start, length, *candidate)))
+      return candidate;
     std::shared_ptr<File> snapshot = CopyRangeFrom(source.value, start, length);
+    snapshot->snapshotKey_ = key;
+    snapshot->hasSnapshotKey_ = true;
     std::lock_guard<std::mutex> indexLock(indexMutex);
     constexpr size_t indexLimit = 4096;
     if (snapshots.size() >= indexLimit) {

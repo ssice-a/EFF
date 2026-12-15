@@ -1,19 +1,24 @@
 #pragma once
 #include "eiem_entry_animation_display.h"
+namespace Entry {
 
 namespace RuntimeGlobalCloth {
 void UpdateNative(void* self,void* info,void (*update)(void*,void*));
 bool PreservesProjectedTwist(void* bone,void* animator,void* component);
 }
+#ifndef EIEM_GLOBAL_BONE_POSE_TYPES_DEFINED
 namespace RuntimeGlobalBonePoses {
-void Apply(int frame, bool postPose) noexcept;
+void Apply(int frame, bool postPose, bool isMagica) noexcept;
 void ApplyToDisplay(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
                     std::set<void*>& keyedSources, bool stageActive = true) noexcept;
-void CollectDisplayBaseOverrides(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
-                                 std::vector<std::pair<void*, EiemAuthorBoneAnimation::TransformSample>>& out) noexcept;
+bool IsDisplayDrivenChainRoot(void* rootGo, void* srcBone) noexcept;
+void ClampDisplayPostCloth(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
+                           bool stageActive = true,
+                           std::map<void*, EiemAuthorBoneAnimation::TransformSample>* displaySolved = nullptr) noexcept;
 void RestoreAll() noexcept;
 void ClearDisplayForRoot(void* rootGo) noexcept;
 }
+#endif
 
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
 namespace GameAnimationOrderProbe {
@@ -27,12 +32,14 @@ void ClothFinished() noexcept;
 #endif
 
 namespace RuntimeStage {
+bool HasAnyActiveStage() noexcept;
 bool HasLiveAnimators() noexcept;
 bool OwnsLiveAnimator(void* animator) noexcept;
 bool IsAnimatorSpawned(void* animator) noexcept;
 bool IsSpawningStandIn() noexcept;
+bool IsInLoadingOrTransition() noexcept;
 bool HasActiveClothSlots() noexcept;
-void PrepareClothFrame(GameAnimationCloth::Projection& next,std::optional<bool>& project,int frame) noexcept;
+void PrepareClothFrame(GameAnimationCloth::Projection& next,std::optional<bool>& project,int frame,std::set<void*>& alreadyProjected) noexcept;
 void PublishClothFrame(const GameAnimationCloth::Projection& next,int frame) noexcept;
 void InvalidateClothForAnimator(void* animator) noexcept;
 }
@@ -46,18 +53,22 @@ using EiemAuthorBoneAnimation::TransformSample;
 using EiemShapeAnimation::BoneTarget;
 using Clip=EiemDirectory::ShapeAnimation;
 
+#ifndef EIEM_RUNTIME_GAME_BONES_API_DEFINED
 struct Api {
   Ref animatorType,ikType,skinType;
   void *parentComponent=nullptr,*componentTransform=nullptr,*active=nullptr;
   void *initialized=nullptr,*layers=nullptr,*state=nullptr,*next=nullptr,*transition=nullptr,*inTransition=nullptr;
   void *hash=nullptr,*phase=nullptr,*loop=nullptr,*transitionPhase=nullptr;
-  void *position=nullptr,*rotation=nullptr,*scale=nullptr,*worldPosition=nullptr;
+  void *position=nullptr,*rotation=nullptr,*scale=nullptr,*worldPosition=nullptr,*lossyScale=nullptr;
   void *animatorEnabled=nullptr,*setAnimatorEnabled=nullptr;
   void *keepAnimatorState=nullptr,*setKeepAnimatorState=nullptr;
   void *updateWhenOffscreen=nullptr,*setUpdateWhenOffscreen=nullptr;
   void *localComponents=nullptr;
   bool includeInactive=false;
-} api;
+};
+#endif
+Api api;
+void* AnimatorType() noexcept { return api.animatorType.Get(); }
 using Dispatch=void(*)(void*,void*);
 Dispatch originalIk=nullptr,originalGraph=nullptr,originalCloth=nullptr,originalMagicaCloth=nullptr;
 using FaceDispatch=void(*)(void*,float,void*);
@@ -91,11 +102,14 @@ struct Rig {
   std::map<std::string,size_t> faceSkeletons;
   GameFaceAnimation::Pose facePose;
   std::unique_ptr<DisplayPose::Binding> display;
+  std::vector<AnimPipeline::SavedSkinBounds> savedOffscreen;
   Ref displayAvatar;
   bool displayUsesFaceCore=false;
   GameFaceAnimation::DynamicDirectFacePose displayFace;
   std::set<void*> displayKeyed;
+  std::set<void*> lastClothKeyedSources;
   std::map<void*,std::vector<size_t>> displayClothBones;
+  std::map<void*,TransformSample> lastSourcePoses;
   std::map<void*,TransformSample> displaySolved;
   std::map<void*,std::vector<size_t>> displayClothOutputs;
   const Clip* faceClip=nullptr;
@@ -158,6 +172,19 @@ bool UsesDisplay(const Clip* clip) {
   return useDisplayPlayback&&clip&&clip->DrivesGameRig();
 }
 
+bool HasAnyRigs() noexcept { return !rigs.empty(); }
+
+bool HasAnyCustomAnimated() noexcept {
+  if(rigs.empty())return false;
+  const int curFrame=RuntimeShapes::lastFrame;
+  for(const auto& [anim,group]:rigs){
+    auto* rig=group.active;
+    if(!rig||rig->failed||!rig->clip)continue;
+    if(rig->lastFrame>=0&&(curFrame<0||(curFrame-rig->lastFrame)<=2))return true;
+  }
+  return false;
+}
+
 bool IsRootCustomAnimated(void* rootGo) noexcept {
   if(!rootGo||rigs.empty())return false;
   const int curFrame=RuntimeShapes::lastFrame;
@@ -181,17 +208,27 @@ bool IsRootDisplayActive(void* rootGo) noexcept {
 namespace PreviewAnimationEffects {
 void Update(Rig& rig) noexcept;
 void Restore(Rig& rig) noexcept;
+void ClearEffectsForRoot(void* rootGo) noexcept;
 }
 namespace NativeSpecialIdle { void Update(Rig& rig) noexcept; }
 
 void ClearDisplay(Rig& rig) noexcept {
-  if (auto r = rig.owner.Get()) RuntimeGlobalBonePoses::ClearDisplayForRoot(r);
   PreviewAnimationEffects::Restore(rig);
-  rig.display.reset();
+  for(const auto& saved:rig.savedOffscreen){
+    if(void* r=saved.renderer.Get()){
+      auto it=skinOwners.find(r);
+      if(it!=skinOwners.end()&&it->second==&rig)skinOwners.erase(it);
+    }
+  }
+  AnimPipeline::ActorBinder::ReleaseDisplay(rig.display, rig.savedOffscreen, rig.cloth, rig.owner.Get(), /*restoreCloth=*/true);
   rig.displayAvatar={};
   rig.displayFace={};
   rig.displayKeyed.clear();
+  rig.lastClothKeyedSources.clear();
   rig.displayClothBones.clear();
+  rig.displayClothOutputs.clear();
+  rig.lastSourcePoses.clear();
+  rig.displaySolved.clear();
   rig.lastDisplayFrame=-1;
   rig.idleOwnerRevision=~uint64_t(0);
 }
@@ -252,6 +289,15 @@ void ReleaseSkinBounds(Rig& rig) noexcept {
     skinOwners.erase(renderer);
   }
   rig.dynamicSkins.clear();
+  if(!rig.display){
+    for(const auto& saved:rig.savedOffscreen){
+      if(void* r=saved.renderer.Get()){
+        auto it=skinOwners.find(r);
+        if(it!=skinOwners.end()&&it->second==&rig)skinOwners.erase(it);
+      }
+    }
+    AnimPipeline::ActorBinder::RestoreOffscreenRenderers(rig.savedOffscreen);
+  }
   rig.skinTransforms.clear();
   --skinPlans;
 }
@@ -316,7 +362,8 @@ void AcquireSkinBounds(Rig& rig,void* renderer,void* animatorRoot,std::map<void*
   // visibility. A separate skin Mod and the original skin share this path.
   const auto binding=RuntimeShapes::bound.find(renderer);
   if(binding!=RuntimeShapes::bound.end()&&binding->second.animationCompanion)return;
-  if(skinOwners.count(renderer)||Scalar<unsigned char>(api.updateWhenOffscreen,renderer))return;
+  if(skinOwners.count(renderer))return;
+  if(!UnityApi::CanSetSmrLocalBounds()&&(!UnityApi::IsPrimaryLodSmr(renderer)||Scalar<unsigned char>(api.updateWhenOffscreen,renderer)))return;
   auto array=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
   if(!array.Get())return;
   std::vector<void*> path;
@@ -334,6 +381,23 @@ void AcquireSkinBounds(Rig& rig,void* renderer,void* animatorRoot,std::map<void*
     }
     for(auto node:path)influence.emplace(node,affected);
     if(!affected)continue;
+    if(UnityApi::CanSetSmrLocalBounds()){
+      // Pad localBounds directly instead of forcing updateWhenOffscreen=true across all LODs!
+      std::array<float, 6> origBounds{};
+      const bool got = UnityApi::GetSmrLocalBounds(renderer, origBounds);
+      if(UnityApi::ExpandSmrLocalBounds(renderer, 2.0f, 3.0f)){
+        if(got){
+          AnimPipeline::SavedSkinBounds saved;
+          saved.renderer = Ref::Make(renderer, true);
+          saved.hasOrigBounds = true;
+          saved.origBounds = origBounds;
+          rig.savedOffscreen.push_back(std::move(saved));
+          skinOwners.emplace(renderer, &rig);
+        }
+        return;
+      }
+    }
+    if(!UnityApi::IsPrimaryLodSmr(renderer)||Scalar<unsigned char>(api.updateWhenOffscreen,renderer))return;
     // Keep the managed wrapper until the flag is restored. The game's native
     // Destroy/Release still owns the Renderer lifetime.
     auto reference=Ref::Make(renderer,false);
@@ -361,6 +425,8 @@ void RegisterSkin(void* renderer) noexcept {
       auto& owned=existing->second->dynamicSkins;
       auto skin=owned.find(renderer);
       if(skin!=owned.end()&&skin->second.Get()==renderer)return;
+      const auto& saved=existing->second->savedOffscreen;
+      if(std::any_of(saved.begin(),saved.end(),[&](const auto& s){return s.renderer.Get()==renderer;}))return;
       owned.erase(renderer);
       skinOwners.erase(existing);
     }
@@ -380,7 +446,7 @@ void RegisterSkin(void* renderer) noexcept {
 }
 
 void BindSkinBounds(Rig& rig,void* animator) {
-  if(!rig.skinTransforms.empty()||rig.plan.empty()||!api.setUpdateWhenOffscreen||!api.skinType.Get()||
+  if(!rig.skinTransforms.empty()||rig.plan.empty()||(!UnityApi::CanSetSmrLocalBounds()&&!api.setUpdateWhenOffscreen)||!api.skinType.Get()||
      !FullResourceReload::api.parent||!Alive(rig.owner.Get()))return;
   std::set<void*> transforms;
   for(const auto& [track,bone]:rig.plan)if(bone->written)
@@ -454,7 +520,7 @@ void RestoreShapes(ShapeTarget& target) noexcept {
 }
 
 bool OwnsShape(void* renderer,int index,bool sourceOnly) {
-  const bool protectSource=sourceOnly||RuntimeControls::ProtectNativeAnimation();
+  const bool protectSource=sourceOnly||RuntimeControls::SuspendForVideoCg();
   auto owners=shapeOwners.find(renderer);
   if(owners!=shapeOwners.end())for(auto rig:owners->second){
     auto& target=rig->shapes.at(renderer);
@@ -470,9 +536,25 @@ void Forget(void* renderer) noexcept {
     for(const auto& [marker,anchor]:anchors.mapped().anchors)Forget(anchor.Get());
   if(auto owner=skinOwners.find(renderer);owner!=skinOwners.end()){
     auto& skins=owner->second->dynamicSkins;
-    auto skin=skins.find(renderer);
-    RestoreBounds(renderer,skin->second);
-    skins.erase(skin);
+    if(auto skin=skins.find(renderer);skin!=skins.end()){
+      RestoreBounds(renderer,skin->second);
+      skins.erase(skin);
+    }
+    auto& saved=owner->second->savedOffscreen;
+    for(const auto& s:saved){
+      if(s.renderer.Get()!=renderer)continue;
+      if(Alive(renderer)){
+        try{
+          if(s.hasOrigBounds)UnityApi::SetSmrLocalBounds(renderer,s.origBounds);
+          if(s.touchedOffscreen&&api.setUpdateWhenOffscreen){
+            unsigned char val=s.origOffscreen?1:0;
+            void* args[]={&val};
+            Call(api.setUpdateWhenOffscreen,renderer,args);
+          }
+        }catch(...){}
+      }
+    }
+    saved.erase(std::remove_if(saved.begin(),saved.end(),[&](const auto& s){return s.renderer.Get()==renderer;}),saved.end());
     skinOwners.erase(owner);
   }
   auto binding=renderers.find(renderer);
@@ -706,7 +788,14 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
   auto player=RuntimeControls::animations.find(spec.package);
   if(player==RuntimeControls::animations.end())return;
   RuntimeBones::BindMethods();
-  auto rootBone=Call(RuntimeShapes::api.rootBone,renderer);
+  void* rootBone=nullptr;
+  if(DisplayPose::hasInstalled.load(std::memory_order_relaxed)){
+    if(auto inst=DisplayPose::installed.find(renderer);
+       inst!=DisplayPose::installed.end()&&inst->second->roots[DisplayPose::RootBone].installed){
+      rootBone=inst->second->roots[DisplayPose::RootBone].native.Get();
+    }
+  }
+  if(!Alive(rootBone))rootBone=Call(RuntimeShapes::api.rootBone,renderer);
   if(!Alive(rootBone))return;
   auto animator=Ref::Make(ParentComponent(rootBone,api.animatorType.Get()),false);
   Require(Alive(animator.Get()),"matched Renderer has no owning Animator");
@@ -718,8 +807,17 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
   std::map<BoneTarget,std::pair<void*,bool>> resolved;
   std::map<BoneTarget,TransformSample> bindPoses;
   if(!requested.empty()){
-  auto slots=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
-  const auto transforms=FullResourceReload::ReferenceArray(slots.Get(),palette.size());
+  std::vector<void*> transforms;
+  if(DisplayPose::hasInstalled.load(std::memory_order_relaxed)){
+    if(auto inst=DisplayPose::installed.find(renderer);
+       inst!=DisplayPose::installed.end()&&inst->second->installed&&inst->second->native.Get()){
+      transforms=FullResourceReload::ReferenceArray(inst->second->native.Get(),palette.size());
+    }
+  }
+  if(transforms.empty()){
+    auto slots=Ref::Make(Call(RuntimeShapes::api.bones,renderer),false);
+    transforms=FullResourceReload::ReferenceArray(slots.Get(),palette.size());
+  }
   std::map<std::string_view,size_t> indices;
   for(size_t i=0;i<skeleton.nodes.size();++i)indices.emplace(skeleton.nodes[i].path,i);
   for(size_t slot=0;slot<palette.size();++slot) {
@@ -755,7 +853,17 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
       Require(generation&&generation->authors.count(spec.package),"game Skeleton Mod generation unavailable");
       auto declared=generation->authors.at(spec.package)->catalog->GetSkeleton(spec.gameSkeleton);
       Require(!spec.additive||sourceRenderer.Get(),"no unique matched native SkinnedMeshRenderer");
-      auto gameRoot=spec.additive?Call(RuntimeShapes::api.rootBone,sourceRenderer.Get()):rootBone;
+      void* gameRoot=rootBone;
+      if(spec.additive){
+        gameRoot=nullptr;
+        if(DisplayPose::hasInstalled.load(std::memory_order_relaxed)){
+          if(auto inst=DisplayPose::installed.find(sourceRenderer.Get());
+             inst!=DisplayPose::installed.end()&&inst->second->roots[DisplayPose::RootBone].installed){
+            gameRoot=inst->second->roots[DisplayPose::RootBone].native.Get();
+          }
+        }
+        if(!Alive(gameRoot))gameRoot=Call(RuntimeShapes::api.rootBone,sourceRenderer.Get());
+      }
       Require(Alive(gameRoot),"matched native SkinnedMeshRenderer has no root bone");
       ResolveGameSkeleton(gameRoot,ownerTransform,*declared,source->second,spec.gameSkeleton,resolved,&bindPoses);
       if(!bindPoses.empty())faces.insert(spec.gameSkeleton);
@@ -766,12 +874,14 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
     if(player->second.faceSkeletons.count(spec.gameSkeleton))faces.insert(spec.gameSkeleton);
   }
   std::vector<ShapeTarget> shapes;
-  const auto& bound=RuntimeShapes::bound.at(renderer);
   const auto& variables=player->second.gameShapeVariables;
-  if(bound.shapeCompatible&&!spec.controls.empty()){
-    ShapeTarget own{Ref::Make(renderer,true),Ref::Make(bound.mesh.Get(),false),{}};
-    BindShapeChannels(own,bound.indices,spec.controls,variables);
-    if(!own.channels.empty())shapes.push_back(std::move(own));
+  if(auto bIt=RuntimeShapes::bound.find(renderer);bIt!=RuntimeShapes::bound.end()){
+    const auto& bound=bIt->second;
+    if(bound.shapeCompatible&&!spec.controls.empty()){
+      ShapeTarget own{Ref::Make(renderer,true),Ref::Make(bound.mesh.Get(),false),{}};
+      BindShapeChannels(own,bound.indices,spec.controls,variables);
+      if(!own.channels.empty())shapes.push_back(std::move(own));
+    }
   }
   if(!spec.sourceShapes.empty())try {
     auto source=SourceShapeTarget(sourceRenderer,spec,variables);
@@ -807,6 +917,7 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
     rig.owner=Ref::Make(owner.Get(),true);
     rig.samplesOwner=generation->authors.at(spec.package)->catalog->AcquireAnimationOwner();
     rig.package=spec.package;
+    UnityApi::MarkEngagedObject(owner.Get());
     found=packages.emplace(spec.package,std::move(rig)).first;
     ++rigProfileSelectionRevision;
   }
@@ -826,6 +937,20 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
     if(!rig.faceSkeletons[id]++)rig.faceDirty=true;
     if(first)++faceRigs;
   }
+  // Pre-validate shape channel consistency before mutating rig.shapes / shapeOwners
+  // so a conflicting channel throw never leaves orphaned entries.
+  for(const auto& shapeTarget:shapes){
+    auto output=shapeTarget.renderer.Get();
+    if(auto existing=rig.shapes.find(output);existing!=rig.shapes.end()){
+      Require(existing->second.renderer.Get()==output&&existing->second.mesh.Get()==shapeTarget.mesh.Get(),
+              "game animation shape renderer changed Mesh during binding");
+      for(const auto& [index,shape]:shapeTarget.channels){
+        if(auto ch=existing->second.channels.find(index);ch!=existing->second.channels.end())
+          Require(ch->second.variable==shape.variable,
+                  "game animation shape bindings disagree on a Renderer channel");
+      }
+    }
+  }
   for(auto& shapeTarget:shapes){
     auto output=shapeTarget.renderer.Get();
     auto [entry,inserted]=rig.shapes.try_emplace(output);
@@ -834,14 +959,11 @@ void Register(void* renderer,const RuntimeControls::Spec& spec,const EiemAuthorB
       target.renderer=std::move(shapeTarget.renderer);
       target.mesh=std::move(shapeTarget.mesh);
       shapeOwners[output].insert(&rig);
-    } else Require(target.renderer.Get()==output&&target.mesh.Get()==shapeTarget.mesh.Get(),
-                   "game animation shape renderer changed Mesh during binding");
+    }
     for(auto& [index,shape]:shapeTarget.channels){
       const bool source=shape.sourceConsumers!=0;
       shape.sourceConsumers=0;
       auto channel=target.channels.try_emplace(index,std::move(shape));
-      Require(channel.second||channel.first->second.variable==shape.variable,
-              "game animation shape bindings disagree on a Renderer channel");
       binding.shapes.push_back({output,index,source});
       ++channel.first->second.consumers;
       channel.first->second.sourceConsumers+=source;
@@ -908,14 +1030,37 @@ void RegisterAnchors(void* renderer,void* mesh) {
 }
 
 void RefreshAnchors(const std::set<std::string>& packages) {
-  for(const auto& [renderer,binding]:anchorBindings){
-    if(binding.renderer.Get()!=renderer||!Alive(renderer))continue;
-    for(const auto& [marker,anchor]:binding.anchors){
-      auto spec=RuntimeControls::specs.find(marker);
-      if(spec==RuntimeControls::specs.end()||!packages.count(spec->second.package)||!Alive(anchor.Get()))continue;
-      Forget(anchor.Get());
-      BindAnchor(renderer,anchor.Get(),spec->second);
+  for(auto it=anchorBindings.begin();it!=anchorBindings.end();){
+    auto renderer=it->first;
+    auto& binding=it->second;
+    if(binding.renderer.Get()!=renderer||!Alive(renderer)){
+      for(const auto& [marker,anchor]:binding.anchors)if(auto a=anchor.Get())Forget(a);
+      it=anchorBindings.erase(it);
+      continue;
     }
+    for(auto aIt=binding.anchors.begin();aIt!=binding.anchors.end();){
+      const auto& marker=aIt->first;
+      auto anchor=aIt->second.Get();
+      if(!Alive(anchor)){
+        if(anchor)Forget(anchor);
+        aIt=binding.anchors.erase(aIt);
+        continue;
+      }
+      auto spec=RuntimeControls::specs.find(marker);
+      if(spec==RuntimeControls::specs.end()||!spec->second.animationAnchor||
+         RuntimeControls::disabledAppearanceMods.count(spec->second.package)){
+        Forget(anchor);
+        aIt=binding.anchors.erase(aIt);
+        continue;
+      }
+      if(packages.count(spec->second.package)){
+        Forget(anchor);
+        BindAnchor(renderer,anchor,spec->second);
+      }
+      ++aIt;
+    }
+    if(binding.anchors.empty())it=anchorBindings.erase(it);
+    else ++it;
   }
 }
 
@@ -936,7 +1081,7 @@ void RefreshPreviewPath(Rig& rig);
 
 void BuildPlan(Rig& rig,const Clip* clip) {
   const bool displayMode=UsesDisplay(clip);
-  const bool authorOnly=displayMode?!DisplayPose::enabled:RuntimeControls::ProtectNativeAnimation();
+  const bool authorOnly=RuntimeControls::SuspendForVideoCg()||(displayMode?!DisplayPose::enabled:false);
   if(rig.display&&(rig.planDirty||rig.clip!=clip||!displayMode))ClearDisplay(rig);
   const bool changingProtection=clip&&rig.clip==clip&&rig.authorOnly!=authorOnly;
   ReleaseSkinBounds(rig);
@@ -959,6 +1104,8 @@ void BuildPlan(Rig& rig,const Clip* clip) {
     });
   }
   rig.lastFrame=-1;
+  rig.lastClothKeyedSources.clear();
+  rig.lastSourcePoses.clear();
   rig.displaySolved.clear();
   rig.displayClothOutputs.clear();
   rig.nativePose=false;
@@ -994,10 +1141,9 @@ void BuildPlan(Rig& rig,const Clip* clip) {
         rig.package.c_str(),clip->id.c_str(),rig.animator.Get(),rig.plan.size(),int(rig.shapeActive),
         int(rig.nativePose),int(clip->clipClock));
   for(auto& row:rig.bones)if(!keyed.count(row.second.transform.Get()))RestoreBoneSafely(row.second);
-  if(native&&!rig.clothBound) {
+  if(native&&!displayMode&&!rig.clothBound) {
     try {
       auto animator=rig.animator.Get();
-      if(displayMode)RefreshPreviewPath(rig);
       const auto preview=rig.previewModelRoot.Get();
       const auto owner=Alive(preview)?preview:rig.owner.Get();
       rig.cloth=GameAnimationCloth::Collect(owner,Call(api.componentTransform,animator),[animator](void* bone){
@@ -1006,19 +1152,16 @@ void BuildPlan(Rig& rig,const Clip* clip) {
       rig.clothBound=true;
     } catch(const std::exception& error) {Log("[GAME-ANIMATION-CLOTH-GAP] collect=%s",error.what());}
   }
-  for(size_t i=0;i<rig.cloth.size();++i) {
+  if(!displayMode)for(size_t i=0;i<rig.cloth.size();++i) {
     auto& chain=rig.cloth[i];
-    chain.affected=native&&displayMode&&std::any_of(keyed.begin(),keyed.end(),[&](void* transform){
-      return GameAnimationCloth::ReadsPose(chain,transform);
-    });
+    chain.affected=false;
     bool hasKeys=false;
-    if(native&&(!displayMode||chain.affected))for(const auto& [track,bone]:rig.plan){
+    if(native)for(const auto& [track,bone]:rig.plan){
       auto transform=bone->transform.Get();
       if(!transform||!GameAnimationCloth::MayMove(chain,transform))continue;
       hasKeys|=track!=nullptr;
-      if(displayMode&&bone->source)rig.displayClothOutputs[transform].push_back(i);
     }
-    chain.eligible=native&&!chain.authored&&(!displayMode||chain.affected)&&!hasKeys;
+    chain.eligible=native&&!chain.authored&&!hasKeys;
     if(!chain.eligible)RestoreCloth(chain);
   }
 }
@@ -1128,6 +1271,7 @@ struct Request {
   Resources::Lease lease;
   Ref data;
   int used=-1;
+  bool failed=false;
 };
 std::map<std::string,Request> requests;
 
@@ -1146,27 +1290,212 @@ std::string CharacterName(const std::string& path) {
   return std::string(name);
 }
 
+constexpr const char* kBodyTypeCategories[]={"boy","fatty","generic","gentleman","girl","grand","kids","lady",
+                                             "littleboy","loli","panda","strong","tallmale"};
+std::map<std::string,std::string> bodyTypeCache;
+std::map<std::string,std::string> bodyTypeAvatarCache;
+std::set<std::string> probedMissingBodyTypes;
+uint64_t bodyTypeGraphRev=~uint64_t(0);
+
+std::string StripLeadingNpcPrefix(std::string_view code) {
+  for(std::string_view pfx:{"npc_major_","npc_spl_","npc_"}){
+    if(code.size()>pfx.size()&&code.compare(0,pfx.size(),pfx)==0)
+      return std::string(code.substr(pfx.size()));
+  }
+  return std::string(code);
+}
+
+void RecordBodyTypeInternal(std::string_view rawCode,std::string_view rawBodyType) noexcept {
+  if(rawCode.empty()||rawBodyType.empty())return;
+  const auto bt=EiemRigProfile::NormalizeKey(std::string(rawBodyType));
+  const auto norm=EiemRigProfile::NormalizeKey(std::string(rawCode));
+  if(bt.empty()||norm.empty())return;
+  bodyTypeCache[norm]=bt;
+  probedMissingBodyTypes.erase(norm);
+  const auto sh=EiemRigProfile::ShortCharacter(norm);
+  if(!sh.empty()&&sh!=norm){
+    bodyTypeCache[sh]=bt;
+    probedMissingBodyTypes.erase(sh);
+  }
+  const auto stripped=StripLeadingNpcPrefix(norm);
+  if(!stripped.empty()&&stripped!=norm){
+    bodyTypeCache.try_emplace(stripped,bt);
+    probedMissingBodyTypes.erase(stripped);
+  }
+}
+
+void RefreshModBodyTypes() noexcept {
+  if(!RuntimeControls::controlGraph||bodyTypeGraphRev==RuntimeControls::revision)return;
+  bodyTypeGraphRev=RuntimeControls::revision;
+  for(const auto& pkg:*RuntimeControls::controlGraph){
+    for(const auto& [identity,ruleId]:pkg.targetIndex){
+      const auto bt=EiemCharacterMods::BodyType(identity.path);
+      if(bt.empty())continue;
+      const auto ch=EiemCharacterMods::Character(identity.path);
+      if(!ch.empty())RecordBodyTypeInternal(ch,bt);
+    }
+  }
+}
+
+bool CheckFaceAvatarExists(const std::string& path) noexcept {
+  if(!exists||path.empty())return false;
+  try {
+    namespace R=Resources;
+    auto name=Ref::Make(il2cpp_string_new(path.c_str()),false);
+    if(!name.Get())return false;
+    void* args[]={name.Get(),R::api.rootCategory.Data()};
+    return Scalar<unsigned char>(exists,nullptr,args)!=0;
+  }catch(...){return false;}
+}
+
+std::string ResolveBodyTypeInternal(std::string_view rawCode) noexcept {
+  if(rawCode.empty())return {};
+  RefreshModBodyTypes();
+  const auto norm=EiemRigProfile::NormalizeKey(std::string(rawCode));
+  const auto sh=EiemRigProfile::ShortCharacter(norm);
+  const auto stripped=StripLeadingNpcPrefix(norm);
+  for(const auto& k:{norm,sh,stripped}){
+    if(k.empty())continue;
+    if(auto it=bodyTypeCache.find(k);it!=bodyTypeCache.end()&&!it->second.empty())return it->second;
+  }
+  const std::string& probeKey=!stripped.empty()?stripped:(!sh.empty()?sh:norm);
+  if(probeKey.size()<3||!exists||probedMissingBodyTypes.count(probeKey))return {};
+  for(const auto* cat:kBodyTypeCategories){
+    const auto path=std::string("assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphcfg/")+
+        cat+"/data_facemorph_avatar_"+probeKey+".asset";
+    if(CheckFaceAvatarExists(path)){
+      RecordBodyTypeInternal(norm,cat);
+      bodyTypeAvatarCache.try_emplace(cat,path);
+      return cat;
+    }
+  }
+  probedMissingBodyTypes.insert(probeKey);
+  return {};
+}
+
 void Start(Resources::Lease& lease,const std::string& character) {
   // Query the current install's catalog using the game's Avatar naming convention.
-  constexpr const char* categories[]={"boy","fatty","generic","gentleman","girl","grand","kids","lady",
-                                      "littleboy","loli","panda","strong","tallmale"};
+  // Prioritize the character's official logical-path bodyType first (O(1) lookup),
+  // strip leading NPC prefixes (npc_major_/npc_spl_/npc_) and trailing variant/form suffixes,
+  // and fall back cleanly to same-body-type facial Avatars for NPCs without a dedicated file.
+  std::vector<std::string> candidates;
+  auto pushUnique=[&](const std::string& name){
+    if(name.size()<3)return;
+    if(std::find(candidates.begin(),candidates.end(),name)==candidates.end())candidates.push_back(name);
+  };
+  pushUnique(character);
+  if(auto stripped=StripLeadingNpcPrefix(character);stripped!=character)pushUnique(stripped);
+  const size_t prefixCount=candidates.size();
+  for(size_t i=0;i<prefixCount;++i){
+    for(std::string cur=candidates[i];;){
+      const auto sep=cur.rfind('_');
+      if(sep==std::string::npos||sep<3)break;
+      cur.resize(sep);
+      pushUnique(cur);
+    }
+  }
+  const size_t baseCount=candidates.size();
+  for(size_t i=0;i<baseCount;++i){
+    std::string cur=candidates[i];
+    while(cur.size()>3&&cur.back()>='0'&&cur.back()<='9')cur.pop_back();
+    while(cur.size()>3&&cur.back()=='_')cur.pop_back();
+    pushUnique(cur);
+  }
+  constexpr const char* formSuffixes[]={"past","unmasked","masked","ult","skin","story","battle","combat","alt","boss","npc"};
+  const size_t digitStrippedCount=candidates.size();
+  for(size_t i=0;i<digitStrippedCount;++i){
+    const std::string cur=candidates[i];
+    for(const char* sfx:formSuffixes){
+      const std::string_view sv(sfx);
+      if(cur.size()>=sv.size()+3&&cur.compare(cur.size()-sv.size(),sv.size(),sv)==0){
+        std::string stem=cur.substr(0,cur.size()-sv.size());
+        while(stem.size()>3&&stem.back()=='_')stem.pop_back();
+        pushUnique(stem);
+      }
+    }
+  }
+
+  const std::string knownBody=ResolveBodyTypeInternal(character);
+  std::vector<std::string> orderedCats;
+  orderedCats.reserve(14);
+  if(!knownBody.empty())orderedCats.push_back(knownBody);
+  for(const auto* cat:kBodyTypeCategories){
+    if(knownBody!=cat)orderedCats.emplace_back(cat);
+  }
+
   namespace R=Resources;
   std::string selected;
-  for(const auto* category:categories){
-    auto path=std::string("assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphcfg/")+
-        category+"/data_facemorph_avatar_"+character+".asset";
-    auto name=Ref::Make(il2cpp_string_new(path.c_str()),false);
-    void* args[]={name.Get(),R::api.rootCategory.Data()};
-    if(!Scalar<unsigned char>(exists,nullptr,args))continue;
-    Require(selected.empty(),"ambiguous native facial Avatar");
-    selected=std::move(path);
+  std::string matchedCandidate;
+  std::string matchedCategory;
+  for(const auto& candidate:candidates){
+    for(const auto& category:orderedCats){
+      auto path=std::string("assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphcfg/")+
+          category+"/data_facemorph_avatar_"+candidate+".asset";
+      if(!CheckFaceAvatarExists(path))continue;
+      selected=std::move(path);
+      matchedCategory=category;
+      break;
+    }
+    if(!selected.empty()){
+      matchedCandidate=candidate;
+      break;
+    }
+  }
+  // Body-type fallback for major NPCs that share the rig's common facial bones without an individual Avatar SO:
+  if(selected.empty()&&!knownBody.empty()){
+    const std::string baseDir="assets/beyond/dynamicassets/gamedata/skeletalmorph/skeletalmorphcfg/"+knownBody+"/";
+    for(const std::string& gen:{
+        baseDir+"data_facemorph_avatar_"+knownBody+".asset",
+        baseDir+"data_facemorph_avatar_npc_"+knownBody+".asset",
+        baseDir+"data_facemorph_avatar_"+knownBody+"_01.asset",
+        baseDir+"data_facemorph_avatar_common_"+knownBody+".asset",
+        baseDir+"data_facemorph_avatar_common.asset"}){
+      if(CheckFaceAvatarExists(gen)){
+        selected=gen;
+        matchedCandidate=knownBody;
+        matchedCategory=knownBody;
+        break;
+      }
+    }
+    if(selected.empty()){
+      if(auto it=bodyTypeAvatarCache.find(knownBody);it!=bodyTypeAvatarCache.end()&&!it->second.empty()){
+        selected=it->second;
+        matchedCandidate="bodytype:"+knownBody;
+        matchedCategory=knownBody;
+      }
+    }
+    if(selected.empty()){
+      // Discover any peer character registered with this exact official bodyType (zero hardcoded names).
+      RefreshModBodyTypes();
+      for(const auto& [peerCode,peerBt]:bodyTypeCache){
+        if(peerBt!=knownBody||peerCode==character)continue;
+        const auto peerShort=StripLeadingNpcPrefix(EiemRigProfile::ShortCharacter(peerCode));
+        if(peerShort.size()<3)continue;
+        const auto peerPath=baseDir+"data_facemorph_avatar_"+peerShort+".asset";
+        if(CheckFaceAvatarExists(peerPath)){
+          selected=peerPath;
+          matchedCandidate="peer:"+peerShort;
+          matchedCategory=knownBody;
+          break;
+        }
+      }
+    }
   }
   Require(!selected.empty(),"native facial Avatar absent from current resource catalog");
+  if(!matchedCategory.empty()){
+    RecordBodyTypeInternal(character,matchedCategory);
+    bodyTypeAvatarCache.try_emplace(matchedCategory,selected);
+  }
   lease.pathHash=R::Path(selected);
   void* args[]={R::Self(lease.pathHash,R::api.pathClass),assetType.Get(),R::api.rootCategory.Data(),R::api.priority.Data()};
   lease.handle=Ref::Make(Call(R::api.load,nullptr,args),false);
   Require(lease.handle.Get(),"native facial Avatar request unavailable");
-  Log("[GAME-FACE-AVATAR] requested path=%s",selected.c_str());
+  if(matchedCandidate!=character){
+    Log("[GAME-FACE-AVATAR] requested path=%s (fallback for=%s bodyType=%s)",
+        selected.c_str(),character.c_str(),matchedCategory.c_str());
+  }else{
+    Log("[GAME-FACE-AVATAR] requested path=%s (bodyType=%s)",selected.c_str(),matchedCategory.c_str());
+  }
 }
 
 void Poll(Request& request,bool use) {
@@ -1193,10 +1522,18 @@ void* DataByCharacter(const std::string& character,int frame) {
   auto [entry,inserted]=requests.try_emplace(normalized);
   auto& request=entry->second;
   request.used=frame;
+  if(request.failed)return nullptr;
   try {
     if(inserted)Start(request.lease,normalized);
     Poll(request,true);
-  }catch(const std::exception& error){Log("[GAME-FACE-GAP] preview Avatar=%s character=%s",error.what(),normalized.c_str());}
+  }catch(const std::exception& error){
+    Log("[GAME-FACE-GAP] preview Avatar=%s character=%s",error.what(),normalized.c_str());
+    try{Resources::Dispose(request.lease);}catch(...){}
+    request.lease={};
+    request.data={};
+    request.failed=true;
+    return nullptr;
+  }
   return request.data.Get();
 }
 
@@ -1205,25 +1542,50 @@ void* Data(const Rig& rig,int frame) {
   return DataByCharacter(CharacterName(rig.previewModelPath),frame);
 }
 
-void RetireUnused(int frame) noexcept {
+void RetireUnused(int frame,bool forceAll=false) noexcept {
   for(auto it=requests.begin();it!=requests.end();){
     auto item=it++;
     auto& request=item->second;
-    if(request.used==frame)continue;
+    if(!forceAll&&frame>=request.used&&frame-request.used<=60)continue;
     try {
       Poll(request,false);
-      if(request.lease.handle.Get()&&!request.lease.done)continue;
+      if(!forceAll&&request.lease.handle.Get()&&!request.lease.done)continue;
       Resources::Dispose(request.lease);
       requests.erase(item);
-    }catch(const std::exception& error){Log("[GAME-FACE-GAP] release preview Avatar=%s",error.what());}
+    }catch(const std::exception& error){
+      Log("[GAME-FACE-GAP] release preview Avatar=%s",error.what());
+      requests.erase(item);
+    }
   }
 }
 
 void Build(GameFaceAnimation::DynamicDirectFacePose& face,Rig& rig,void* avatar) {
   std::map<std::string,void*> targets;
+  std::map<std::string,int> targetDepths;
+  void* animRoot=Alive(rig.animator.Get())&&api.componentTransform?Call(api.componentTransform,rig.animator.Get()):nullptr;
   for(const auto& [source,node]:rig.display->nodes){
-    auto [it,inserted]=targets.try_emplace(String(Call(RuntimeShapes::api.name,source)),source);
-    if(!inserted)it->second=nullptr;
+    if(!Alive(source))continue;
+    auto rawName=String(Call(RuntimeShapes::api.name,source));
+    if(rawName.empty()||rawName.rfind("__EFF_AnimationRig_",0)==0)continue;
+    int depth=0;
+    bool underCompanionRig=false;
+    if(FullResourceReload::api.parent){
+      void* cur=Call(FullResourceReload::api.parent,source);
+      for(;depth<64&&Alive(cur)&&cur!=animRoot;++depth){
+        auto seg=String(Call(RuntimeShapes::api.name,cur));
+        if(seg.rfind("__EFF_AnimationRig_",0)==0){underCompanionRig=true;break;}
+        cur=Call(FullResourceReload::api.parent,cur);
+      }
+    }
+    if(underCompanionRig)continue;
+    auto dIt=targetDepths.find(rawName);
+    if(dIt==targetDepths.end()){
+      targets.emplace(rawName,source);
+      targetDepths.emplace(rawName,depth);
+    }else if(depth<dIt->second){
+      targets[rawName]=source;
+      dIt->second=depth;
+    }
   }
   face.BuildForNamedTargets(avatar,targets,rig.displayKeyed,[&](void* source){return rig.display->Target(source);});
   Log("[GAME-FACE-BONES] preview Avatar controls=%zu bones=%zu",face.controls.size(),face.bones.size());
@@ -1273,6 +1635,13 @@ void RefreshPreviewPath(Rig& rig) {
   setPreview(nullptr);
 }
 
+void RecordBodyType(std::string_view code,std::string_view bodyType) noexcept {
+  PreviewFace::RecordBodyTypeInternal(code,bodyType);
+}
+std::string ResolveBodyType(std::string_view code) noexcept {
+  return PreviewFace::ResolveBodyTypeInternal(code);
+}
+
 std::string CharacterFromObjectName(std::string_view raw) {
   std::string lower(raw);
   std::transform(lower.begin(),lower.end(),lower.begin(),[](unsigned char c){return char(std::tolower(c));});
@@ -1284,6 +1653,50 @@ std::string CharacterFromObjectName(std::string_view raw) {
     auto end=start;
     while(end<lower.size()&&((lower[end]>='a'&&lower[end]<='z')||(lower[end]>='0'&&lower[end]<='9')))++end;
     if(end>start)return lower.substr(start,end-start);
+  }
+  // Major NPC object/mesh tokens: e.g. "npc_major_nefys", "S_npc_major_nefys_body_01_lod0", "npc_spl_nefys_01".
+  for(std::string_view pfx:{"npc_major_","npc_spl_"}){
+    for(size_t pos=0;(pos=lower.find(pfx,pos))!=std::string::npos;pos+=pfx.size()){
+      if(pos>0&&std::isalnum(static_cast<unsigned char>(lower[pos-1])))continue;
+      size_t start=pos+pfx.size();
+      // Skip optional 4-digit ID segment in e.g. npc_spl_1007_raunyi
+      if(start+5<lower.size()&&lower[start+4]=='_'&&
+         std::all_of(lower.begin()+start,lower.begin()+start+4,[](char c){return c>='0'&&c<='9';})){
+        start+=5;
+      }
+      auto end=start;
+      while(end<lower.size()&&((lower[end]>='a'&&lower[end]<='z')||(lower[end]>='0'&&lower[end]<='9')))++end;
+      if(end>start+2){
+        std::string code=lower.substr(start,end-start);
+        size_t cut=code.size();
+        while(cut>3&&std::isdigit(static_cast<unsigned char>(code[cut-1])))--cut;
+        code.resize(cut);
+        return "npc_major_"+code;
+      }
+    }
+  }
+  // Standard Endfield character mesh/object tokens: e.g. "S_actor_wulfa_body_01_lod0", "SK_actor_chen_01".
+  static constexpr std::string_view kActorIgnore[]={
+      "common","body","hair","cloth","face","head","eye","hand","foot","weapon","prop","lod","vfx","fx",
+      "dummy","test","girl","lady","loli","male","boy","gentleman","strong","strongm","kids","littleboy",
+      "model","postmodel","uimodel","mesh","root","part","npc","player","main","char","character","default",
+      "empty","shadow","collider","camera","effect","audio","trigger","spawn","controller","manager","group",
+      "anchor","point","mount","node","socket","bone","slot","prefab","proxy","enemy","monster","boss"};
+  for(size_t pos=0;(pos=lower.find("actor_",pos))!=std::string::npos;pos+=6){
+    if(pos>0&&std::isalpha(static_cast<unsigned char>(lower[pos-1])))continue;
+    const size_t start=pos+6;
+    if(start>=lower.size()||!(lower[start]>='a'&&lower[start]<='z'))continue;
+    size_t end=start;
+    while(end<lower.size()&&((lower[end]>='a'&&lower[end]<='z')||(lower[end]>='0'&&lower[end]<='9')))++end;
+    if(end<start+3)continue;
+    std::string code=lower.substr(start,end-start);
+    size_t cut=code.size();
+    while(cut>3&&std::isdigit(static_cast<unsigned char>(code[cut-1])))--cut;
+    code.resize(cut);
+    if(code.size()<3)continue;
+    bool ignored=false;
+    for(const auto tok:kActorIgnore){if(code==tok){ignored=true;break;}}
+    if(!ignored)return code;
   }
   return {};
 }
@@ -1356,20 +1769,22 @@ std::map<std::string,void*> CollectNamedTransforms(void* gameObjectRoot) {
   if(!Alive(gameObjectRoot)||!R::api.goTransform||!R::api.childCount||!R::api.getChild||!RuntimeShapes::api.name)return targets;
   auto rootTransform=Call(R::api.goTransform,gameObjectRoot);
   if(!Alive(rootTransform))return targets;
-  std::vector<void*> stack{rootTransform};
-  size_t visited=0;
-  while(!stack.empty()&&visited<4096){
-    auto current=stack.back();
-    stack.pop_back();
+  // BFS keeps shallower primary skeleton transforms first and skips isolated __EFF_AnimationRig_*
+  // companion subtrees so companion rigs never erase the host character's facial bones.
+  std::vector<void*> queue;
+  queue.reserve(512);
+  queue.push_back(rootTransform);
+  for(size_t head=0;head<queue.size()&&head<4096;++head){
+    auto current=queue[head];
     if(!Alive(current))continue;
-    ++visited;
-    auto [it,inserted]=targets.try_emplace(String(Call(RuntimeShapes::api.name,current)),current);
-    if(!inserted)it->second=nullptr;
+    auto rawName=String(Call(RuntimeShapes::api.name,current));
+    if(head>0&&rawName.rfind("__EFF_AnimationRig_",0)==0)continue;
+    if(!rawName.empty())targets.try_emplace(std::move(rawName),current);
     const auto count=Scalar<int>(R::api.childCount,current);
-    for(int i=0;i<count;++i){
+    for(int i=0;i<count&&queue.size()<4096;++i){
       void* args[]={&i};
       auto child=Call(R::api.getChild,current,args);
-      if(Alive(child))stack.push_back(child);
+      if(Alive(child))queue.push_back(child);
     }
   }
   return targets;
@@ -1390,11 +1805,11 @@ GameFaceAnimation::FaceLayerState ComposeFaceLayers(
       const auto& samples=clip.FaceSamples(track,data);
       auto weight=EiemSampledAnimation::Sample(samples,phase.current);
       if(phase.blend>0)weight+=(EiemSampledAnimation::Sample(samples,phase.next)-weight)*phase.blend;
-      if(std::isfinite(weight))state.SetControl(track.control,float(weight),mode);
+      if(std::isfinite(weight))state.SetControl(track.control,float(weight),mode,true);
     }
   };
-  const bool protectStory=RuntimeControls::ProtectNativeAnimation();
-  if(displayRig&&displayClip&&displayPhase&&!protectStory)sampleClip(*displayRig,*displayClip,displayData,*displayPhase,true);
+  const bool suspendCg=RuntimeControls::SuspendForVideoCg();
+  if(displayRig&&displayClip&&displayPhase&&!suspendCg)sampleClip(*displayRig,*displayClip,displayData,*displayPhase,true);
   std::vector<std::string> modPackages;
   if(group){
     Rig* selectedFaceRig=nullptr;
@@ -1402,7 +1817,7 @@ GameFaceAnimation::FaceLayerState ComposeFaceLayers(
     uint64_t activation=0;
     for(auto& [id,rig]:group->packages){
       modPackages.push_back(id);
-      if(protectStory)continue;
+      if(suspendCg)continue;
       auto player=RuntimeControls::animations.find(id);
       if(player==RuntimeControls::animations.end()||player->second.faceClip.empty())continue;
       if(rig.controlRevision!=RuntimeControls::revision){
@@ -1418,7 +1833,7 @@ GameFaceAnimation::FaceLayerState ComposeFaceLayers(
       const auto order=player->second.clips.at(row->first).activation;
       if(!selectedFaceRig||order>activation){selectedFaceRig=&rig;selectedFaceClip=&row->second;activation=order;}
     }
-    if(!protectStory&&selectedFaceRig&&selectedFaceClip){
+    if(!suspendCg&&selectedFaceRig&&selectedFaceClip){
       auto& player=RuntimeControls::animations.at(selectedFaceRig->package);
       const auto& playback=player.clips.at(selectedFaceClip->id);
       std::optional<Phase> phase;
@@ -1453,13 +1868,17 @@ bool ApplyClipFaceDirect(GameFaceAnimation::DynamicDirectFacePose& facePose,
      !GameFaceAnimation::directFaceApi.boneNames)return false;
   void* avatar=PreviewFace::DataByCharacter(charCode,frame);
   if(!avatar)return false;
-  if(faceAvatar.Get()!=avatar||faceCode!=charCode||facePose.bones.empty()){
+  if(faceAvatar.Get()!=avatar||faceCode!=charCode||facePose.bones.empty()||
+     facePose.boundExcludeClipId!=clip.id||facePose.boundExcludeControlRev!=RuntimeControls::revision){
+    if(!facePose.dirtyBones.empty())facePose.Restore(nullptr);
     std::map<std::string,void*> targets;
     for(const auto& [name,ref]:exactBones)
       if(auto tr=ref.Get();Alive(tr))targets.emplace(name,tr);
     std::set<void*> excluded;
     collectExcluded(excluded);
     facePose.BuildForNamedTargets(avatar,targets,excluded,{},true);
+    facePose.boundExcludeClipId=clip.id;
+    facePose.boundExcludeControlRev=RuntimeControls::revision;
     faceAvatar=Ref::Make(avatar,true);
     faceCode=charCode;
     if(logPrefix)
@@ -1472,10 +1891,26 @@ bool ApplyClipFaceDirect(GameFaceAnimation::DynamicDirectFacePose& facePose,
   return true;
 }
 
+bool ApplyClipFaceDirectBox(GameFaceAnimation::DirectFacePoseBox& facePose,
+                            Ref& faceAvatar,std::string& faceCode,
+                            const std::string& charCode,
+                            const std::map<std::string,Ref>& exactBones,
+                            void (*collectExcluded)(void* ctx,std::set<void*>& out),void* ctx,
+                            const Clip& clip,const EiemAnimationSamples::Data* data,
+                            double phase,int frame,
+                            const char* logPrefix,const std::string& logMod,const std::string& logSlot) {
+  if(!facePose.impl)facePose.impl=std::make_shared<GameFaceAnimation::DynamicDirectFacePose>();
+  return ApplyClipFaceDirect(*facePose.impl,faceAvatar,faceCode,charCode,exactBones,
+                             [&](std::set<void*>& out){if(collectExcluded)collectExcluded(ctx,out);},
+                             clip,data,phase,frame,logPrefix,logMod,logSlot);
+}
+
 void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* data,const Phase& phase,
                   int frame,const Ref& nativeFaceCore,AnimatorRigs* group=nullptr) {
   auto animator=rig.animator.Get();
-  if(RuntimeStage::OwnsLiveAnimator(animator)){ClearDisplay(rig);return;}
+  if(AnimPipeline::ActorBinder::IsOwnedByHigherPriority(animator,AnimPipeline::ActorRole::SingleActorLive)){
+    ClearDisplay(rig);return;
+  }
   const auto character=IdentifyCharacter(animator,nativeFaceCore.Get(),group);
   const auto faceState=ComposeFaceLayers(character,group,&rig,&clip,data,&phase,animator,frame);
   const bool needBody=rig.nativePose;
@@ -1486,7 +1921,7 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
   void* avatar=nullptr;
   if(needFace&&GameFaceAnimation::directFaceApi.complete)try {
     auto faceCore=nativeFaceCore.Get();
-    if(faceCore&&Scalar<unsigned char>(GameFaceAnimation::api.ready,faceCore)){
+    if(Alive(faceCore)&&Scalar<unsigned char>(GameFaceAnimation::api.ready,faceCore)){
       avatar=GameFaceAnimation::ReadReference(faceCore,GameFaceAnimation::api.avatar);
       if(avatar)core=faceCore;
     }
@@ -1499,42 +1934,32 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
     });
   });
   if(!needBody&&!avatar&&!needShape){ClearDisplay(rig);return;}
-  if(rig.display&&!rig.display->Current())ClearDisplay(rig);
+  if(rig.display&&!rig.display->ReadyOrPrepared())ClearDisplay(rig);
+
+  AnimPipeline::DisplayActorConfig cfg;
+  cfg.role = AnimPipeline::ActorRole::SingleActorLive;
+  cfg.usesDisplayPose = true;
+  cfg.replaceBody = replaceBody;
+  cfg.stageActive = false;
+  cfg.forceOffscreen = true;
+  cfg.applyStageClothOverride = replaceBody;
+  cfg.holdBeyondExternally = replaceBody;
+  cfg.clothEnabled = needBody;
+
   if(!rig.display){
-    auto root=Call(api.componentTransform,animator);
-    Require(Alive(root)&&Alive(rig.owner.Get()),"display Animator owner retired");
-    unsigned char includeInactive=1;
-    void* args[]={api.skinType.Get(),&includeInactive};
-    auto components=Ref::Make(Call(FullResourceReload::api.components,rig.owner.Get(),args),false);
-    std::vector<void*> skins;
-    for(auto renderer:FullResourceReload::ReferenceArray(components.Get())){
-      if(!Alive(renderer))continue;
-      auto bound=RuntimeShapes::bound.find(renderer);
-      if(bound!=RuntimeShapes::bound.end()&&bound->second.animationCompanion)continue;
-      if(SkinAnimator(renderer)!=animator)continue;
-      skins.push_back(renderer);
-    }
-    auto display=std::make_unique<DisplayPose::Binding>();
-    std::map<void*,const TransformSample*> rest;
+    std::map<void*,const TransformSample*> extraRest;
     if(replaceBody)for(const auto& [key,bone]:rig.bones)
-      if(bone.source&&bone.bindPose)rest.try_emplace(bone.transform.Get(),&*bone.bindPose);
-    if(core)Call(GameFaceAnimation::directFaceApi.complete,core);
-    display->Prepare(animator,root,skins,[&](void* source){
-      const auto found=rest.find(source);
-      return found==rest.end()?ReadPose(source):*found->second;
-    });
+      if(bone.source&&bone.bindPose)extraRest.try_emplace(bone.transform.Get(),&*bone.bindPose);
+    auto boundDisp = AnimPipeline::ActorBinder::PrepareDisplay(rig.owner.Get(), animator, cfg, core, &extraRest);
+    Require(boundDisp.display != nullptr, "display Animator owner retired or has no remappable skin palettes");
+    rig.displayKeyed.clear();
     for(const auto& [track,bone]:rig.plan)if(bone->source){
       auto source=bone->transform.Get();
-      if(display->Target(source))rig.displayKeyed.insert(source);
+      if(boundDisp.display->Target(source))rig.displayKeyed.insert(source);
     }
     Require(!needBody||!rig.displayKeyed.empty(),"animation has no display bones on a matched skin palette");
-    for(const auto& row:display->nodes){
-      auto source=row.first;
-      if(rig.displayKeyed.count(source))continue;
-      for(size_t i=0;i<rig.cloth.size();++i)if(GameAnimationCloth::MayMove(rig.cloth[i],source))
-        rig.displayClothBones[source].push_back(i);
-    }
-    rig.display=std::move(display);
+    rig.display = std::move(boundDisp.display);
+    rig.savedOffscreen = std::move(boundDisp.savedOffscreen);
   }
   if(rig.displayAvatar.Get()!=avatar||rig.displayUsesFaceCore!=bool(core)){
     using namespace GameFaceAnimation;
@@ -1552,6 +1977,8 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
     }
   }else if(core&&!rig.displayFace.bones.empty())try{Call(GameFaceAnimation::directFaceApi.complete,core);}
   catch(const std::exception& error){rig.displayFace={};Log("[GAME-ANIMATION-DISPLAY-GAP] sample face=%s",error.what());}
+
+  // Pass 1: Unkeyed copy (partial overlay) or cloth bone reset + clip tracks
   if(!replaceBody)rig.display->CopyUnkeyed(rig.displayKeyed,ReadPose);
   else {
     for(const auto& [source,chains]:rig.displayClothBones){
@@ -1559,38 +1986,114 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
       if(node.source.Get()==source&&Alive(source)&&Alive(node.display.Get()))
         RuntimeBones::Write(node.display.Get(),ReadPose(source));
     }
-    for(const auto& [source,bone]:RuntimeBones::bones){
-      if(rig.displayKeyed.count(source)||rig.displayClothBones.count(source))continue;
-      if(auto target=rig.display->Target(source);Alive(target)&&bone.transform.Get()==source&&Alive(source))
-        RuntimeBones::Write(target,ReadPose(source));
-    }
   }
   for(const auto& [track,bone]:rig.plan)if(bone->source){
     auto target=rig.display->Target(bone->transform.Get());
     if(!target)continue;
     RuntimeBones::Write(target,SamplePose(clip,track,*bone,data,phase));
   }
-  if(!RuntimeControls::globalBonePoses.empty()&&Alive(rig.owner.Get())){
-    std::set<void*> globalKeyed;
-    RuntimeGlobalBonePoses::ApplyToDisplay(rig.owner.Get(),*rig.display,globalKeyed,false);
-  }
-  if(avatar&&!rig.displayFace.bones.empty()&&faceState.HasWork())try{
-    const bool stable=replaceBody&&faceState.entries.empty();
-    rig.displayFace.Apply(core,faceState,true,stable);
-  }catch(const std::exception& error){rig.displayFace={};Log("[GAME-ANIMATION-DISPLAY-GAP] apply face=%s",error.what());}
-  for(const auto& [source,pose]:rig.displaySolved)
-    if(auto target=rig.display->Target(source);Alive(target))RuntimeBones::Write(target,pose);
-  const bool first=!rig.display->palettes.begin()->second.installed;
-  rig.display->Publish();
+
+  // Passes 3 + 4 + 5 + 7a via CanonicalPosePipeline (SyncPassiveAuthorSources -> ApplyLiveToDisplay
+  // -> SyncDisplayClothBinding -> GlobalBonePoses::ApplyToDisplay -> CaptureClothInputSnapshot
+  // -> FaceCompositor -> WriteLocalPosRot displaySolved + ClampDisplayPostCloth + deferred Publish!)
+  struct FaceCtx {
+    Rig* rig;
+    void* avatar;
+    void* core;
+    const GameFaceAnimation::FaceLayerState* faceState;
+    bool replaceBody;
+  } faceCtx{&rig, avatar, core, &faceState, replaceBody};
+  AnimPipeline::FaceCallback faceCb{[](void* p) {
+    auto* c = static_cast<FaceCtx*>(p);
+    if(c->avatar&&!c->rig->displayFace.bones.empty()){
+      if(c->faceState->HasWork())try{
+        const bool stable=c->replaceBody&&c->faceState->entries.empty();
+        c->rig->displayFace.Apply(c->core,*c->faceState,true,stable,c->replaceBody);
+      }catch(const std::exception& error){c->rig->displayFace={};Log("[GAME-ANIMATION-DISPLAY-GAP] apply face=%s",error.what());}
+      else if(c->replaceBody&&!c->rig->displayFace.dirtyBones.empty()){
+        c->rig->displayFace.RestoreDisplayRest();
+      }
+    }
+  }, &faceCtx};
+
+  void* clothOwner = Alive(rig.previewModelRoot.Get()) ? rig.previewModelRoot.Get() : rig.owner.Get();
+  std::set<void*> effectiveKeyed = rig.displayKeyed;
+  const bool first = AnimPipeline::CanonicalPosePipeline::FinishDisplayPoseFrame(
+      clothOwner, animator, *rig.display, cfg, effectiveKeyed,
+      rig.cloth, rig.clothBound, rig.lastClothKeyedSources,
+      rig.displayClothBones, rig.displayClothOutputs,
+      rig.lastSourcePoses, rig.displaySolved, faceCb);
   if(first)Log("[GAME-ANIMATION-DISPLAY] package=%s clip=%s skins=%zu bones=%zu facialBones=%zu",
                rig.package.c_str(),clip.id.c_str(),rig.display->palettes.size(),rig.displayKeyed.size(),rig.displayFace.bones.size());
 }
 
+uint64_t seenControlsSwapRevision=~uint64_t(0);
+
+void OnControlsSwapped() noexcept {
+  seenControlsSwapRevision=RuntimeControls::revision;
+  const bool hiding=RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping;
+  for(auto& [animator,group]:rigs){
+    bool clearedAny=false;
+    for(auto& [pkg,rig]:group.packages){
+      const bool removed=hiding||!RuntimeControls::animations.count(pkg)||
+                         RuntimeControls::disabledAppearanceMods.count(pkg)!=0;
+      if(removed){
+        if(rig.display)ClearDisplay(rig);
+        ReleaseSkinBounds(rig);
+        if(rig.facePose.core.Get()&&Alive(rig.facePose.core.Get())){
+          try{rig.facePose.Restore();}catch(...){}
+        }
+        for(auto& [bk,b]:rig.bones)RestoreBoneSafely(b);
+        for(auto& [rk,sh]:rig.shapes)RestoreShapes(sh);
+        for(auto& c:rig.cloth)RestoreCloth(c);
+        UpdateCompanions(rig,false);
+        if(Alive(rig.owner.Get()))PreviewAnimationEffects::ClearEffectsForRoot(rig.owner.Get());
+        rig.lastFrame=-1;
+        clearedAny=true;
+      }
+      rig.controls=nullptr;
+      rig.clip=nullptr;
+      rig.faceClip=nullptr;
+      rig.plan.clear();
+      rig.planDirty=true;
+      rig.faceDirty=true;
+      rig.controlRevision=~uint64_t(0);
+    }
+    if(clearedAny||hiding)RestoreNativeAnimator(group);
+    group.active=nullptr;
+    group.face=nullptr;
+  }
+}
+
+inline void EnsureControlsCurrent() noexcept {
+  if(seenControlsSwapRevision!=RuntimeControls::revision)OnControlsSwapped();
+}
+
+inline bool IsRigRootActive(void* ownerGo) noexcept {
+  if(!Alive(ownerGo))return false;
+  return RuntimeShapes::ActiveInHierarchy(ownerGo);
+}
+
 void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
   try {
-    if(!Entry::active.load(std::memory_order_relaxed)||RuntimeStage::IsAnimatorSpawned(group.animator.Get())){
+    EnsureControlsCurrent();
+    auto animPtr=group.animator.Get();
+    if(!Entry::active.load(std::memory_order_relaxed)||
+       RuntimeControls::panel.modsHidden||
+       RuntimeControls::panel.stopping||
+       RuntimeControls::SuspendForVideoCg()||
+       RuntimeStage::IsInLoadingOrTransition()||
+       RuntimeStage::IsAnimatorSpawned(animPtr)||
+       RuntimeStage::OwnsLiveAnimator(animPtr)||
+       !IsRigRootActive(rig.owner.Get())){
       if(rig.display)ClearDisplay(rig);
+      ReleaseSkinBounds(rig);
       RestoreNativeAnimator(group);
+      for(auto& [bk,b]:rig.bones)RestoreBoneSafely(b);
+      for(auto& [rk,sh]:rig.shapes)RestoreShapes(sh);
+      for(auto& c:rig.cloth)RestoreCloth(c);
+      UpdateCompanions(rig,false);
+      rig.lastFrame=-1;
       return;
     }
     auto player=RuntimeControls::animations.find(rig.package);
@@ -1601,7 +2104,7 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
       RefreshPreviewPath(rig);
       if(clothBound&&!rig.clothBound)rig.planDirty=true;
     }
-    const bool authorOnly=displayClip?!DisplayPose::enabled:RuntimeControls::ProtectNativeAnimation();
+    const bool authorOnly=RuntimeControls::SuspendForVideoCg()||(displayClip?!DisplayPose::enabled:false);
     if(rig.planDirty||rig.clip!=clip||rig.authorOnly!=authorOnly)BuildPlan(rig,clip);
     if(!clip||(rig.plan.empty()&&!rig.shapeActive&&(!rig.displayMode||rig.faceSkeletons.empty()))||rig.failed){
       RestoreNativeAnimator(group);return;
@@ -1611,9 +2114,8 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
     if(stage==Stage::Ik&&!rig.nativePose)return;
     const auto frame=RuntimeShapes::CurrentFrame();
     const bool replacePose=clip->clipClock&&rig.nativePose&&!rig.displayMode;
-    // Unity can evaluate the graph again after the cloth or IK boundary.
+    // Retain rig.displaySolved across frames until next cloth publish (eliminates 1-frame snap when cloth is throttled).
     const bool firstSample=rig.lastFrame!=frame;
-    if(firstSample)rig.displaySolved.clear();
     if(!firstSample&&!(replacePose&&stage==Stage::Graph)&&!(display&&stage==Stage::Tail))return;
     auto animator=rig.animator.Get();
     if(!Alive(animator)){ClearDisplay(rig);ReleaseSkinBounds(rig);return;}
@@ -1627,7 +2129,10 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
       if(clip->clipClock)rig.phase=Phase{playback.time/clip->duration,0,0};
       else if(!playback.paused)rig.phase=ReadPhase(animator);
     }
-    if(!rig.phase)return;
+    if(!rig.phase){
+      if(rig.display)ClearDisplay(rig);
+      return;
+    }
     const auto* data=player->second.Samples(*clip);
     const auto& phase=*rig.phase;
     if(firstSample||!display)for(const auto& [track,bone]:rig.plan) {
@@ -1644,11 +2149,15 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
       bone->written=true;
       RuntimeBones::Write(transform,pose);
     }
-    if(display&&stage==Stage::Tail){
-      ApplyDisplay(rig,*clip,data,phase,frame,group.displayFaceCore,&group);
-      rig.lastDisplayFrame=frame;
-      PreviewAnimationEffects::Update(rig);
-      NativeSpecialIdle::Update(rig);
+    if(display&&(stage==Stage::Tail||(stage==Stage::Cloth&&clip->clipClock&&rig.display&&rig.display->Current()))){
+      if(rig.lastDisplayFrame!=frame){
+        ApplyDisplay(rig,*clip,data,phase,frame,group.displayFaceCore,&group);
+        rig.lastDisplayFrame=frame;
+      }
+      if(stage==Stage::Tail){
+        PreviewAnimationEffects::Update(rig);
+        NativeSpecialIdle::Update(rig);
+      }
     }
     if(rig.shapeActive)ApplyShapes(rig,*clip,data,phase,stage==Stage::Tail);
     if((!display||stage==Stage::Tail)&&rig.visibilityRevision!=RuntimeControls::StateRevision(rig.package))
@@ -1670,8 +2179,12 @@ void Apply(Rig& rig,AnimatorRigs& group,Stage stage) noexcept {
 }
 
 void YieldToGame() noexcept {
+  EnsureControlsCurrent();
   for(auto& [animator,group]:rigs){
-    if(auto rig=group.active;rig&&rig->previewEffectsSuppressed)PreviewAnimationEffects::Restore(*rig);
+    for(auto& [pkg,rig]:group.packages){
+      if(rig.previewEffectsSuppressed)PreviewAnimationEffects::Restore(rig);
+      if(rig.display)ClearDisplay(rig);
+    }
     if(auto face=std::exchange(group.face,nullptr)){
       face->facePose.Restore();
       face->faceDirty=true;
@@ -1684,7 +2197,8 @@ void YieldToGame() noexcept {
         if(OwnsShape(renderer,index,true))RestoreShape(target,index,shape);
       for(auto& row:rig->bones)if(row.second.source)RestoreBoneSafely(row.second);
       for(auto& chain:rig->cloth)RestoreCloth(chain);
-      try{UpdateCompanions(*rig,rig->clip&&rig->clip->clipClock);}
+      const bool clipIsClock=rig->controlRevision==RuntimeControls::revision&&rig->clip&&rig->clip->clipClock;
+      try{UpdateCompanions(*rig,clipIsClock);}
       catch(const std::exception& error){Log("[GAME-ANIMATION-GAP] refresh companions=%s",error.what());}
       rig->planDirty=true;
     }
@@ -1704,12 +2218,14 @@ void ReleaseDisplayForAnimator(void* animator) noexcept {
 }
 
 Rig* DispatchAnimation(AnimatorRigs& group,Stage stage) noexcept {
-  if(!Entry::active.load(std::memory_order_relaxed)){
-    if(group.active&&group.active->display)ClearDisplay(*group.active);
+  EnsureControlsCurrent();
+  if(!Entry::active.load(std::memory_order_relaxed)||
+     RuntimeControls::SuspendForVideoCg()||
+     RuntimeStage::IsInLoadingOrTransition()){
+    for(auto& [pkg,rig]:group.packages)if(rig.display)ClearDisplay(rig);
     RestoreNativeAnimator(group);
     return nullptr;
   }
-  if(RuntimeControls::ProtectNativeAnimation()&&(stage==Stage::Ik||stage==Stage::Graph))return nullptr;
   try {
     auto active=SelectActive(group);
     if(active)Apply(*active,group,stage);
@@ -1724,11 +2240,11 @@ Rig* DispatchAnimation(AnimatorRigs& group,Stage stage) noexcept {
 }
 
 bool OnMainThread() noexcept {
-  return RuntimeShapes::enabled&&GetCurrentThreadId()==RuntimeShapes::visibilityThread.load(std::memory_order_relaxed);
+  return RuntimeShapes::enabled&&UnityApi::OnMainThreadFast();
 }
 
 Rig* ReplacingDisplay(void* animator) {
-  if(!OnMainThread()||!DisplayPose::enabled||RuntimeControls::ProtectNativeAnimation()||
+  if(!OnMainThread()||!DisplayPose::enabled||RuntimeControls::SuspendForVideoCg()||
      RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping)return nullptr;
   const auto group=rigs.find(animator);
   if(group==rigs.end()||group->second.animator.Get()!=animator)return nullptr;
@@ -1756,6 +2272,7 @@ Ref modelType,helperType;
 std::map<void*,Rig*> decoOwners;
 
 bool Suppressed(void* animator) {
+  if(rigs.empty()&&decoOwners.empty()&&!RuntimeStage::HasLiveAnimators())return false;
   if(OnMainThread()&&RuntimeStage::OwnsLiveAnimator(animator))return true;
   const auto rig=ReplacingDisplay(animator);
   if(rig){
@@ -1865,7 +2382,7 @@ void HidePotential(Rig& rig,void* model) {
 }
 
 Rig* ModelRig(void* model) {
-  if(!OnMainThread())return nullptr;
+  if(!OnMainThread()||rigs.empty())return nullptr;
   auto rig=ReplacingDisplay(GameFaceAnimation::ReadReference(model,modelAnimator));
   return rig&&rig->previewEffectsModel.Get()==model?rig:nullptr;
 }
@@ -2118,6 +2635,8 @@ struct CoreFaceNegativeCache {
   uint64_t materialRevision = ~uint64_t(0);
   uint64_t faceRuleRevision = ~uint64_t(0);
   uint64_t controlRevision = ~uint64_t(0);
+  uint64_t rigSelectionRevision = ~uint64_t(0);
+  size_t groupPackageCount = 0;
   bool protectsNative = false;
   bool characterResolved = false;
 };
@@ -2127,23 +2646,29 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,int frame) noexcept {
   using namespace GameFaceAnimation;
   if(!directFaceApi.complete||!core)return;
   try {
-    const bool protectsNative=RuntimeControls::ProtectNativeAnimation();
     auto existing=coreFaceOverrides.find(core);
+    if(existing==coreFaceOverrides.end()&&!group&&RuntimeControls::globalFaceRules.empty())return;
+    const bool protectsNative=RuntimeControls::SuspendForVideoCg();
+    const size_t curGroupPkgCount=group?group->packages.size():0;
     if(existing==coreFaceOverrides.end()&&(!group||(!group->face&&!group->active))){
       // O(1) negative cache for non-matching NPCs: avoids 16-level parent walk + liveParts
       // RootContains scan on every frame for every NPC without an active face rule!
+      // Re-check if character was unresolved when owner/material revisions changed, or if rig packages changed.
       if(auto nIt=negCoreFaceCache.find(core);nIt!=negCoreFaceCache.end()&&
          nIt->second.core.Get()==core&&
-         nIt->second.ownerRevision==FullResourceReload::ownerRevision&&
-         nIt->second.materialRevision==FullResourceReload::materialCloneRevision&&
          nIt->second.faceRuleRevision==RuntimeControls::faceRuleRevision&&
          nIt->second.controlRevision==RuntimeControls::revision&&
-         nIt->second.protectsNative==protectsNative){
+         nIt->second.rigSelectionRevision==rigProfileSelectionRevision&&
+         nIt->second.groupPackageCount==curGroupPkgCount&&
+         nIt->second.protectsNative==protectsNative&&
+         (!nIt->second.character.empty()||
+          (nIt->second.ownerRevision==FullResourceReload::ownerRevision&&
+           nIt->second.materialRevision==FullResourceReload::materialCloneRevision))){
         return;
       }
     }
     if(!Alive(core)||(GameFaceAnimation::api.ready&&!Scalar<unsigned char>(GameFaceAnimation::api.ready,core))){
-      if(existing!=coreFaceOverrides.end())existing->second.pose.Restore(core);
+      if(existing!=coreFaceOverrides.end())existing->second.pose.Restore(Alive(core)?core:nullptr);
       return;
     }
     auto avatar=ReadReference(core,GameFaceAnimation::api.avatar);
@@ -2184,6 +2709,8 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,int frame) noexcept {
         nc.materialRevision=FullResourceReload::materialCloneRevision;
         nc.faceRuleRevision=RuntimeControls::faceRuleRevision;
         nc.controlRevision=RuntimeControls::revision;
+        nc.rigSelectionRevision=rigProfileSelectionRevision;
+        nc.groupPackageCount=curGroupPkgCount;
         nc.protectsNative=protectsNative;
       }
       return;
@@ -2195,15 +2722,18 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,int frame) noexcept {
     if(!character.empty())entry.character=character;
     entry.lastSeenFrame=frame;
     if(entry.core.Get()!=core||entry.avatar.Get()!=avatar){
-      entry.pose.Restore(entry.core.Get());
+      auto prevCore=entry.core.Get();
+      entry.pose.Restore(Alive(prevCore)?prevCore:nullptr);
       entry.core=Ref::Make(core,true);
       entry.avatar=Ref::Make(avatar,true);
       entry.animator=Alive(animator)?Ref::Make(animator,true):Ref{};
+      UnityApi::MarkEngagedComponent(core);
+      if(Alive(animator))UnityApi::MarkEngagedComponent(animator);
       entry.pose.BuildForCore(core,avatar);
     }
     entry.pose.Apply(core,state,false);
   }catch(const std::exception& error){
-    if(auto found=coreFaceOverrides.find(core);found!=coreFaceOverrides.end())found->second.pose.Restore(core);
+    if(auto found=coreFaceOverrides.find(core);found!=coreFaceOverrides.end())found->second.pose.Restore(Alive(core)?core:nullptr);
     static std::string lastError;
     if(lastError!=error.what()){lastError=error.what();Log("[GAME-FACE-GAP] visual override=%s",error.what());}
   }
@@ -2254,6 +2784,7 @@ void UpdatePreviewFaceOverrides(int frame) noexcept {
         entry.root=Ref::Make(rootPtr,true);
         entry.avatar=Ref::Make(avatar,true);
         entry.character=character;
+        UnityApi::MarkEngagedObject(rootPtr);
         entry.pose.BuildForNamedTargets(avatar,CollectNamedTransforms(rootPtr));
       }
       entry.pose.Apply(nullptr,state,false);
@@ -2276,7 +2807,7 @@ void UpdatePreviewFaceOverrides(int frame) noexcept {
 void FaceUpdated(void* core,float delta,void* info) {
   using namespace GameFaceAnimation;
   if(!OnMainThread()||!Entry::active.load(std::memory_order_relaxed)||
-     (!faceRigs&&!RuntimeControls::hasFaceRules&&coreFaceOverrides.empty())){
+     (!faceRigs&&RuntimeControls::globalFaceRules.empty()&&(rigs.empty()||!RuntimeControls::hasFaceRules)&&coreFaceOverrides.empty())){
     originalFace(core,delta,info);
     return;
   }
@@ -2313,7 +2844,7 @@ void FaceUpdated(void* core,float delta,void* info) {
   const EiemAnimationSamples::Data* directSamples=nullptr;
   double directPhase=0;
   GameFaceAnimation::PoseParts parts(core);
-  if(faceRigs&&groupPtr&&!RuntimeControls::ProtectNativeAnimation())try {
+  if(faceRigs&&groupPtr&&!RuntimeControls::SuspendForVideoCg())try {
     if(Scalar<unsigned char>(GameFaceAnimation::api.ready,core)){
       auto& group=*groupPtr;
       auto active=SelectActive(group);
@@ -2392,8 +2923,9 @@ void FaceUpdated(void* core,float delta,void* info) {
   // Always advance the game's native SkeletalMorphCore unmodified so story,
   // dialog timelines, and lip-sync logic continue without interruption.
   originalFace(core,delta,info);
+  if(!direct&&!sample&&!groupPtr&&RuntimeControls::globalFaceRules.empty()&&coreFaceOverrides.empty())return;
   const auto frame=RuntimeShapes::api.frame||RuntimeShapes::api.frameIcall?RuntimeShapes::CurrentFrame():0;
-  if(direct&&!RuntimeControls::ProtectNativeAnimation())try {direct->Apply(core,*directClip,directSamples,directPhase);}
+  if(direct&&!RuntimeControls::SuspendForVideoCg())try {direct->Apply(core,*directClip,directSamples,directPhase);}
   catch(const std::exception& error){
     direct->Restore(core);
     Log("[GAME-FACE-GAP] apply direct pose=%s",error.what());
@@ -2401,7 +2933,7 @@ void FaceUpdated(void* core,float delta,void* info) {
   // Apply visual-only facial overrides (INI rules and authored face tracks)
   // in both open-world and story/cutscenes without touching story logic.
   ApplyCoreFaceOverride(core,groupPtr,frame);
-  if(sample&&!RuntimeControls::ProtectNativeAnimation()){
+  if(sample&&!RuntimeControls::SuspendForVideoCg()){
     sample->Sample(core,"after",true);
     sample->tailPending=true;
   }
@@ -2477,7 +3009,8 @@ void ProjectDisplayCloth(void* animator,const DisplayPose::Binding* display,
   std::set<void*> keyedSet;
   try {
     pushKeyed(animatorRoot,[&](void* source,const Ref& sourceRef,const TransformSample& pose){
-      if(!Alive(source)||source==animatorRoot||(alreadyProjected&&alreadyProjected->count(source)))return;
+      if(!Alive(source)||source==animatorRoot||keyedSet.count(source)||
+         (alreadyProjected&&alreadyProjected->count(source)))return;
       projection.inputs.push_back({sourceRef,pose});
       keyedSet.insert(source);
       if(alreadyProjected){alreadyProjected->insert(source);addedTransforms.push_back(source);}
@@ -2511,11 +3044,16 @@ void ProjectDisplayCloth(void* animator,const DisplayPose::Binding* display,
       projection.outputs.try_emplace(transform,input.pose);
       continue;
     }
-    const auto found=displayClothOutputs.find(transform);
-    if(found==displayClothOutputs.end()||!std::any_of(found->second.begin(),found->second.end(),
+    auto found=displayClothOutputs.find(transform);
+    const std::vector<size_t>* outChains=(found!=displayClothOutputs.end())?&found->second:nullptr;
+    if(!outChains){
+      auto bf=displayClothBones.find(transform);
+      if(bf!=displayClothBones.end())outChains=&bf->second;
+    }
+    if(!outChains||!std::any_of(outChains->begin(),outChains->end(),
         [&](size_t index){return activeChains[index];}))continue;
     projection.outputs.try_emplace(transform,input.pose);
-    if(std::any_of(found->second.begin(),found->second.end(),[&](size_t index){
+    if(std::any_of(outChains->begin(),outChains->end(),[&](size_t index){
          return activeChains[index]&&RuntimeGlobalCloth::PreservesProjectedTwist(
              transform,animator,cloth[index].component.Get());
        }))segmentInputs.try_emplace(transform,input.pose);
@@ -2523,7 +3061,8 @@ void ProjectDisplayCloth(void* animator,const DisplayPose::Binding* display,
   for(const auto& [transform,pose]:segmentInputs)projection.outputs.try_emplace(transform,pose);
   projection.segmentInputs.merge(segmentInputs);
   for(const auto* chain:running){
-    if(!chain->eligible||(holdBeyondExternally&&chain->backend==Backend::Beyond))continue;
+    if(!chain->eligible||(holdBeyondExternally&&chain->backend==Backend::Beyond)||
+       IsGlobalClothComponent(chain->component.Get()))continue;
     const auto previous=Read(chain->component.Get(),chain->backend);
     if(!std::isfinite(previous.simulate)||!std::isfinite(previous.blend)||
        (previous.simulate==1.f&&previous.blend==1.f))continue;
@@ -2537,9 +3076,11 @@ size_t CopyDisplayClothOutputs(const DisplayPose::Binding* display,bool writeToD
                                const std::map<void*,TransformSample>& outputs,
                                std::map<void*,TransformSample>& displaySolved,
                                const std::map<void*,std::vector<size_t>>& displayClothBones,
-                               const std::map<void*,std::vector<size_t>>* displayClothOutputs=nullptr) {
+                               const std::map<void*,std::vector<size_t>>* displayClothOutputs=nullptr,
+                               void* rootGo=nullptr) {
   size_t copied=0;
   const auto copyOne=[&](void* source){
+    if(rootGo&&RuntimeGlobalBonePoses::IsDisplayDrivenChainRoot(rootGo,source))return;
     auto solved=outputs.find(source);
     if(solved==outputs.end())return;
     displaySolved.insert_or_assign(source,solved->second);
@@ -2551,8 +3092,28 @@ size_t CopyDisplayClothOutputs(const DisplayPose::Binding* display,bool writeToD
   return copied;
 }
 
-void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection) {
-  if(!rig.nativePose||!rig.phase)return;
+void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection,
+                            std::optional<bool>& project,std::set<void*>& alreadyProjected) {
+  if(!rig.nativePose||!rig.phase||!rig.display||!rig.display->Current())return;
+  if(RuntimeStage::OwnsLiveAnimator(rig.animator.Get()))return;
+  AnimPipeline::DisplayActorConfig cfg;
+  cfg.role = AnimPipeline::ActorRole::SingleActorLive;
+  cfg.replaceBody = rig.clip && rig.clip->clipClock;
+  cfg.stageActive = false;
+  cfg.applyStageClothOverride = cfg.replaceBody;
+  cfg.holdBeyondExternally = cfg.replaceBody;
+  if(!rig.lastSourcePoses.empty()){
+    AnimPipeline::CanonicalPosePipeline::PrepareDisplayClothProjection(
+        rig.animator.Get(), rig.display.get(), cfg, rig.cloth,
+        rig.displayClothBones, rig.displayClothOutputs,
+        rig.lastSourcePoses, projection, project, alreadyProjected);
+    return;
+  }
+  // Frame-0 fallback before first FinishDisplayPoseFrame populates lastSourcePoses
+  if(!project)project = projection.backend == GameAnimationCloth::Backend::Beyond
+                            ? GameAnimationCloth::CanProject()
+                            : GameAnimationCloth::magicaProjectionReady;
+  if(!*project)return;
   auto& player=RuntimeControls::animations.at(rig.package);
   const auto* data=player.Samples(*rig.clip);
   ProjectDisplayCloth(
@@ -2562,24 +3123,24 @@ void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection)
           auto transform=bone->transform.Get();
           if(transform!=animatorRoot)emit(transform,bone->transform,SamplePose(*rig.clip,track,*bone,data,*rig.phase));
         }
-        if(rig.display&&Alive(rig.owner.Get())){
-          std::vector<std::pair<void*,TransformSample>> overrides;
-          RuntimeGlobalBonePoses::CollectDisplayBaseOverrides(rig.owner.Get(),*rig.display,overrides);
-          for(const auto& [src,pose]:overrides){
-            auto nodeIt=rig.display->nodes.find(src);
-            if(nodeIt!=rig.display->nodes.end()&&nodeIt->second.source.Get()==src&&src!=animatorRoot)
-              emit(src,nodeIt->second.source,pose);
-          }
-        }
       },
-      false,nullptr);
+      cfg.holdBeyondExternally,&alreadyProjected);
 }
 
 int PrepareClothFrame(GameAnimationCloth::Projection& next,std::optional<bool>& project) {
   using namespace GameAnimationCloth;
   int frame=-1;
   if(OnMainThread()&&(!rigs.empty()||RuntimeStage::HasActiveClothSlots())&&!projection&&!magicaProjection)try {
+    // Active-only frame sync: while a Stage or custom animation is actively playing, ensure
+    // frame-N animation clocks and poses are computed BEFORE BeyondDynamicBone / MagicaCloth
+    // simulate so cloth & auxiliary bones never lag behind animated actors by 1 frame
+    // (0 overhead and 0 frame-order change during normal gameplay, combat, or idle UI).
+    if(HasAnyCustomAnimated()||RuntimeStage::HasActiveClothSlots()||RuntimeStage::HasAnyActiveStage()){
+      RuntimeShapes::EnsureFrameUpdated();
+    }
     frame=RuntimeShapes::CurrentFrame();
+    std::set<void*> alreadyProjected;
+    for(const auto& input:next.inputs)if(auto tr=input.transform.Get())alreadyProjected.insert(tr);
     for(auto& row:rigs) {
       auto rig=DispatchAnimation(row.second,Stage::Cloth);
       if(!rig||rig->authorOnly)continue;
@@ -2587,8 +3148,7 @@ int PrepareClothFrame(GameAnimationCloth::Projection& next,std::optional<bool>& 
         if(!rig->failed&&rig->lastFrame==frame&&std::any_of(rig->cloth.begin(),rig->cloth.end(),[&](const auto& chain){
           return chain.backend==next.backend&&chain.affected;
         }))try {
-          if(!project)project=next.backend==Backend::Beyond?CanProject():magicaProjectionReady;
-          if(*project)PrepareClothProjection(*rig,next);
+          PrepareClothProjection(*rig,next,project,alreadyProjected);
         }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] prepare display=%s",error.what());}
         continue;
       }
@@ -2602,28 +3162,23 @@ int PrepareClothFrame(GameAnimationCloth::Projection& next,std::optional<bool>& 
         Log("[GAME-ANIMATION-CLOTH-GAP] package=%s update=%s",rig->package.c_str(),error.what());
       }
     }
-    RuntimeStage::PrepareClothFrame(next,project,frame);
+    RuntimeStage::PrepareClothFrame(next,project,frame,alreadyProjected);
   } catch(const std::exception& error) {Log("[GAME-ANIMATION-CLOTH-GAP] dispatch=%s",error.what());}
   return frame;
 }
 
 void PublishClothFrame(const GameAnimationCloth::Projection& next,int frame) {
   if(next.wrote&&!next.failed){
+    AnimPipeline::DisplayActorConfig cfg;
+    cfg.role = AnimPipeline::ActorRole::SingleActorLive;
+    cfg.stageActive = false;
     for(auto& row:rigs)try {
       auto rig=row.second.active;
-      if(!rig||!rig->displayMode||rig->lastFrame!=frame)continue;
-      const bool displayPublished=rig->display&&rig->lastDisplayFrame==frame;
-      // Keep the result for LateUpdate, or update the already published skin.
-      if(!next.outputs.empty())for(const auto& [track,bone]:rig->plan){
-        if(!bone->source)continue;
-        auto source=bone->transform.Get();
-        if(auto solved=next.outputs.find(source);solved!=next.outputs.end()){
-          rig->displaySolved.insert_or_assign(source,solved->second);
-          if(displayPublished)
-            if(auto target=rig->display->Target(source);Alive(target))RuntimeBones::WriteLocalPosRot(target,solved->second);
-        }
-      }
-      CopyDisplayClothOutputs(rig->display.get(),displayPublished,next.outputs,rig->displaySolved,rig->displayClothBones);
+      if(!rig||!rig->displayMode||rig->lastFrame!=frame||!rig->display)continue;
+      const bool displayPublished=rig->lastDisplayFrame==frame;
+      AnimPipeline::CanonicalPosePipeline::PublishDisplayClothOutputs(
+          rig->owner.Get(), rig->display.get(), displayPublished, cfg,
+          next, rig->displaySolved, rig->displayClothBones, rig->displayClothOutputs);
     }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] copy display output=%s",error.what());}
     RuntimeStage::PublishClothFrame(next,frame);
     static bool beyondReported=false,magicaReported=false;
@@ -2640,11 +3195,19 @@ void PublishClothFrame(const GameAnimationCloth::Projection& next,int frame) {
 void UpdateMagicaCloth(void* self,void* info) {
   using namespace GameAnimationCloth;
   if(magicaProjection)return originalMagicaCloth(self,info);
+  if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&RuntimeControls::globalBonePoses.empty()){
+    originalMagicaCloth(self,info);
+    return;
+  }
   Projection next;
   next.backend=Backend::Magica;
   next.magicaManager=self;
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
+  if(!projection&&!magicaProjection&&OnMainThread()&&!RuntimeControls::globalBonePoses.empty()){
+    const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
+    RuntimeGlobalBonePoses::Apply(poseFrame, false, true);
+  }
   if(next.inputs.empty())return originalMagicaCloth(self,info);
   struct Scope {
     explicit Scope(Projection& next){magicaProjection=&next;}
@@ -2658,15 +3221,26 @@ void UpdateCloth(void* self,void* info) {
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::ClothBeginning();
 #endif
+  if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
+     RuntimeBones::poseBones.empty()&&RuntimeControls::globalBonePoses.empty()){
+    RuntimeGlobalCloth::UpdateNative(self,info,originalCloth);
+#if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
+    GameAnimationOrderProbe::ClothFinished();
+#endif
+    return;
+  }
   using namespace GameAnimationCloth;
   Projection next;
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
   if(!projection&&!magicaProjection&&OnMainThread()&&
-     (!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty())){
+     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty())){
     const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
+    if(RuntimeBones::liveCount)try {
+      RuntimeBones::FrameRetargets(false);
+    }catch(const std::exception& error){Log("[BONE-RETARGET-FRAME-GAP] reason=%s",error.what());}
     if(!RuntimeBones::poseBones.empty())try {
-      RuntimeBones::ApplyBonePoses(poseFrame);
+      RuntimeBones::ApplyBonePoses(poseFrame, false);
     }catch(const std::exception& error){Log("[BONE-POSE-FRAME-GAP] reason=%s",error.what());}
     RuntimeGlobalBonePoses::Apply(poseFrame, false);
   }
@@ -2715,9 +3289,126 @@ void UpdateCloth(void* self,void* info) {
 #endif
 }
 
+void ClearFallbackRigMetrics(void* root) noexcept;
+
+void OwnerReleasing(void* root) noexcept {
+  if(!root||!OnMainThread())return;
+  try{
+    auto containsSafe=[&](void* child) noexcept -> bool {
+      if(!child)return false;
+      if(child==root)return true;
+      try{return FullResourceReload::RootContains(root,child);}catch(...){return false;}
+    };
+    for(auto it=coreFaceOverrides.begin();it!=coreFaceOverrides.end();){
+      void* corePtr=it->first;
+      void* animPtr=it->second.animator.Get();
+      void* animGo=(animPtr&&Alive(animPtr)&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,animPtr):nullptr;
+      void* coreGo=(Alive(corePtr)&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,corePtr):nullptr;
+      if(it->second.core.Get()!=corePtr||!Alive(corePtr)||
+         (animGo&&containsSafe(animGo))||(coreGo&&containsSafe(coreGo))){
+        if(Alive(corePtr))try{it->second.pose.Restore(corePtr);}catch(...){}
+        it=coreFaceOverrides.erase(it);
+      }else ++it;
+    }
+    for(auto it=previewFaceOverrides.begin();it!=previewFaceOverrides.end();){
+      if(it->first==root||!Alive(it->first)||containsSafe(it->first)){
+        if(Alive(it->second.root.Get()))try{it->second.pose.Restore(nullptr);}catch(...){}
+        it=previewFaceOverrides.erase(it);
+      }else ++it;
+    }
+    for(auto it=negCoreFaceCache.begin();it!=negCoreFaceCache.end();){
+      if(it->second.core.Get()!=it->first||!Alive(it->first))it=negCoreFaceCache.erase(it);
+      else ++it;
+    }
+    ClearFallbackRigMetrics(root);
+    // Collect matched Rig* and Animator keys BEFORE erasing rigs so ALL secondary raw-pointer
+    // indices (renderers, shapeOwners, solverOwners, skinOwners, anchorBindings, decoOwners, faceRigs)
+    // are scrubbed atomically — prevents heap UAF on subsequent Forget()/Hook callbacks during F10/F11!
+    std::unordered_set<const Rig*> dyingRigs;
+    std::unordered_set<void*> dyingAnimators;
+    for(auto& [animPtr,group]:rigs){
+      bool match=false;
+      for(auto& [pkg,rig]:group.packages){
+        void* ownerGo=rig.owner.Get();
+        if(ownerGo==root||(ownerGo&&Alive(ownerGo)&&containsSafe(ownerGo))){
+          match=true;
+          break;
+        }
+      }
+      if(!match&&Alive(animPtr)&&FullResourceReload::api.componentGo){
+        void* animGo=Call(FullResourceReload::api.componentGo,animPtr);
+        if(animGo&&containsSafe(animGo))match=true;
+      }
+      if(match){
+        dyingAnimators.insert(animPtr);
+        for(const auto& [pkg,rig]:group.packages)dyingRigs.insert(&rig);
+      }
+    }
+    if(!dyingAnimators.empty()){
+      for(auto it=renderers.begin();it!=renderers.end();){
+        if(dyingAnimators.count(it->second.animator)||dyingRigs.count(it->second.rig))
+          it=renderers.erase(it);
+        else ++it;
+      }
+      for(auto it=skinOwners.begin();it!=skinOwners.end();){
+        if(dyingRigs.count(it->second))it=skinOwners.erase(it);
+        else ++it;
+      }
+      for(auto it=shapeOwners.begin();it!=shapeOwners.end();){
+        for(auto sit=it->second.begin();sit!=it->second.end();){
+          if(dyingRigs.count(*sit))sit=it->second.erase(sit);
+          else ++sit;
+        }
+        if(it->second.empty())it=shapeOwners.erase(it);
+        else ++it;
+      }
+      for(auto it=solverOwners.begin();it!=solverOwners.end();){
+        if(dyingAnimators.count(it->second))it=solverOwners.erase(it);
+        else ++it;
+      }
+      for(auto it=PreviewAnimationEffects::decoOwners.begin();it!=PreviewAnimationEffects::decoOwners.end();){
+        if(dyingAnimators.count(it->first)||dyingRigs.count(it->second))it=PreviewAnimationEffects::decoOwners.erase(it);
+        else ++it;
+      }
+      for(auto it=anchorBindings.begin();it!=anchorBindings.end();){
+        bool drop=false;
+        void* rPtr=it->first;
+        if(!Alive(rPtr))drop=true;
+        else if(FullResourceReload::api.componentGo){
+          void* rGo=Call(FullResourceReload::api.componentGo,rPtr);
+          if(rGo&&containsSafe(rGo))drop=true;
+        }
+        if(drop)it=anchorBindings.erase(it);
+        else ++it;
+      }
+      for(auto it=rigs.begin();it!=rigs.end();){
+        if(!dyingAnimators.count(it->first)){++it;continue;}
+        for(auto& [pkg,rig]:it->second.packages){
+          if(rig.display)ClearDisplay(rig);
+          ReleaseSkinBounds(rig);
+          for(auto& chain:rig.cloth)try{RestoreCloth(chain);}catch(...){}
+          if(!rig.faceSkeletons.empty()){
+            try{rig.facePose.Restore();}catch(...){}
+            if(faceRigs>0)--faceRigs;
+            rig.faceSkeletons.clear();
+          }
+        }
+        it->second.active=nullptr;
+        it->second.face=nullptr;
+        for(const auto& solver:it->second.solvers)solverOwners.erase(solver.first);
+        RestoreNativeAnimator(it->second);
+        it=rigs.erase(it);
+      }
+      ++rigProfileSelectionRevision;
+    }
+  }catch(...){}
+}
+
 void Tail() noexcept {
   if(!OnMainThread())return;
-  if(!Entry::active.load(std::memory_order_relaxed)){
+  if(!Entry::active.load(std::memory_order_relaxed)||
+     RuntimeControls::panel.modsHidden||
+     RuntimeControls::panel.stopping){
     for(auto& [animator,group]:rigs){
       for(auto& [pkg,rig]:group.packages)if(rig.display)ClearDisplay(rig);
     }
@@ -2726,8 +3417,15 @@ void Tail() noexcept {
       if(it->second.core.Get()==it->first&&Alive(it->first))it->second.pose.Restore(it->first);
       it=coreFaceOverrides.erase(it);
     }
+    for(auto it=previewFaceOverrides.begin();it!=previewFaceOverrides.end();){
+      if(Alive(it->second.root.Get()))try{it->second.pose.Restore(nullptr);}catch(...){}
+      it=previewFaceOverrides.erase(it);
+    }
+    PreviewFace::RetireUnused(0,true);
+    GameFaceAnimation::presets.RetireUnused(0,true);
     return;
   }
+  EnsureControlsCurrent();
   try {
     const auto frame=RuntimeShapes::api.frameIcall?RuntimeShapes::api.frameIcall():
       (RuntimeShapes::api.frame?Scalar<int>(RuntimeShapes::api.frame):0);
@@ -2767,7 +3465,14 @@ void Tail() noexcept {
       if(stageOwned||(group&&group->active&&group->active->display)){
         entry.pose.Restore(corePtr);
       }else if(entry.lastSeenFrame!=frame){
-        ApplyCoreFaceOverride(corePtr,group,frame);
+        bool coreActive=true;
+        if(FullResourceReload::api.componentGo){
+          try{
+            void* cgo=Call(FullResourceReload::api.componentGo,corePtr);
+            if(Alive(cgo)&&!RuntimeShapes::ActiveInHierarchy(cgo))coreActive=false;
+          }catch(...){}
+        }
+        if(coreActive)ApplyCoreFaceOverride(corePtr,group,frame);
       }
       if(entry.pose.dirtyBones.empty()&&frame-entry.lastSeenFrame>120){it=coreFaceOverrides.erase(it);continue;}
       ++it;
@@ -2777,7 +3482,7 @@ void Tail() noexcept {
     if(!GameFaceAnimation::presets.requests.empty())GameFaceAnimation::presets.RetireUnused(frame);
     if(show&&active!=RuntimeControls::boundAnimations){
       RuntimeControls::boundAnimations=std::move(active);
-      RuntimeControls::PublishPanel();
+      RuntimeControls::PublishPanel(false);
     }
   }catch(const std::exception& error){Log("[GAME-ANIMATION-GAP] panel=%s",error.what());}
 }
@@ -2788,6 +3493,7 @@ struct CachedRootMetrics {
   uint64_t revision=~uint64_t(0);
 };
 std::map<void*,CachedRootMetrics> fallbackRigMetrics;
+void ClearFallbackRigMetrics(void* root) noexcept { fallbackRigMetrics.erase(root); }
 
 EiemRigProfile::Metrics MeasureTransformHierarchy(void* rootTr,const std::string& code,const std::string& authorId) noexcept {
   EiemRigProfile::Metrics empty;
@@ -2796,23 +3502,55 @@ EiemRigProfile::Metrics MeasureTransformHierarchy(void* rootTr,const std::string
   if(!Alive(rootTr)||!api.worldPosition||!RuntimeShapes::api.name||
      !FullResourceReload::api.childCount||!FullResourceReload::api.getChild)return empty;
   try {
-    const auto rootPos=Scalar<std::array<float,3>>(api.worldPosition,rootTr);
+    auto readWorldPosFast=[&](void* tr)->std::array<float,3>{
+      if(UnityApi::trWorldPosGetIcall){
+        ::Vector3 v{};
+        UnityApi::trWorldPosGetIcall(tr,&v);
+        return {v.x,v.y,v.z};
+      }
+      return RuntimeBones::ReadWorldPos(tr,api.worldPosition);
+    };
+    const auto rootPos=readWorldPosFast(rootTr);
+    float invScale=1.f;
+    if(UnityApi::trLossyScaleIcall||api.lossyScale){
+      std::array<float,3> sc{1.f,1.f,1.f};
+      if(UnityApi::trLossyScaleIcall){
+        ::Vector3 v{};
+        UnityApi::trLossyScaleIcall(rootTr,&v);
+        sc={v.x,v.y,v.z};
+      }else{
+        sc=Scalar<std::array<float,3>>(api.lossyScale,rootTr);
+      }
+      const float avg=(std::fabs(sc[0])+std::fabs(sc[1])+std::fabs(sc[2]))/3.f;
+      if(std::isfinite(avg)&&avg>0.05f&&avg<20.f)invScale=1.f/avg;
+    }
+    auto normPos=[&](const std::array<float,3>& p)->std::array<float,3>{
+      return {rootPos[0]+(p[0]-rootPos[0])*invScale,
+              rootPos[1]+(p[1]-rootPos[1])*invScale,
+              rootPos[2]+(p[2]-rootPos[2])*invScale};
+    };
     std::vector<std::pair<std::string,std::array<float,3>>> landmarks;
     landmarks.reserve(12);
+    uint16_t seenMask=0;
     std::vector<void*> queue;
     queue.reserve(64);
     queue.push_back(rootTr);
     size_t visited=0;
-    constexpr size_t maxNodes=384;
+    constexpr size_t maxNodes=1024;
     for(size_t head=0;head<queue.size()&&visited<maxNodes;++head){
       auto node=queue[head];
       if(!Alive(node))continue;
       ++visited;
       if(head>0){
         auto name=String(Call(RuntimeShapes::api.name,node));
-        if(EiemRigProfile::IsLandmarkBoneName(name)){
-          landmarks.emplace_back(std::move(name),Scalar<std::array<float,3>>(api.worldPosition,node));
-          if(landmarks.size()>=10)break;
+        const auto lm=EiemRigProfile::Detail::ClassifyBoneName(name);
+        if(lm!=EiemRigProfile::Detail::Landmark::None){
+          const uint16_t bit=uint16_t(1u<<static_cast<unsigned>(lm));
+          if((seenMask&bit)==0){
+            seenMask|=bit;
+            landmarks.emplace_back(std::move(name),normPos(readWorldPosFast(node)));
+            if(landmarks.size()>=10)break;
+          }
         }
       }
       const auto count=Scalar<int>(FullResourceReload::api.childCount,node);
@@ -2822,9 +3560,65 @@ EiemRigProfile::Metrics MeasureTransformHierarchy(void* rootTr,const std::string
         if(Alive(child))queue.push_back(child);
       }
     }
-    return EiemRigProfile::ComputeMetricsFromBones(rootPos,landmarks,code,authorId);
+    auto out=EiemRigProfile::ComputeMetricsFromBones(rootPos,landmarks,code,authorId);
+    if(!out.code.empty())out.bodyType=ResolveBodyType(out.code);
+    return out;
   }catch(const std::exception& error){
     Log("[RIG-PROFILE-GAP] measure=%s",error.what());
+    return empty;
+  }
+}
+
+// Zero-BFS fast path when Stage already indexed the skeleton's leaf bones on spawn!
+EiemRigProfile::Metrics MeasureFromLeafBones(void* rootTr,
+                                             const std::map<std::string,Ref>& leafBones,
+                                             const std::string& code,
+                                             const std::string& authorId) noexcept {
+  EiemRigProfile::Metrics empty;
+  empty.code=code;
+  empty.authorId=authorId;
+  if(!Alive(rootTr)||!api.worldPosition)return empty;
+  try {
+    auto readWorldPosFast=[&](void* tr)->std::array<float,3>{
+      if(UnityApi::trWorldPosGetIcall){
+        ::Vector3 v{};
+        UnityApi::trWorldPosGetIcall(tr,&v);
+        return {v.x,v.y,v.z};
+      }
+      return RuntimeBones::ReadWorldPos(tr,api.worldPosition);
+    };
+    const auto rootPos=readWorldPosFast(rootTr);
+    float invScale=1.f;
+    if(UnityApi::trLossyScaleIcall||api.lossyScale){
+      std::array<float,3> sc{1.f,1.f,1.f};
+      if(UnityApi::trLossyScaleIcall){
+        ::Vector3 v{};
+        UnityApi::trLossyScaleIcall(rootTr,&v);
+        sc={v.x,v.y,v.z};
+      }else{
+        sc=Scalar<std::array<float,3>>(api.lossyScale,rootTr);
+      }
+      const float avg=(std::fabs(sc[0])+std::fabs(sc[1])+std::fabs(sc[2]))/3.f;
+      if(std::isfinite(avg)&&avg>0.05f&&avg<20.f)invScale=1.f/avg;
+    }
+    std::vector<std::pair<std::string,std::array<float,3>>> landmarks;
+    landmarks.reserve(12);
+    for(const auto& [leafLower,ref]:leafBones){
+      if(!EiemRigProfile::IsLandmarkBoneName(leafLower))continue;
+      void* tr=ref.Get();
+      if(!Alive(tr))continue;
+      const auto wp=readWorldPosFast(tr);
+      landmarks.emplace_back(leafLower,std::array<float,3>{
+          rootPos[0]+(wp[0]-rootPos[0])*invScale,
+          rootPos[1]+(wp[1]-rootPos[1])*invScale,
+          rootPos[2]+(wp[2]-rootPos[2])*invScale});
+      if(landmarks.size()>=10)break;
+    }
+    auto out=EiemRigProfile::ComputeMetricsFromBones(rootPos,landmarks,code,authorId);
+    if(!out.code.empty())out.bodyType=ResolveBodyType(out.code);
+    return out;
+  }catch(const std::exception& error){
+    Log("[RIG-PROFILE-GAP] measure-leaf=%s",error.what());
     return empty;
   }
 }
@@ -2846,7 +3640,10 @@ void RefreshRigMetrics(AnimatorRigs& group) noexcept {
             group.rigMetrics.hipHeight,group.rigMetrics.shoulderWidth,group.rigMetrics.legLength);
       }
     }
-    if(!code.empty())group.rigMetrics.code=code;
+    if(!code.empty()){
+      group.rigMetrics.code=code;
+      if(group.rigMetrics.bodyType.empty())group.rigMetrics.bodyType=ResolveBodyType(code);
+    }
     group.rigMetricsRevision=rev;
   }catch(const std::exception& error){
     Log("[RIG-PROFILE-GAP] refresh=%s",error.what());
@@ -2854,28 +3651,35 @@ void RefreshRigMetrics(AnimatorRigs& group) noexcept {
 }
 
 EiemRigProfile::Metrics ActiveMetricsForPackage(const std::string& packageId) noexcept {
+  auto groupActive=[](const AnimatorRigs& group) noexcept -> bool {
+    if(!Alive(group.animator.Get()))return false;
+    for(const auto& [pkg,rig]:group.packages){
+      if(IsRigRootActive(rig.owner.Get()))return true;
+    }
+    return false;
+  };
   for(auto& [key,group]:rigs){
-    if(group.active&&group.active->package==packageId&&Alive(group.animator.Get())){
+    if(group.active&&group.active->package==packageId&&groupActive(group)){
       RefreshRigMetrics(group);
       return group.rigMetrics;
     }
   }
   for(auto& [key,group]:rigs){
-    if(group.packages.count(packageId)&&Alive(group.animator.Get())){
+    if(group.packages.count(packageId)&&groupActive(group)){
       RefreshRigMetrics(group);
       return group.rigMetrics;
     }
   }
   AnimatorRigs* anyLive=nullptr;
   for(auto& [key,group]:rigs){
-    if(!Alive(group.animator.Get()))continue;
+    if(!groupActive(group))continue;
     if(group.active){RefreshRigMetrics(group);return group.rigMetrics;}
     if(!anyLive)anyLive=&group;
   }
   if(anyLive){RefreshRigMetrics(*anyLive);return anyLive->rigMetrics;}
 
   // Standalone type=logic Mods may run without any skin Mod bound to RuntimeGameBones::rigs.
-  // Inspect live character roots from FullResourceReload (cached per ownerRevision).
+  // Inspect active live character roots from FullResourceReload (cached per ownerRevision).
   if(FullResourceReload::api.goTransform&&api.worldPosition){
     const auto rev=FullResourceReload::ownerRevision;
     static uint64_t lastPruneRev=~uint64_t(0);
@@ -2887,15 +3691,28 @@ EiemRigProfile::Metrics ActiveMetricsForPackage(const std::string& packageId) no
       }
     }
     auto probeRoot=[&](void* rootGo,const std::string& path)->std::optional<EiemRigProfile::Metrics>{
-      if(!Alive(rootGo))return {};
+      if(!IsRigRootActive(rootGo))return {};
       auto& entry=fallbackRigMetrics[rootGo];
-      if(entry.root.Get()==rootGo&&entry.revision==rev){
+      if(entry.root.Get()==rootGo&&(entry.metrics.valid||entry.revision==rev)){
+        if(entry.metrics.code.empty()){
+          std::string code=PreviewFace::CharacterName(path);
+          if(code.empty())code=EiemCharacterMods::Character(path);
+          if(code.empty()&&RuntimeShapes::api.name)code=CharacterFromObjectName(String(Call(RuntimeShapes::api.name,rootGo)));
+          if(!code.empty()){
+            entry.metrics.code=code;
+            entry.metrics.bodyType=ResolveBodyType(code);
+          }
+        } else if(entry.metrics.bodyType.empty()){
+          entry.metrics.bodyType=ResolveBodyType(entry.metrics.code);
+        }
+        entry.revision=rev;
         if(entry.metrics.valid||!entry.metrics.code.empty())return entry.metrics;
         return {};
       }
       std::string code=PreviewFace::CharacterName(path);
       if(code.empty())code=EiemCharacterMods::Character(path);
       if(code.empty()&&RuntimeShapes::api.name)code=CharacterFromObjectName(String(Call(RuntimeShapes::api.name,rootGo)));
+      if(const auto bt=EiemCharacterMods::BodyType(path);!bt.empty()&&!code.empty())RecordBodyType(code,bt);
       auto rootTr=Call(FullResourceReload::api.goTransform,rootGo);
       auto measured=MeasureTransformHierarchy(rootTr,code,{});
       entry.root=Ref::Make(rootGo,true);
@@ -2916,12 +3733,42 @@ EiemRigProfile::Metrics ActiveMetricsForPackage(const std::string& packageId) no
 }
 
 void SyncRigProfiles() noexcept {
-  if(!RuntimeControls::controlGraph||RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping)return;
-  // Event-driven gate: only re-evaluate RigProfiles when models load/unload, controls reload,
-  // or active Animator rigs change (eliminates idle per-frame scanning across 50+ mods!).
+  if(!RuntimeControls::controlGraph||RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping||
+     RuntimeControls::nativeSceneLoading)return;
+  // Hit-only idle gate: skip 30-frame liveUIModels/liveParts polling & skeleton BFS unless the user
+  // opens the Ins panel or an active Stage / custom animation is running!
+  if(!RuntimeControls::panel.open.load(std::memory_order_relaxed)&&
+     !RuntimeStage::HasAnyActiveStage()&&!HasAnyCustomAnimated())return;
+  // Gate the 30-frame probe completely when no loaded package declares [RigProfile] sections.
+  static uint64_t cachedHasProfilesRev=~uint64_t(0);
+  static bool cachedHasAnyRigProfiles=false;
+  if(cachedHasProfilesRev!=RuntimeControls::revision){
+    cachedHasProfilesRev=RuntimeControls::revision;
+    cachedHasAnyRigProfiles=false;
+    for(const auto& p:*RuntimeControls::controlGraph){
+      if(p.program&&!p.program->rigProfiles.empty()){cachedHasAnyRigProfiles=true;break;}
+    }
+  }
+  if(!cachedHasAnyRigProfiles)return;
+  // Event-driven gate + lightweight 30-frame active-operator poll so 1/2/3/4 pooled squad switches
+  // update [RigProfile] cleanly even when ownerRevision doesn't change!
   static uint64_t lastOwnerRev=~uint64_t(0),lastCtrlRev=~uint64_t(0);
-  static uint64_t lastRigSelection=~uint64_t(0);
-  if(lastOwnerRev==FullResourceReload::ownerRevision&&
+  static uint64_t lastRigSelection=~uint64_t(0),lastActiveSig=~uint64_t(0);
+  static int lastActiveProbeFrame=-100;
+  const int curFrame=RuntimeShapes::lastFrame;
+  bool activeSigChanged=false;
+  if(curFrame-lastActiveProbeFrame>=30||curFrame<lastActiveProbeFrame){
+    lastActiveProbeFrame=curFrame;
+    uint64_t sig=14695981039346656037ull;
+    auto mix=[&](void* p){ sig=(sig^reinterpret_cast<uintptr_t>(p))*1099511628211ull; };
+    for(const auto& [rootPtr,model]:FullResourceReload::liveUIModels)
+      if(model.root.Get()==rootPtr&&IsRigRootActive(rootPtr))mix(rootPtr);
+    for(const auto& [partPtr,live]:FullResourceReload::liveParts)
+      if(auto r=live.root.Get();IsRigRootActive(r))mix(r);
+    if(sig!=lastActiveSig){lastActiveSig=sig;activeSigChanged=true;}
+  }
+  if(!activeSigChanged&&
+     lastOwnerRev==FullResourceReload::ownerRevision&&
      lastCtrlRev==RuntimeControls::revision&&
      lastRigSelection==rigProfileSelectionRevision)return;
   lastOwnerRev=FullResourceReload::ownerRevision;
@@ -2929,10 +3776,17 @@ void SyncRigProfiles() noexcept {
   lastRigSelection=rigProfileSelectionRevision;
   bool publish=false;
   for(const auto& p:*RuntimeControls::controlGraph){
-    if(!p.program||p.program->rigProfiles.empty())continue;
     auto playerIt=RuntimeControls::animations.find(p.id);
     if(playerIt==RuntimeControls::animations.end())continue;
     auto& player=playerIt->second;
+    if(!p.program||p.program->rigProfiles.empty()){
+      if(!player.activeProfile.empty()){
+        player.SetActiveProfile(p,{});
+        RuntimeControls::Changed(p.id);
+        publish=true;
+      }
+      continue;
+    }
     const auto metrics=ActiveMetricsForPackage(p.id);
     const auto nextProfile=EiemRigProfile::Evaluate(p.program->rigProfiles,metrics);
     if(nextProfile==player.activeProfile)continue;
@@ -2940,15 +3794,16 @@ void SyncRigProfiles() noexcept {
       if(player.SetActiveProfile(p,nextProfile)){
         RuntimeControls::Changed(p.id);
         publish=true;
-        Log("[RIG-PROFILE] mod=%s code=%s height=%.3f profile=%s",
-            p.id.c_str(),metrics.code.c_str(),metrics.height,
+        Log("[RIG-PROFILE] mod=%s code=%s bodyType=%s height=%.3f profile=%s",
+            p.id.c_str(),metrics.code.c_str(),
+            metrics.bodyType.empty()?"-":metrics.bodyType.c_str(),metrics.height,
             nextProfile.empty()?"(default)":nextProfile.c_str());
       }
     }catch(const std::exception& error){
       Log("[RIG-PROFILE-GAP] mod=%s profile=%s reason=%s",p.id.c_str(),nextProfile.c_str(),error.what());
     }
   }
-  if(publish)RuntimeControls::PublishPanel();
+  if(publish)RuntimeControls::PublishPanel(false);
 }
 
 void Install(void** assemblies,size_t count) {
@@ -3009,6 +3864,7 @@ void Install(void** assemblies,size_t count) {
     next.rotation=Exact(transform,"get_localRotation",{},"UnityEngine.Quaternion",false);
     next.scale=Exact(transform,"get_localScale",{},"UnityEngine.Vector3",false);
     next.worldPosition=Exact(transform,"get_position",{},"UnityEngine.Vector3",false);
+    next.lossyScale=Exact(transform,"get_lossyScale",{},"UnityEngine.Vector3",false);
     Require(next.animatorType.Get()&&next.ikType.Get()&&next.parentComponent&&next.componentTransform&&next.active&&
             next.initialized&&next.layers&&next.state&&next.next&&next.transition&&next.inTransition&&
             next.position&&next.rotation&&next.scale,"game animation metadata unavailable");
@@ -3035,6 +3891,98 @@ void Install(void** assemblies,size_t count) {
         int(GameAnimationCloth::magicaProjectionReady));
   } catch(const std::exception& error) {Log("[GAME-ANIMATION-GAP] install=%s",error.what());}
 }
+bool ResolveCameraAnchorRig(
+    const std::string& packageId, float heightRef,
+    void* componentTransformFn, void* getPositionFn, void* getRotationFn,
+    std::array<float, 3>& outPos, std::array<float, 4>& outRot, float& outHeightScale) {
+  auto containsAsciiInsensitive = [](const std::string& hay, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+      bool ok = true;
+      for (size_t j = 0; j < nlen; ++j) {
+        if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
+            std::tolower(static_cast<unsigned char>(needle[j]))) {
+          ok = false; break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+  auto rigEligible = [](const Rig* r, bool requireWorld) noexcept -> bool {
+    if (!r) return false;
+    void* owner = r->owner.Get();
+    if (!IsRigRootActive(owner)) return false;
+    if (requireWorld && FullResourceReload::liveUIModels.count(owner)) return false;
+    return true;
+  };
+  void* anchorAnimator = nullptr;
+  const Rig* anchorRig = nullptr;
+  for (bool requireWorld : {true, false}) {
+    if (anchorAnimator) break;
+    for (const auto& [key, group] : rigs) {
+      auto anim = group.animator.Get();
+      if (!RuntimeShapes::Alive(anim)) continue;
+      if (group.active && group.active->package == packageId && rigEligible(group.active, requireWorld)) {
+        anchorAnimator = anim; anchorRig = group.active; break;
+      }
+    }
+    if (!anchorAnimator) {
+      for (const auto& [key, group] : rigs) {
+        auto anim = group.animator.Get();
+        if (!RuntimeShapes::Alive(anim)) continue;
+        auto found = group.packages.find(packageId);
+        if (found != group.packages.end() && rigEligible(&found->second, requireWorld)) {
+          anchorAnimator = anim; anchorRig = &found->second; break;
+        }
+      }
+    }
+    if (!anchorAnimator) {
+      for (const auto& [key, group] : rigs) {
+        auto anim = group.animator.Get();
+        if (!RuntimeShapes::Alive(anim)) continue;
+        if (group.active && rigEligible(group.active, requireWorld)) {
+          anchorAnimator = anim; anchorRig = group.active; break;
+        }
+        if (!anchorAnimator) {
+          for (const auto& [pkg, rig] : group.packages) {
+            if (rigEligible(&rig, requireWorld)) { anchorAnimator = anim; anchorRig = &rig; break; }
+          }
+        }
+      }
+    }
+  }
+  if (!anchorAnimator) return false;
+  auto tr = RuntimeShapes::Call(componentTransformFn, anchorAnimator);
+  if (!RuntimeShapes::Alive(tr)) return false;
+  outPos = RuntimeBones::ReadWorldPos(tr, getPositionFn);
+  outRot = EiemCameraAnimation::NormalizeQuat(RuntimeBones::ReadWorldRot(tr, getRotationFn));
+  if (heightRef > 0.f) {
+    float measuredH = 0.f;
+    auto it = rigs.find(anchorAnimator);
+    if (it != rigs.end()) {
+      RefreshRigMetrics(it->second);
+      if (it->second.rigMetrics.valid && it->second.rigMetrics.height > 0.4)
+        measuredH = float(it->second.rigMetrics.height);
+    }
+    if (measuredH <= 0.4f && anchorRig) {
+      for (const auto& [target, bone] : anchorRig->bones) {
+        if (!containsAsciiInsensitive(target.second, "head")) continue;
+        auto boneTr = bone.transform.Get();
+        if (!RuntimeShapes::Alive(boneTr)) continue;
+        const auto headPos = RuntimeBones::ReadWorldPos(boneTr, getPositionFn);
+        const float h = headPos[1] - outPos[1];
+        if (std::isfinite(h) && h >= 0.4f && h <= 3.0f) {
+          measuredH = h; break;
+        }
+      }
+    }
+    if (measuredH >= 0.4f && measuredH <= 3.0f)
+      outHeightScale = std::clamp(measuredH / heightRef, 0.5f, 2.0f);
+  }
+  return true;
+}
 } // namespace RuntimeGameBones
 
 namespace GameAnimationCloth {
@@ -3042,3 +3990,4 @@ EiemAuthorBoneAnimation::TransformSample ReadNativePose(void* transform) {
   return RuntimeGameBones::ReadPose(transform);
 }
 }
+} // namespace Entry

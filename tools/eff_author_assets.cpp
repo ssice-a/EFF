@@ -162,19 +162,29 @@ inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section
    bool clipHasCamera=false;
    for(const auto& row:s.values)if(Begins(row.first,"camera.")){
     Require(row.first=="camera.transform"||row.first=="camera.fov"||row.first=="camera.near"||
-            row.first=="camera.space"||row.first=="camera.height_ref"||row.first=="camera.cuts",
+            row.first=="camera.space"||row.first=="camera.height_ref"||
+            row.first=="camera.height_scale_mode"||row.first=="camera.cuts"||
+            row.first=="camera.curve",
             "unknown Animation camera field: "+row.first);
     clipHasCamera=true;
    }
    if(clipHasCamera){
     hasCamera=true;cameraClips.insert(clipId);
-    Require(s.values.count("samples")&&s.values.count("camera.transform")&&s.values.count("camera.fov"),
-            "Animation camera requires samples, camera.transform, and camera.fov");
-    (void)Integer(s.values.at("camera.transform"));
-    const auto fovCh=Integer(s.values.at("camera.fov"));
-    if(s.values.count("camera.near")){
-     const auto nearCh=Integer(s.values.at("camera.near"));
-     Require(nearCh!=fovCh,"camera.near channel overlaps camera.fov");
+    const auto curveIt=s.values.find("camera.curve");
+    const bool isCurve=(curveIt!=s.values.end()&&(curveIt->second=="1"||curveIt->second=="true"));
+    if(isCurve){
+     Require(s.values.count("samples")&&!s.values.count("camera.transform")&&
+             !s.values.count("camera.fov")&&!s.values.count("camera.near"),
+             "Animation camera.curve=1 uses native VMD curve payload without sampled channels");
+    }else{
+     Require(s.values.count("samples")&&s.values.count("camera.transform")&&s.values.count("camera.fov"),
+             "Animation camera requires samples, camera.transform, and camera.fov");
+     (void)Integer(s.values.at("camera.transform"));
+     const auto fovCh=Integer(s.values.at("camera.fov"));
+     if(s.values.count("camera.near")){
+      const auto nearCh=Integer(s.values.at("camera.near"));
+      Require(nearCh!=fovCh,"camera.near channel overlaps camera.fov");
+     }
     }
     const auto spIt=s.values.find("camera.space");
     const std::string space=spIt==s.values.end()?std::string("stage"):spIt->second;
@@ -184,6 +194,10 @@ inline DeclaredControls CompileControls(const std::vector<EiemDirectory::Section
     if(auto hrIt=s.values.find("camera.height_ref");hrIt!=s.values.end()){
      const double hr=Number(hrIt->second);
      Require(hr>0.0&&hr<10.0,"camera.height_ref must be within (0, 10)");
+    }
+    if(auto hmIt=s.values.find("camera.height_scale_mode");hmIt!=s.values.end()){
+     Require(hmIt->second=="uniform"||hmIt->second=="y_only",
+             "invalid camera.height_scale_mode (expected uniform or y_only)");
     }
     if(auto cutsIt=s.values.find("camera.cuts");cutsIt!=s.values.end()&&!cutsIt->second.empty()){
      uint32_t prev=0;bool any=false;
@@ -335,7 +349,11 @@ extern "C" __declspec(dllexport) int __cdecl EFF_ControlProgram_Describe(
   out<<"],\"stages\":[";first=true;for(const auto& [sid,st]:program->stages){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(sid)<<",\"name\":"<<quote(st.name)<<",\"label\":"<<quote(st.label)<<",\"anchor\":"<<quote(st.anchor)<<",\"slots\":[";bool fs=true;for(const auto& sl:st.slots){if(!fs)out<<',';fs=false;out<<quote(sl);}out<<"]}";}
   out<<"],\"actor_slots\":[";first=true;for(const auto& [slid,sl]:program->actorSlots){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(slid)<<",\"name\":"<<quote(sl.name)<<",\"label\":"<<quote(sl.label)<<",\"default\":"<<quote(sl.defaultSource)<<"}";}
   out<<"],\"actor_prefabs\":[";first=true;for(const auto& [pid,ap]:program->actorPrefabs){if(!first)out<<',';first=false;out<<"{\"id\":"<<quote(pid)<<",\"name\":"<<quote(ap.name)<<",\"label\":"<<quote(ap.label)<<"}";}
-  out<<"],\"stage_rules\":"<<program->stageRules.size()<<",\"contacts\":"<<program->contacts.size();
+  out<<"],\"stage_rules\":"<<program->stageRules.size()<<",\"contacts\":"<<program->contacts.size()
+     <<",\"anchors\":"<<program->anchors.size()<<",\"colliders\":"<<program->colliders.size()
+     <<",\"chain_drivers\":"<<program->chainDrivers.size()<<",\"actor_pools\":"<<program->actorPools.size()
+     <<",\"timelines\":"<<program->timelines.size()<<",\"renderer_rules\":"<<program->rendererRules.size()
+     <<",\"global_cloths\":"<<program->globalCloths.size()<<",\"global_bone_poses\":"<<program->globalBonePoses.size();
   out<<",\"defaults\":{";first=true;for(const auto& row:values){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<row.second;}out<<"},\"source\":{";first=true;for(const auto& row:program->rawSections){if(!first)out<<',';first=false;out<<quote(row.first)<<':'<<quote(row.second);}out<<"}}";return copy(out.str(),0);
  }catch(const std::exception& e){return copy(std::string("FAIL ")+e.what(),1);}
 }
@@ -350,12 +368,45 @@ extern "C" __declspec(dllexport) int __cdecl EFF_AuthorAssets_ValidateManifestW(
   if(manifest.inlineControls){
    auto controls=AuthorAssets::CompileControls(sections,true);
    const bool allowFunctions=controls.program&&controls.program->scriptVersion>=2;
+   // Validate Parts' visible= and shape.*/source_shape.* bindings against the compiled defaults.
    for(const auto& section:sections){
-    const auto visible=section.values.find("visible");
-    if(visible==section.values.end()||!manifest.parts.count(section.id))continue;
-    std::string error;
-    auto expression=EiemExpressionParser(visible->second,error,&controls.values,allowFunctions).Parse();
-    Require(expression&&expression->Validate(controls.values,error),"invalid Part visibility: "+section.id+": "+error);
+    if(!manifest.parts.count(section.id))continue;
+    if(const auto visible=section.values.find("visible");visible!=section.values.end()){
+     std::string error;
+     auto expression=EiemExpressionParser(visible->second,error,&controls.values,allowFunctions).Parse();
+     Require(expression&&expression->Validate(controls.values,error),"invalid Part visibility: "+section.id+": "+error);
+    }
+    for(const auto& [k,val]:section.values){
+     if(Begins(k,"shape.")||Begins(k,"source_shape.")){
+      Require(EiemVariableName(val)&&controls.values.count(val),
+              "invalid or undeclared Part shape variable: "+section.id+"."+k+"="+val);
+     }
+    }
+   }
+   // Validate Key*/Control*/ShapeControl*/MaterialTrack*/Animation* core field integrity.
+   for(const auto& section:sections){
+    if(Begins(section.id,"Control")||Begins(section.id,"ShapeControl")){
+     auto varIt=section.values.find("variable"),minIt=section.values.find("min"),maxIt=section.values.find("max");
+     Require(varIt!=section.values.end()&&controls.values.count(varIt->second)&&
+             minIt!=section.values.end()&&maxIt!=section.values.end()&&
+             Number(minIt->second)<Number(maxIt->second),
+             "invalid Control/ShapeControl declaration: "+section.id);
+    } else if(Begins(section.id,"Key")&&section.values.count("variable")){
+     Require(controls.values.count(section.values.at("variable")),"Key variable undeclared: "+section.id);
+     if(auto kIt=section.values.find("key");kIt!=section.values.end()&&!kIt->second.empty()){
+      EiemKeyChord chord{};Require(EiemParseKeyChord(kIt->second,&chord),"invalid Key chord: "+section.id);
+     }
+    } else if(Begins(section.id,"MaterialTrack")){
+     Require(section.values.count("material")&&section.values.count("property")&&section.values.count("variable")&&
+             controls.values.count(section.values.at("variable")),
+             "invalid MaterialTrack declaration: "+section.id);
+    } else if(Begins(section.id,"Animation")){
+     auto durIt=section.values.find("duration"),spdIt=section.values.find("speed"),svIt=section.values.find("speed_variable");
+     Require(durIt!=section.values.end()&&Number(durIt->second)>0.0&&
+             spdIt!=section.values.end()&&Number(spdIt->second)>0.0&&
+             svIt!=section.values.end()&&controls.values.count(svIt->second),
+             "invalid Animation timing/speed_variable: "+section.id);
+    }
    }
   }
   std::set<std::string> checked;

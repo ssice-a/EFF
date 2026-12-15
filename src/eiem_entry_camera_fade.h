@@ -1,4 +1,6 @@
 #pragma once
+namespace Entry {
+namespace RuntimeCamera { bool IsLeasingCamera() noexcept; }
 // Independent CameraMono adapter; no Mesh/control/capture object state.
 namespace EntryCameraFade {
 EiemCameraMethod original=nullptr,clear=nullptr;
@@ -7,11 +9,20 @@ std::atomic<bool> hooked{false};
 std::atomic<uint64_t> evaluations{0},clears{0};
 void Report() {
   Log("[CAMERA-FADE] status installed=%d enabled=%d evaluations=%llu clears=%llu",
-      int(hooked.load()),int(active && settings.Get().disableCameraFade),evaluations.load(),clears.load());
+      int(hooked.load()),int(active && settings.DisableCameraFade()),evaluations.load(),clears.load());
 }
 void Evaluate(void* camera,void* pitchInfo) {
+  if(!active||
+     RuntimeControls::panel.modsHidden.load(std::memory_order_relaxed)||
+     RuntimeControls::panel.stopping.load(std::memory_order_relaxed)||
+     (!settings.DisableCameraFade()&&!RuntimeCamera::IsLeasingCamera())){
+    if(original)original(camera,pitchInfo);
+    return;
+  }
   EiemEvaluateCameraFade(camera,pitchInfo,original,clear,clearInfo,
-      [] {return active && settings.Get().disableCameraFade;},Log,evaluations,clears);
+      [] {
+        return !RuntimeControls::ProtectNativeCamera();
+      },Log,evaluations,clears);
 }
 void InstallOptional(void** assemblies,size_t count) {
   if(hooked) return;
@@ -30,3 +41,4 @@ void InstallOptional(void** assemblies,size_t count) {
   } catch(const std::exception& e) {Log("[CAMERA-FADE] Unavailable reason=%s resourceModulesPreserved=1",e.what());}
 }
 } // namespace EntryCameraFade
+} // namespace Entry

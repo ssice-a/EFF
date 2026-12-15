@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_string_util.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -16,16 +17,18 @@
 namespace EiemRigProfile {
 
 struct Metrics {
-  double height = 0.0;         // Head-to-root height in meters
-  double hipHeight = 0.0;      // Pelvis/hips-to-root height in meters
+  double height = 0.0;         // Pose-invariant anatomical head-to-sole height in meters
+  double hipHeight = 0.0;      // Pose-invariant pelvis/hip height in meters
   double shoulderWidth = 0.0;  // Distance between left/right upper arms in meters
   double legLength = 0.0;      // Thigh->calf + calf->foot segment length in meters
   std::string code;            // Normalized character code (e.g. "endminf" or "chr_0003_endminf")
+  std::string bodyType;        // Logical-path body type (e.g. "girl", "lady", "loli", "tallmale", "boy", "panda")
   std::string authorId;        // Standalone author prefab ID (empty for game characters)
   bool valid = false;
 
   bool operator==(const Metrics& other) const noexcept {
-    return valid == other.valid && code == other.code && authorId == other.authorId &&
+    return valid == other.valid && code == other.code && bodyType == other.bodyType &&
+           authorId == other.authorId &&
            std::fabs(height - other.height) <= 1e-4 &&
            std::fabs(hipHeight - other.hipHeight) <= 1e-4 &&
            std::fabs(shoulderWidth - other.shoulderWidth) <= 1e-4 &&
@@ -35,29 +38,15 @@ struct Metrics {
 };
 
 inline std::string NormalizeKey(std::string value) {
-  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-    return (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
-  });
-  return value;
+  return EiemStringUtil::LowerAscii(value);
 }
 
 inline std::string ShortCharacter(const std::string& value) {
-  if (value.size() > 9 && value.rfind("chr_", 0) == 0 && value[8] == '_' &&
-      std::all_of(value.begin() + 4, value.begin() + 8, [](unsigned char c) { return c >= '0' && c <= '9'; })) {
-    return value.substr(9);
-  }
-  return value;
+  return EiemStringUtil::ShortCharacterCode(value);
 }
 
 inline bool CharacterCodeEquals(const std::string& actual, const std::string& expected) {
-  if (actual.empty() && expected.empty()) return true;
-  if (actual.empty() || expected.empty()) return false;
-  const auto a = NormalizeKey(actual);
-  const auto b = NormalizeKey(expected);
-  if (a == b) return true;
-  const auto sa = ShortCharacter(a);
-  const auto sb = ShortCharacter(b);
-  return sa == b || a == sb || sa == sb;
+  return EiemStringUtil::CharacterCodeEquals(actual, expected);
 }
 
 struct Condition {
@@ -70,6 +59,7 @@ struct Condition {
     FieldShoulderWidth,
     FieldLegLength,
     FieldCode,
+    FieldBodyType,
     FieldAuthorId,
     Not,
     Neg,
@@ -96,7 +86,7 @@ struct Condition {
   std::shared_ptr<const Condition> right;
 
   bool IsString() const noexcept {
-    return op == Op::StrLit || op == Op::FieldCode || op == Op::FieldAuthorId;
+    return op == Op::StrLit || op == Op::FieldCode || op == Op::FieldBodyType || op == Op::FieldAuthorId;
   }
   bool IsNumeric() const noexcept {
     switch (op) {
@@ -155,6 +145,7 @@ struct Condition {
     switch (op) {
       case Op::StrLit: return strVal;
       case Op::FieldCode: return m.code;
+      case Op::FieldBodyType: return m.bodyType;
       case Op::FieldAuthorId: return m.authorId;
       default: return empty;
     }
@@ -178,6 +169,8 @@ struct Condition {
         const auto& sa = left->EvalString(m);
         const auto& sb = right->EvalString(m);
         if (left->op == Op::FieldCode || right->op == Op::FieldCode) return CharacterCodeEquals(sa, sb);
+        if (left->op == Op::FieldBodyType || right->op == Op::FieldBodyType)
+          return NormalizeKey(sa) == NormalizeKey(sb);
         return sa == sb;
       }
       case Op::NeStr: {
@@ -185,6 +178,8 @@ struct Condition {
         const auto& sa = left->EvalString(m);
         const auto& sb = right->EvalString(m);
         if (left->op == Op::FieldCode || right->op == Op::FieldCode) return !CharacterCodeEquals(sa, sb);
+        if (left->op == Op::FieldBodyType || right->op == Op::FieldBodyType)
+          return NormalizeKey(sa) != NormalizeKey(sb);
         return sa != sb;
       }
       default:
@@ -403,6 +398,7 @@ class Parser {
       if (token == "actor.shoulder_width") return Make(Condition::Op::FieldShoulderWidth);
       if (token == "actor.leg_length") return Make(Condition::Op::FieldLegLength);
       if (token == "actor.code") return Make(Condition::Op::FieldCode);
+      if (token == "actor.body_type" || token == "body_type") return Make(Condition::Op::FieldBodyType);
       if (token == "actor.author_id") return Make(Condition::Op::FieldAuthorId);
       throw std::runtime_error("unknown RigProfile identifier: " + token);
     }
@@ -558,13 +554,51 @@ inline Metrics ComputeMetricsFromBones(
     if (sw > 0.05 && sw < 2.0) m.shoulderWidth = sw;
   }
 
-  if (hasLm(Detail::Landmark::Pelvis)) {
+  // Determine whether the character is currently standing grounded and upright vs jumping/crouching/sitting.
+  // Standing uses exact pelvis/head elevation (millimeter-accurate); mid-action poses fall back to
+  // pose-invariant 3D segment length (legLength + pelvis->thigh offset + Dist3(Pelvis, Head) + ankle)
+  // so jumping or crouching mid-combat never skews height or flips RigProfile!
+  double minFootY = 1e9;
+  if (hasLm(Detail::Landmark::FootL)) minFootY = (std::min)(minFootY, double(posLm(Detail::Landmark::FootL)[1]) - double(rootPos[1]));
+  if (hasLm(Detail::Landmark::FootR)) minFootY = (std::min)(minFootY, double(posLm(Detail::Landmark::FootR)[1]) - double(rootPos[1]));
+  const bool feetGrounded = (minFootY >= 0.02 && minFootY <= 0.16);
+  const double footAnkleH = feetGrounded ? minFootY : 0.075;
+
+  bool legsStraight = false;
+  if (m.legLength > 0.0) {
+    double maxLegDrop = 0.0;
+    if (hasLm(Detail::Landmark::ThighL) && hasLm(Detail::Landmark::FootL))
+      maxLegDrop = (std::max)(maxLegDrop, double(posLm(Detail::Landmark::ThighL)[1]) - double(posLm(Detail::Landmark::FootL)[1]));
+    if (hasLm(Detail::Landmark::ThighR) && hasLm(Detail::Landmark::FootR))
+      maxLegDrop = (std::max)(maxLegDrop, double(posLm(Detail::Landmark::ThighR)[1]) - double(posLm(Detail::Landmark::FootR)[1]));
+    legsStraight = (maxLegDrop >= 0.90 * m.legLength);
+  }
+  bool torsoUpright = true;
+  double torsoLen = 0.0;
+  if (hasLm(Detail::Landmark::Pelvis) && hasLm(Detail::Landmark::Head)) {
+    torsoLen = Detail::Dist3(posLm(Detail::Landmark::Pelvis), posLm(Detail::Landmark::Head));
+    const double torsoY = double(posLm(Detail::Landmark::Head)[1]) - double(posLm(Detail::Landmark::Pelvis)[1]);
+    torsoUpright = (torsoLen <= 1e-4) || (torsoY >= 0.88 * torsoLen);
+  }
+  const bool standingPose = feetGrounded && legsStraight && torsoUpright;
+
+  if (standingPose && hasLm(Detail::Landmark::Pelvis)) {
+    const double hy = double(posLm(Detail::Landmark::Pelvis)[1]) - double(rootPos[1]);
+    if (hy > 0.1 && hy < 3.0) m.hipHeight = hy;
+  } else if (m.legLength > 0.0) {
+    m.hipHeight = m.legLength + 0.04 + footAnkleH;
+  } else if (hasLm(Detail::Landmark::Pelvis)) {
     const double hy = double(posLm(Detail::Landmark::Pelvis)[1]) - double(rootPos[1]);
     if (hy > 0.1 && hy < 3.0) m.hipHeight = hy;
   }
-  if (m.hipHeight <= 0.0 && m.legLength > 0.0) m.hipHeight = m.legLength;
 
-  if (hasLm(Detail::Landmark::Head)) {
+  if (standingPose && hasLm(Detail::Landmark::Head)) {
+    const double h = double(posLm(Detail::Landmark::Head)[1]) - double(rootPos[1]);
+    if (h > 0.2 && h < 4.0) m.height = h;
+  } else if (m.legLength > 0.0 && torsoLen > 0.0) {
+    const double h = m.legLength + 0.04 + torsoLen + footAnkleH;
+    if (h > 0.2 && h < 4.0) m.height = h;
+  } else if (hasLm(Detail::Landmark::Head)) {
     const double h = double(posLm(Detail::Landmark::Head)[1]) - double(rootPos[1]);
     if (h > 0.2 && h < 4.0) m.height = h;
   }

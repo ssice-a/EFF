@@ -122,16 +122,59 @@ void TestCameraCore() {
   Check(Near(p01.fov, 30.0), "smooth camera interp fov");
   Check(p01.hasNear && Near(p01.nearClip, 0.1), "smooth camera interp near");
 
-  // Midpoint between frame 1 and 2 (phase = 1.5 / 3) MUST hold frame 1 (no smear!).
+  // Midpoint between frame 1 and 2 (phase = 1.5 / 3) MUST hold frame 1 (no smear!) and NOT yet flag landing cut.
   const auto pCut = Sample(tr, fovs, &nears, cuts, 1.5 / 3.0);
   Check(Near(pCut.position[0], 2.0), "cut frame holds pre-cut x");
   Check(Near(pCut.fov, 30.0), "cut frame holds pre-cut fov");
   Check(Near(pCut.nearClip, 0.1), "cut frame holds pre-cut near");
+  Check(!pCut.cut, "pre-cut hold segment must not prematurely flag landing cut");
 
-  // At frame 2 (phase = 2.0 / 3), snaps cleanly to post-cut pose.
+  // At frame 2 (phase = 2.0 / 3), snaps cleanly to post-cut pose AND flags cut=true on landing segment.
   const auto p2 = Sample(tr, fovs, &nears, cuts, 2.0 / 3.0);
   Check(Near(p2.position[0], 100.0), "post-cut x");
   Check(Near(p2.fov, 60.0), "post-cut fov");
+  Check(p2.cut && p2.segmentIndex == 2, "post-cut landing segment flags cut=true");
+
+  // Native VMD CurveData hard-cut landing check: [f=0, f=10 (cut), f=11, f=30]
+  {
+    CurveData curve;
+    curve.fps = 30.f;
+    curve.scale = 0.08f;
+    curve.startFrame = 0.f;
+    curve.endFrame = 30.f;
+    std::array<uint8_t, 24> linBz{};
+    for (int ch = 0; ch < 6; ++ch) {
+      linBz[ch * 4 + 0] = 20; linBz[ch * 4 + 1] = 107;
+      linBz[ch * 4 + 2] = 20; linBz[ch * 4 + 3] = 107;
+    }
+    curve.keys = {
+        {0.f,  {0.f, 10.f, 0.f},  {0.f, 0.f, 0.f}, -40.f, 30.f, linBz, 0},
+        {10.f, {0.f, 10.f, 0.f},  {0.f, 0.f, 0.f}, -40.f, 30.f, linBz, 2},
+        {11.f, {20.f, 15.f, 0.f}, {0.f, 0.f, 0.f}, -20.f, 50.f, linBz, 0},
+        {30.f, {20.f, 15.f, 0.f}, {0.f, 0.f, 0.f}, -20.f, 50.f, linBz, 0},
+    };
+    ValidateCurve(curve);
+    const auto hold = SampleCurve(curve, 10.3 / 30.0);
+    Check(Near(hold.fov, 30.0) && !hold.cut && hold.segmentIndex == 1, "curve cut hold keeps old shot");
+    const auto land = SampleCurve(curve, 11.25 / 30.0);
+    Check(Near(land.fov, 50.0) && land.cut && land.segmentIndex == 2, "curve cut landing fires at 11.25");
+  }
+
+  // SampleCameraOverlay must wrap time modulo clip.duration when clip.loop == true.
+  {
+    EiemDirectory::ShapeAnimation loopCam;
+    loopCam.id = "LoopCam";
+    loopCam.duration = 1.0;
+    loopCam.loop = true;
+    loopCam.camera = Track{};
+    loopCam.camera->transforms = tr;
+    loopCam.camera->fovs = fovs;
+    loopCam.camera->cutFrames = cuts;
+    EiemShapeAnimation::Player player;
+    const auto wrapped = player.SampleCameraOverlay(loopCam, 1.5 / 3.0 + 2.0, 1, "Stage");
+    Check(wrapped.has_value() && Near(wrapped->timeSec, 0.5, 1e-4) && Near(wrapped->pose.position[0], 2.0, 1e-3),
+          "SampleCameraOverlay wraps looping clip time instead of clamping at end");
+  }
 
   // World compose with 90 deg Y anchor rotation and 1.2 height scale.
   const std::array<float, 3> anchorPos{10.f, 2.f, 5.f};
@@ -228,6 +271,39 @@ void TestAudioCore() {
     Check(waitFor(ended), "replayed audio did not finish");
   }
   std::filesystem::remove(path);
+
+  // Verify sub-quantum smooth monotonic clock interpolation at ~120Hz (no stuck duplicate frames or backward ticks).
+  const auto smoothPath = std::filesystem::temp_directory_path() /
+      ("eff-audio-smooth-" + std::to_string(GetCurrentProcessId()) + ".wav");
+  const auto smoothWav = MakeWav(48000, 2, 16, false, 24000);  // 0.5s
+  {
+    std::ofstream f(smoothPath, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(smoothWav.data()), std::streamsize(smoothWav.size()));
+    Check(bool(f), "write smooth audio fixture");
+  }
+  {
+    Player smooth;
+    smooth.Start(smoothPath, 0, 0, false, 1, 0);
+    double prev = -1.0;
+    int samples = 0, strictAdvances = 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (std::chrono::steady_clock::now() < until && samples < 25) {
+      double t = 0.0;
+      if (smooth.QueryMediaTime(t)) {
+        if (prev >= 0.0) {
+          Check(t + 1e-9 >= prev, "smooth audio clock stepped backward");
+          if (t > prev + 1e-5) ++strictAdvances;
+        }
+        prev = t;
+        ++samples;
+      }
+      Sleep(8);
+    }
+    smooth.Stop();
+    Check(samples >= 10 && strictAdvances >= 8,
+          "smooth audio clock stalled on duplicate quantums instead of interpolating");
+  }
+  std::filesystem::remove(smoothPath);
 
   Player player;
   Check(player.WorkerExited(), "idle audio player reported a live worker");
@@ -955,6 +1031,86 @@ void TestStage345MultiActorLazyAndPrefabs() {
   Check(player.ActiveStageTimeline(pkg, "StageMain").empty(), "StageMain stopped");
   Check(player.LoadedSampleCount() == 0 && catalog.OpenAnimationSamples() == 0, "StopStage released all .effanim leases");
 
+  // Verify script_version=3 generic Stage placement/gizmo fields & Action primitives!
+  {
+    const auto gDir = tempRoot / "generic_gizmo_actions";
+    std::filesystem::create_directories(gDir / "assets");
+    writeScalarAnim("generic_gizmo_actions/assets/clip.effanim", 0.f, 1.f);
+    const std::string gIni =
+        "[Mod]\nformat=3\nid=GenericGizmoTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+        "[Constants]\npersist $s=1\npersist $v=0\n"
+        "[ParameterV]\nvariable=$v\ntype=float\ndefault=0\nmin=0\nmax=1\n"
+        "[ResourceS]\ntype=animation-samples\npath=assets/clip.effanim\n"
+        "[AnimationSolo]\nduration=4.0\nspeed_variable=$s\nspeed=1\nloop=1\nautoplay=0\nsamples=ResourceS\ntrack.0=$v\n"
+        "[ActorSlotSolo]\nlabel=Lead\ndefault=game:chr_0003_endminf\n"
+        "[StageAuto]\nmode=free\nslots=ActorSlotSolo\ngizmo=true\ngizmo_axes=true\nauto_gizmo=auto\nplacement_preview=auto\nground_snap=true\n"
+        "[StagePreview]\nmode=free\nslots=ActorSlotSolo\ngizmo=true\ngizmo_axes=true\nauto_gizmo=true\nplacement_preview=true\n"
+        "[StageNoAxes]\nmode=free\nslots=ActorSlotSolo\ngizmo=true\ngizmo_axes=false\nauto_gizmo=true\nplacement_preview=false\n"
+        "[ActorPoolTest]\nscope=global\nprefer=game:chr_0003_endminf,game:chr_0016_laevat\nexclude=endminm,chr_0002\npriority=10\n"
+        "[TimelineSolo]\nstage=StageAuto\nslot.ActorSlotSolo=Solo\nloop=1\n"
+        "[ContactChestTest]\nsource_slot=ActorSlotSolo\neffector=Bip001_R_Hand\ntarget_slot=ActorSlotSolo\ntarget_anchor=chest\ntimelines=TimelineSolo\nstages=StageAuto\n"
+        "[ActionPlace]\ncode=place TimelineSolo\n"
+        "[ActionGizmo]\ncode=gizmo StageAuto\n"
+        "[ActionConfirm]\ncode=confirm_placement StageAuto\n"
+        "[ActionSnap]\ncode=snap_ground StageAuto\n"
+        "[RuleActiveConfirm]\non=key.press(END)\ndo=confirm_placement active\n"
+        "[RuleActiveToggle]\non=key.press(HOME)\ndo=toggle_play active\n"
+        "[RuleActivePrev]\non=key.press(PAGEUP)\ndo=prev_action active\n"
+        "[RuleActiveNext]\non=key.press(PAGEDOWN)\ndo=next_action active\n";
+    {
+      std::ofstream f(gDir / "mod.ini", std::ios::binary);
+      f.write(gIni.data(), std::streamsize(gIni.size()));
+    }
+    EiemDemandAuthorResources::Catalog gCat(gDir);
+    Check(gCat.Directory().runtime.program != nullptr, "generic gizmo INI compiled");
+    const auto& gp = *gCat.Directory().runtime.program;
+    const auto& stAuto = gp.stages.at("StageAuto");
+    Check(stAuto.gizmo && stAuto.gizmoAxes && stAuto.groundSnap, "StageAuto gizmo/axes/ground_snap parsed");
+    Check(stAuto.EffectiveAutoGizmo(false) && !stAuto.EffectivePlacementPreview(false),
+          "StageAuto auto_gizmo defaults true and placement_preview defaults false (play immediately) in Free mode");
+    Check(!stAuto.EffectiveAutoGizmo(true) && !stAuto.EffectivePlacementPreview(true),
+          "StageAuto auto_gizmo & placement_preview default false in Replace mode");
+    const auto& stPrev = gp.stages.at("StagePreview");
+    Check(stPrev.EffectiveAutoGizmo(false) && stPrev.EffectivePlacementPreview(false),
+          "StagePreview explicit placement_preview=true respected");
+    const auto& stNoAxes = gp.stages.at("StageNoAxes");
+    Check(!stNoAxes.gizmoAxes && stNoAxes.EffectiveAutoGizmo(false) && !stNoAxes.EffectivePlacementPreview(false),
+          "StageNoAxes explicit gizmo_axes=false / placement_preview=false respected");
+    Check(gp.actorPools.size() == 1 && gp.actorPools[0].global &&
+          gp.actorPools[0].prefer.size() == 2 && gp.actorPools[0].exclude.size() == 2,
+          "ActorPoolTest parsed global prefer & exclude");
+    Check(gp.contacts.size() == 1 &&
+          gp.contacts[0].targetAnchor == EiemControlProgram::Program::ContactRule::AnchorKind::Chest &&
+          gp.contacts[0].timelines.count("TimelineSolo") == 1 &&
+          gp.contacts[0].stages.count("StageAuto") == 1,
+          "ContactChestTest parsed chest anchor + timelines/stages scope");
+    const auto& gd = gCat.Directory().runtime.defaults;
+    auto ePlace = EiemControlProgram::Execute(gp, "ActionPlace", gd, 0.0);
+    auto eGizmo = EiemControlProgram::Execute(gp, "ActionGizmo", gd, 0.0);
+    auto eConf = EiemControlProgram::Execute(gp, "ActionConfirm", gd, 0.0);
+    auto eSnap = EiemControlProgram::Execute(gp, "ActionSnap", gd, 0.0);
+    auto eActConf = EiemControlProgram::Execute(gp, "RuleActiveConfirm", gd, 0.0);
+    auto eActTog = EiemControlProgram::Execute(gp, "RuleActiveToggle", gd, 0.0);
+    auto eActPrev = EiemControlProgram::Execute(gp, "RuleActivePrev", gd, 0.0);
+    auto eActNext = EiemControlProgram::Execute(gp, "RuleActiveNext", gd, 0.0);
+    Check(ePlace.commands.size() == 1 && ePlace.commands[0].first == EiemControlProgram::Instruction::Place && ePlace.commands[0].second == "TimelineSolo",
+          "ActionPlace emits Place TimelineSolo");
+    Check(eGizmo.commands.size() == 1 && eGizmo.commands[0].first == EiemControlProgram::Instruction::Gizmo && eGizmo.commands[0].second == "StageAuto",
+          "ActionGizmo emits Gizmo StageAuto");
+    Check(eConf.commands.size() == 1 && eConf.commands[0].first == EiemControlProgram::Instruction::ConfirmPlacement && eConf.commands[0].second == "StageAuto",
+          "ActionConfirm emits ConfirmPlacement StageAuto");
+    Check(eSnap.commands.size() == 1 && eSnap.commands[0].first == EiemControlProgram::Instruction::SnapGround && eSnap.commands[0].second == "StageAuto",
+          "ActionSnap emits SnapGround StageAuto");
+    Check(eActConf.commands.size() == 1 && eActConf.commands[0].first == EiemControlProgram::Instruction::ConfirmPlacement && eActConf.commands[0].second == "active",
+          "RuleActiveConfirm emits ConfirmPlacement active");
+    Check(eActTog.commands.size() == 1 && eActTog.commands[0].first == EiemControlProgram::Instruction::TogglePlay && eActTog.commands[0].second == "active",
+          "RuleActiveToggle emits TogglePlay active");
+    Check(eActPrev.commands.size() == 1 && eActPrev.commands[0].first == EiemControlProgram::Instruction::PrevAction && eActPrev.commands[0].second == "active",
+          "RuleActivePrev emits PrevAction active");
+    Check(eActNext.commands.size() == 1 && eActNext.commands[0].first == EiemControlProgram::Instruction::NextAction && eActNext.commands[0].second == "active",
+          "RuleActiveNext emits NextAction active");
+  }
+
   // Verify script_version=2 rejects Stage 3/4/5 sections and actor-prefab.
   auto testReject = [&](const std::string& body, const std::string& label) {
     const auto badDir = tempRoot / ("bad_" + label);
@@ -975,23 +1131,25 @@ void TestStage345MultiActorLazyAndPrefabs() {
   std::filesystem::remove_all(tempRoot, ec);
 }
 
-void TestSkirtCapsuleSolverAndStandaloneIni() {
+void TestGenericChainPoseAndStandaloneIni() {
   // 1. Validate real standalone EFF-Functions/Skirt-Auxiliary and EFF-Functions/MMD-Core INIs.
   const std::filesystem::path effFuncsRoot = std::filesystem::path("examples") / "EFF-Functions";
   if (std::filesystem::exists(effFuncsRoot / "Skirt-Auxiliary" / "mod.ini")) {
     EiemDemandAuthorResources::Catalog skirtCat(effFuncsRoot / "Skirt-Auxiliary");
     const auto& prog = *skirtCat.Directory().runtime.program;
-    Check(prog.globalBonePoses.size() == 1, "Skirt-Auxiliary defines 1 global skirt_capsule rule");
+    Check(prog.colliders.size() == 13, "Skirt-Auxiliary declares 13 body [Collider*] sections in INI");
+    Check(prog.chainDrivers.size() == 2 && prog.chainDrivers.count("ChainDriverLegs") &&
+              prog.chainDrivers.count("ChainDriverArms"),
+          "Skirt-Auxiliary declares 2 [ChainDriver*] sections in INI");
+    Check(prog.globalBonePoses.size() == 5, "Skirt-Auxiliary defines 5 global chain_pose rules");
     const auto& rule = prog.globalBonePoses.front();
-    Check(rule.skirtCapsule.has_value(), "Skirt-Auxiliary rule parsed do=solve skirt_capsule");
-    const auto& sc = *rule.skirtCapsule;
-    Check(sc.chainRootsOnly && sc.chainDepth == 1, "skirt_capsule fixed-root B_0 defaults parsed");
-    Check(sc.followRatio && sc.leadIn && sc.clearanceShift && sc.ringCoupling,
-          "Skirt-Auxiliary gly-style root driver fields parsed");
+    Check(rule.chainPose.has_value(), "Skirt-Auxiliary primary rule parsed do=solve chain_pose");
+    const auto& cp = *rule.chainPose;
+    Check(cp.driverIds.size() == 1 && cp.driverIds[0] == "ChainDriverLegs" && cp.colliderIds.size() == 8 && cp.groundEnabled,
+          "Skirt-Auxiliary primary rule references INI-declared driver & collider groups");
     Check(prog.parameters.count("$skirt_follow_ratio") && prog.parameters.count("$skirt_lead_in") &&
-          prog.parameters.count("$skirt_clearance_shift") && prog.parameters.count("$skirt_ring_coupling"),
-          "Skirt-Auxiliary exposes gly-style root driver parameters in INI");
-    // Verify real Endfield & Mod skirt names match while non-skirt bones are excluded.
+              prog.parameters.count("$skirt_clearance_shift") && prog.parameters.count("$skirt_ring_coupling"),
+          "Skirt-Auxiliary exposes driver tuning parameters in INI");
     for (const char* good : {"l_skirta_01_jnt", "clotch_qunzi_a_01_jnt_l", "clothes_skirt_l_a_01_jnt",
                              "dress_base_front_a_01_jnt", "bl_skirt_01", "starlit_skirt_l_a_01",
                              "qunbai02_01_l_a_01_jnt_ctrl", "yibai02_01_a_01", "eff_kilt_front_outer_aim"}) {
@@ -1011,103 +1169,56 @@ void TestSkirtCapsuleSolverAndStandaloneIni() {
     Check(prog.stages.at("StageSeptet").slots.size() == 7, "StageSeptet has 7 actor slots");
   }
 
-  // 2. Verify gly-style singularity-free fixed-root B_0 skirt driver invariants!
-  using namespace EiemSkirtCapsule;
-  auto makeRoot = [&](Vec3 restPos, Vec3 outward, float frontness, float rightness) {
-    RootSpec s;
-    s.restLocalRot = {0.f, 0.f, 0.f, 1.f};
-    s.restLocalPos = restPos;
-    s.outwardPelvis = NormalizeVec(outward);
-    s.hingeParentLocal = NormalizeVec(Cross(Vec3{0.f, -1.f, 0.f}, s.outwardPelvis));
-    s.outwardParentLocal = s.outwardPelvis;
-    s.upParentLocal = {0.f, 1.f, 0.f};
-    s.frontness = frontness;
-    s.rightness = rightness;
-    s.wL = std::clamp(1.0f - (std::max)(0.f, rightness) * 1.6f, 0.f, 1.f);
-    s.wR = std::clamp(1.0f - (std::max)(0.f, -rightness) * 1.6f, 0.f, 1.f);
-    s.legScale = 1.0f;
-    s.parentPosUnitScale = 1.0f;
-    return s;
+  // 2. Verify generic singularity-free directional lift driver invariants (EiemChainPose).
+  using namespace EiemChainPose;
+  DriverConfig cfg;
+  cfg.gainScale = 1.f;
+  cfg.maxAngleRatio = 1.f;
+  cfg.leadInRampDeg = 16.f;
+  cfg.useDirectionalLift = true;
+  cfg.ringCoupled = true;
+
+  auto makeBind = [&](Vec3 outward, float frontness, float rightness) {
+    ChainDriverBinding b;
+    b.outwardFrame = NormalizeVec(outward);
+    b.hingeParentLocal = NormalizeVec(Cross(Vec3{0.f, -1.f, 0.f}, b.outwardFrame));
+    b.outwardParentLocal = b.outwardFrame;
+    b.upParentLocal = {0.f, 1.f, 0.f};
+    b.frontness = frontness;
+    b.rightness = rightness;
+    b.wL = std::clamp(1.0f - (std::max)(0.f, rightness) * 1.6f, 0.f, 1.f);
+    b.wR = std::clamp(1.0f - (std::max)(0.f, -rightness) * 1.6f, 0.f, 1.f);
+    b.eligible = true;
+    return b;
   };
+  const auto frontBind = makeBind({0.f, 0.f, 1.f}, 1.f, 0.f);
+  const auto backBind = makeBind({0.f, 0.f, -1.f}, -1.f, 0.f);
+  const auto sideBind = makeBind({-1.f, 0.f, 0.f}, 0.f, -1.f);
 
-  const RootSpec frontRoot = makeRoot({-0.09f, 0.0f, 0.08f}, {0.f, 0.f, 1.f}, 1.f, 0.f);
-  const RootSpec backRoot = makeRoot({-0.09f, 0.0f, -0.08f}, {0.f, 0.f, -1.f}, -1.f, 0.f);
-  const RootSpec sideRoot = makeRoot({-0.17f, 0.0f, 0.00f}, {-1.f, 0.f, 0.f}, 0.f, -1.f);
-  const RootSpec frontLeftRoot = makeRoot({-0.14f, 0.0f, 0.06f}, NormalizeVec({-0.707f, 0.f, 0.707f}), 0.707f, -0.707f);
+  ChainParams p;
+  p.driverWeight = 1.12f;
+  p.leadInDeg = 8.f;
+  p.maxAngleDeg = 88.f;
 
-  auto evalChildTip = [](const Quat& rot, const Vec3& pos) {
-    return Add(pos, QuatRotate(rot, {0.f, -0.40f, 0.f}));
-  };
+  DriverFrame restFrame;
+  restFrame.active = true;
+  restFrame.cfg = cfg;
+  Check(ComputeDriverLiftRad(frontBind, restFrame, p) == 0.f, "standing rest produces exact 0-deg lift");
 
-  FrameSpec restFrame;
-  Quat outRot{};
-  Vec3 outPos{};
-  bool moved = false;
-
-  // A) Standing T-Pose: exact 0.0-degree resting puff!
-  const float restAng = ComputeRawRootLiftRad(frontRoot, restFrame);
-  BuildRootPose(frontRoot, restFrame, restAng, outRot, outPos, moved);
-  Check(restAng == 0.f && !moved, "standing T-pose produces exact 0-deg puff on skirt root");
-
-  // B) Left thigh kicks FORWARD 60 deg -> front root lifts cleanly forward (+Z), back stays 0!
-  const float rad60 = 60.f * (kPi / 180.f);
-  FrameSpec fwdFrame = restFrame;
-  fwdFrame.curLThighDir = NormalizeVec({0.f, -std::cos(rad60), std::sin(rad60)});
-  const float frontAng60 = ComputeRawRootLiftRad(frontRoot, fwdFrame);
-  BuildRootPose(frontRoot, fwdFrame, frontAng60, outRot, outPos, moved);
-  const Vec3 frontTipFwd = evalChildTip(outRot, outPos);
-  Check(moved && frontAng60 > 70.f * (kPi / 180.f) && frontTipFwd[2] > frontRoot.restLocalPos[2] + 0.30f,
-        "front skirt root lifts cleanly outward on 60-deg forward kick");
-  Check(ComputeRawRootLiftRad(backRoot, fwdFrame) == 0.f, "back skirt stays exact 0 on forward kick");
-
-  // C) Left thigh kicks BACKWARD 50 deg -> back root lifts cleanly backward (-Z), front stays 0!
-  const float rad50 = 50.f * (kPi / 180.f);
-  FrameSpec backFrame = restFrame;
-  backFrame.curLThighDir = NormalizeVec({0.f, -std::cos(rad50), -std::sin(rad50)});
-  const float backAng50 = ComputeRawRootLiftRad(backRoot, backFrame);
-  BuildRootPose(backRoot, backFrame, backAng50, outRot, outPos, moved);
-  const Vec3 backTip = evalChildTip(outRot, outPos);
-  Check(moved && backAng50 > 55.f * (kPi / 180.f) && backTip[2] < backRoot.restLocalPos[2] - 0.25f,
-        "back skirt root lifts cleanly backward on 50-deg back kick");
-  Check(ComputeRawRootLiftRad(frontRoot, backFrame) == 0.f, "front skirt stays exact 0 on back kick");
-
-  // D) Left thigh splays OUTWARD (-X) 45 deg -> left side root splays cleanly outward (-X)!
-  const float rad45 = 45.f * (kPi / 180.f);
-  FrameSpec sideFrame = restFrame;
-  sideFrame.curLThighDir = NormalizeVec({-std::sin(rad45), -std::cos(rad45), 0.f});
-  const float sideAng45 = ComputeRawRootLiftRad(sideRoot, sideFrame);
-  BuildRootPose(sideRoot, sideFrame, sideAng45, outRot, outPos, moved);
-  const Vec3 sideTip = evalChildTip(outRot, outPos);
-  Check(moved && sideAng45 > 50.f * (kPi / 180.f) && sideTip[0] < sideRoot.restLocalPos[0] - 0.25f,
-        "left side skirt root splays cleanly outward on 45-deg side kick");
-
-  // E) 90-deg horizontal forward squat regression test:
-  //    1) Front panel lifts ~108.8 deg AND applies gly deep-squat waist-root clearance shift;
-  //    2) Side panel MUST stay near 0 deg with ZERO atan2(0,0) flip even under +-0.002 X-wobble!
-  FrameSpec squatFrame = restFrame;
-  squatFrame.curLThighDir = {0.f, 0.f, 1.f};
-  const float frontSquatAng = ComputeRawRootLiftRad(frontRoot, squatFrame);
-  BuildRootPose(frontRoot, squatFrame, frontSquatAng, outRot, outPos, moved);
-  Check(moved && frontSquatAng > 100.f * (kPi / 180.f) && frontSquatAng < 118.f * (kPi / 180.f),
-        "90-deg horizontal squat lifts front root to gly ~109 deg");
-  Check(outPos[2] > frontRoot.restLocalPos[2] + 0.015f && outPos[1] > frontRoot.restLocalPos[1] + 0.005f,
-        "90-deg squat applies gly waist-root outward+upward clearance shift");
-
-  FrameSpec wobblePlus = squatFrame;
-  wobblePlus.curLThighDir = NormalizeVec({+0.002f, +0.001f, 1.f});
-  FrameSpec wobbleMinus = squatFrame;
-  wobbleMinus.curLThighDir = NormalizeVec({-0.002f, -0.001f, 1.f});
-  const float sideWobblePlus = ComputeRawRootLiftRad(sideRoot, wobblePlus);
-  const float sideWobbleMinus = ComputeRawRootLiftRad(sideRoot, wobbleMinus);
-  Check(sideWobblePlus < 0.05f && sideWobbleMinus < 0.05f && std::fabs(sideWobblePlus - sideWobbleMinus) < 0.05f,
-        "side skirt panel has ZERO atan2(0,0) discontinuity flip during 90-deg horizontal squat");
-
-  // F) Diagonal front-left panel gets smooth cos(45) projection & scalar ring coupling lifts side neighbor!
-  const float flAng = ComputeRawRootLiftRad(frontLeftRoot, squatFrame);
-  Check(flAng > 60.f * (kPi / 180.f) && flAng < frontSquatAng,
-        "front-left diagonal panel receives smooth monotonic lift between front and side");
-  const float coupledSide = (std::max)(sideWobbleMinus, flAng * 0.62f * std::cos(45.f * (kPi / 180.f) * 0.75f));
-  Check(coupledSide > 35.f * (kPi / 180.f), "360-deg scalar ring coupling smoothly bridges front-left to side root");
+  DriverFrame squatFrame = restFrame;
+  squatFrame.curDirL = {0.f, 0.f, 1.f};
+  const float frontSquat = ComputeDriverLiftRad(frontBind, squatFrame, p);
+  Check(frontSquat > 74.f * (kPi / 180.f) && frontSquat < 88.f * (kPi / 180.f),
+        "90-deg horizontal lift stays inside C1 soft-knee below 88 deg");
+  Check(ComputeDriverLiftRad(backBind, squatFrame, p) == 0.f, "opposite side stays 0 on forward lift");
+  DriverFrame wobblePlus = squatFrame;
+  wobblePlus.curDirL = NormalizeVec({+0.002f, +0.001f, 1.f});
+  DriverFrame wobbleMinus = squatFrame;
+  wobbleMinus.curDirL = NormalizeVec({-0.002f, -0.001f, 1.f});
+  const float sidePlus = ComputeDriverLiftRad(sideBind, wobblePlus, p);
+  const float sideMinus = ComputeDriverLiftRad(sideBind, wobbleMinus, p);
+  Check(sidePlus < 0.05f && sideMinus < 0.05f && std::fabs(sidePlus - sideMinus) < 0.05f,
+        "side panel has ZERO atan2(0,0) flip near horizontal 90-deg lift");
 }
 }  // namespace
 
@@ -1122,8 +1233,8 @@ int main() {
     TestContactIkAndOverlayMath();
     TestStageConditionAndRules();
     TestStage345MultiActorLazyAndPrefabs();
-    TestSkirtCapsuleSolverAndStandaloneIni();
-    std::cout << "PASS camera_audio_v3_smoke: Stages 1-5 + SkirtCapsule 3D geometric solver + standalone EFF-Functions INIs\n";
+    TestGenericChainPoseAndStandaloneIni();
+    std::cout << "PASS camera_audio_v3_smoke: Stages 1-5 + generic INI-driven chain_pose + standalone EFF-Functions INIs\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

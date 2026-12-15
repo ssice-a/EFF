@@ -1,0 +1,2398 @@
+#pragma once
+namespace Entry {
+// Included inside namespace Entry right after eiem_entry_unity_api.h and before
+// eiem_entry_runtime_shapes.h / eiem_entry_material_animation.h / eiem_entry_character_surface.h.
+//
+// Single per-Renderer hardware arbitrator (`RendererCompositor`):
+// - Owns ALL 7 Unity Renderer hook families (8 native addresses):
+//   1. Renderer::set_enabled
+//   2. Renderer::get_enabled
+//   3. Renderer::SetMaterial & Renderer::SetMaterialArray
+//   4. Renderer::Internal_SetPropertyBlockMaterialIndex
+//   5. Renderer::Internal_SetPropertyBlock
+//   6. Renderer::Internal_GetPropertyBlockMaterialIndex
+//   7. Renderer::SetCustomPerDrawData_Injected (+ GetCustomPerDrawData_Injected)
+// - Composes Layer 0 (RuntimeShapes) + Layer 1 (RuntimeCharacterSurface) + Layer 2 (RuntimeMaterials)
+//   using pure EiemRender::Compose* functions into at most ONE cloned Material and ONE working MPB.
+// - Strict map membership invariant: untouched scene renderers NEVER enter `records`.
+
+namespace RuntimeShapes {
+bool IsCaptureScopeActive() noexcept;
+bool IsVisibilityRuntimeEnabled() noexcept;
+bool OwnsMeshForCompositor(void* renderer, void* trackedMesh);
+void OnNativeEnabledChanged(void* renderer, bool nativeReq) noexcept;
+void OnExternalSlotChanged(void* renderer) noexcept;
+}
+namespace RuntimeMaterials {
+void OnExternalSlotReplaced(void* renderer) noexcept;
+}
+namespace RuntimeCharacterSurface {
+void OnMaterialsChanged(void* renderer) noexcept;
+void OnBaseMaterialChanged(void* renderer, void* baseMaterial) noexcept;
+}
+
+namespace RendererCompositor {
+
+using UnityApi::Ref;
+using UnityApi::Call;
+using UnityApi::Scalar;
+using EiemRender::DirtyBits;
+using EiemRender::VecPropOverride;
+using EiemRender::PerDrawPatch;
+
+constexpr int kAuthoredSlot = 0;
+
+struct alignas(16) PerDraw : std::array<uint32_t, 4> {
+  bool operator==(const PerDraw& other) const noexcept {
+    using Words = std::array<uint32_t, 4>;
+    return static_cast<const Words&>(*this) == static_cast<const Words&>(other);
+  }
+};
+static_assert(sizeof(PerDraw) == 16);
+
+inline EiemRender::HandleId ToHandle(void* p) noexcept {
+  return static_cast<EiemRender::HandleId>(reinterpret_cast<uintptr_t>(p));
+}
+inline void* FromHandle(EiemRender::HandleId h) noexcept {
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(h));
+}
+
+struct NativeBaseline {
+  bool enabled = true;
+  bool enabledCaptured = false;
+
+  Ref slot0Material;                 // Strong Ref to game's unwrapped slot-0 Material (heals dead pooled handles)
+  Ref slot0Shader;                   // Weak Ref to slot0Material's Shader
+  std::string slot0ShaderName;
+  bool externalMaterialOverride = false;
+
+  Ref block;                         // Strong Ref to native slot-0 MaterialPropertyBlock (allocated lazily)
+  bool blockEmpty = true;            // True if native slot-0 MPB was empty (global MPB is baseline)
+  bool blockCaptured = false;
+
+  uint32_t perDrawWord = 0;
+  bool perDrawCaptured = false;
+};
+
+// Layer 0 (Lowest): MaterialSwitch / LazyMaterial + RuntimeShapes part visibility
+struct SwitchAndPartLayer {
+  bool active = false;
+  Ref originalMaterial;              // Original pre-switch slot-0 Material (for external override detection)
+  Ref switchMaterial;                // Strong/weak Ref to SwitchMaterial asset replacing slot-0 base
+  Ref switchShader;                  // Weak Ref to switchMaterial's Shader
+  std::string switchShaderName;
+  bool hasSwitchCapability = false;
+  bool isOutgoingClone = false;
+  bool outgoingDesired = false;
+
+  bool tracksVisibility = false;
+  bool preReadyBypass = false;
+  bool authorVisible = true;
+  bool animationCompanion = false;
+  bool animationVisible = false;
+  bool retiredCompanionHold = false;
+  Ref trackedMesh;                   // Weak Ref for OwnsMesh()
+};
+
+// Layer 1 (Middle): RuntimeCharacterSurface / RendererRule (+ legacy characterSurface)
+struct SurfaceLayer {
+  bool active = false;
+  bool dynamicProps = false;         // True if floats/vecs come from per-frame dynamic rules -> route to MPB, not pooled clone
+  PerDrawPatch perDraw{};
+  std::string shaderName;
+  Ref resolvedShader;                // Weak Ref (null if pending shader discovery or no shader swap)
+  EiemRender::FloatPropList floats;
+  EiemRender::VecPropList vecs;
+  EiemRender::KeywordList keywords;
+  std::optional<bool> visible;
+
+  bool HasCloneNeed() const noexcept {
+    return !keywords.empty() || resolvedShader.Get() != nullptr;
+  }
+  bool HasBlockNeed() const noexcept {
+    return !floats.empty() || !vecs.empty();
+  }
+  bool Empty() const noexcept {
+    return perDraw.mask == 0 && shaderName.empty() && !resolvedShader.handle &&
+           floats.empty() && vecs.empty() && keywords.empty() && !visible.has_value();
+  }
+};
+
+// Layer 2 (Highest): RuntimeMaterials (authored material tracks + Dissolve)
+struct MaterialAnimLayer {
+  bool active = false;
+  Ref expectedSourceMaterial;        // Unwrapped base material expected by Layer 2
+  EiemRender::FloatPropList animFloats;
+  EiemRender::VecPropList animVecs;
+
+  bool hasDissolve = false;
+  bool dissolveWaitingForMask = false;
+  bool dissolveRequiresBaseShader = false;
+  std::optional<bool> dissolveVisible;
+  std::string dissolveKeyword;
+  EiemRender::FloatPropList dissolveFloats;
+  EiemRender::VecPropList dissolveVecs;
+  int dissolveTexId = 0;
+  Ref dissolveTexture;
+
+  bool Empty() const noexcept {
+    return animFloats.empty() && animVecs.empty() && !hasDissolve && !dissolveVisible.has_value();
+  }
+};
+
+struct PooledCloneKey {
+  void* baseMat = nullptr;
+  void* shader = nullptr;
+  EiemRender::KeywordList keywords;
+  EiemRender::FloatPropList floats;
+  EiemRender::VecPropList vecs;
+  bool operator==(const PooledCloneKey& o) const noexcept {
+    return baseMat == o.baseMat && shader == o.shader &&
+           keywords == o.keywords && floats == o.floats && vecs == o.vecs;
+  }
+  bool operator<(const PooledCloneKey& o) const noexcept {
+    if (baseMat != o.baseMat) return baseMat < o.baseMat;
+    if (shader != o.shader) return shader < o.shader;
+    if (keywords != o.keywords) return keywords < o.keywords;
+    if (floats != o.floats) return floats < o.floats;
+    return vecs < o.vecs;
+  }
+};
+struct PooledCloneEntry {
+  Ref clonedMat;
+  Ref baseMat;
+  Ref shader;
+  uint32_t refCount = 0;
+};
+
+// Single applied hardware mirror (enables exact diffing, max 1 clone + 1 workBlock per renderer)
+struct AppliedHardwareState {
+  bool enabledWritten = false;
+  bool appliedEnabled = true;
+  bool suppressed = false;
+
+  Ref baseMaterial;                  // Unwrapped base Material that clonedMaterial was instantiated from
+  Ref clonedMaterial;                // Private or pooled Material clone (HideFlags.DontUnloadUnusedAsset)
+  bool usingPooledClone = false;
+  bool pooledBakedLayer1Props = false;
+  PooledCloneKey pooledKey{};
+  std::shared_ptr<PooledCloneEntry> pooledEntry;
+  Ref appliedShader;                 // Weak Ref to currently set shader on clonedMaterial
+  std::string appliedShaderName;
+  EiemRender::KeywordList appliedKeywords;
+  std::map<std::string, bool> originalKeywords;
+  bool cloneHasDirectPropWrites = false;
+  bool layer2PropSetShrank = false;
+  bool dissolveJustEnded = false;
+  std::vector<int> appliedDirectFloatIds;
+  std::vector<int> appliedDirectVecIds;
+  int appliedDirectTexId = 0;
+
+  Ref workBlock;                     // SINGLE working MaterialPropertyBlock (allocated lazily)
+  bool blockInstalled = false;
+  EiemRender::ComposedProps appliedBlock;
+
+  PerDrawPatch appliedPerDraw{};
+};
+
+struct RendererRecord {
+  Ref renderer;                      // Weak Ref to UnityEngine.Renderer
+  void* rawPtr = nullptr;
+
+  NativeBaseline native;
+  SwitchAndPartLayer layer0;
+  SurfaceLayer layer1;
+  MaterialAnimLayer layer2;
+  AppliedHardwareState hw;
+
+  uint32_t dirty = EiemRender::DirtyNone;
+  bool retiring = false;             // Deferred clone Destroy inside ReleaseScope
+  bool helperInitDetached = false;   // Temporarily detached during EntityRenderHelper.InitAll
+  bool retiredIntentOnly = false;    // Retains ONLY native.enabled + trackedMesh + companion/suppressed
+
+  bool countedVis = false;
+  bool countedMat = false;
+  bool countedBlock = false;
+  bool countedPerDraw = false;
+};
+
+// State storage & O(1) relaxed atomic fast-path guards
+inline std::unordered_map<void*, RendererRecord> records;
+inline std::map<PooledCloneKey, std::shared_ptr<PooledCloneEntry>> pooledClones;
+inline std::vector<void*> perDrawKeys;
+inline std::unordered_map<void*, size_t> perDrawKeyIndex;
+inline Ref scratchProbeBlock;
+inline std::atomic<uint32_t> activeVisCount{0};
+inline std::atomic<uint32_t> activeMatCount{0};
+inline std::atomic<uint32_t> activeBlockCount{0};
+inline std::atomic<uint32_t> activePerDrawCount{0};
+inline std::atomic<bool> watchMaterialChanges{false};
+
+// Hook pointers (pre-hook bypasses owned exclusively by RendererCompositor)
+using EnabledSetterFn = void (*)(void*, bool);
+using EnabledGetterFn = bool (*)(void*);
+using SlotSetterFn    = void (*)(void*, void*, int);
+using GlobalSetterFn  = void (*)(void*, void*);
+using PerDrawReadFn   = void (*)(void*, int, PerDraw*);
+using PerDrawWriteFn  = void (*)(void*, int, const PerDraw*);
+
+inline EnabledSetterFn originalSetEnabled = nullptr;
+inline EnabledGetterFn originalGetEnabled = nullptr;
+inline GlobalSetterFn  originalSetMaterial = nullptr;
+inline GlobalSetterFn  originalSetMaterialArray = nullptr;
+inline SlotSetterFn    originalSetSlot = nullptr;
+inline GlobalSetterFn  originalSetGlobal = nullptr;
+inline SlotSetterFn    originalGetSlot = nullptr;
+inline PerDrawReadFn   readPerDraw = nullptr;
+inline PerDrawWriteFn  originalSetPerDraw = nullptr;
+
+inline bool visibilityHooksEnabled = false;
+inline bool blockHooksEnabled = false;
+#if defined(EIEM_SPLIT_TU_BUILD)
+bool materialHooksEnabled = false;
+#else
+inline bool materialHooksEnabled = false;
+#endif
+inline bool perDrawHooksEnabled = false;
+inline int  perDrawSlot = 0;
+inline int  perDrawComponent = 0;
+
+enum WriteMask : uint32_t {
+  WriteVis          = 1u << 0,
+  WriteMat          = 1u << 1,
+  WriteBlock        = 1u << 2,
+  WritePerDraw      = 1u << 3,
+  InternalReadBlock = 1u << 4,
+};
+inline thread_local uint32_t internalWriteMask = 0;
+inline thread_local unsigned releaseDepth = 0;
+inline thread_local std::vector<void*> releasedRenderers;
+inline thread_local std::vector<Ref> deferredDestroyClones;
+
+struct WriteScope {
+  uint32_t prev;
+  explicit WriteScope(uint32_t bits) noexcept : prev(internalWriteMask) { internalWriteMask |= bits; }
+  ~WriteScope() noexcept { internalWriteMask = prev; }
+  WriteScope(const WriteScope&) = delete;
+  WriteScope& operator=(const WriteScope&) = delete;
+};
+
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+bool Empty() noexcept { return records.empty(); }
+
+inline void SyncCounter(bool& flag, bool want, std::atomic<uint32_t>& counter) noexcept {
+  if (flag == want) return;
+  flag = want;
+  if (want) counter.fetch_add(1, std::memory_order_relaxed);
+  else counter.fetch_sub(1, std::memory_order_relaxed);
+}
+
+inline void SyncPerDrawKey(void* r, bool want) noexcept {
+  if (!r) return;
+  auto it = perDrawKeyIndex.find(r);
+  if (want) {
+    if (it != perDrawKeyIndex.end()) return;
+    perDrawKeyIndex.emplace(r, perDrawKeys.size());
+    perDrawKeys.push_back(r);
+  } else {
+    if (it == perDrawKeyIndex.end()) return;
+    const size_t idx = it->second;
+    const size_t last = perDrawKeys.size() - 1;
+    if (idx != last) {
+      void* moved = perDrawKeys[last];
+      perDrawKeys[idx] = moved;
+      perDrawKeyIndex[moved] = idx;
+    }
+    perDrawKeys.pop_back();
+    perDrawKeyIndex.erase(it);
+  }
+}
+
+inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
+  const bool wantVis = (rec.layer0.active && (rec.layer0.tracksVisibility || rec.layer0.isOutgoingClone)) ||
+                       rec.layer1.visible.has_value() ||
+                       rec.layer2.dissolveVisible.has_value() ||
+                       rec.retiredIntentOnly ||
+                       rec.hw.suppressed;
+  const bool wantMat = rec.layer0.hasSwitchCapability ||
+                       rec.layer0.switchMaterial.Get() != nullptr ||
+                       rec.layer1.HasCloneNeed() ||
+                       rec.layer2.active ||
+                       rec.hw.clonedMaterial.Get() != nullptr;
+  const bool wantBlock = rec.hw.blockInstalled;
+  const bool wantPerDraw = rec.hw.appliedPerDraw.mask != 0;
+  const bool wasDetachable = rec.countedMat || rec.countedBlock;
+  SyncCounter(rec.countedVis, wantVis, activeVisCount);
+  SyncCounter(rec.countedMat, wantMat, activeMatCount);
+  SyncCounter(rec.countedBlock, wantBlock, activeBlockCount);
+  SyncCounter(rec.countedPerDraw, wantPerDraw, activePerDrawCount);
+  SyncPerDrawKey(rec.rawPtr, wantPerDraw);
+  if (!wasDetachable && (wantMat || wantBlock)) {
+    UnityApi::MarkDetachableHelperComponent(rec.rawPtr);
+  }
+}
+
+inline void ClearRecordCounters(RendererRecord& rec) noexcept {
+  SyncCounter(rec.countedVis, false, activeVisCount);
+  SyncCounter(rec.countedMat, false, activeMatCount);
+  SyncCounter(rec.countedBlock, false, activeBlockCount);
+  SyncCounter(rec.countedPerDraw, false, activePerDrawCount);
+  SyncPerDrawKey(rec.rawPtr, false);
+}
+
+inline bool RecordCanErase(const RendererRecord& rec) noexcept {
+  return !rec.layer0.active && !rec.layer1.active && !rec.layer2.active &&
+         !rec.retiredIntentOnly && !rec.retiring && !rec.helperInitDetached &&
+         !rec.hw.clonedMaterial.Get() && !rec.hw.blockInstalled &&
+         rec.hw.appliedPerDraw.mask == 0 && !rec.hw.suppressed;
+}
+
+inline void MaybeEraseRecord(void* r) noexcept {
+  auto it = records.find(r);
+  if (it == records.end()) return;
+  UpdateRecordCounters(it->second);
+  if (RecordCanErase(it->second)) {
+    ClearRecordCounters(it->second);
+    records.erase(it);
+  }
+}
+
+inline RendererRecord* FindRecord(void* r) noexcept {
+  if (!r) return nullptr;
+  auto it = records.find(r);
+  if (it == records.end()) return nullptr;
+  if (it->second.renderer.Get() != r) return nullptr;
+  return &it->second;
+}
+
+inline void ReleaseRecordClone(RendererRecord& rec, bool deferInRelease) noexcept;
+
+inline RendererRecord& GetOrCreateRecord(void* r) {
+  auto it = records.find(r);
+  if (it != records.end()) {
+    if (it->second.renderer.Get() == r) return it->second;
+    ReleaseRecordClone(it->second, true);
+    ClearRecordCounters(it->second);
+    records.erase(it);
+  }
+  RendererRecord rec;
+  rec.renderer = Ref::Make(r, true);
+  rec.rawPtr = r;
+  UnityApi::MarkEngagedComponent(r);
+  return records.emplace(r, std::move(rec)).first->second;
+}
+
+// ---- Low-level Unity Hardware Helpers ----
+
+inline bool ReadHardwareEnabled(void* r) {
+  if (!UnityApi::Alive(r)) return false;
+  if (originalGetEnabled) return originalGetEnabled(r);
+  if (UnityApi::rendererEnabledGet) return Scalar<unsigned char>(UnityApi::rendererEnabledGet, r) != 0;
+  return true;
+}
+
+inline bool WriteHardwareEnabled(void* r, bool target) {
+  if (!originalSetEnabled || !UnityApi::Alive(r)) return false;
+  if (ReadHardwareEnabled(r) == target) return false;
+  WriteScope ws(WriteVis);
+  originalSetEnabled(r, target);
+  return true;
+}
+
+inline void ReadSlot0BlockRaw(void* r, void* dstBlock) {
+  WriteScope ws(InternalReadBlock);
+  if (originalGetSlot) {
+    originalGetSlot(r, dstBlock, kAuthoredSlot);
+    return;
+  }
+  if (UnityApi::rendererGetPropBlockSlot) {
+    int slot = kAuthoredSlot;
+    void* args[] = {dstBlock, &slot};
+    Call(UnityApi::rendererGetPropBlockSlot, r, args);
+  }
+}
+
+inline void ReadGlobalBlockRaw(void* r, void* dstBlock) {
+  if (!UnityApi::rendererGetPropBlockGlobal) return;
+  WriteScope ws(InternalReadBlock);
+  void* args[] = {dstBlock};
+  Call(UnityApi::rendererGetPropBlockGlobal, r, args);
+}
+
+inline void WriteSlot0BlockRaw(void* r, void* srcBlock) {
+  if (!originalSetSlot) return;
+  WriteScope ws(WriteBlock);
+  originalSetSlot(r, srcBlock, kAuthoredSlot);
+}
+
+inline void AssignSlot0MaterialRaw(void* r, void* mat) {
+  WriteScope ws(WriteMat);
+  if (originalSetMaterial) {
+    originalSetMaterial(r, mat);
+  } else if (UnityApi::rendererSetSharedMaterial) {
+    void* args[] = {mat};
+    Call(UnityApi::rendererSetSharedMaterial, r, args);
+  }
+}
+
+inline void DestroyCloneObject(Ref& clonedMat) noexcept {
+  void* cl = clonedMat.Get();
+  clonedMat = {};
+  if (!UnityApi::Alive(cl)) return;
+  UnityApi::SetDontUnloadFlag(cl, false);
+  UnityApi::DestroyObject(cl);
+}
+
+inline void ScrubSharedMaterialsArray(void* r, void* deadClone, void* replacement) noexcept {
+  if (!UnityApi::Alive(r) || !deadClone || !UnityApi::Alive(replacement)) return;
+  if (!UnityApi::rendererSharedMaterials || !UnityApi::arraySetValue || !originalSetMaterialArray) return;
+  try {
+    auto arr = Ref::Make(Call(UnityApi::rendererSharedMaterials, r), false);
+    auto mats = UnityApi::ReferenceArray(arr.Get());
+    bool changed = false;
+    for (size_t i = 0; i < mats.size(); ++i) {
+      if (mats[i] == deadClone) {
+        int idx = int(i);
+        void* args[] = {replacement, &idx};
+        Call(UnityApi::arraySetValue, arr.Get(), args);
+        changed = true;
+      }
+    }
+    if (changed) {
+      WriteScope ws(WriteMat);
+      originalSetMaterialArray(r, arr.Get());
+    }
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] scrubArray=%s", e.what());
+  }
+}
+
+inline void CaptureShaderInfo(void* mat, Ref& outShader, std::string& outName) noexcept {
+  outShader = {};
+  outName.clear();
+  if (!UnityApi::Alive(mat) || !UnityApi::matShaderGet) return;
+  try {
+    void* sh = Call(UnityApi::matShaderGet, mat);
+    if (UnityApi::Alive(sh)) {
+      outShader = Ref::Make(sh, true);
+      outName = UnityApi::Name(sh);
+    }
+  } catch (...) {}
+}
+
+inline void CaptureNativeSlot0(RendererRecord& rec, void* mat) noexcept {
+  if (!UnityApi::Alive(mat)) return;
+  if (rec.native.slot0Material.Get() == mat) return;
+  rec.native.slot0Material = Ref::Make(mat, false);
+  CaptureShaderInfo(mat, rec.native.slot0Shader, rec.native.slot0ShaderName);
+}
+
+// Write a VecPropOverride onto a MaterialPropertyBlock, cleanly handling Color (sRGB->linear)
+// vs Vector4 components with zero double-gamma on untouched or mixed components!
+inline void WriteVecOverrideToBlock(void* workBlock, void* baseMat, int propId,
+                                    const VecPropOverride& ov) {
+  const uint8_t mask = uint8_t(ov.mask & 0x0Fu);
+  if (!mask) return;
+  const uint8_t colMask = uint8_t(ov.colorMask & mask);
+  const uint8_t vecMask = uint8_t(mask & ~colMask);
+
+  auto writePass = [&](uint8_t passMask, bool asColor) {
+    if (!passMask) return;
+    int id = propId;
+    UnityApi::Vec4Aligned cur{};
+    UnityApi::Vec4Aligned blockLinear{};
+    bool gotBase = false;
+    bool preserveLinear = false;
+    const bool partial = (passMask != 0x0Fu);
+
+    if (partial) {
+      if (UnityApi::mpbHasVectorIcall && UnityApi::mpbHasVectorIcall(workBlock, id)) {
+        if (asColor && UnityApi::mpbGetColorIcall) {
+          UnityApi::mpbGetColorIcall(workBlock, id, &cur);
+          gotBase = true;
+        } else if (UnityApi::mpbGetVectorIcall) {
+          UnityApi::mpbGetVectorIcall(workBlock, id, &cur);
+          gotBase = true;
+          if (asColor) {
+            blockLinear = cur;
+            preserveLinear = true;
+          }
+        }
+      } else if (UnityApi::mpbGetVector) {
+        void* key[] = {&id};
+        auto raw = Scalar<std::array<float, 4>>(UnityApi::mpbGetVector, workBlock, key);
+        if (UnityApi::BlockHasVector(workBlock, id, raw)) {
+          std::memcpy(cur.v, raw.data(), sizeof(cur.v));
+          gotBase = true;
+          if (asColor) {
+            blockLinear = cur;
+            preserveLinear = true;
+          }
+        }
+      }
+      if (!gotBase && UnityApi::Alive(baseMat)) {
+        if (asColor && UnityApi::matGetColorIcall) {
+          UnityApi::matGetColorIcall(baseMat, id, &cur);
+        } else if (!asColor && UnityApi::matGetVectorIcall) {
+          UnityApi::matGetVectorIcall(baseMat, id, &cur);
+        } else {
+          void* getter = asColor ? UnityApi::matGetColor : UnityApi::matGetVector;
+          if (getter) {
+            void* key[] = {&id};
+            auto raw = Scalar<std::array<float, 4>>(getter, baseMat, key);
+            std::memcpy(cur.v, raw.data(), sizeof(cur.v));
+          }
+        }
+      }
+    }
+
+    for (int c = 0; c < 4; ++c) {
+      if (passMask & (1u << c)) cur.v[c] = ov.values[c];
+    }
+    if (asColor) {
+      void* args[] = {&id, cur.v};
+      Call(UnityApi::mpbSetColor, workBlock, args);
+    } else {
+      UnityApi::SetBlockVector(workBlock, id, cur);
+    }
+
+    if (preserveLinear) {
+      UnityApi::Vec4Aligned converted{};
+      if (UnityApi::mpbGetVectorIcall) {
+        UnityApi::mpbGetVectorIcall(workBlock, id, &converted);
+      } else if (UnityApi::mpbGetVector) {
+        void* key[] = {&id};
+        auto raw = Scalar<std::array<float, 4>>(UnityApi::mpbGetVector, workBlock, key);
+        std::memcpy(converted.v, raw.data(), sizeof(converted.v));
+      }
+      for (int c = 0; c < 4; ++c) {
+        if (passMask & (1u << c)) blockLinear.v[c] = converted.v[c];
+      }
+      UnityApi::SetBlockVector(workBlock, id, blockLinear);
+    }
+  };
+
+  if (colMask) writePass(colMask, true);
+  if (vecMask) writePass(vecMask, false);
+}
+
+// Write a VecPropOverride directly onto a private cloned Material (for Layer 2 authored tracks & dissolve)
+inline void WriteVecOverrideToMaterial(void* clonedMat, void* baseMat, int propId,
+                                       const VecPropOverride& ov) {
+  const uint8_t mask = uint8_t(ov.mask & 0x0Fu);
+  if (!mask) return;
+  const uint8_t colMask = uint8_t(ov.colorMask & mask);
+  const uint8_t vecMask = uint8_t(mask & ~colMask);
+
+  auto writePass = [&](uint8_t passMask, bool asColor, void* readSrc) {
+    if (!passMask) return;
+    int id = propId;
+    UnityApi::Vec4Aligned cur{};
+    if (passMask != 0x0Fu && UnityApi::Alive(readSrc)) {
+      if (asColor && UnityApi::matGetColorIcall) {
+        UnityApi::matGetColorIcall(readSrc, id, &cur);
+      } else if (!asColor && UnityApi::matGetVectorIcall) {
+        UnityApi::matGetVectorIcall(readSrc, id, &cur);
+      } else {
+        void* getter = asColor ? UnityApi::matGetColor : UnityApi::matGetVector;
+        if (getter) {
+          void* key[] = {&id};
+          auto raw = Scalar<std::array<float, 4>>(getter, readSrc, key);
+          std::memcpy(cur.v, raw.data(), sizeof(cur.v));
+        }
+      }
+    }
+    for (int c = 0; c < 4; ++c) {
+      if (passMask & (1u << c)) cur.v[c] = ov.values[c];
+    }
+    if (asColor) {
+      void* args[] = {&id, cur.v};
+      Call(UnityApi::matSetColor, clonedMat, args);
+    } else {
+      UnityApi::SetMatVector(clonedMat, id, cur);
+    }
+  };
+
+  if (colMask) writePass(colMask, true, baseMat);
+  if (vecMask) writePass(vecMask, false, colMask ? clonedMat : baseMat);
+}
+
+inline void ApplyKeywordsDiff(RendererRecord& rec, void* clonedMat, void* baseMat,
+                              const EiemRender::KeywordList& desired) {
+  if (!UnityApi::matEnableKeyword || !UnityApi::matDisableKeyword) return;
+  // Restore dropped keywords back to base material state
+  for (const auto& [oldKw, oldEn] : rec.hw.appliedKeywords) {
+    auto it = std::lower_bound(desired.begin(), desired.end(), oldKw,
+                               [](const auto& a, const std::string& b) { return a.first < b; });
+    if (it == desired.end() || it->first != oldKw) {
+      bool origEn = false;
+      if (auto oit = rec.hw.originalKeywords.find(oldKw); oit != rec.hw.originalKeywords.end()) {
+        origEn = oit->second;
+      }
+      if (void* s = UnityApi::InternString(oldKw)) {
+        void* kArgs[] = {s};
+        Call(origEn ? UnityApi::matEnableKeyword : UnityApi::matDisableKeyword, clonedMat, kArgs);
+      }
+    }
+  }
+  // Apply desired keywords
+  for (const auto& [kw, en] : desired) {
+    if (!rec.hw.originalKeywords.count(kw)) {
+      bool orig = UnityApi::Alive(baseMat) ? UnityApi::MatIsKeywordEnabled(baseMat, kw) : false;
+      rec.hw.originalKeywords.emplace(kw, orig);
+    }
+    auto prevIt = std::lower_bound(rec.hw.appliedKeywords.begin(), rec.hw.appliedKeywords.end(), kw,
+                                   [](const auto& a, const std::string& b) { return a.first < b; });
+    if (prevIt == rec.hw.appliedKeywords.end() || prevIt->first != kw || prevIt->second != en) {
+      if (void* s = UnityApi::InternString(kw)) {
+        void* kArgs[] = {s};
+        Call(en ? UnityApi::matEnableKeyword : UnityApi::matDisableKeyword, clonedMat, kArgs);
+      }
+    }
+  }
+  rec.hw.appliedKeywords = desired;
+}
+
+inline EiemRender::VisibilityInputs BuildVisInputs(const RendererRecord& rec, bool ownsMesh) noexcept {
+  EiemRender::VisibilityInputs vi;
+  vi.nativeEnabled = rec.native.enabled;
+  if (rec.layer0.isOutgoingClone) {
+    vi.outgoingForcedEnabled = true;
+    vi.outgoingDesired = rec.layer2.dissolveVisible.value_or(rec.layer0.outgoingDesired);
+  } else {
+    if (rec.layer0.active && ownsMesh) {
+      vi.preReadyBypass = rec.layer0.preReadyBypass;
+      vi.authorVisible = rec.layer0.authorVisible;
+      vi.animationCompanion = rec.layer0.animationCompanion;
+      vi.animationVisible = rec.layer0.animationVisible;
+      vi.dissolveVis = rec.layer2.dissolveVisible;
+    } else if (rec.retiredIntentOnly && ownsMesh) {
+      vi.retiredCompanionHold = rec.layer0.retiredCompanionHold;
+    }
+    vi.surfaceVis = rec.layer1.visible;
+  }
+  return vi;
+}
+
+inline void ReleasePooledClone(RendererRecord& rec) noexcept {
+  if (!rec.hw.usingPooledClone) return;
+  auto entry = std::move(rec.hw.pooledEntry);
+  if (entry) {
+    if (entry->refCount > 1) {
+      --entry->refCount;
+    } else {
+      entry->refCount = 0;
+      if (entry->clonedMat.Get()) {
+        if (releaseDepth > 0) deferredDestroyClones.push_back(std::move(entry->clonedMat));
+        else DestroyCloneObject(entry->clonedMat);
+      }
+      auto it = pooledClones.find(rec.hw.pooledKey);
+      if (it != pooledClones.end() && it->second.get() == entry.get()) {
+        pooledClones.erase(it);
+      }
+    }
+  }
+  rec.hw.clonedMaterial = {};
+  rec.hw.usingPooledClone = false;
+  rec.hw.pooledBakedLayer1Props = false;
+  rec.hw.pooledKey = {};
+}
+
+inline void ReleaseRecordClone(RendererRecord& rec, bool deferInRelease) noexcept {
+  if (rec.hw.usingPooledClone) {
+    ReleasePooledClone(rec);
+    return;
+  }
+  if (rec.hw.clonedMaterial.Get()) {
+    if (deferInRelease && releaseDepth > 0) deferredDestroyClones.push_back(std::move(rec.hw.clonedMaterial));
+    else DestroyCloneObject(rec.hw.clonedMaterial);
+  } else {
+    rec.hw.clonedMaterial = {};
+  }
+}
+
+inline std::shared_ptr<PooledCloneEntry> AcquirePooledClone(const PooledCloneKey& key, void* baseMatPtr, void* effShaderPtr) {
+  auto it = pooledClones.find(key);
+  if (it != pooledClones.end()) {
+    auto& existing = it->second;
+    const bool sameBase = existing && (existing->baseMat.Get() == baseMatPtr);
+    const bool sameShader = existing && ((!effShaderPtr && !existing->shader.handle) || (existing->shader.Get() == effShaderPtr));
+    if (sameBase && sameShader && UnityApi::Alive(existing->clonedMat.Get())) {
+      ++existing->refCount;
+      return existing;
+    }
+    // Stale/reused address: detach from map without destroying if old dead records still hold
+    // their own shared_ptr to `existing` (they will destroy it safely on ReleasePooledClone).
+    if (existing && existing->refCount == 0 && existing->clonedMat.Get()) {
+      DestroyCloneObject(existing->clonedMat);
+    }
+    pooledClones.erase(it);
+  }
+  void* cArgs[] = {baseMatPtr};
+  auto cl = Ref::Make(Call(UnityApi::objectInstantiate, nullptr, cArgs), false);
+  Require(UnityApi::Alive(cl.Get()) && cl.Get() != baseMatPtr, "compositor pooled Material clone failed");
+  struct CloneGuard {
+    Ref* ref;
+    bool committed = false;
+    ~CloneGuard() noexcept {
+      if (!committed && ref && ref->Get()) DestroyCloneObject(*ref);
+    }
+  } guard{&cl};
+  if (UnityApi::Alive(effShaderPtr) && UnityApi::matShaderSet) {
+    int origQueue = -1;
+    if (UnityApi::matRenderQueueGet) {
+      try { origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr); } catch (...) {}
+    }
+    void* shArgs[] = {effShaderPtr};
+    Call(UnityApi::matShaderSet, cl.Get(), shArgs);
+    if (origQueue >= 0 && UnityApi::matRenderQueueSet) {
+      try {
+        const int afterQueue = UnityApi::matRenderQueueGet ? Scalar<int>(UnityApi::matRenderQueueGet, cl.Get()) : -1;
+        if (afterQueue != origQueue) {
+          int q = origQueue;
+          void* qArgs[] = {&q};
+          Call(UnityApi::matRenderQueueSet, cl.Get(), qArgs);
+        }
+      } catch (...) {}
+    }
+  }
+  if (UnityApi::matEnableKeyword && UnityApi::matDisableKeyword) {
+    for (const auto& [kw, en] : key.keywords) {
+      if (void* s = UnityApi::InternString(kw)) {
+        void* kArgs[] = {s};
+        Call(en ? UnityApi::matEnableKeyword : UnityApi::matDisableKeyword, cl.Get(), kArgs);
+      }
+    }
+  }
+  if (!key.floats.empty() && (UnityApi::matSetFloatIcall || UnityApi::matSetFloat)) {
+    for (const auto& [id, val] : key.floats) {
+      UnityApi::SetMatFloat(cl.Get(), id, val);
+    }
+  }
+  if (!key.vecs.empty()) {
+    for (const auto& [id, ov] : key.vecs) {
+      WriteVecOverrideToMaterial(cl.Get(), baseMatPtr, id, ov);
+    }
+  }
+  UnityApi::SetDontUnloadFlag(cl.Get(), true);
+  auto entry = std::make_shared<PooledCloneEntry>();
+  entry->clonedMat = std::move(cl);
+  entry->baseMat = Ref::Make(baseMatPtr, true);
+  if (UnityApi::Alive(effShaderPtr)) entry->shader = Ref::Make(effShaderPtr, true);
+  entry->refCount = 1;
+  guard.committed = true;
+  pooledClones.emplace(key, entry);
+  return entry;
+}
+
+// ---- Unified Hardware Flush ----
+inline void FlushRecord(RendererRecord& rec) {
+  if (rec.helperInitDetached) {
+    UpdateRecordCounters(rec);
+    return;
+  }
+  void* r = rec.renderer.Get();
+  if (r != rec.rawPtr || !UnityApi::Alive(r)) {
+    ReleaseRecordClone(rec, true);
+    rec.hw.baseMaterial = {};
+    rec.hw.blockInstalled = false;
+    rec.hw.appliedPerDraw = {};
+    rec.hw.suppressed = false;
+    rec.dirty = EiemRender::DirtyNone;
+    UpdateRecordCounters(rec);
+    return;
+  }
+
+  // Stage A: Visibility
+  if (rec.dirty & EiemRender::DirtyVisibility) {
+    rec.dirty &= ~EiemRender::DirtyVisibility;
+    const bool managesVis = (rec.layer0.active && (rec.layer0.tracksVisibility || rec.layer0.isOutgoingClone)) ||
+                            rec.layer1.visible.has_value() ||
+                            rec.layer2.dissolveVisible.has_value() ||
+                            rec.retiredIntentOnly ||
+                            rec.hw.suppressed;
+    if (managesVis) {
+      if (!rec.native.enabledCaptured) {
+        rec.native.enabled = ReadHardwareEnabled(r);
+        rec.native.enabledCaptured = true;
+      }
+      bool ownsMesh = true;
+      if ((rec.layer0.active || rec.retiredIntentOnly) && rec.layer0.trackedMesh.handle && !rec.layer0.isOutgoingClone) {
+        ownsMesh = RuntimeShapes::OwnsMeshForCompositor(r, rec.layer0.trackedMesh.Get());
+      }
+      const bool want = EiemRender::ComposeVisibility(BuildVisInputs(rec, ownsMesh));
+      WriteHardwareEnabled(r, want);
+      rec.hw.enabledWritten = true;
+      rec.hw.appliedEnabled = want;
+      rec.hw.suppressed = !rec.layer0.isOutgoingClone && rec.native.enabled && !want;
+    } else if (rec.hw.enabledWritten) {
+      rec.hw.enabledWritten = false;
+      rec.hw.suppressed = false;
+    }
+  }
+
+  // Stage B: Base Material + Single Cloned Material
+  if (rec.dirty & (EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone)) {
+    rec.dirty &= ~(EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone);
+    const bool touchesMat = rec.layer0.switchMaterial.Get() != nullptr ||
+                            rec.layer0.hasSwitchCapability ||
+                            rec.layer1.HasCloneNeed() ||
+                            rec.layer2.active ||
+                            rec.hw.clonedMaterial.Get() != nullptr ||
+                            rec.hw.baseMaterial.Get() != nullptr;
+    if (touchesMat && UnityApi::rendererSharedMaterial) {
+      if (!UnityApi::Alive(rec.native.slot0Material.Get())) {
+        void* cur = UnityApi::GetSharedMaterial(r);
+        if (UnityApi::Alive(cur) && cur != rec.hw.clonedMaterial.Get() && cur != rec.layer0.switchMaterial.Get()) {
+          CaptureNativeSlot0(rec, cur);
+        }
+      }
+      void* nativeMat = rec.native.slot0Material.Get();
+      if (!UnityApi::Alive(nativeMat)) nativeMat = nullptr;
+      const bool hadDeadSwitch = rec.layer0.switchMaterial.handle != 0 && !UnityApi::Alive(rec.layer0.switchMaterial.Get());
+      void* switchMat = hadDeadSwitch ? nullptr : rec.layer0.switchMaterial.Get();
+      if (hadDeadSwitch) {
+        rec.layer0.switchMaterial = {};
+        rec.layer0.switchShader = {};
+        rec.layer0.switchShaderName.clear();
+        RuntimeShapes::OnExternalSlotChanged(r);
+      }
+      void* layer1Sh = rec.layer1.active ? rec.layer1.resolvedShader.Get() : nullptr;
+      if (!UnityApi::Alive(layer1Sh)) layer1Sh = nullptr;
+
+      EiemRender::MaterialIntentInputs mi;
+      mi.nativeSlot0Mat = ToHandle(nativeMat);
+      mi.nativeSlot0Shader = ToHandle(rec.native.slot0Shader.Get());
+      mi.externalMaterialOverride = rec.native.externalMaterialOverride;
+      mi.layer0SwitchMat = ToHandle(switchMat);
+      mi.layer0SwitchShader = ToHandle(rec.layer0.switchShader.Get());
+      mi.layer1Shader = ToHandle(layer1Sh);
+      if (rec.layer1.active) mi.layer1Keywords = rec.layer1.keywords;
+      mi.layer2HasAnimProps = rec.layer2.active && (!rec.layer2.animFloats.empty() || !rec.layer2.animVecs.empty());
+      mi.layer2DissolveActive = rec.layer2.active && rec.layer2.hasDissolve && !rec.layer2.dissolveWaitingForMask;
+      mi.layer2DissolveRequiresBaseShader = rec.layer2.dissolveRequiresBaseShader;
+      mi.layer2DissolveKeyword = rec.layer2.dissolveKeyword;
+      mi.wasCloneHasDirectPropWrites = rec.hw.cloneHasDirectPropWrites;
+      mi.layer2PropSetShrank = rec.hw.layer2PropSetShrank;
+      mi.dissolveJustEnded = rec.hw.dissolveJustEnded;
+
+      const auto intent = EiemRender::ComposeMaterialIntent(mi);
+      rec.hw.layer2PropSetShrank = false;
+      rec.hw.dissolveJustEnded = false;
+
+      void* baseMatPtr = FromHandle(intent.baseMaterial);
+      void* effShaderPtr = FromHandle(intent.effectiveShader);
+
+      if (!intent.needsClone) {
+        const bool hadClone = rec.hw.clonedMaterial.Get() != nullptr;
+        void* oldClonePtr = rec.hw.clonedMaterial.Get();
+        void* oldBase = rec.hw.baseMaterial.Get();
+        void* fallbackMat = UnityApi::Alive(baseMatPtr) ? baseMatPtr : rec.native.slot0Material.Get();
+        if (UnityApi::Alive(baseMatPtr) && !rec.native.externalMaterialOverride) {
+          void* cur = UnityApi::GetSharedMaterial(r);
+          if (cur != baseMatPtr) {
+            AssignSlot0MaterialRaw(r, baseMatPtr);
+            rec.dirty |= EiemRender::DirtyPropertyBlock;
+          }
+          rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
+          if (oldBase != baseMatPtr) {
+            RuntimeCharacterSurface::OnBaseMaterialChanged(r, baseMatPtr);
+          }
+        }
+        if (hadClone) {
+          // Scrub oldClonePtr out of ALL material slots (including slot 1+ on multi-material meshes
+          // and dead-base/extOverride cases) BEFORE destroying/releasing it so Unity never sees a destroyed Material!
+          if (oldClonePtr && UnityApi::Alive(fallbackMat)) {
+            ScrubSharedMaterialsArray(r, oldClonePtr, fallbackMat);
+          }
+          if (rec.hw.usingPooledClone) {
+            ReleasePooledClone(rec);
+          } else if (!rec.retiring && !releaseDepth) {
+            DestroyCloneObject(rec.hw.clonedMaterial);
+          } else if (releaseDepth && rec.hw.clonedMaterial.Get() != nullptr && !rec.retiring) {
+            rec.retiring = true;
+            releasedRenderers.push_back(r);
+          }
+          rec.hw.appliedShader = {};
+          rec.hw.appliedShaderName.clear();
+          rec.hw.appliedKeywords.clear();
+          rec.hw.originalKeywords.clear();
+          rec.hw.cloneHasDirectPropWrites = false;
+          rec.hw.appliedDirectFloatIds.clear();
+          rec.hw.appliedDirectVecIds.clear();
+          rec.hw.appliedDirectTexId = 0;
+        }
+        if (!switchMat) rec.hw.baseMaterial = {};
+      } else if (UnityApi::Alive(baseMatPtr) && UnityApi::objectInstantiate && !intent.materialDirectPropsNeeded) {
+        // Pure Layer 1 (shader swap + keywords + optional static Layer 1 float/vec props baked directly
+        // into the shared pooled Material clone): zero per-renderer MPB -> SRP Batcher stays 100% active
+        // and all instances of the same character share ONE pooled Material!
+        void* keyShader = UnityApi::Alive(effShaderPtr) ? effShaderPtr : nullptr;
+        const bool bakeL1Props = rec.layer1.active && !rec.layer1.dynamicProps &&
+                                 (UnityApi::matSetFloatIcall != nullptr || UnityApi::matSetFloat != nullptr);
+        PooledCloneKey key{
+            baseMatPtr,
+            keyShader,
+            intent.composedKeywords,
+            bakeL1Props ? rec.layer1.floats : EiemRender::FloatPropList{},
+            bakeL1Props ? rec.layer1.vecs : EiemRender::VecPropList{}};
+        const bool samePool = rec.hw.usingPooledClone &&
+                              rec.hw.pooledEntry != nullptr &&
+                              rec.hw.pooledBakedLayer1Props == bakeL1Props &&
+                              rec.hw.pooledKey == key &&
+                              UnityApi::Alive(rec.hw.clonedMaterial.Get());
+        if (!samePool) {
+          // Copy-and-swap: acquire and assign the NEW pooled clone BEFORE releasing the OLD clone so
+          // an exception or multi-material slot can NEVER leave a destroyed Material assigned to r!
+          auto newEntry = AcquirePooledClone(key, baseMatPtr, keyShader);
+          Ref newCl = newEntry->clonedMat;
+          void* newClPtr = newCl.Get();
+          void* oldClPtr = rec.hw.clonedMaterial.Get();
+          void* oldBase = rec.hw.baseMaterial.Get();
+          if (UnityApi::Alive(newClPtr)) {
+            if (UnityApi::GetSharedMaterial(r) != newClPtr) {
+              AssignSlot0MaterialRaw(r, newClPtr);
+              rec.dirty |= EiemRender::DirtyPropertyBlock;
+            }
+            if (oldClPtr && oldClPtr != newClPtr) {
+              ScrubSharedMaterialsArray(r, oldClPtr, newClPtr);
+            }
+          }
+          ReleaseRecordClone(rec, true);
+          rec.retiring = false;
+          rec.hw.clonedMaterial = std::move(newCl);
+          rec.hw.pooledEntry = std::move(newEntry);
+          rec.hw.usingPooledClone = true;
+          rec.hw.pooledBakedLayer1Props = bakeL1Props;
+          rec.hw.pooledKey = std::move(key);
+          rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
+          if (UnityApi::Alive(keyShader)) {
+            rec.hw.appliedShader = (rec.layer1.resolvedShader.Get() == keyShader)
+                                       ? rec.layer1.resolvedShader
+                                       : Ref::Make(keyShader, true);
+            rec.hw.appliedShaderName = !rec.layer1.shaderName.empty() ? rec.layer1.shaderName : UnityApi::Name(keyShader);
+          } else {
+            rec.hw.appliedShader = (baseMatPtr == switchMat) ? rec.layer0.switchShader : rec.native.slot0Shader;
+            rec.hw.appliedShaderName = (baseMatPtr == switchMat) ? rec.layer0.switchShaderName : rec.native.slot0ShaderName;
+          }
+          rec.hw.appliedKeywords = intent.composedKeywords;
+          rec.hw.originalKeywords.clear();
+          rec.hw.cloneHasDirectPropWrites = false;
+          rec.hw.appliedDirectFloatIds.clear();
+          rec.hw.appliedDirectVecIds.clear();
+          rec.hw.appliedDirectTexId = 0;
+          if (rec.hw.blockInstalled) rec.dirty |= EiemRender::DirtyPropertyBlock;
+          if (oldBase != baseMatPtr) RuntimeCharacterSurface::OnBaseMaterialChanged(r, baseMatPtr);
+        }
+        void* clonedMat = rec.hw.clonedMaterial.Get();
+        void* cur = UnityApi::GetSharedMaterial(r);
+        if (cur != clonedMat) {
+          AssignSlot0MaterialRaw(r, clonedMat);
+          rec.dirty |= EiemRender::DirtyPropertyBlock;
+        }
+      } else if (UnityApi::Alive(baseMatPtr) && UnityApi::objectInstantiate) {
+        const bool baseChanged = rec.hw.usingPooledClone ||
+                                 (rec.hw.baseMaterial.Get() != baseMatPtr) ||
+                                 !UnityApi::Alive(rec.hw.clonedMaterial.Get());
+        if (baseChanged) {
+          // Copy-and-swap: instantiate & attach new private clone BEFORE releasing the old clone.
+          void* cArgs[] = {baseMatPtr};
+          auto cl = Ref::Make(Call(UnityApi::objectInstantiate, nullptr, cArgs), false);
+          Require(UnityApi::Alive(cl.Get()) && cl.Get() != baseMatPtr, "compositor Material clone failed");
+          UnityApi::SetDontUnloadFlag(cl.Get(), true);
+          void* oldClPtr = rec.hw.clonedMaterial.Get();
+          if (oldClPtr && oldClPtr != cl.Get()) {
+            ScrubSharedMaterialsArray(r, oldClPtr, cl.Get());
+          }
+          ReleaseRecordClone(rec, true);
+          rec.retiring = false;
+          rec.hw.clonedMaterial = std::move(cl);
+          rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
+          rec.hw.appliedShader = (baseMatPtr == switchMat) ? rec.layer0.switchShader : rec.native.slot0Shader;
+          rec.hw.appliedShaderName = (baseMatPtr == switchMat) ? rec.layer0.switchShaderName : rec.native.slot0ShaderName;
+          rec.hw.appliedKeywords.clear();
+          rec.hw.originalKeywords.clear();
+          rec.hw.cloneHasDirectPropWrites = false;
+          rec.hw.appliedDirectFloatIds.clear();
+          rec.hw.appliedDirectVecIds.clear();
+          rec.hw.appliedDirectTexId = 0;
+          RuntimeCharacterSurface::OnBaseMaterialChanged(r, baseMatPtr);
+        } else if (intent.needsCopyFromBase && UnityApi::matCopyProperties) {
+          // Explicitly restore previously enabled keywords (e.g. VFX_CHARACTER_DISSOLVE) BEFORE
+          // clearing appliedKeywords, since CopyPropertiesFromMaterial does not strip local keywords!
+          if (!rec.hw.appliedKeywords.empty()) {
+            ApplyKeywordsDiff(rec, rec.hw.clonedMaterial.Get(), baseMatPtr, {});
+          }
+          void* srcArgs[] = {baseMatPtr};
+          Call(UnityApi::matCopyProperties, rec.hw.clonedMaterial.Get(), srcArgs);
+          if (UnityApi::matRenderQueueGet && UnityApi::matRenderQueueSet) {
+            try {
+              const int origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr);
+              const int curQueue = Scalar<int>(UnityApi::matRenderQueueGet, rec.hw.clonedMaterial.Get());
+              if (origQueue >= 0 && curQueue != origQueue) {
+                int q = origQueue;
+                void* qArgs[] = {&q};
+                Call(UnityApi::matRenderQueueSet, rec.hw.clonedMaterial.Get(), qArgs);
+              }
+            } catch (...) {}
+          }
+          rec.hw.appliedKeywords.clear();
+          rec.hw.cloneHasDirectPropWrites = false;
+          rec.hw.appliedDirectFloatIds.clear();
+          rec.hw.appliedDirectVecIds.clear();
+          rec.hw.appliedDirectTexId = 0;
+        }
+
+        void* clonedMat = rec.hw.clonedMaterial.Get();
+        // Set shader BEFORE keywords and BEFORE set_sharedMaterial on fresh clones,
+        // preserving the base Material's original renderQueue (Unity's set_shader resets m_CustomRenderQueue).
+        if (UnityApi::Alive(effShaderPtr) && rec.hw.appliedShader.Get() != effShaderPtr && UnityApi::matShaderSet) {
+          int origQueue = -1;
+          if (UnityApi::matRenderQueueGet) {
+            try { origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr); } catch (...) {}
+          }
+          void* shArgs[] = {effShaderPtr};
+          Call(UnityApi::matShaderSet, clonedMat, shArgs);
+          if (origQueue >= 0 && UnityApi::matRenderQueueSet) {
+            try {
+              const int afterQueue = UnityApi::matRenderQueueGet ? Scalar<int>(UnityApi::matRenderQueueGet, clonedMat) : -1;
+              if (afterQueue != origQueue) {
+                int q = origQueue;
+                void* qArgs[] = {&q};
+                Call(UnityApi::matRenderQueueSet, clonedMat, qArgs);
+              }
+            } catch (...) {}
+          }
+          rec.hw.appliedShader = Ref::Make(effShaderPtr, true);
+          rec.hw.appliedShaderName = UnityApi::Name(effShaderPtr);
+        }
+
+        if (rec.hw.appliedKeywords != intent.composedKeywords) {
+          ApplyKeywordsDiff(rec, clonedMat, baseMatPtr, intent.composedKeywords);
+        }
+
+        if (intent.materialDirectPropsNeeded) {
+          EiemRender::PropOverrideTier tAnim, tDissolve;
+          if (!rec.native.externalMaterialOverride && rec.layer2.active) {
+            tAnim.floats = rec.layer2.animFloats;
+            tAnim.vecs = rec.layer2.animVecs;
+            if (rec.layer2.hasDissolve && !rec.layer2.dissolveWaitingForMask) {
+              tDissolve.floats = rec.layer2.dissolveFloats;
+              tDissolve.vecs = rec.layer2.dissolveVecs;
+              tDissolve.texId = rec.layer2.dissolveTexId;
+              tDissolve.texHandle = ToHandle(rec.layer2.dissolveTexture.Get());
+            }
+          }
+          const auto direct = EiemRender::ComposePropertyOverrides({}, tAnim, tDissolve);
+          for (const auto& [id, val] : direct.floats) {
+            UnityApi::SetMatFloat(clonedMat, id, val);
+            EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
+          }
+          for (const auto& [id, ov] : direct.vecs) {
+            WriteVecOverrideToMaterial(clonedMat, baseMatPtr, id, ov);
+            EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
+          }
+          if (direct.texId != 0 && direct.texHandle != 0 && UnityApi::matSetTexture) {
+            void* texPtr = FromHandle(direct.texHandle);
+            if (UnityApi::Alive(texPtr)) {
+              int pid = direct.texId;
+              void* args[] = {&pid, texPtr};
+              Call(UnityApi::matSetTexture, clonedMat, args);
+            }
+          }
+          rec.hw.cloneHasDirectPropWrites = true;
+          rec.hw.appliedDirectFloatIds.clear();
+          rec.hw.appliedDirectFloatIds.reserve(direct.floats.size());
+          for (const auto& [id, _] : direct.floats) rec.hw.appliedDirectFloatIds.push_back(id);
+          rec.hw.appliedDirectVecIds.clear();
+          rec.hw.appliedDirectVecIds.reserve(direct.vecs.size());
+          for (const auto& [id, _] : direct.vecs) rec.hw.appliedDirectVecIds.push_back(id);
+          rec.hw.appliedDirectTexId = direct.texId;
+        }
+
+        void* cur = UnityApi::GetSharedMaterial(r);
+        if (cur != clonedMat) {
+          AssignSlot0MaterialRaw(r, clonedMat);
+          rec.dirty |= EiemRender::DirtyPropertyBlock;
+        }
+      }
+    }
+  }
+
+  // Stage C: Single Working MaterialPropertyBlock (Layer 1 < Layer 2 Anim < Layer 2 Dissolve)
+  if (rec.dirty & EiemRender::DirtyPropertyBlock) {
+    rec.dirty &= ~EiemRender::DirtyPropertyBlock;
+    EiemRender::PropOverrideTier t1, t2, t3;
+    if (rec.layer1.active && !rec.native.externalMaterialOverride &&
+        !(rec.hw.usingPooledClone && rec.hw.pooledBakedLayer1Props)) {
+      t1.floats = rec.layer1.floats;
+      t1.vecs = rec.layer1.vecs;
+    }
+    if (rec.layer2.active && !rec.native.externalMaterialOverride) {
+      t2.floats = rec.layer2.animFloats;
+      t2.vecs = rec.layer2.animVecs;
+      if (rec.layer2.hasDissolve && !rec.layer2.dissolveWaitingForMask) {
+        t3.floats = rec.layer2.dissolveFloats;
+        t3.vecs = rec.layer2.dissolveVecs;
+        t3.texId = rec.layer2.dissolveTexId;
+        t3.texHandle = ToHandle(rec.layer2.dissolveTexture.Get());
+      }
+    }
+    const auto composed = EiemRender::ComposePropertyOverrides(t1, t2, t3);
+    if (!composed.needsBlock) {
+      if (rec.hw.blockInstalled && originalSetSlot) {
+        WriteSlot0BlockRaw(r, rec.native.blockEmpty ? nullptr : rec.native.block.Get());
+        rec.hw.blockInstalled = false;
+        rec.hw.appliedBlock = {};
+        rec.native.blockCaptured = false;
+      }
+    } else if (blockHooksEnabled && originalSetSlot && originalGetSlot) {
+      if (!rec.hw.workBlock.Get()) rec.hw.workBlock = UnityApi::NewPropertyBlock();
+      if (!rec.native.blockCaptured) {
+        if (!scratchProbeBlock.Get()) scratchProbeBlock = UnityApi::NewPropertyBlock();
+        if (UnityApi::mpbClear) Call(UnityApi::mpbClear, scratchProbeBlock.Get());
+        ReadSlot0BlockRaw(r, scratchProbeBlock.Get());
+        rec.native.blockEmpty = UnityApi::BlockIsEmpty(scratchProbeBlock.Get());
+        if (!rec.native.blockEmpty) {
+          if (!rec.native.block.Get()) rec.native.block = UnityApi::NewPropertyBlock();
+          void* copyArgs[] = {scratchProbeBlock.Get()};
+          Call(UnityApi::mpbCopyFrom, rec.native.block.Get(), copyArgs);
+        }
+        rec.native.blockCaptured = true;
+      }
+      if (rec.native.blockEmpty) {
+        ReadGlobalBlockRaw(r, rec.hw.workBlock.Get());
+      } else {
+        void* copyArgs[] = {rec.native.block.Get()};
+        Call(UnityApi::mpbCopyFrom, rec.hw.workBlock.Get(), copyArgs);
+      }
+
+      for (const auto& [id, val] : composed.floats) {
+        UnityApi::SetBlockFloat(rec.hw.workBlock.Get(), id, val);
+      }
+      void* baseMatForVec = nullptr;
+      if (!composed.vecs.empty()) {
+        baseMatForVec = rec.hw.baseMaterial.Get();
+        if (!UnityApi::Alive(baseMatForVec)) baseMatForVec = rec.native.slot0Material.Get();
+        if (!UnityApi::Alive(baseMatForVec)) baseMatForVec = UnityApi::GetSharedMaterial(r);
+      }
+      for (const auto& [id, ov] : composed.vecs) {
+        WriteVecOverrideToBlock(rec.hw.workBlock.Get(), baseMatForVec, id, ov);
+      }
+      if (composed.texId != 0 && composed.texHandle != 0 && UnityApi::mpbSetTexture) {
+        void* texPtr = FromHandle(composed.texHandle);
+        if (UnityApi::Alive(texPtr)) {
+          int pid = composed.texId;
+          void* args[] = {&pid, texPtr};
+          Call(UnityApi::mpbSetTexture, rec.hw.workBlock.Get(), args);
+        }
+      }
+      WriteSlot0BlockRaw(r, rec.hw.workBlock.Get());
+      rec.hw.blockInstalled = true;
+      rec.hw.appliedBlock = composed;
+    }
+  }
+
+  // Stage D: PerDraw
+  if (rec.dirty & EiemRender::DirtyPerDraw) {
+    rec.dirty &= ~EiemRender::DirtyPerDraw;
+    if (perDrawHooksEnabled && readPerDraw && originalSetPerDraw) {
+      const PerDrawPatch desired = (rec.layer1.active && !rec.native.externalMaterialOverride)
+                                       ? rec.layer1.perDraw
+                                       : PerDrawPatch{};
+      if (desired.mask != 0 || rec.hw.appliedPerDraw.mask != 0) {
+        if (desired.mask != 0 && !UnityApi::Alive(rec.native.slot0Material.Get()) && UnityApi::rendererSharedMaterial) {
+          void* cur = UnityApi::GetSharedMaterial(r);
+          if (UnityApi::Alive(cur) && cur != rec.hw.clonedMaterial.Get() && cur != rec.layer0.switchMaterial.Get()) {
+            CaptureNativeSlot0(rec, cur);
+          }
+        }
+        PerDraw latest{};
+        readPerDraw(r, perDrawSlot, &latest);
+        if (!rec.native.perDrawCaptured) {
+          rec.native.perDrawWord = latest[perDrawComponent];
+          rec.native.perDrawCaptured = true;
+        }
+        const auto res = EiemRender::ComposePerDraw(
+            latest[perDrawComponent], rec.native.perDrawWord, rec.hw.appliedPerDraw, desired);
+        if (res.changed) {
+          latest[perDrawComponent] = res.targetWord;
+          WriteScope ws(WritePerDraw);
+          originalSetPerDraw(r, perDrawSlot, &latest);
+        }
+        rec.hw.appliedPerDraw = desired;
+        if (desired.mask == 0) rec.native.perDrawCaptured = false;
+      }
+    }
+  }
+
+  UpdateRecordCounters(rec);
+}
+
+// ---- Declarative Layer APIs ----
+
+inline void SetSwitchAndPartLayer(void* r, const SwitchAndPartLayer& layer,
+                                  std::optional<bool> seedNativeEnabled = std::nullopt) {
+  if (!r || !UnityApi::Alive(r)) return;
+  auto& rec = GetOrCreateRecord(r);
+  const bool wasRetiredOnly = rec.retiredIntentOnly;
+  rec.retiredIntentOnly = false;
+  if (seedNativeEnabled.has_value() && !rec.native.enabledCaptured) {
+    rec.native.enabled = *seedNativeEnabled;
+    rec.native.enabledCaptured = true;
+  }
+  const bool switchChanged = (rec.layer0.switchMaterial.Get() != layer.switchMaterial.Get()) ||
+                             (rec.layer0.originalMaterial.Get() != layer.originalMaterial.Get());
+  const bool visFieldsChanged = !rec.layer0.active || wasRetiredOnly || !rec.hw.enabledWritten ||
+                                rec.layer0.tracksVisibility != layer.tracksVisibility ||
+                                rec.layer0.preReadyBypass != layer.preReadyBypass ||
+                                rec.layer0.authorVisible != layer.authorVisible ||
+                                rec.layer0.animationCompanion != layer.animationCompanion ||
+                                rec.layer0.animationVisible != layer.animationVisible ||
+                                rec.layer0.isOutgoingClone != layer.isOutgoingClone ||
+                                rec.layer0.outgoingDesired != layer.outgoingDesired ||
+                                rec.layer0.trackedMesh.Get() != layer.trackedMesh.Get();
+  if (!switchChanged && !visFieldsChanged && !wasRetiredOnly && rec.dirty == EiemRender::DirtyNone) {
+    return;
+  }
+  rec.layer0 = layer;
+  rec.layer0.active = true;
+  if (UnityApi::Alive(rec.layer0.switchMaterial.Get()) && !rec.layer0.switchShader.Get()) {
+    CaptureShaderInfo(rec.layer0.switchMaterial.Get(), rec.layer0.switchShader, rec.layer0.switchShaderName);
+  }
+  if (UnityApi::Alive(rec.layer0.originalMaterial.Get()) && !rec.native.slot0Material.Get()) {
+    CaptureNativeSlot0(rec, rec.layer0.originalMaterial.Get());
+  }
+  if (visFieldsChanged) rec.dirty |= EiemRender::DirtyVisibility;
+  if (switchChanged || wasRetiredOnly) rec.dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone;
+  if (rec.dirty != EiemRender::DirtyNone) FlushRecord(rec);
+}
+
+inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switchMat) {
+  if (!r || !UnityApi::Alive(r)) return;
+  auto& rec = GetOrCreateRecord(r);
+  void* prevSwitch = rec.layer0.switchMaterial.Get();
+  if (UnityApi::Alive(originalMat.Get())) {
+    rec.layer0.originalMaterial = originalMat;
+    if (!rec.native.slot0Material.Get()) CaptureNativeSlot0(rec, originalMat.Get());
+  }
+  void* curUnwrapped = nullptr;
+  try {
+    void* cur = UnityApi::GetSharedMaterial(r);
+    curUnwrapped = (cur && cur == rec.hw.clonedMaterial.Get()) ? rec.hw.baseMaterial.Get() : cur;
+  } catch (...) {}
+  const bool switchTargetAlive = UnityApi::Alive(switchMat.Get());
+  const bool slotMismatch = switchTargetAlive && (curUnwrapped != switchMat.Get());
+  if (prevSwitch == switchMat.Get() && !rec.native.externalMaterialOverride && !slotMismatch) return;
+  rec.layer0.switchMaterial = switchMat;
+  rec.layer0.hasSwitchCapability = true;
+  rec.layer0.switchShader = {};
+  rec.layer0.switchShaderName.clear();
+  if (switchTargetAlive) {
+    CaptureShaderInfo(switchMat.Get(), rec.layer0.switchShader, rec.layer0.switchShaderName);
+  }
+  if (!curUnwrapped || !UnityApi::Alive(curUnwrapped) ||
+      curUnwrapped == originalMat.Get() ||
+      curUnwrapped == rec.native.slot0Material.Get() ||
+      curUnwrapped == prevSwitch || curUnwrapped == switchMat.Get()) {
+    rec.native.externalMaterialOverride = false;
+  }
+  rec.dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone;
+  FlushRecord(rec);
+}
+
+inline bool HasExternalMaterialOverride(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  return rec && rec->native.externalMaterialOverride;
+}
+
+inline bool HasInstalledBlock(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  return rec && rec->hw.blockInstalled;
+}
+
+inline void* CurrentClonedMaterial(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  return rec ? rec->hw.clonedMaterial.Get() : nullptr;
+}
+
+inline void UpdatePartVisibilityState(void* r, bool authorVisible, bool modelReady,
+                                      bool animationCompanion, bool animationVisible,
+                                      bool preReadyBypass) {
+  auto* rec = FindRecord(r);
+  if (!rec) return;
+  rec->layer0.authorVisible = authorVisible;
+  rec->layer0.animationCompanion = animationCompanion;
+  rec->layer0.animationVisible = animationVisible;
+  rec->layer0.preReadyBypass = preReadyBypass;
+  (void)modelReady;
+  rec->dirty |= EiemRender::DirtyVisibility;
+  FlushRecord(*rec);
+}
+
+inline void ClearSwitchAndPartLayer(void* r, bool keepRetiredVisIntent) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec) return;
+  const bool alive = UnityApi::Alive(r);
+  const bool hadSwitch = rec->layer0.switchMaterial.Get() != nullptr || rec->layer0.hasSwitchCapability;
+  const bool wasTracksVis = rec->layer0.tracksVisibility;
+  const bool wasAnimComp = rec->layer0.animationCompanion;
+  const bool wasSuppressed = rec->hw.suppressed;
+  const bool savedNativeEnabled = rec->native.enabledCaptured ? rec->native.enabled : (alive ? ReadHardwareEnabled(r) : true);
+  Ref savedMesh = rec->layer0.trackedMesh;
+
+  rec->layer0 = {};
+  if (alive && keepRetiredVisIntent && wasTracksVis) {
+    rec->retiredIntentOnly = true;
+    rec->native.enabled = savedNativeEnabled;
+    rec->native.enabledCaptured = true;
+    rec->layer0.trackedMesh = Ref::Make(savedMesh.Get(), true);
+    rec->layer0.retiredCompanionHold = wasAnimComp;
+    rec->hw.suppressed = wasSuppressed;
+  } else {
+    rec->retiredIntentOnly = false;
+  }
+  if (hadSwitch) rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone;
+  if (!rec->retiredIntentOnly) rec->dirty |= EiemRender::DirtyVisibility;
+  try { FlushRecord(*rec); } catch (...) {}
+  if (rec->retiredIntentOnly && !rec->layer1.active && !rec->layer2.active && !rec->retiring) {
+    // Release heavy Material/MPB Refs when shrinking to retiredIntentOnly
+    rec->native.slot0Material = {};
+    rec->native.slot0Shader = {};
+    rec->native.block = {};
+    rec->hw.workBlock = {};
+  }
+  MaybeEraseRecord(r);
+}
+
+inline void SetSurfaceLayer(void* r, const SurfaceLayer& layer) {
+  if (!r) return;
+  if (layer.Empty()) {
+    auto* rec = FindRecord(r);
+    if (!rec || !rec->layer1.active) return;
+    const bool hadVis = rec->layer1.visible.has_value();
+    const bool hadMat = rec->layer1.HasCloneNeed();
+    const bool hadBlk = rec->layer1.HasBlockNeed();
+    const bool hadPd = rec->layer1.perDraw.mask != 0;
+    rec->layer1 = {};
+    if (hadVis) rec->dirty |= EiemRender::DirtyVisibility;
+    if (hadMat) rec->dirty |= EiemRender::DirtyMaterialClone;
+    if (hadBlk) rec->dirty |= EiemRender::DirtyPropertyBlock;
+    if (hadPd) rec->dirty |= EiemRender::DirtyPerDraw;
+    FlushRecord(*rec);
+    MaybeEraseRecord(r);
+    return;
+  }
+  if (!UnityApi::Alive(r)) return;
+  auto& rec = GetOrCreateRecord(r);
+  const bool visChanged = (rec.layer1.visible != layer.visible);
+  const bool matChanged = (rec.layer1.resolvedShader.Get() != layer.resolvedShader.Get()) ||
+                          (rec.layer1.keywords != layer.keywords) ||
+                          (rec.layer1.shaderName != layer.shaderName) ||
+                          (rec.layer1.dynamicProps != layer.dynamicProps);
+  const bool blkChanged = (rec.layer1.floats != layer.floats) ||
+                          (rec.layer1.vecs != layer.vecs);
+  const bool pdChanged  = (rec.layer1.perDraw != layer.perDraw);
+  const bool firstActive = !rec.layer1.active;
+  if (!firstActive && !visChanged && !matChanged && !blkChanged && !pdChanged) return;
+  rec.layer1 = layer;
+  rec.layer1.active = true;
+  if (firstActive || visChanged) rec.dirty |= EiemRender::DirtyVisibility;
+  if (firstActive || matChanged || (blkChanged && !layer.dynamicProps && (rec.hw.usingPooledClone || layer.HasCloneNeed()))) {
+    rec.dirty |= EiemRender::DirtyMaterialClone;
+  }
+  if (firstActive || blkChanged) rec.dirty |= EiemRender::DirtyPropertyBlock;
+  if (firstActive || pdChanged)  rec.dirty |= EiemRender::DirtyPerDraw;
+  if (rec.dirty != EiemRender::DirtyNone) FlushRecord(rec);
+}
+
+inline void ClearSurfaceLayer(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->layer1.active) return;
+  try {
+    SurfaceLayer empty;
+    SetSurfaceLayer(r, empty);
+  } catch (...) {}
+}
+
+inline void ClearAllSurfaceLayers() noexcept {
+  std::vector<void*> keys;
+  keys.reserve(records.size());
+  for (const auto& [r, rec] : records) {
+    if (rec.layer1.active) keys.push_back(r);
+  }
+  for (void* r : keys) ClearSurfaceLayer(r);
+}
+
+inline void SetMaterialAnimLayer(void* r, const MaterialAnimLayer& layer) {
+  if (!r) return;
+  if (layer.Empty()) {
+    auto* rec = FindRecord(r);
+    if (!rec || !rec->layer2.active) return;
+    const bool hadDissolve = rec->layer2.hasDissolve && !rec->layer2.dissolveWaitingForMask;
+    const bool hadVis = rec->layer2.dissolveVisible.has_value();
+    rec->layer2 = {};
+    if (hadDissolve) rec->hw.dissolveJustEnded = true;
+    rec->dirty |= EiemRender::DirtyMaterialClone | EiemRender::DirtyPropertyBlock;
+    if (hadVis) rec->dirty |= EiemRender::DirtyVisibility;
+    FlushRecord(*rec);
+    MaybeEraseRecord(r);
+    return;
+  }
+  if (!UnityApi::Alive(r)) return;
+  auto& rec = GetOrCreateRecord(r);
+  const bool hadDissolve = rec.layer2.active && rec.layer2.hasDissolve && !rec.layer2.dissolveWaitingForMask;
+  const bool nowDissolve = layer.hasDissolve && !layer.dissolveWaitingForMask;
+  if (hadDissolve && !nowDissolve) rec.hw.dissolveJustEnded = true;
+
+  // Detect if Layer 2's direct property set shrank (requires CopyPropertiesFromMaterial)
+  if (rec.hw.cloneHasDirectPropWrites) {
+    auto containsAll = [](const std::vector<int>& prevIds, const auto& curList) {
+      for (int id : prevIds) {
+        auto it = std::lower_bound(curList.begin(), curList.end(), id,
+                                   [](const auto& a, int b) { return a.first < b; });
+        if (it == curList.end() || it->first != id) return false;
+      }
+      return true;
+    };
+    EiemRender::PropOverrideTier ta, td;
+    ta.floats = layer.animFloats; ta.vecs = layer.animVecs;
+    if (nowDissolve) { td.floats = layer.dissolveFloats; td.vecs = layer.dissolveVecs; }
+    auto nextDirect = EiemRender::ComposePropertyOverrides({}, ta, td);
+    if (!containsAll(rec.hw.appliedDirectFloatIds, nextDirect.floats) ||
+        !containsAll(rec.hw.appliedDirectVecIds, nextDirect.vecs) ||
+        (rec.hw.appliedDirectTexId != 0 && (!nowDissolve || layer.dissolveTexId != rec.hw.appliedDirectTexId))) {
+      rec.hw.layer2PropSetShrank = true;
+    }
+  }
+
+  const bool visChanged = (rec.layer2.dissolveVisible != layer.dissolveVisible);
+  const bool wasActive = rec.layer2.active;
+  const bool pureBlockAnim = wasActive && !hadDissolve && !nowDissolve && !rec.hw.layer2PropSetShrank &&
+                             !rec.hw.usingPooledClone && !rec.hw.clonedMaterial.Get() && !rec.layer1.HasCloneNeed();
+  rec.layer2 = layer;
+  rec.layer2.active = true;
+  if (UnityApi::Alive(rec.layer2.expectedSourceMaterial.Get()) && !rec.native.slot0Material.Get()) {
+    CaptureNativeSlot0(rec, rec.layer2.expectedSourceMaterial.Get());
+  }
+  rec.dirty |= pureBlockAnim ? EiemRender::DirtyPropertyBlock
+                             : (EiemRender::DirtyMaterialClone | EiemRender::DirtyPropertyBlock);
+  if (visChanged) rec.dirty |= EiemRender::DirtyVisibility;
+  FlushRecord(rec);
+}
+
+inline void ClearMaterialAnimLayer(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->layer2.active) return;
+  try {
+    MaterialAnimLayer empty;
+    SetMaterialAnimLayer(r, empty);
+  } catch (...) {}
+}
+
+inline void ReadNativeSlot0Block(void* r, void* outBlock) noexcept {
+  if (!r || !outBlock) return;
+  if (UnityApi::mpbClear) {
+    try { Call(UnityApi::mpbClear, outBlock); } catch (...) {}
+  }
+  auto* rec = FindRecord(r);
+  if (rec && rec->native.blockCaptured) {
+    if (!rec->native.blockEmpty && rec->native.block.Get() && UnityApi::mpbCopyFrom) {
+      try {
+        void* copyArgs[] = {rec->native.block.Get()};
+        Call(UnityApi::mpbCopyFrom, outBlock, copyArgs);
+      } catch (...) {}
+    }
+    return;
+  }
+  if (blockHooksEnabled && originalGetSlot) {
+    ReadSlot0BlockRaw(r, outBlock);
+  }
+}
+
+// ---- Inspection & Readback Helpers ----
+
+#if defined(EIEM_SPLIT_TU_BUILD)
+void* UnwrappedBaseMaterial(void* r, void* current) noexcept {
+#else
+inline void* UnwrappedBaseMaterial(void* r, void* current = nullptr) noexcept {
+#endif
+  if (!r) return current;
+  void* cur = current;
+  if (!cur && UnityApi::Alive(r)) {
+    try { cur = UnityApi::GetSharedMaterial(r); } catch (...) {}
+  }
+  auto* rec = FindRecord(r);
+  if (!rec) return cur;
+  if (cur && rec->hw.clonedMaterial.Get() == cur) {
+    if (void* base = rec->hw.baseMaterial.Get(); UnityApi::Alive(base)) return base;
+    if (void* nat = rec->native.slot0Material.Get(); UnityApi::Alive(nat)) return nat;
+  }
+  if (!UnityApi::Alive(cur)) {
+    if (void* base = rec->hw.baseMaterial.Get(); UnityApi::Alive(base)) return base;
+    if (void* nat = rec->native.slot0Material.Get(); UnityApi::Alive(nat)) return nat;
+  }
+  return cur;
+}
+
+inline std::string UnwrappedBaseShaderName(void* r, void* mat) noexcept {
+  auto* rec = FindRecord(r);
+  if (rec && mat && rec->hw.clonedMaterial.Get() == mat) {
+    if (rec->hw.baseMaterial.Get() == rec->layer0.switchMaterial.Get() && !rec->layer0.switchShaderName.empty())
+      return rec->layer0.switchShaderName;
+    if (!rec->native.slot0ShaderName.empty())
+      return rec->native.slot0ShaderName;
+  }
+  return {};
+}
+
+inline void* EffectiveShaderForDissolve(void* r, void* baseMat) noexcept {
+  auto* rec = FindRecord(r);
+  if (rec && rec->layer1.active) {
+    if (void* sh = rec->layer1.resolvedShader.Get(); UnityApi::Alive(sh)) return sh;
+  }
+  if (UnityApi::Alive(baseMat) && UnityApi::matShaderGet) {
+    try { return Call(UnityApi::matShaderGet, baseMat); } catch (...) {}
+  }
+  return nullptr;
+}
+
+inline bool ReadNativeEnabled(void* r) {
+  auto* rec = FindRecord(r);
+  if (rec && rec->native.enabledCaptured) return rec->native.enabled;
+  return ReadHardwareEnabled(r);
+}
+
+inline bool TryQueryNativeEnabled(void* r, bool& outNative) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->native.enabledCaptured) return false;
+  if (!rec->layer0.tracksVisibility && !rec->layer1.visible.has_value() &&
+      !rec->retiredIntentOnly && !rec->hw.suppressed) return false;
+  outNative = rec->native.enabled;
+  return true;
+}
+
+inline bool HasRetiredIntent(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  return rec && rec->retiredIntentOnly;
+}
+
+inline void RestoreReusedVisibility(void* r, void* newMesh) {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->retiredIntentOnly) return;
+  const bool wasSuppressed = rec->hw.suppressed;
+  const bool target = rec->native.enabled && rec->layer1.visible.value_or(true);
+  rec->retiredIntentOnly = false;
+  rec->layer0 = {};
+  rec->hw.suppressed = rec->native.enabled && !target;
+  if (wasSuppressed && WriteHardwareEnabled(r, target)) {
+    static unsigned reported = 0;
+    if (reported < 32) {
+      ++reported;
+      Log("[CONTROL-RUNTIME-VISIBILITY-RESTORE] renderer=%p mesh=%p nativeEnabled=%d", r, newMesh, int(target));
+    }
+  }
+  MaybeEraseRecord(r);
+}
+
+inline bool TakeRetiredIntent(void* r, void* mesh, bool& outNativeEnabled, bool& outSuppressed) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->retiredIntentOnly) return false;
+  const bool match = (rec->layer0.trackedMesh.Get() == mesh) || rec->hw.suppressed;
+  outNativeEnabled = rec->native.enabled;
+  outSuppressed = rec->hw.suppressed;
+  rec->retiredIntentOnly = false;
+  rec->hw.suppressed = false;
+  rec->layer0.retiredCompanionHold = false;
+  rec->layer0.trackedMesh = {};
+  if (!match) return false;
+  return true;
+}
+
+inline bool ReadNativePerDraw(void* src, std::array<uint32_t, 4>& outNative) noexcept {
+  if (!readPerDraw || !UnityApi::Alive(src)) return false;
+  try {
+    PerDraw val{};
+    readPerDraw(src, perDrawSlot, &val);
+    if (auto* rec = FindRecord(src); rec && rec->hw.appliedPerDraw.mask) {
+      val[perDrawComponent] = EiemRender::StripPerDrawOverlay(
+          val[perDrawComponent], rec->native.perDrawWord, rec->hw.appliedPerDraw);
+    }
+    for (size_t i = 0; i < 4; ++i) outNative[i] = val[i];
+    return true;
+  } catch (...) { return false; }
+}
+
+inline bool SyncNativePerDraw(void* target, const std::array<uint32_t, 4>& nativeValue, bool fullInit) noexcept {
+  if (!readPerDraw || !originalSetPerDraw || !UnityApi::Alive(target)) return false;
+  try {
+    PerDraw cur{};
+    readPerDraw(target, perDrawSlot, &cur);
+    PerDraw desired = cur;
+    if (fullInit) {
+      for (size_t i = 0; i < 4; ++i) desired[i] = nativeValue[i];
+    } else {
+      desired[perDrawComponent] = nativeValue[perDrawComponent];
+    }
+    if (auto* rec = FindRecord(target); rec && rec->hw.appliedPerDraw.mask) {
+      rec->native.perDrawWord = desired[perDrawComponent];
+      rec->native.perDrawCaptured = true;
+      desired[perDrawComponent] = rec->hw.appliedPerDraw.Apply(desired[perDrawComponent]);
+    }
+    if (cur == desired) return false;
+    WriteScope ws(WritePerDraw);
+    originalSetPerDraw(target, perDrawSlot, &desired);
+    return true;
+  } catch (...) { return false; }
+}
+
+#if defined(EIEM_SPLIT_TU_BUILD)
+void CopyPerDraw(void* source, void* target, bool stripOverlay) {
+#else
+inline void CopyPerDraw(void* source, void* target, bool stripOverlay = false) {
+#endif
+  if (!readPerDraw || !originalSetPerDraw || !UnityApi::Alive(source) || !UnityApi::Alive(target)) return;
+  PerDraw val{};
+  readPerDraw(source, perDrawSlot, &val);
+  if (stripOverlay) {
+    if (auto* sRec = FindRecord(source); sRec && sRec->hw.appliedPerDraw.mask) {
+      val[perDrawComponent] = EiemRender::StripPerDrawOverlay(
+          val[perDrawComponent], sRec->native.perDrawWord, sRec->hw.appliedPerDraw);
+    }
+    if (auto* dRec = FindRecord(target); dRec && dRec->hw.appliedPerDraw.mask) {
+      dRec->native.perDrawWord = val[perDrawComponent];
+      dRec->native.perDrawCaptured = true;
+      val[perDrawComponent] = dRec->hw.appliedPerDraw.Apply(val[perDrawComponent]);
+    }
+  }
+  WriteScope ws(WritePerDraw);
+  originalSetPerDraw(target, perDrawSlot, &val);
+}
+
+inline uint32_t ReadNativePerDrawWord(void* r, uint32_t channelMask) noexcept {
+  if (!readPerDraw || !UnityApi::Alive(r)) return 0;
+  if (auto* rec = FindRecord(r); rec && (rec->hw.appliedPerDraw.mask & channelMask) && rec->native.perDrawCaptured) {
+    return rec->native.perDrawWord;
+  }
+  PerDraw pd{};
+  readPerDraw(r, perDrawSlot, &pd);
+  return pd[perDrawComponent];
+}
+
+inline void HealPerDrawDrift() noexcept {
+  if (!perDrawHooksEnabled || !readPerDraw || !originalSetPerDraw || perDrawKeys.empty())
+    return;
+  static uint32_t healSlice = 0;
+  const size_t slice = size_t((healSlice++) & 63u);
+  for (size_t i = slice; i < perDrawKeys.size(); i += 64) {
+    void* key = perDrawKeys[i];
+    auto it = records.find(key);
+    if (it == records.end()) continue;
+    auto& rec = it->second;
+    if (!rec.hw.appliedPerDraw.mask) continue;
+    void* r = rec.renderer.Get();
+    if (r != key || !UnityApi::Alive(r)) continue;
+    try {
+      PerDraw latest{};
+      readPerDraw(r, perDrawSlot, &latest);
+      const auto p = rec.hw.appliedPerDraw;
+      if ((latest[perDrawComponent] & p.mask) != (p.bits & p.mask)) {
+        rec.native.perDrawWord = latest[perDrawComponent];
+        rec.native.perDrawCaptured = true;
+        latest[perDrawComponent] = p.Apply(latest[perDrawComponent]);
+        WriteScope ws(WritePerDraw);
+        originalSetPerDraw(r, perDrawSlot, &latest);
+      }
+    } catch (...) {}
+  }
+}
+
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void SweepDeadRecords() noexcept {
+  for (auto it = records.begin(); it != records.end();) {
+    void* r = it->second.renderer.Get();
+    if (r != it->first || !UnityApi::Alive(r)) {
+      ReleaseRecordClone(it->second, true);
+      ClearRecordCounters(it->second);
+      it = records.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// ---- MaterialSwitch Outgoing Clone Helpers ----
+
+inline bool PrepareSwitchOutgoing(void* source, void* outgoing, void* unwrappedMaterial) {
+  if (!UnityApi::goSetActive || !UnityApi::componentGo || !originalSetMaterial || !originalSetSlot || !originalSetGlobal)
+    return false;
+  auto obj = Ref::Make(Call(UnityApi::componentGo, outgoing), false);
+  if (!UnityApi::Alive(obj.Get())) return false;
+  auto& rec = GetOrCreateRecord(outgoing);
+  rec.layer0 = {};
+  rec.layer0.active = true;
+  rec.layer0.isOutgoingClone = true;
+  rec.layer0.outgoingDesired = false;
+  WriteHardwareEnabled(outgoing, false);
+  if (UnityApi::goGetLayer && UnityApi::goSetLayer) {
+    auto srcObj = Call(UnityApi::componentGo, source);
+    if (UnityApi::Alive(srcObj)) {
+      auto layer = Scalar<int>(UnityApi::goGetLayer, srcObj);
+      void* args[] = {&layer};
+      Call(UnityApi::goSetLayer, obj.Get(), args);
+    }
+  }
+  auto blk = UnityApi::NewPropertyBlock();
+  ReadSlot0BlockRaw(source, blk.Get());
+  WriteSlot0BlockRaw(outgoing, blk.Get());
+  ReadGlobalBlockRaw(source, blk.Get());
+  {
+    WriteScope ws(WriteBlock);
+    originalSetGlobal(outgoing, blk.Get());
+  }
+  AssignSlot0MaterialRaw(outgoing, unwrappedMaterial);
+  CaptureNativeSlot0(rec, unwrappedMaterial);
+  CopyPerDraw(source, outgoing, false);
+  unsigned char activeFlag = 1;
+  void* args[] = {&activeFlag};
+  Call(UnityApi::goSetActive, obj.Get(), args);
+  UpdateRecordCounters(rec);
+  return true;
+}
+
+inline void ClearSwitchOutgoing(void* outgoing, void* fallback) noexcept {
+  if (!outgoing) return;
+  try {
+    if (auto* rec = FindRecord(outgoing)) {
+      rec->layer2 = {};
+      rec->layer0 = {};
+      rec->layer1 = {};
+      ReleaseRecordClone(*rec, true);
+      rec->hw.blockInstalled = false;
+      rec->hw.appliedPerDraw = {};
+      rec->hw.suppressed = false;
+      MaybeEraseRecord(outgoing);
+    }
+    if (UnityApi::Alive(outgoing)) {
+      WriteHardwareEnabled(outgoing, false);
+      if (UnityApi::goSetActive && UnityApi::componentGo) {
+        auto obj = Call(UnityApi::componentGo, outgoing);
+        if (UnityApi::Alive(obj)) {
+          unsigned char inactive = 0;
+          void* args[] = {&inactive};
+          Call(UnityApi::goSetActive, obj, args);
+        }
+      }
+      if (originalSetMaterial && fallback) AssignSlot0MaterialRaw(outgoing, fallback);
+      if (originalSetSlot) WriteSlot0BlockRaw(outgoing, nullptr);
+      if (originalSetGlobal) {
+        WriteScope ws(WriteBlock);
+        originalSetGlobal(outgoing, nullptr);
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] clearOutgoing=%s", e.what());
+  }
+}
+
+// ---- Lifecycle: RetireRenderer, SuspendRenderer, ReleaseScope, HelperInitScope ----
+
+inline void FinalizeRetireClone(RendererRecord& rec) noexcept {
+  void* r = rec.renderer.Get();
+  void* cl = rec.hw.clonedMaterial.Get();
+  if (UnityApi::Alive(cl)) {
+    void* nat = rec.native.slot0Material.Get();
+    if (UnityApi::Alive(r) && UnityApi::Alive(nat)) {
+      ScrubSharedMaterialsArray(r, cl, nat);
+    }
+    ReleaseRecordClone(rec, false);
+  } else {
+    ReleaseRecordClone(rec, false);
+  }
+  rec.retiring = false;
+  if (rec.retiredIntentOnly && !rec.layer1.active && !rec.layer2.active) {
+    rec.native.slot0Material = {};
+    rec.native.slot0Shader = {};
+    rec.native.block = {};
+    rec.hw.workBlock = {};
+  }
+}
+
+#if defined(EIEM_SPLIT_TU_BUILD)
+void RetireRenderer(void* r, bool suspendOnly, bool keepRetiredVisIntent) noexcept {
+#else
+inline void RetireRenderer(void* r, bool suspendOnly, bool keepRetiredVisIntent = false) noexcept {
+#endif
+  auto it = records.find(r);
+  if (it == records.end()) return;
+  auto& rec = it->second;
+  const bool alive = (rec.renderer.Get() == r) && UnityApi::Alive(r);
+  const bool wasTracksVis = rec.layer0.tracksVisibility || rec.retiredIntentOnly;
+  const bool wasAnimComp = rec.layer0.animationCompanion || rec.layer0.retiredCompanionHold;
+  const bool wasSuppressed = rec.hw.suppressed;
+  const bool savedNativeEnabled = rec.native.enabledCaptured ? rec.native.enabled : (alive ? ReadHardwareEnabled(r) : true);
+  Ref savedMesh = rec.layer0.trackedMesh;
+
+  try {
+    if (alive) {
+      // 1. Restore PerDraw
+      if (rec.hw.appliedPerDraw.mask && perDrawHooksEnabled && readPerDraw && originalSetPerDraw) {
+        PerDraw latest{};
+        readPerDraw(r, perDrawSlot, &latest);
+        auto res = EiemRender::ComposePerDraw(latest[perDrawComponent], rec.native.perDrawWord, rec.hw.appliedPerDraw, {});
+        if (res.changed) {
+          latest[perDrawComponent] = res.targetWord;
+          WriteScope ws(WritePerDraw);
+          originalSetPerDraw(r, perDrawSlot, &latest);
+        }
+      }
+      // 2. Restore slot-0 MPB
+      if (rec.hw.blockInstalled && originalSetSlot) {
+        WriteSlot0BlockRaw(r, rec.native.blockEmpty ? nullptr : rec.native.block.Get());
+      }
+      // 3. Restore unwrapped native slot-0 Material
+      void* nat = rec.native.slot0Material.Get();
+      if (UnityApi::Alive(nat)) {
+        void* cur = UnityApi::GetSharedMaterial(r);
+        if (!cur || cur == rec.hw.clonedMaterial.Get() || cur == rec.layer0.switchMaterial.Get()) {
+          AssignSlot0MaterialRaw(r, nat);
+        }
+      }
+      // 4. Restore native hardware Renderer.enabled when NOT keeping retired visibility intent
+      //    (e.g. ReloadRetire / ProvisionalRetire / full teardown).
+      if ((!keepRetiredVisIntent || suspendOnly) && rec.native.enabledCaptured) {
+        if (rec.hw.suppressed || ReadHardwareEnabled(r) != savedNativeEnabled) {
+          WriteHardwareEnabled(r, savedNativeEnabled);
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    if (!rec.hw.usingPooledClone) UnityApi::SetDontUnloadFlag(rec.hw.clonedMaterial.Get(), false);
+    Log("[RENDERER-COMPOSITOR-GAP] retire=%s", e.what());
+  }
+
+  rec.hw.blockInstalled = false;
+  rec.hw.appliedBlock = {};
+  rec.hw.appliedPerDraw = {};
+  rec.hw.appliedKeywords.clear();
+  rec.hw.originalKeywords.clear();
+  rec.hw.appliedShader = {};
+  rec.hw.appliedShaderName.clear();
+  rec.hw.cloneHasDirectPropWrites = false;
+  rec.hw.baseMaterial = {};
+  rec.native.blockCaptured = false;
+  rec.native.perDrawCaptured = false;
+  rec.native.externalMaterialOverride = false;
+  rec.layer0 = {};
+  rec.layer1 = {};
+  rec.layer2 = {};
+  rec.dirty = EiemRender::DirtyNone;
+
+  if (releaseDepth > 0 && !suspendOnly && rec.hw.clonedMaterial.Get() != nullptr) {
+    if (!rec.retiring) releasedRenderers.push_back(r);
+    rec.retiring = true;
+  } else {
+    FinalizeRetireClone(rec);
+  }
+
+  if (alive && keepRetiredVisIntent && wasTracksVis && !suspendOnly) {
+    rec.retiredIntentOnly = true;
+    rec.native.enabled = savedNativeEnabled;
+    rec.native.enabledCaptured = true;
+    rec.layer0.trackedMesh = Ref::Make(savedMesh.Get(), true);
+    rec.layer0.retiredCompanionHold = wasAnimComp;
+    rec.hw.suppressed = wasSuppressed;
+    // Release heavy native Refs immediately ONLY if clone finalization is not deferred;
+    // otherwise FinalizeRetireClone() needs native.slot0Material for ScrubSharedMaterialsArray first.
+    if (!rec.retiring) {
+      rec.native.slot0Material = {};
+      rec.native.slot0Shader = {};
+      rec.native.block = {};
+      rec.hw.workBlock = {};
+    }
+    UpdateRecordCounters(rec);
+    return;
+  }
+
+  rec.hw.suppressed = false;
+  if (!rec.retiring) {
+    ClearRecordCounters(rec);
+    records.erase(it);
+  } else {
+    UpdateRecordCounters(rec);
+  }
+}
+
+void EnterReleaseScope() noexcept { ++releaseDepth; }
+void LeaveReleaseScope() noexcept {
+  if (--releaseDepth != 0) return;
+  auto list = std::move(releasedRenderers);
+  releasedRenderers.clear();
+  for (void* r : list) {
+    auto it = records.find(r);
+    if (it == records.end()) continue;
+    if (it->second.retiring) FinalizeRetireClone(it->second);
+    MaybeEraseRecord(r);
+  }
+  auto clones = std::move(deferredDestroyClones);
+  deferredDestroyClones.clear();
+  for (auto& cl : clones) DestroyCloneObject(cl);
+}
+
+struct ReleaseScope {
+  ReleaseScope() noexcept { EnterReleaseScope(); }
+  ~ReleaseScope() noexcept { LeaveReleaseScope(); }
+  ReleaseScope(const ReleaseScope&) = delete;
+  ReleaseScope& operator=(const ReleaseScope&) = delete;
+};
+
+struct HelperInitScope {
+  std::vector<void*> detached;
+
+  HelperInitScope(void* helperObj, void* renderersList) noexcept {
+    if (!UnityApi::Main() || records.empty() ||
+        (activeMatCount.load(std::memory_order_relaxed) == 0 &&
+         activeBlockCount.load(std::memory_order_relaxed) == 0)) return;
+    bool anyListTracked = false;
+    auto detachOne = [&](void* r) {
+      if (!r || !UnityApi::Alive(r)) return;
+      auto* rec = FindRecord(r);
+      if (!rec) return;
+      anyListTracked = true;
+      if (rec->helperInitDetached) return;
+      // Fast-path: untouched renderers with no installed MPB, cloned material, switch capability,
+      // or Layer-1/2 material need do not need slot0 unwrap/repair or post-InitAll re-flush!
+      if (!rec->hw.blockInstalled && !rec->hw.clonedMaterial.handle &&
+          !rec->layer0.hasSwitchCapability && !rec->layer1.HasCloneNeed() && !rec->layer2.active) {
+        return;
+      }
+      rec->helperInitDetached = true;
+      detached.push_back(r);
+      try {
+        if (rec->hw.blockInstalled && originalSetSlot) {
+          WriteSlot0BlockRaw(r, rec->native.blockEmpty ? nullptr : rec->native.block.Get());
+          rec->hw.blockInstalled = false;
+          rec->native.blockCaptured = false;
+        }
+        void* cur = UnityApi::GetSharedMaterial(r);
+        void* nat = rec->native.slot0Material.Get();
+        void* base = rec->hw.baseMaterial.Get();
+        if (!UnityApi::Alive(cur) && UnityApi::Alive(nat)) {
+          AssignSlot0MaterialRaw(r, nat);
+          Log("[MATERIAL-ANIMATION-REPAIR] phase=pre-helper-init renderer=%p restoredSource=%p", r, nat);
+        } else if (rec->hw.clonedMaterial.Get() && cur == rec->hw.clonedMaterial.Get()) {
+          void* unwrap = UnityApi::Alive(base) ? base : nat;
+          if (UnityApi::Alive(unwrap)) AssignSlot0MaterialRaw(r, unwrap);
+        }
+      } catch (const std::exception& e) {
+        Log("[RENDERER-COMPOSITOR-GAP] preHelperInit=%s", e.what());
+      }
+    };
+
+    if (renderersList) {
+      try {
+        static void *cachedListClass = nullptr, *cachedItemsField = nullptr, *cachedSizeField = nullptr;
+        auto klass = il2cpp_object_get_class(renderersList);
+        if (klass && klass != cachedListClass) {
+          void *iter = nullptr, *itemsF = nullptr, *sizeF = nullptr;
+          while (auto field = il2cpp_class_get_fields(klass, &iter)) {
+            auto name = il2cpp_field_get_name(field);
+            if (name && std::strcmp(name, "_items") == 0) itemsF = field;
+            if (name && std::strcmp(name, "_size") == 0) sizeF = field;
+          }
+          if (itemsF && sizeF) {
+            cachedListClass = klass;
+            cachedItemsField = itemsF;
+            cachedSizeField = sizeF;
+          }
+        }
+        if (klass == cachedListClass && cachedItemsField && cachedSizeField) {
+          void* items = nullptr;
+          int size = 0;
+          size_t capacity = 0;
+          il2cpp_field_get_value(renderersList, cachedItemsField, &items);
+          il2cpp_field_get_value(renderersList, cachedSizeField, &size);
+          if (size > 0 && items && ArrayLength(items, &capacity) && size_t(size) <= capacity) {
+            for (int i = 0; i < size; ++i) {
+              void* r = nullptr;
+              if (CopyRaw(static_cast<const char*>(items) + 32 + i * sizeof(void*), &r, sizeof(r))) {
+                detachOne(r);
+              }
+            }
+          }
+        }
+      } catch (...) {}
+    }
+    // Hit-only rule: only walk child Renderers under helperObj when this helper already
+    // owns a tracked/detachable renderer (e.g. a modded/ruled character with a newly attached weapon),
+    // never on unmatched props, rocks, trees, enemies, or background NPCs!
+    if (helperObj && UnityApi::componentGo) {
+      try {
+        void* go = Call(UnityApi::componentGo, helperObj);
+        if (UnityApi::Alive(go) && (anyListTracked || UnityApi::IsDetachableHelperRoot(go)))
+          UnityApi::ForEachRenderer(go, detachOne);
+      } catch (...) {}
+    }
+  }
+
+  ~HelperInitScope() noexcept {
+    for (void* r : detached) {
+      auto* rec = FindRecord(r);
+      if (!rec) continue;
+      rec->helperInitDetached = false;
+      rec->dirty |= EiemRender::DirtyMaterialClone | EiemRender::DirtyPropertyBlock;
+      try { FlushRecord(*rec); }
+      catch (const std::exception& e) { Log("[RENDERER-COMPOSITOR-GAP] postHelperInit=%s", e.what()); }
+    }
+  }
+
+  HelperInitScope(const HelperInitScope&) = delete;
+  HelperInitScope& operator=(const HelperInitScope&) = delete;
+};
+
+// ---- All 7 Unity Renderer Hooks ----
+
+// 1. Renderer::set_enabled(bool)
+inline void HookSetEnabled(void* r, bool req) {
+  if (!activeVisCount.load(std::memory_order_relaxed) ||
+      (internalWriteMask & WriteVis) ||
+      !RuntimeShapes::IsVisibilityRuntimeEnabled() ||
+      !UnityApi::OnMainThreadFast()) {
+    originalSetEnabled(r, req);
+    return;
+  }
+  bool output = req;
+  try {
+    if (auto* rec = FindRecord(r); rec && UnityApi::Alive(r)) {
+      rec->native.enabled = req;
+      rec->native.enabledCaptured = true;
+      bool ownsMesh = true;
+      if ((rec->layer0.active || rec->retiredIntentOnly) && rec->layer0.trackedMesh.handle && !rec->layer0.isOutgoingClone) {
+        ownsMesh = RuntimeShapes::OwnsMeshForCompositor(r, rec->layer0.trackedMesh.Get());
+      }
+      if (rec->layer0.active && ownsMesh && !rec->layer0.isOutgoingClone) {
+        RuntimeShapes::OnNativeEnabledChanged(r, req);
+        // Re-fetch in case callback modified layer0/layer2
+        rec = FindRecord(r);
+      }
+      if (rec) {
+        output = EiemRender::ComposeVisibility(BuildVisInputs(*rec, ownsMesh));
+        const bool prevSuppressed = rec->hw.suppressed;
+        rec->hw.enabledWritten = true;
+        rec->hw.appliedEnabled = output;
+        rec->hw.suppressed = !rec->layer0.isOutgoingClone && req && !output;
+        if (rec->hw.suppressed != prevSuppressed) UpdateRecordCounters(*rec);
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[CONTROL-RUNTIME-GAP] nativeEnabled=%s", e.what());
+  }
+  originalSetEnabled(r, output);
+}
+
+// 2. Renderer::get_enabled()
+inline bool HookGetEnabled(void* r) {
+  if (RuntimeShapes::IsCaptureScopeActive() || !RuntimeShapes::IsVisibilityRuntimeEnabled()) return originalGetEnabled(r);
+  if (!activeVisCount.load(std::memory_order_relaxed) || !UnityApi::OnMainThreadFast()) {
+    return originalGetEnabled(r);
+  }
+  try {
+    if (auto* rec = FindRecord(r); rec && UnityApi::Alive(r)) {
+      const bool manages = rec->hw.suppressed || rec->layer0.tracksVisibility ||
+                           rec->layer1.visible.has_value() || rec->retiredIntentOnly;
+      if (manages && rec->native.enabledCaptured) {
+        if (rec->hw.suppressed || !rec->layer0.trackedMesh.handle ||
+            RuntimeShapes::OwnsMeshForCompositor(r, rec->layer0.trackedMesh.Get())) {
+          return rec->native.enabled;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[CONTROL-RUNTIME-GAP] nativeEnabledRead=%s", e.what());
+  }
+  return originalGetEnabled(r);
+}
+
+// 3. Renderer::SetMaterial & SetMaterialArray
+inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
+  if ((internalWriteMask & WriteMat) || !UnityApi::OnMainThreadFast()) {
+    original(r, arg);
+    return;
+  }
+  const bool hasTracked = activeMatCount.load(std::memory_order_relaxed) != 0 ||
+                          activePerDrawCount.load(std::memory_order_relaxed) != 0;
+  const bool watch = watchMaterialChanges.load(std::memory_order_relaxed);
+  if (!hasTracked && !watch) {
+    original(r, arg);
+    return;
+  }
+  RendererRecord* rec = hasTracked ? FindRecord(r) : nullptr;
+  if (!rec) {
+    original(r, arg);
+    if (watch) RuntimeCharacterSurface::OnMaterialsChanged(r);
+    return;
+  }
+  if (rec->hw.blockInstalled && originalSetSlot) {
+    try {
+      WriteSlot0BlockRaw(r, rec->native.blockEmpty ? nullptr : rec->native.block.Get());
+      rec->hw.blockInstalled = false;
+      rec->native.blockCaptured = false;
+    } catch (...) {}
+  }
+  {
+    WriteScope ws(WriteMat);
+    original(r, arg);
+  }
+  try {
+    rec = FindRecord(r);
+    if (rec && UnityApi::Alive(r)) {
+      void* cur = UnityApi::GetSharedMaterial(r);
+      if (cur != rec->hw.clonedMaterial.Get()) {
+        if (void* oldCl = rec->hw.clonedMaterial.Get(); oldCl != nullptr) {
+          if (UnityApi::Alive(cur)) ScrubSharedMaterialsArray(r, oldCl, cur);
+          ReleaseRecordClone(*rec, true);
+          rec->retiring = false;
+          rec->hw.baseMaterial = {};
+          rec->hw.appliedShader = {};
+          rec->hw.appliedShaderName.clear();
+          rec->hw.appliedKeywords.clear();
+          rec->hw.originalKeywords.clear();
+          rec->hw.cloneHasDirectPropWrites = false;
+        }
+        const bool isSwitchMat = rec->layer0.switchMaterial.Get() && cur == rec->layer0.switchMaterial.Get();
+        const bool isOrigMat = rec->layer0.originalMaterial.Get() && cur == rec->layer0.originalMaterial.Get();
+        const bool isExpectedL2 = rec->layer2.expectedSourceMaterial.Get() && cur == rec->layer2.expectedSourceMaterial.Get();
+        const bool hasNativeBase = UnityApi::Alive(rec->native.slot0Material.Get());
+        const bool isNativeBase = hasNativeBase && cur == rec->native.slot0Material.Get();
+        bool extOverride = false;
+        // Yield immediately whenever the game swaps slot 0 to a transient combat/skill VFX
+        // material (e.g. MeshMaterialController._ReplaceSharedMaterial) — across Layer 0,
+        // Layer 1 AND Layer 2 — so we never clone/re-shader live skill VFX materials!
+        if (!rec->helperInitDetached) {
+          if (!UnityApi::Alive(cur)) {
+            extOverride = true;
+          } else if (rec->layer0.switchMaterial.Get()) {
+            if (!isSwitchMat && !isOrigMat) extOverride = true;
+          } else if (rec->layer2.active && rec->layer2.expectedSourceMaterial.Get() && !isExpectedL2) {
+            extOverride = true;
+          } else if (rec->layer1.active && hasNativeBase && !isNativeBase) {
+            extOverride = true;
+          }
+        }
+        rec->native.externalMaterialOverride = extOverride;
+        if (!isSwitchMat && !extOverride && UnityApi::Alive(cur)) {
+          CaptureNativeSlot0(*rec, cur);
+        }
+        if (extOverride && rec->layer2.hasDissolve) {
+          RuntimeMaterials::OnExternalSlotReplaced(r);
+          rec = FindRecord(r);
+        }
+      }
+      if (rec) {
+        rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
+                      EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
+        FlushRecord(*rec);
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] setMaterial=%s", e.what());
+  }
+  RuntimeShapes::OnExternalSlotChanged(r);
+  if (watch) RuntimeCharacterSurface::OnMaterialsChanged(r);
+}
+
+inline void HookSetMaterial(void* r, void* mat) {
+  HandleSetMaterials(r, mat, originalSetMaterial);
+}
+
+inline void HookSetMaterialArray(void* r, void* mats) {
+  HandleSetMaterials(r, mats, originalSetMaterialArray);
+}
+
+// 4. Renderer::Internal_SetPropertyBlockMaterialIndex(block, slot)
+inline void HookSetSlot(void* r, void* block, int slot) {
+  originalSetSlot(r, block, slot);
+  if (slot != kAuthoredSlot ||
+      !activeBlockCount.load(std::memory_order_relaxed) ||
+      (internalWriteMask & WriteBlock) ||
+      !UnityApi::OnMainThreadFast()) {
+    return;
+  }
+  EiemLoadPerformance::Scope perf(EiemLoadPerformance::MaterialSlot);
+  if (auto* rec = FindRecord(r); rec && rec->hw.blockInstalled && UnityApi::Alive(r)) {
+    perf.hit = true;
+    try {
+      rec->native.blockCaptured = false;
+      rec->dirty |= EiemRender::DirtyPropertyBlock;
+      FlushRecord(*rec);
+    } catch (const std::exception& e) {
+      Log("[RENDERER-COMPOSITOR-GAP] setSlot=%s", e.what());
+    }
+  }
+}
+
+// 5. Renderer::Internal_SetPropertyBlock(block) (global MPB)
+inline void HookSetGlobal(void* r, void* block) {
+  originalSetGlobal(r, block);
+  if (!activeBlockCount.load(std::memory_order_relaxed) ||
+      (internalWriteMask & WriteBlock) ||
+      !UnityApi::OnMainThreadFast()) {
+    return;
+  }
+  EiemLoadPerformance::Scope perf(EiemLoadPerformance::MaterialGlobal);
+  if (auto* rec = FindRecord(r); rec && rec->hw.blockInstalled && rec->native.blockEmpty && UnityApi::Alive(r)) {
+    perf.hit = true;
+    try {
+      rec->dirty |= EiemRender::DirtyPropertyBlock;
+      FlushRecord(*rec);
+    } catch (const std::exception& e) {
+      Log("[RENDERER-COMPOSITOR-GAP] setGlobal=%s", e.what());
+    }
+  }
+}
+
+// 6. Renderer::Internal_GetPropertyBlockMaterialIndex(block, slot)
+inline void HookGetSlot(void* r, void* block, int slot) {
+  originalGetSlot(r, block, slot);
+  if (slot != kAuthoredSlot ||
+      (internalWriteMask & InternalReadBlock) ||
+      !activeBlockCount.load(std::memory_order_relaxed) ||
+      !UnityApi::OnMainThreadFast()) {
+    return;
+  }
+  EiemLoadPerformance::Scope perf(EiemLoadPerformance::MaterialRead);
+  if (auto* rec = FindRecord(r); rec && rec->hw.blockInstalled) {
+    perf.hit = true;
+    try {
+      if (rec->native.blockEmpty) {
+        if (UnityApi::mpbClear) Call(UnityApi::mpbClear, block);
+      } else if (rec->native.block.Get() && UnityApi::mpbCopyFrom) {
+        void* args[] = {rec->native.block.Get()};
+        Call(UnityApi::mpbCopyFrom, block, args);
+      }
+    } catch (const std::exception& e) {
+      Log("[RENDERER-COMPOSITOR-GAP] getSlot=%s", e.what());
+    }
+  }
+}
+
+// 7. Renderer::SetCustomPerDrawData_Injected(idx, vec4*)
+inline void HookSetPerDraw(void* r, int index, const PerDraw* value) {
+  if (index != perDrawSlot ||
+      !value ||
+      !activePerDrawCount.load(std::memory_order_relaxed) ||
+      (internalWriteMask & WritePerDraw) ||
+      !UnityApi::OnMainThreadFast()) {
+    originalSetPerDraw(r, index, value);
+    return;
+  }
+  if (auto* rec = FindRecord(r); rec && rec->hw.appliedPerDraw.mask) {
+    PerDraw next = *value;
+    rec->native.perDrawWord = next[perDrawComponent];
+    rec->native.perDrawCaptured = true;
+    next[perDrawComponent] = rec->hw.appliedPerDraw.Apply(next[perDrawComponent]);
+    originalSetPerDraw(r, index, &next);
+    return;
+  }
+  originalSetPerDraw(r, index, value);
+}
+
+// ---- Installation (called once right after UnityApi::Bind) ----
+
+#if !defined(EIEM_SPLIT_TU_BUILD)
+inline
+#endif
+void Install(void** assemblies, size_t count) noexcept {
+  // 1. Visibility hooks (set_enabled / get_enabled)
+  try {
+    auto setEn = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::set_enabled(System.Boolean)",
+                                               "UnityEngine.Renderer::set_enabled");
+    auto getEn = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::get_enabled()",
+                                               "UnityEngine.Renderer::get_enabled");
+    if (setEn && getEn && !installed.count(setEn) && !installed.count(getEn)) {
+      if (Entry::InstallAddress(setEn, "Renderer.set_enabled", (void*)HookSetEnabled, (void**)&originalSetEnabled) &&
+          Entry::InstallAddress(getEn, "Renderer.get_enabled", (void*)HookGetEnabled, (void**)&originalGetEnabled)) {
+        visibilityHooksEnabled = true;
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] visibilityHooks=%s", e.what());
+  }
+
+  // 2. MaterialPropertyBlock + Material slot hooks
+  try {
+    auto slotFn = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex");
+    auto globFn = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::Internal_SetPropertyBlock");
+    auto getFn  = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex");
+    if (slotFn && globFn && getFn &&
+        !installed.count(slotFn) && !installed.count(globFn) && !installed.count(getFn)) {
+      if (Entry::InstallAddress(slotFn, "Renderer.Internal_SetPropertyBlockMaterialIndex", (void*)HookSetSlot, (void**)&originalSetSlot) &&
+          Entry::InstallAddress(globFn, "Renderer.Internal_SetPropertyBlock", (void*)HookSetGlobal, (void**)&originalSetGlobal) &&
+          Entry::InstallAddress(getFn, "Renderer.Internal_GetPropertyBlockMaterialIndex", (void*)HookGetSlot, (void**)&originalGetSlot)) {
+        blockHooksEnabled = true;
+      }
+    }
+    auto setMat = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::SetMaterial(UnityEngine.Material)");
+    auto setArr = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])");
+    if (setMat && !installed.count(setMat)) {
+      Entry::InstallAddress(setMat, "Renderer.SetMaterial", (void*)HookSetMaterial, (void**)&originalSetMaterial);
+    }
+    if (setArr && !installed.count(setArr)) {
+      Entry::InstallAddress(setArr, "Renderer.SetMaterialArray", (void*)HookSetMaterialArray, (void**)&originalSetMaterialArray);
+    }
+    materialHooksEnabled = (originalSetMaterial != nullptr);
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] materialHooks=%s", e.what());
+  }
+
+  // 3. PerDraw hook (CustomPerDrawDataChannelUtils slot + component)
+  try {
+    auto rendererCls = UnityApi::rendererClass ? UnityApi::rendererClass : FindClass("UnityEngine", "Renderer", assemblies, count);
+    auto channelCls  = FindClass("Beyond.Rendering", "CustomPerDrawDataChannelUtils", assemblies, count);
+    if (rendererCls && channelCls && il2cpp_field_static_get_value) {
+      auto readLiteral = [&](const char* name, int& outVal) -> bool {
+        void* iter = nullptr;
+        while (auto f = il2cpp_class_get_fields(channelCls, &iter)) {
+          auto fn = il2cpp_field_get_name(f);
+          if (!fn || std::strcmp(fn, name) != 0) continue;
+          if (!(il2cpp_field_get_flags(f) & 0x40)) return false;
+          il2cpp_field_static_get_value(f, &outVal);
+          return true;
+        }
+        return false;
+      };
+      int s = -1, c = -1;
+      if (readLiteral("CHARACTER_PARAMS_INDEX", s) &&
+          readLiteral("CHARACTER_ENVIRONMENT_EFFECT_INTENSITY_CHANNEL", c) &&
+          s >= 0 && s <= 15 && c >= 0 && c < 4 &&
+          Exact(rendererCls, "GetCustomPerDrawData_Injected", {"System.Int32", "UnityEngine.Vector4&"}, "System.Void", false) &&
+          Exact(rendererCls, "SetCustomPerDrawData_Injected", {"System.Int32", "UnityEngine.Vector4&"}, "System.Void", false)) {
+        auto rd = UnityApi::ResolveIcall<PerDrawReadFn>(
+            "UnityEngine.Renderer::GetCustomPerDrawData_Injected(System.Int32,UnityEngine.Vector4&)");
+        auto wr = UnityApi::ResolveIcall<void*>(
+            "UnityEngine.Renderer::SetCustomPerDrawData_Injected(System.Int32,UnityEngine.Vector4&)");
+        if (rd && wr && !installed.count(wr) &&
+            Entry::InstallAddress(wr, "Renderer.SetCustomPerDrawData_Injected", (void*)HookSetPerDraw, (void**)&originalSetPerDraw)) {
+          readPerDraw = rd;
+          perDrawSlot = s;
+          perDrawComponent = c;
+          perDrawHooksEnabled = true;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] perDrawHook=%s", e.what());
+  }
+
+  Log("[RENDERER-COMPOSITOR-READY] vis=%d block=%d mat=%d/%d perDraw=%d(slot=%d,comp=%d)",
+      int(visibilityHooksEnabled), int(blockHooksEnabled),
+      int(originalSetMaterial != nullptr), int(originalSetMaterialArray != nullptr),
+      int(perDrawHooksEnabled), perDrawSlot, perDrawComponent);
+}
+
+}  // namespace RendererCompositor
+} // namespace Entry

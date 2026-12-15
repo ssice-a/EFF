@@ -7,7 +7,7 @@ if errorlevel 1 for /f "usebackq tokens=*" %%i in (`"%eff_random_vswhere%" -late
 where cl >nul 2>nul
 if errorlevel 1 goto failed
 if not exist bin\native-random-access mkdir bin\native-random-access
-cl /nologo /utf-8 /O2 /MT /EHsc /std:c++17 /bigobj /W4 /Fo"bin\native-random-access\smoke.obj" tools\diagnostics\native_random_access_smoke.cpp /Fe"bin\native-random-access\smoke.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
+cl /nologo /Isrc /Isrc\legacy /utf-8 /O2 /MT /EHsc /std:c++17 /bigobj /W4 /Fo"bin\native-random-access\smoke.obj" tools\diagnostics\native_random_access_smoke.cpp /Fe"bin\native-random-access\smoke.exe" /link /NODEFAULTLIB:MSVCRT bcrypt.lib
 if errorlevel 1 goto failed
 bin\native-random-access\smoke.exe %*
 set "eff_random_result=%errorlevel%"

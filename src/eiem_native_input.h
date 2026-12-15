@@ -617,7 +617,9 @@ inline Bytes Decompress(const Bytes& b, size_t p, size_t size, size_t expected, 
   Require(mode == 2 || mode == 3, "unsupported bundle compression mode " + std::to_string(mode));
   return Lz4(b.data() + p, size, expected);
 }
+} // namespace EiemNativeInput
 #include "eiem_endfield_input.h"
+namespace EiemNativeInput {
 inline std::vector<Asset> Inspect(const Bytes& b, const std::string& sourceName = "<input>") {
   if (EndfieldInput::Recognized(b)) {
     auto input = EndfieldInput::Decode(b);

@@ -1,5 +1,5 @@
 #include "../eff_author_sources.h"
-#include "../../src/eiem_compiled_mod_set.h"
+#include "../../src/legacy/eiem_compiled_mod_set.h"
 #include <iostream>
 
 void CollectChangedFields(const EiemNativeInput::Type& type, const EiemNativeInput::Value& before,

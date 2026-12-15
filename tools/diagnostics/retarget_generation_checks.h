@@ -1,5 +1,5 @@
 #pragma once
-#include "../../src/eiem_static_resource_sources.h"
+#include "../../src/legacy/eiem_static_resource_sources.h"
 #include "native_mesh_fixture.h"
 #include <future>
 #include <thread>

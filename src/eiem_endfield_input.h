@@ -1,4 +1,5 @@
 #pragma once
+namespace EiemNativeInput {
 // Internal to eiem_native_input.h: Reader, Bytes and checked LZ4 are defined
 // before this include. Release-format constants/algorithms are cross-checked
 // with AnimeStudio VFSUtils.cs; no game objects, runtime addresses or setters.
@@ -453,3 +454,4 @@ inline Bytes Encode(const Bytes &source, const std::vector<Member> &members) {
   return output;
 }
 } // namespace EndfieldInput
+} // namespace EiemNativeInput

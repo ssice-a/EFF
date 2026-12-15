@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_runtime_author_directory.h"
 #include "eiem_material_operations.h"
+namespace Entry {
 
 // Only applies offline typed author operations to a private native Material.
 // No TypeTree parsing, image conversion or game-resource mutation occurs here.
@@ -49,3 +50,4 @@ inline Ref Create(void* donor,const EiemMaterialOperations::Edits& e,const std::
  cleanup.accepted=true;return material;
 }
 }
+} // namespace Entry

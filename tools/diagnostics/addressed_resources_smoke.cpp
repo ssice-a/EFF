@@ -1,6 +1,6 @@
 #define EIEM_AUTHOR_BUILDER_FIXTURE_ONLY
 #include "author_builder_origins_smoke.cpp"
-#include "../../src/eiem_addressed_resource_update.h"
+#include "../../src/legacy/eiem_addressed_resource_update.h"
 #include "../../src/eiem_author_texture_bundle.h"
 #include "../../src/eiem_demand_author_resources.h"
 #include "../../src/eiem_demand_texture_build.h"

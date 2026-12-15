@@ -227,23 +227,35 @@ struct PlaneTrack {
       std::atan2(2*(w*x+y*z),1-2*(x*x+y*y)),
       std::asin(std::clamp(2*(w*y-z*x),-1.0,1.0)),
       std::atan2(2*(w*z+x*y),1-2*(y*y+z*z))};
-    const auto sum=[](const auto& a){return std::abs(a[0])+std::abs(a[1])+std::abs(a[2]);};
     std::array<double,3> alternate{
       std::remainder(angles[0]+180*radians,360*radians),
       std::remainder(180*radians-angles[1],360*radians),
       std::remainder(angles[2]+180*radians,360*radians)};
-    if(sum(alternate)<sum(angles)) angles=alternate;
-    const auto original=angles;
-    for(size_t i=0;i<3;++i){
-      const auto [low,high]=rotationLimits[i];
-      angles[i]=std::clamp(angles[i],low*radians,high*radians);
-    }
-    if(angles==original)return q;
-    const auto axisRotation=[](size_t i,double radians) {
-      Rotation result{0,0,0,float(std::cos(radians*.5))};
-      result[i]=float(std::sin(radians*.5));return result;
+    auto clampBranch=[&](std::array<double,3> a,bool& clampedOut){
+      clampedOut=false;
+      for(size_t i=0;i<3;++i){
+        const auto [low,high]=rotationLimits[i];
+        const double c=std::clamp(a[i],low*radians,high*radians);
+        if(c!=a[i]){a[i]=c;clampedOut=true;}
+      }
+      return a;
     };
-    return Multiply(Multiply(axisRotation(1,-angles[2]),axisRotation(2,angles[1])),axisRotation(0,angles[0]));
+    bool clampedA=false,clampedB=false;
+    const auto candA=clampBranch(angles,clampedA);
+    const auto candB=clampBranch(alternate,clampedB);
+    // If either equivalent Euler branch is already strictly inside limits, q needs zero clamping!
+    if(!clampedA||!clampedB)return q;
+    const auto axisRotation=[](size_t i,double rad) {
+      Rotation result{0,0,0,float(std::cos(rad*.5))};
+      result[i]=float(std::sin(rad*.5));return result;
+    };
+    const auto buildQuat=[&](const std::array<double,3>& a){
+      return Multiply(Multiply(axisRotation(1,-a[2]),axisRotation(2,a[1])),axisRotation(0,a[0]));
+    };
+    const auto qA=buildQuat(candA),qB=buildQuat(candB);
+    const double dotA=std::abs(double(q[0])*qA[0]+double(q[1])*qA[1]+double(q[2])*qA[2]+double(q[3])*qA[3]);
+    const double dotB=std::abs(double(q[0])*qB[0]+double(q[1])*qB[1]+double(q[2])*qB[2]+double(q[3])*qB[3]);
+    return dotB>dotA?qB:qA;
   }
 
   Rotation Apply(const Rotation& source,const Axis& sourcePosition,const Rotation& rest,
@@ -503,9 +515,19 @@ inline TransformSample Interpolate(const TransformSample& a,const TransformSampl
   double dot = 0;
   for (size_t i = 0; i < 4; ++i) dot += double(a[i + 3]) * b[i + 3];
   const double sign = dot < 0 ? -1.0 : 1.0;
+  const double absDot = std::clamp(std::abs(dot), 0.0, 1.0);
+  double wA = 1.0 - amount, wB = sign * amount;
+  if (absDot < 0.9995) {
+    const double theta = std::acos(absDot);
+    const double sinTheta = std::sin(theta);
+    if (sinTheta > 1e-8) {
+      wA = std::sin((1.0 - amount) * theta) / sinTheta;
+      wB = sign * std::sin(amount * theta) / sinTheta;
+    }
+  }
   double length = 0;
   for (size_t i = 0; i < 4; ++i) {
-    output[i + 3] = float(double(a[i + 3]) + (sign * double(b[i + 3]) - a[i + 3]) * amount);
+    output[i + 3] = float(wA * double(a[i + 3]) + wB * double(b[i + 3]));
     length += double(output[i + 3]) * output[i + 3];
   }
   if (!(length > 0) || !std::isfinite(length))

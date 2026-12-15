@@ -1,4 +1,4 @@
-#include "../../src/eiem_prefab_bone_binding.h"
+#include "../../src/probes/eiem_prefab_bone_binding.h"
 #include <iostream>
 using namespace EiemPrefabBoneBinding;
 template<class F>void Rejected(F f){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}Require(rejected,"ambiguous/out-of-scope bone binding accepted");}

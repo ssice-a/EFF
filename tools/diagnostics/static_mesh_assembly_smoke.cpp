@@ -263,7 +263,7 @@ int main(){try{
  auto addonLayout=ParseSerialized(addon.bytes);
  Require(EncodeValue(skin.T(13),ObjectValue(addon.bytes,addonLayout,13))==EncodeValue(skin.T(13),skin.V(13)),
          "additive skin changed native Renderer, material, palette or shape weights");
- checkBounds(skin.T(13),ObjectValue(addon.bytes,addonLayout,addon.parts.front().renderer),{0,0,0},{1,1,1});
+ checkBounds(skin.T(13),ObjectValue(addon.bytes,addonLayout,addon.parts.front().renderer),{0,0.5,1},{2,1.5,3});
  EiemRenderAssemblyDescription::Graph addonGraph(addon.bytes,skin.cab,10);
  Require(addonGraph.Mesh(addon.parts.front().renderer)==NativeReference{skin.cab,101},
          "additive Renderer did not use its separate Mesh");
