@@ -156,7 +156,20 @@ struct Renderer {
   struct ShapeBinding {void* renderer;int index;bool source;};
   std::vector<ShapeBinding> shapes;
 };
+struct ModFaceOwner {
+  Ref animator;
+  Ref owner;
+  Ref previewModelRoot;
+  uint64_t previewPathRevision=~uint64_t(0);
+  std::map<std::string,size_t> packages;
+};
+struct ModFaceRendererBinding {
+  void* animator=nullptr;
+  std::string package;
+};
 std::map<void*,AnimatorRigs> rigs;
+std::map<void*,ModFaceOwner> modFaceOwners;
+std::map<void*,ModFaceRendererBinding> modFaceRenderers;
 uint64_t rigProfileSelectionRevision=0;
 std::map<void*,Renderer> renderers;
 struct AnchorBinding {Ref renderer,mesh;std::map<std::string,Ref> anchors;};
@@ -531,7 +544,55 @@ bool OwnsShape(void* renderer,int index,bool sourceOnly) {
   return false;
 }
 
+bool HasModFaceRenderer(void* renderer) noexcept {
+  return renderer && modFaceRenderers.count(renderer) != 0;
+}
+
+void RegisterModFaceOwner(void* renderer,const std::string& package) noexcept {
+  if(!renderer||package.empty()||!api.animatorType.Get()||!Alive(renderer)||modFaceRenderers.count(renderer))return;
+  try {
+    void* animator=nullptr;
+    if(RuntimeShapes::RendererKind(renderer)==137){
+      animator=SkinAnimator(renderer);
+    }else if(api.componentTransform){
+      auto tr=Call(api.componentTransform,renderer);
+      if(Alive(tr))animator=ParentComponent(tr,api.animatorType.Get());
+    }
+    if(!Alive(animator))return;
+    if(RuntimeStage::IsSpawningStandIn()||RuntimeStage::IsAnimatorSpawned(animator))return;
+    auto owner=FullResourceReload::api.componentGo?Call(FullResourceReload::api.componentGo,animator):nullptr;
+    if(!Alive(owner))return;
+    UnityApi::MarkEngagedObject(owner);
+    auto& entry=modFaceOwners[animator];
+    if(entry.animator.Get()!=animator)entry.animator=Ref::Make(animator,true);
+    if(entry.owner.Get()!=owner){
+      entry.owner=Ref::Make(owner,true);
+      entry.previewPathRevision=~uint64_t(0);
+    }
+    ++entry.packages[package];
+    modFaceRenderers.emplace(renderer,ModFaceRendererBinding{animator,package});
+    ++rigProfileSelectionRevision;
+  }catch(...){}
+}
+
+void ForgetModFaceRenderer(void* renderer) noexcept {
+  auto mfIt=modFaceRenderers.find(renderer);
+  if(mfIt==modFaceRenderers.end())return;
+  auto ownerIt=modFaceOwners.find(mfIt->second.animator);
+  if(ownerIt!=modFaceOwners.end()){
+    auto pIt=ownerIt->second.packages.find(mfIt->second.package);
+    if(pIt!=ownerIt->second.packages.end()){
+      if(pIt->second<=1)ownerIt->second.packages.erase(pIt);
+      else --pIt->second;
+    }
+    if(ownerIt->second.packages.empty())modFaceOwners.erase(ownerIt);
+  }
+  modFaceRenderers.erase(mfIt);
+  ++rigProfileSelectionRevision;
+}
+
 void Forget(void* renderer) noexcept {
+  ForgetModFaceRenderer(renderer);
   if(auto anchors=anchorBindings.extract(renderer);!anchors.empty())
     for(const auto& [marker,anchor]:anchors.mapped().anchors)Forget(anchor.Get());
   if(auto owner=skinOwners.find(renderer);owner!=skinOwners.end()){
@@ -1635,6 +1696,32 @@ void RefreshPreviewPath(Rig& rig) {
   setPreview(nullptr);
 }
 
+void RefreshPreviewPath(ModFaceOwner& owner) {
+  namespace R=FullResourceReload;
+  if(owner.previewPathRevision==R::ownerRevision)return;
+  owner.previewPathRevision=R::ownerRevision;
+  auto root=owner.owner.Get();
+  if(!Alive(root)||R::liveUIModels.empty()){owner.previewModelRoot={};return;}
+  if(auto ui=R::liveUIModels.find(root);ui!=R::liveUIModels.end()&&ui->second.root.Get()==root){
+    owner.previewModelRoot=ui->second.root;
+    return;
+  }
+  if(R::api.parent&&R::api.componentGo&&api.componentTransform){
+    auto anim=owner.animator.Get();
+    if(Alive(anim)){
+      for(auto node=Call(api.componentTransform,anim);Alive(node);node=Call(R::api.parent,node)){
+        auto go=Call(R::api.componentGo,node);
+        auto ui=R::liveUIModels.find(go);
+        if(ui!=R::liveUIModels.end()&&ui->second.root.Get()==go){
+          owner.previewModelRoot=ui->second.root;
+          return;
+        }
+      }
+    }
+  }
+  owner.previewModelRoot={};
+}
+
 void RecordBodyType(std::string_view code,std::string_view bodyType) noexcept {
   PreviewFace::RecordBodyTypeInternal(code,bodyType);
 }
@@ -1792,7 +1879,8 @@ std::map<std::string,void*> CollectNamedTransforms(void* gameObjectRoot) {
 
 GameFaceAnimation::FaceLayerState ComposeFaceLayers(
     const std::string& character,AnimatorRigs* group,const Rig* displayRig,const Clip* displayClip,
-    const EiemAnimationSamples::Data* displayData,const Phase* displayPhase,void* animator,int frame) {
+    const EiemAnimationSamples::Data* displayData,const Phase* displayPhase,void* animator,int frame,
+    const ModFaceOwner* modFaceOwner=nullptr) {
   using namespace GameFaceAnimation;
   using Mode=EiemControlProgram::FaceRule::Mode;
   FaceLayerState state;
@@ -1840,6 +1928,15 @@ GameFaceAnimation::FaceLayerState ComposeFaceLayers(
       if(!selectedFaceClip->gameClock)phase=Phase{playback.time/selectedFaceClip->duration,0,0};
       else if(!playback.paused&&Alive(animator))phase=ReadPhase(animator);
       if(phase)sampleClip(*selectedFaceRig,*selectedFaceClip,player.Samples(*selectedFaceClip),*phase,true);
+    }
+  }
+  if(!modFaceOwner&&animator&&!modFaceOwners.empty()){
+    if(auto mfIt=modFaceOwners.find(animator);mfIt!=modFaceOwners.end())modFaceOwner=&mfIt->second;
+  }
+  if(modFaceOwner){
+    for(const auto& [id,_]:modFaceOwner->packages){
+      if(std::find(modPackages.begin(),modPackages.end(),id)==modPackages.end())
+        modPackages.push_back(id);
     }
   }
   const auto directives=RuntimeControls::CollectFaceDirectives(character,modPackages);
@@ -2642,14 +2739,14 @@ struct CoreFaceNegativeCache {
 };
 std::map<void*, CoreFaceNegativeCache> negCoreFaceCache;
 
-void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,int frame) noexcept {
+void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,const ModFaceOwner* modFace,int frame) noexcept {
   using namespace GameFaceAnimation;
   if(!directFaceApi.complete||!core)return;
   try {
     auto existing=coreFaceOverrides.find(core);
-    if(existing==coreFaceOverrides.end()&&!group&&RuntimeControls::globalFaceRules.empty())return;
+    if(existing==coreFaceOverrides.end()&&!group&&!modFace&&RuntimeControls::globalFaceRules.empty())return;
     const bool protectsNative=RuntimeControls::SuspendForVideoCg();
-    const size_t curGroupPkgCount=group?group->packages.size():0;
+    const size_t curGroupPkgCount=(group?group->packages.size():0)+(modFace?modFace->packages.size():0);
     if(existing==coreFaceOverrides.end()&&(!group||(!group->face&&!group->active))){
       // O(1) negative cache for non-matching NPCs: avoids 16-level parent walk + liveParts
       // RootContains scan on every frame for every NPC without an active face rule!
@@ -2691,7 +2788,7 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,int frame) noexcept {
              existing->second.materialRevision!=FullResourceReload::materialCloneRevision){
       character=IdentifyCharacter(animator,core,group);
     }
-    const auto state=ComposeFaceLayers(character,group,nullptr,nullptr,nullptr,nullptr,animator,frame);
+    const auto state=ComposeFaceLayers(character,group,nullptr,nullptr,nullptr,nullptr,animator,frame,modFace);
     if(!state.HasWork()){
       if(existing!=coreFaceOverrides.end())existing->second.pose.Restore(core);
       else if(!state.pendingPreset) {
@@ -2761,6 +2858,18 @@ void UpdatePreviewFaceOverrides(int frame) noexcept {
       }
       if(group)break;
     }
+    const ModFaceOwner* modFace=nullptr;
+    if(!modFaceOwners.empty()){
+      for(auto& [animKey,mf]:modFaceOwners){
+        RefreshPreviewPath(mf);
+        if(mf.previewModelRoot.Get()==rootPtr||
+           (Alive(mf.owner.Get())&&FullResourceReload::api.goTransform&&FullResourceReload::api.isChild&&
+            FullResourceReload::RootContains(rootPtr,mf.owner.Get()))){
+          modFace=&mf;
+          break;
+        }
+      }
+    }
     if(group&&group->active&&group->active->display){
       if(auto found=previewFaceOverrides.find(rootPtr);found!=previewFaceOverrides.end()){
         found->second.pose.Restore(nullptr);
@@ -2771,8 +2880,8 @@ void UpdatePreviewFaceOverrides(int frame) noexcept {
     if(hidden)continue;
     auto character=PreviewFace::CharacterName(model.path);
     if(character.empty())character=EiemCharacterMods::Character(model.path);
-    auto animator=group?group->animator.Get():nullptr;
-    const auto state=ComposeFaceLayers(character,group,nullptr,nullptr,nullptr,nullptr,animator,frame);
+    auto animator=group?group->animator.Get():(modFace?modFace->animator.Get():nullptr);
+    const auto state=ComposeFaceLayers(character,group,nullptr,nullptr,nullptr,nullptr,animator,frame,modFace);
     if(!state.HasWork())continue;
     activeRoots.insert(rootPtr);
     auto avatar=PreviewFace::DataByCharacter(character,frame);
@@ -2807,11 +2916,12 @@ void UpdatePreviewFaceOverrides(int frame) noexcept {
 void FaceUpdated(void* core,float delta,void* info) {
   using namespace GameFaceAnimation;
   if(!OnMainThread()||!Entry::active.load(std::memory_order_relaxed)||
-     (!faceRigs&&RuntimeControls::globalFaceRules.empty()&&(rigs.empty()||!RuntimeControls::hasFaceRules)&&coreFaceOverrides.empty())){
+     (!faceRigs&&RuntimeControls::globalFaceRules.empty()&&((rigs.empty()&&modFaceOwners.empty())||!RuntimeControls::hasFaceRules)&&coreFaceOverrides.empty())){
     originalFace(core,delta,info);
     return;
   }
   AnimatorRigs* groupPtr=nullptr;
+  const ModFaceOwner* modFacePtr=nullptr;
   bool displayOwner=false;
   try {
     auto baseAnim=ReadReference(core,GameFaceAnimation::api.baseAnimator);
@@ -2831,6 +2941,11 @@ void FaceUpdated(void* core,float delta,void* info) {
           displayOwner=player!=RuntimeControls::animations.end()&&UsesDisplay(Selected(*rig,player->second));
         }
       }
+    }
+    if(!modFaceOwners.empty()){
+      auto mf=modFaceOwners.find(baseAnim);
+      if(mf==modFaceOwners.end())mf=modFaceOwners.find(faceAnim);
+      if(mf!=modFaceOwners.end())modFacePtr=&mf->second;
     }
   }catch(const std::exception& error){Log("[GAME-ANIMATION-DISPLAY-GAP] face owner=%s",error.what());}
   if(displayOwner){
@@ -2923,7 +3038,7 @@ void FaceUpdated(void* core,float delta,void* info) {
   // Always advance the game's native SkeletalMorphCore unmodified so story,
   // dialog timelines, and lip-sync logic continue without interruption.
   originalFace(core,delta,info);
-  if(!direct&&!sample&&!groupPtr&&RuntimeControls::globalFaceRules.empty()&&coreFaceOverrides.empty())return;
+  if(!direct&&!sample&&!groupPtr&&!modFacePtr&&RuntimeControls::globalFaceRules.empty()&&coreFaceOverrides.empty())return;
   const auto frame=RuntimeShapes::api.frame||RuntimeShapes::api.frameIcall?RuntimeShapes::CurrentFrame():0;
   if(direct&&!RuntimeControls::SuspendForVideoCg())try {direct->Apply(core,*directClip,directSamples,directPhase);}
   catch(const std::exception& error){
@@ -2932,7 +3047,7 @@ void FaceUpdated(void* core,float delta,void* info) {
   }
   // Apply visual-only facial overrides (INI rules and authored face tracks)
   // in both open-world and story/cutscenes without touching story logic.
-  ApplyCoreFaceOverride(core,groupPtr,frame);
+  ApplyCoreFaceOverride(core,groupPtr,modFacePtr,frame);
   if(sample&&!RuntimeControls::SuspendForVideoCg()){
     sample->Sample(core,"after",true);
     sample->tailPending=true;
@@ -3294,25 +3409,31 @@ void ClearFallbackRigMetrics(void* root) noexcept;
 void OwnerReleasing(void* root) noexcept {
   if(!root||!OnMainThread())return;
   try{
+    const bool deadKey=UnityApi::IsDeadReleasingKey(root);
     auto containsSafe=[&](void* child) noexcept -> bool {
       if(!child)return false;
       if(child==root)return true;
+      if(deadKey)return false;
       try{return FullResourceReload::RootContains(root,child);}catch(...){return false;}
     };
     for(auto it=coreFaceOverrides.begin();it!=coreFaceOverrides.end();){
       void* corePtr=it->first;
+      void* liveCore=it->second.core.Get();
+      const bool coreAlive=(liveCore==corePtr)&&Alive(liveCore);
       void* animPtr=it->second.animator.Get();
       void* animGo=(animPtr&&Alive(animPtr)&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,animPtr):nullptr;
-      void* coreGo=(Alive(corePtr)&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,corePtr):nullptr;
-      if(it->second.core.Get()!=corePtr||!Alive(corePtr)||
+      void* coreGo=(coreAlive&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,liveCore):nullptr;
+      if(!coreAlive||
          (animGo&&containsSafe(animGo))||(coreGo&&containsSafe(coreGo))){
-        if(Alive(corePtr))try{it->second.pose.Restore(corePtr);}catch(...){}
+        if(coreAlive)try{it->second.pose.Restore(liveCore);}catch(...){}
         it=coreFaceOverrides.erase(it);
       }else ++it;
     }
     for(auto it=previewFaceOverrides.begin();it!=previewFaceOverrides.end();){
-      if(it->first==root||!Alive(it->first)||containsSafe(it->first)){
-        if(Alive(it->second.root.Get()))try{it->second.pose.Restore(nullptr);}catch(...){}
+      void* liveRoot=it->second.root.Get();
+      const bool rootAlive=(liveRoot==it->first)&&Alive(liveRoot);
+      if(it->first==root||!rootAlive||containsSafe(liveRoot)){
+        if(rootAlive)try{it->second.pose.Restore(nullptr);}catch(...){}
         it=previewFaceOverrides.erase(it);
       }else ++it;
     }
@@ -3327,16 +3448,20 @@ void OwnerReleasing(void* root) noexcept {
     std::unordered_set<const Rig*> dyingRigs;
     std::unordered_set<void*> dyingAnimators;
     for(auto& [animPtr,group]:rigs){
-      bool match=false;
-      for(auto& [pkg,rig]:group.packages){
-        void* ownerGo=rig.owner.Get();
-        if(ownerGo==root||(ownerGo&&Alive(ownerGo)&&containsSafe(ownerGo))){
-          match=true;
-          break;
+      void* liveAnim=group.animator.Get();
+      const bool animAlive=(liveAnim==animPtr)&&Alive(liveAnim);
+      bool match=!animAlive;
+      if(!match){
+        for(auto& [pkg,rig]:group.packages){
+          void* ownerGo=rig.owner.Get();
+          if(ownerGo==root||(ownerGo&&Alive(ownerGo)&&containsSafe(ownerGo))){
+            match=true;
+            break;
+          }
         }
       }
-      if(!match&&Alive(animPtr)&&FullResourceReload::api.componentGo){
-        void* animGo=Call(FullResourceReload::api.componentGo,animPtr);
+      if(!match&&animAlive&&FullResourceReload::api.componentGo){
+        void* animGo=Call(FullResourceReload::api.componentGo,liveAnim);
         if(animGo&&containsSafe(animGo))match=true;
       }
       if(match){
@@ -3373,9 +3498,10 @@ void OwnerReleasing(void* root) noexcept {
       for(auto it=anchorBindings.begin();it!=anchorBindings.end();){
         bool drop=false;
         void* rPtr=it->first;
-        if(!Alive(rPtr))drop=true;
+        void* liveR=it->second.renderer.Get();
+        if(liveR!=rPtr||!Alive(liveR))drop=true;
         else if(FullResourceReload::api.componentGo){
-          void* rGo=Call(FullResourceReload::api.componentGo,rPtr);
+          void* rGo=Call(FullResourceReload::api.componentGo,liveR);
           if(rGo&&containsSafe(rGo))drop=true;
         }
         if(drop)it=anchorBindings.erase(it);
@@ -3400,6 +3526,31 @@ void OwnerReleasing(void* root) noexcept {
         it=rigs.erase(it);
       }
       ++rigProfileSelectionRevision;
+    }
+    if(!modFaceOwners.empty()){
+      std::unordered_set<void*> dyingModFaceAnims;
+      for(auto it=modFaceOwners.begin();it!=modFaceOwners.end();){
+        void* animPtr=it->first;
+        void* liveAnim=it->second.animator.Get();
+        const bool animAlive=(liveAnim==animPtr)&&Alive(liveAnim);
+        void* ownerGo=it->second.owner.Get();
+        bool match=!animAlive||!Alive(ownerGo)||ownerGo==root||containsSafe(ownerGo);
+        if(!match&&animAlive&&FullResourceReload::api.componentGo){
+          void* animGo=Call(FullResourceReload::api.componentGo,liveAnim);
+          if(animGo&&containsSafe(animGo))match=true;
+        }
+        if(match){
+          dyingModFaceAnims.insert(animPtr);
+          it=modFaceOwners.erase(it);
+        }else ++it;
+      }
+      if(!dyingModFaceAnims.empty()){
+        for(auto it=modFaceRenderers.begin();it!=modFaceRenderers.end();){
+          if(dyingModFaceAnims.count(it->second.animator))it=modFaceRenderers.erase(it);
+          else ++it;
+        }
+        ++rigProfileSelectionRevision;
+      }
     }
   }catch(...){}
 }
@@ -3457,10 +3608,12 @@ void Tail() noexcept {
       auto& entry=it->second;
       if(entry.core.Get()!=corePtr||!Alive(corePtr)){it=coreFaceOverrides.erase(it);continue;}
       AnimatorRigs* group=nullptr;
+      const ModFaceOwner* modFace=nullptr;
       bool stageOwned=false;
       if(auto anim=entry.animator.Get();Alive(anim)){
         stageOwned=RuntimeStage::OwnsLiveAnimator(anim);
         if(auto found=rigs.find(anim);found!=rigs.end())group=&found->second;
+        if(auto mf=modFaceOwners.find(anim);mf!=modFaceOwners.end())modFace=&mf->second;
       }
       if(stageOwned||(group&&group->active&&group->active->display)){
         entry.pose.Restore(corePtr);
@@ -3472,7 +3625,7 @@ void Tail() noexcept {
             if(Alive(cgo)&&!RuntimeShapes::ActiveInHierarchy(cgo))coreActive=false;
           }catch(...){}
         }
-        if(coreActive)ApplyCoreFaceOverride(corePtr,group,frame);
+        if(coreActive)ApplyCoreFaceOverride(corePtr,group,modFace,frame);
       }
       if(entry.pose.dirtyBones.empty()&&frame-entry.lastSeenFrame>120){it=coreFaceOverrides.erase(it);continue;}
       ++it;

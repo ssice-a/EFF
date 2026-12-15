@@ -76,6 +76,7 @@ GameStateSnapshot gameState;
 
 struct RootMeta {
   Ref ref;
+  Ref gameObjectRef;             // Always a GameObject* (differs from ref only when source=="mod" fallback keys by Renderer*)
   std::string source;            // "part", "ui", "clone", "stage_game", "stage_author", "helper", "mod"
   std::string path;              // normalized asset path (if known)
   std::string entityType;        // Beyond.Gameplay.Core.ObjectType name or inferred ("Character", "Enemy", "AuthorPrefab", ...)
@@ -893,12 +894,14 @@ void OwnerReleasing(void* root) noexcept {
   auto containsSafe = [&](void* child) noexcept -> bool {
     if (!child) return false;
     if (child == root) return true;
+    if (UnityApi::IsDeadReleasingKey(root)) return false;
     try { return FullResourceReload::RootContains(root, child); } catch (...) { return false; }
   };
   std::vector<void*> toClean;
   for (auto it = rootMetas.begin(); it != rootMetas.end();) {
-    void* rGo = it->second.ref.Get();
-    if (it->first == root || !UnityApi::Alive(rGo) || containsSafe(rGo)) {
+    void* liveRef = it->second.ref.Get();
+    void* rGo = it->second.gameObjectRef.handle ? it->second.gameObjectRef.Get() : liveRef;
+    if (it->first == root || liveRef != it->first || !UnityApi::Alive(liveRef) || !UnityApi::Alive(rGo) || containsSafe(rGo)) {
       toClean.insert(toClean.end(), it->second.renderers.begin(), it->second.renderers.end());
       it = rootMetas.erase(it);
     } else ++it;
@@ -1663,6 +1666,14 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       auto& rm = rootMetas[r];
       if (rm.ref.Get() != r) {
         rm.ref = binding.renderer;
+        rm.gameObjectRef = {};
+        if (UnityApi::componentGo) {
+          try {
+            if (void* rGo = UnityApi::Call(UnityApi::componentGo, r); UnityApi::Alive(rGo)) {
+              rm.gameObjectRef = Ref::Make(rGo, true);
+            }
+          } catch (...) {}
+        }
         rm.source = "mod";
         rm.entityType = "ModPart";
         rm.entityCode = spec->package;

@@ -2246,24 +2246,25 @@ void OnStoryExit() noexcept {
 
 void OwnerReleasing(void* rootGo, bool skipSlots) noexcept {
   if (!rootGo) return;
+  const bool deadKey = UnityApi::IsDeadReleasingKey(rootGo);
   // Unconditionally detach any Unity-parented child stage props under rootGo FIRST
   // so subsequent renderer walks on rootGo never retire a sibling prop's renderers.
-  DetachChildrenOfObject(rootGo);
+  if (!deadKey) DetachChildrenOfObject(rootGo);
   if (weatherSrcRoot.Get() == rootGo) {
     weatherSrcRoot = {};
     weatherSrcRenderer = {};
     weatherSrcRendererGo = {};
   }
   nonCharacterRoots.erase(rootGo);
-  if (!skipSlots && Alive(rootGo)) RestoreAndReleaseNpcModOverlay(rootGo);
+  if (!deadKey && !skipSlots && Alive(rootGo)) RestoreAndReleaseNpcModOverlay(rootGo);
   else ReleaseNpcModOverlay(rootGo, true);
   if (liveWorldNpcRoots.erase(rootGo) > 0) ++worldNpcRevision;
   if (!actorRegistry.empty()) {
     bool erasedReg = false;
     for (auto it = actorRegistry.begin(); it != actorRegistry.end();) {
       auto r = it->second.root.Get();
-      bool match = (it->first == rootGo || r == rootGo);
-      if (!match && Alive(rootGo) && Alive(r) && FullResourceReload::api.isChild && FullResourceReload::api.goTransform) {
+      bool match = (it->first == rootGo || r == rootGo || !Alive(r));
+      if (!match && !deadKey && Alive(rootGo) && Alive(r) && FullResourceReload::api.isChild && FullResourceReload::api.goTransform) {
         try { match = FullResourceReload::RootContains(rootGo, r); } catch (...) {}
       }
       if (match) {
@@ -2283,7 +2284,7 @@ void OwnerReleasing(void* rootGo, bool skipSlots) noexcept {
   auto matchesRoot = [&](void* r) noexcept -> bool {
     if (!r) return false;
     if (r == rootGo) return true;
-    if (Alive(rootGo) && Alive(r) && FullResourceReload::api.isChild && FullResourceReload::api.goTransform) {
+    if (!deadKey && Alive(rootGo) && Alive(r) && FullResourceReload::api.isChild && FullResourceReload::api.goTransform) {
       try { return FullResourceReload::RootContains(rootGo, r); } catch (...) {}
     }
     return false;

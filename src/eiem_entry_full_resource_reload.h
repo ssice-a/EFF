@@ -906,22 +906,42 @@ namespace Entry { namespace FullResourceReload {
 #include "eiem_entry_ui_weapon_dependencies.h"
 namespace Entry { namespace FullResourceReload {
 bool RootContains(void* parentRoot,void* childRoot){
- if(parentRoot==childRoot)return true;if(!RuntimeShapes::Alive(parentRoot)||!RuntimeShapes::Alive(childRoot))return false;
- auto parent=Ref::Make(Call(api.goTransform,parentRoot),false),child=Ref::Make(Call(api.goTransform,childRoot),false);
+ if(parentRoot==childRoot)return true;
+ if(!parentRoot||!childRoot)return false;
+ if(UnityApi::IsDeadReleasingKey(parentRoot)||UnityApi::IsDeadReleasingKey(childRoot))return false;
+ if(!RuntimeShapes::Alive(parentRoot)||!RuntimeShapes::Alive(childRoot))return false;
+ auto toTransform=[&](void* obj)->void*{
+  void* klass=il2cpp_object_get_class?il2cpp_object_get_class(obj):nullptr;
+  if(!klass)return nullptr;
+  if(klass==UnityApi::gameObjectClass)return Call(api.goTransform,obj);
+  if(UnityApi::transformClass&&InheritsClass(klass,"UnityEngine","Transform"))return obj;
+  if(UnityApi::componentClass&&UnityApi::componentTransform&&InheritsClass(klass,"UnityEngine","Component"))
+   return Call(UnityApi::componentTransform,obj);
+  return nullptr;
+ };
+ auto parent=Ref::Make(toTransform(parentRoot),false),child=Ref::Make(toTransform(childRoot),false);
+ if(!RuntimeShapes::Alive(parent.Get())||!RuntimeShapes::Alive(child.Get()))return false;
+ if(parent.Get()==child.Get())return true;
  void* args[]={parent.Get()};return RuntimeShapes::Scalar<unsigned char>(api.isChild,child.Get(),args)!=0;
 }
 void ForgetHelperModels(void* root){
  if(!root||liveHelperModels.empty())return;
- for(auto it=liveHelperModels.begin();it!=liveHelperModels.end();)if(!RuntimeShapes::Alive(it->second.root.Get())||RootContains(root,it->second.root.Get()))it=liveHelperModels.erase(it);else ++it;
+ const bool deadKey=UnityApi::IsDeadReleasingKey(root);
+ for(auto it=liveHelperModels.begin();it!=liveHelperModels.end();){
+  void* hr=it->second.root.Get();
+  if(!RuntimeShapes::Alive(hr)||hr==root||(!deadKey&&RootContains(root,hr)))it=liveHelperModels.erase(it);
+  else ++it;
+ }
 }
 void ReleaseHelperRoot(void* root){
  if(!UnityApi::IsEngagedRoot(root))return;
- for(const auto& p:liveParts)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
- for(const auto& p:liveUIModels)if(RootContains(p.second.root.Get(),root))return;
+ const bool alive=RuntimeShapes::Alive(root);
+ for(const auto& p:liveParts)if(void* pr=p.second.root.Get();pr&&(pr==root||(alive&&RootContains(pr,root))))return;
+ for(const auto& p:liveUIModels)if(void* ur=p.second.root.Get();ur&&(ur==root||(alive&&RootContains(ur,root))))return;
  for(const auto& p:liveHelperModels)if(p.second.root.Get()==root)return;
- for(const auto& p:liveControlledClones)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
- for(const auto& p:liveMaterialClones)if(p.second.root.Get()&&RootContains(p.second.root.Get(),root))return;
- Entry::NotifyOwnerReleasing(root,Entry::ReleaseKind::HelperRelease);
+ for(const auto& p:liveControlledClones)if(void* cr=p.second.root.Get();cr&&(cr==root||(alive&&RootContains(cr,root))))return;
+ for(const auto& p:liveMaterialClones)if(void* mr=p.second.root.Get();mr&&(mr==root||(alive&&RootContains(mr,root))))return;
+ Entry::NotifyOwnerReleasing(root,alive?Entry::ReleaseKind::HelperRelease:Entry::ReleaseKind::DeadKeyPrune);
 }
 void* NpcCrowdRoot(void* npcCrowd) noexcept {
  if(!npcCrowd||!api.npcCrowdAvatarField||!api.npcAvatarGetModel)return nullptr;

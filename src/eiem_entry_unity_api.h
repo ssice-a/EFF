@@ -1022,5 +1022,39 @@ inline bool IsDetachableHelperRoot(void* go) noexcept {
   return go && (detachableHelperRootsOverflow || detachableHelperRoots.count(go) != 0);
 }
 
+// Tracks raw root keys currently being pruned via ReleaseKind::DeadKeyPrune so
+// no subsystem or RootContains call ever dereferences a GC-reclaimed pointer.
+inline thread_local std::vector<void*> deadReleasingKeys;
+
+inline bool IsDeadReleasingKey(void* ptr) noexcept {
+  if (!ptr || deadReleasingKeys.empty()) return false;
+  for (void* k : deadReleasingKeys) {
+    if (k == ptr) return true;
+  }
+  return false;
+}
+
+struct DeadReleasingKeyScope {
+  bool active = false;
+  DeadReleasingKeyScope(void* key, bool enable) noexcept : active(enable && key != nullptr) {
+    if (active) deadReleasingKeys.push_back(key);
+  }
+  ~DeadReleasingKeyScope() noexcept {
+    if (active && !deadReleasingKeys.empty()) deadReleasingKeys.pop_back();
+  }
+  DeadReleasingKeyScope(const DeadReleasingKeyScope&) = delete;
+  DeadReleasingKeyScope& operator=(const DeadReleasingKeyScope&) = delete;
+};
+
+inline void EraseDeadEngagedRoot(void* key) noexcept {
+  if (!key) return;
+  if (auto it = engagedRoots.find(key); it != engagedRoots.end() && it->second.Get() != key) {
+    engagedRoots.erase(it);
+  }
+  if (auto it = detachableHelperRoots.find(key); it != detachableHelperRoots.end() && it->second.Get() != key) {
+    detachableHelperRoots.erase(it);
+  }
+}
+
 }  // namespace UnityApi
 } // namespace Entry

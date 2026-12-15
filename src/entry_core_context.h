@@ -104,6 +104,7 @@ enum class ReleaseKind : uint8_t {
   StageDespawn,      // RuntimeStage::SafeDestroySpawnedObject
   ReloadRetire,      // DemandGenerationReload::RetireOwnerBindings
   ProvisionalRetire, // UIComplete staged candidate
+  DeadKeyPrune,      // PruneExpiredCaches: raw map key whose Unity object is already destroyed/GC-collected (NEVER dereference!)
 };
 #define EIEM_ENTRY_RELEASE_KIND_DEFINED 1
 

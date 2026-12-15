@@ -144,6 +144,7 @@ extern uint64_t globalBonePoseRevision;
 extern bool anyGlobalBonePoseRunsOutsideCustomAnim;
 extern std::map<std::string, Spec> specs;
 extern std::vector<FaceRuleRoute> globalFaceRules;
+extern std::map<std::string, std::vector<const EiemControlProgram::FaceRule*>> modFaceRules;
 extern bool hasFaceRules;
 extern bool hasMouseFaceRules;
 extern bool hasInteractFaceRules;

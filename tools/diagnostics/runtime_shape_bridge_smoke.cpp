@@ -1129,7 +1129,7 @@ void FaceOverrideRegression() {
     enum Method {
       Alive=0x7001, Frame, CompleteJob, BoneIndex, GetPos, GetRot, GetScale,
       SetPos, SetRot, SetScale, IsReady, CompTransform, CompGo, ObjName,
-      TransformParent, GoTransform, ChildCount, GetChild, CurveEval
+      TransformParent, GoTransform, ChildCount, GetChild, CurveEval, ParentComp
     };
     enum Field {
       BaseAnimator=0x7101, FaceAnimator, Avatar, ControlNames, Mappings, MappingPart,
@@ -1203,6 +1203,11 @@ void FaceOverrideRegression() {
       RuntimeGameBones::coreFaceOverrides.clear();
       RuntimeGameBones::negCoreFaceCache.clear();
       RuntimeGameBones::previewFaceOverrides.clear();
+      RuntimeGameBones::modFaceOwners.clear();
+      RuntimeGameBones::modFaceRenderers.clear();
+      RuntimeGameBones::api.animatorType={};
+      RuntimeGameBones::api.parentComponent=nullptr;
+      RuntimeShapes::api.rootBone=nullptr;
       UnityApi::internedStrings.clear();
       RuntimeGameBones::PreviewFace::requests.clear();
       RuntimeGameBones::PreviewFace::assetType={};
@@ -1271,6 +1276,7 @@ void FaceOverrideRegression() {
       case M::ChildCount: intOut=int(fx->children[self].size());return &intOut;
       case M::GetChild: return fx->children.at(self).at(*static_cast<int*>(args[0]));
       case M::CurveEval: floatOut=fx->curveVal;return &floatOut;
+      case M::ParentComp: return fx->animator;
     }
     Require(false,"unexpected face fixture method call");
     return nullptr;
@@ -1428,6 +1434,66 @@ void FaceOverrideRegression() {
           "F11 did not restore UI preview facial bones to neutral");
   Require(closeTo(fixture.poses[(void*)0x7B00][0],0.02f)&&closeTo(fixture.poses[(void*)0x7B01][0],0.02f),
           "F11 did not restore core facial bones back to story pose");
+
+  // 5. Pure character Mod (zero [Animation] tracks, empty rigs) with scope=mod target=game.character.face
+  //    + mouth_surprised_s_a_ctrl fallback chain + Forget cleanup (Issue #25)
+  RuntimeControls::panel.modsHidden=false;
+  RuntimeGameBones::coreFaceOverrides.clear();
+  RuntimeGameBones::negCoreFaceCache.clear();
+  RuntimeGameBones::previewFaceOverrides.clear();
+  FullResourceReload::liveUIModels.clear();
+  const std::string pureCharIni=
+    "[Mod]\nformat=3\nid=PureCharFaceMod\ncontrols=ini\nscript_version=3\n\n"
+    "[ParameterTouch]\nvariable=$touch\ntype=float\ndefault=0.5\nmin=0\nmax=1\npublic=true\n\n"
+    "[RuleTouchMouth]\nscope=mod\ntarget=game.character.face\nmode=override\n"
+    "when=$touch > 0\ndo=target.face.mouth_surprised_s_a_ctrl = $touch\n";
+  auto purePkg=std::make_shared<std::vector<EiemDirectory::Package>>();
+  EiemDirectory::Package pp;
+  pp.id="PureCharFaceMod";
+  auto pureSec=EiemDirectory::ParseIni(EiemDirectory::Bytes(pureCharIni.begin(),pureCharIni.end()));
+  auto pureProg=EiemControlProgram::Declare(pureSec,pp.defaults,pp.persistent);
+  EiemControlProgram::Compile(*pureProg,pureSec,pp.defaults,{});
+  pp.program=pureProg;
+  purePkg->push_back(std::move(pp));
+  auto pureState=RuntimeControls::Prepare(purePkg,{});
+  RuntimeControls::Swap(pureState);
+  Require(RuntimeControls::globalFaceRules.empty()&&RuntimeControls::modFaceRules.count("PureCharFaceMod")==1,
+          "pure character Mod scope=mod face rule did not register in modFaceRules");
+  RuntimeGameBones::api.animatorType=Ref::Make((void*)0x7A98,true);
+  RuntimeGameBones::api.parentComponent=(void*)M::ParentComp;
+  RuntimeShapes::api.rootBone=(void*)M::CompTransform;
+  void* mockRenderer=(void*)0x7A55;
+  RuntimeGameBones::RegisterModFaceOwner(mockRenderer,"PureCharFaceMod");
+  Require(RuntimeGameBones::rigs.empty()&&RuntimeGameBones::HasModFaceRenderer(mockRenderer),
+          "RegisterModFaceOwner should track pure character Mod without allocating heavy animation rigs");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(closeTo(fixture.poses[(void*)0x7B02][1],-0.15f),
+          "pure character Mod scope=mod face rule (with mouth_surprised_s_a_ctrl fallback) did not apply");
+  // UI preview on liveUIModels whose root matches the pure character Mod's owner
+  {
+    auto& previewReq2=RuntimeGameBones::PreviewFace::requests["endminf"];
+    previewReq2.data=Ref::Make(fixture.avatar,true);
+    previewReq2.lease.done=true;
+    previewReq2.used=fixture.curFrame;
+  }
+  FullResourceReload::liveUIModels[fixture.go]=FullResourceReload::LiveUIModel{
+    Ref{},Ref::Make(fixture.go,true),Ref{},Ref{},
+    "assets/beyond/dynamicassets/gameplay/prefabs/uimodels/chr_0003_endminf_uimodel.prefab",{}
+  };
+  ++FullResourceReload::ownerRevision;
+  ++fixture.curFrame;
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7C02][1],-0.15f),
+          "pure character Mod scope=mod face rule did not apply on UI preview model");
+  // Forget renderer cleanly removes modFaceOwners and restores story pose on next FaceUpdated
+  RuntimeGameBones::Forget(mockRenderer);
+  Require(!RuntimeGameBones::HasModFaceRenderer(mockRenderer)&&RuntimeGameBones::modFaceOwners.empty(),
+          "Forget(renderer) did not clean up modFaceOwners");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(closeTo(fixture.poses[(void*)0x7B02][1],0.09f),
+          "face bone did not restore to story pose after pure character Mod renderer retired");
 }
 }
 int main(int argc,char** argv) {

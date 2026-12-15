@@ -1219,7 +1219,7 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   const bool changing=state.selectedPart.empty()?bool(state.displayed):
     target&&(target!=state.displayed||state.selectedPart!=state.displayedPart);
   if(!changing){
-    if(slotChanged&&target&&target==state.displayed){
+    if(slotChanged&&target&&target==state.displayed&&!RendererCompositor::IsGameReplacingSlot0(renderer)){
       const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
       if(current!=target->object.Get()&&Alive(target->object.Get())){
         RendererCompositor::SetSwitchMaterial(renderer,state.original,target->object);
@@ -1377,7 +1377,9 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
     if(lm.requested&&lm.requested->status==SwitchMaterial::Ready){
       void* mat=lm.requested->object.Get();
       if(Alive(mat)){
-        if(lm.displayed!=lm.requested||slotChanged){
+        const bool needApply=(lm.displayed!=lm.requested)||
+          (slotChanged&&!RendererCompositor::IsGameReplacingSlot0(renderer));
+        if(needApply){
           const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
           if(!lm.displayed&&!lm.original.Get()&&Alive(current))lm.original=Ref::Make(current,false);
           if(current!=mat){
@@ -1585,7 +1587,8 @@ void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
       binding.modelReady=true;
     }
     if(!alreadyBoundSame) ApplyVisibility(renderer,binding,*spec);
-    if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty())&&!binding.bonesRegistered){
+    const bool hasModFace = RuntimeControls::modFaceRules.count(spec->package) != 0;
+    if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty()||hasModFace)&&!binding.bonesRegistered){
       RuntimeBones::Register(renderer,*spec);binding.bonesRegistered=true;
     }
     if(modelReady&&!alreadyBoundSame) RuntimeMaterials::Register(renderer,mesh,*spec);
@@ -2296,6 +2299,14 @@ void Init(void* self, void* renderers, void* configs, void* custom, bool skip, v
     // Material controllers can initialize before BaseModelViewPart saves
     // Renderer enabled state. Complete-model callbacks activate filtering.
     RegisterRendererList(renderers,false);
+    // Hit-only: bind EntityRenderHelperMaterialController.RendererInfo references ONLY for
+    // Renderers already tracked by EFF so MaterialSwitch/LazyMaterial can sync sourceMaterials[0]
+    // and coexist natively with MeshMaterialController (_VFXInstance) & AddedMaterialController.
+    if (!bound.empty() || !RendererCompositor::Empty()) {
+      RendererCompositor::BindMaterialController(self, [](void* r) noexcept {
+        return bound.count(r) != 0;
+      });
+    }
   } catch(const std::exception& e) { Log("[SHAPE-RUNTIME-GAP] registration=%s",e.what()); }
 }
 void InstallOptional(void** assemblies,size_t count) {

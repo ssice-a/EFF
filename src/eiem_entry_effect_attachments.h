@@ -405,12 +405,12 @@ void Frame(){
   Log("[EFFECT-RELOAD] committed standalone=%zu owners=%zu bindings=%zu diskReload=%d definitionsChanged=%d forced=%d modelRebuilds=0",standalone->size(),owners.size(),bindings.size(),int(diskReload),int(definitionsChanged),int(forceDiskReload));}
  else if(!pendingOwners.empty()){
   auto owners=std::move(pendingOwners);pendingOwners.clear();
-  for(auto& owner:owners)if(RuntimeShapes::Alive(owner.first))ModelReadyDetails(owner.first,false);
+  for(auto& owner:owners){void* live=owner.second.Get();if(live==owner.first&&RuntimeShapes::Alive(live))ModelReadyDetails(live,false);}
   reconcileClock=NativeBundle::Clock();
  }
  // A pooled model can rebuild its skeleton between owner callbacks. Retry
  // missing bindings against tracked game-owned models; never query the scene.
- if(!retryOwners.empty()&&NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry)if(RuntimeShapes::Alive(owner.first))ModelReadyDetails(owner.first,false);}
+ if(!retryOwners.empty()&&NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry){void* live=owner.second.Get();if(live==owner.first&&RuntimeShapes::Alive(live))ModelReadyDetails(live,false);}}
  if(bindings.empty())return;performance.hit=true;auto clock=NativeBundle::Clock();std::set<Native::Generation*> stepped;++cleanupTick;
  const bool shown=active&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping&&
                   !RuntimeControls::SuspendForVideoCg()&&!RuntimeStage::IsInLoadingOrTransition();

@@ -55,10 +55,14 @@ inline void ForgetControlledClone(void* root) {
   controlledPrefabPaths.erase(root);
 }
 
-inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noexcept {
+inline void PruneExpiredCaches(void (*onDeadRoot)(void*, bool) noexcept = nullptr) noexcept {
   if (!UnityApi::OnMainThreadFast()) return;
   try {
-    std::vector<void*> deadRoots;
+    // Pair of (rootKey, rootStillAlive). When rootStillAlive == false, the Unity
+    // object was destroyed or GC-collected (raw key may even have been reused by
+    // Boehm GC for an unrelated C# object!) so teardown MUST use DeadKeyPrune and
+    // never dereference the key as a UnityEngine.Object.
+    std::vector<std::pair<void*, bool>> deadRoots;
     // Plain C# proxy objects (PrefabInstantiateProxy / AssetProxy) are NOT UnityEngine.Object:
     // test weak GC handle target != nullptr instead of UnityApi::Alive() (m_CachedPtr read).
     auto pruneManagedRefMap = [](auto& m) {
@@ -87,7 +91,7 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
     bool ownersChanged = false;
     for (auto it = liveControlledClones.begin(); it != liveControlledClones.end();) {
       if (!UnityApi::Alive(it->second.root.Get())) {
-        deadRoots.push_back(it->first);
+        deadRoots.emplace_back(it->first, false);
         it = liveControlledClones.erase(it);
         ownersChanged = true;
       } else {
@@ -97,7 +101,7 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
     bool matClonesChanged = false;
     for (auto it = liveMaterialClones.begin(); it != liveMaterialClones.end();) {
       if (!UnityApi::Alive(it->second.root.Get())) {
-        deadRoots.push_back(it->first);
+        deadRoots.emplace_back(it->first, false);
         it = liveMaterialClones.erase(it);
         matClonesChanged = true;
       } else {
@@ -106,11 +110,11 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
     }
     for (auto it = liveParts.begin(); it != liveParts.end();) {
       if (it->second.part.Get() == nullptr) {
-        if (void* r = it->second.root.Get()) deadRoots.push_back(r);
+        if (void* r = it->second.root.Get()) deadRoots.emplace_back(r, UnityApi::Alive(r));
         it = liveParts.erase(it);
         ownersChanged = true;
       } else if (it->second.root.handle != 0 && !UnityApi::Alive(it->second.root.Get())) {
-        if (void* r = it->second.root.Get()) deadRoots.push_back(r);
+        if (void* r = it->second.root.Get()) deadRoots.emplace_back(r, false);
         it->second.root = {};
         it->second.path.clear();
         it->second.persistent = false;
@@ -122,7 +126,7 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
     }
     for (auto it = liveHelperModels.begin(); it != liveHelperModels.end();) {
       if (!UnityApi::Alive(it->second.root.Get())) {
-        if (void* r = it->second.root.Get()) deadRoots.push_back(r);
+        if (void* r = it->second.root.Get()) deadRoots.emplace_back(r, false);
         it = liveHelperModels.erase(it);
         ownersChanged = true;
       } else {
@@ -131,7 +135,7 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
     }
     for (auto it = liveUIModels.begin(); it != liveUIModels.end();) {
       if (!UnityApi::Alive(it->second.root.Get())) {
-        deadRoots.push_back(it->first);
+        deadRoots.emplace_back(it->first, false);
         it = liveUIModels.erase(it);
         ownersChanged = true;
       } else {
@@ -152,8 +156,8 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*) noexcept = nullptr) noe
       }
     }
     if (onDeadRoot) {
-      for (void* r : deadRoots) {
-        if (r) onDeadRoot(r);
+      for (const auto& [r, stillAlive] : deadRoots) {
+        if (r) onDeadRoot(r, stillAlive);
       }
     }
   } catch (...) {}

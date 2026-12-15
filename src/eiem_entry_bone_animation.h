@@ -9,6 +9,8 @@ void Register(void*,const RuntimeControls::Spec&,const EiemAuthorBoneAnimation::
               const std::vector<std::string>&,const std::set<std::string>&,bool,void* = nullptr);
 void RegisterAnchors(void*,void*);
 void RefreshAnchors(const std::set<std::string>&);
+void RegisterModFaceOwner(void*,const std::string&) noexcept;
+bool HasModFaceRenderer(void*) noexcept;
 void Forget(void*) noexcept;
 }
 
@@ -548,6 +550,9 @@ void BindPalette(void* renderer,const RuntimeControls::Spec& spec,
 }
 
 void Register(void* renderer,const RuntimeControls::Spec& spec) {
+  if(RuntimeShapes::Alive(renderer)&&RuntimeControls::modFaceRules.count(spec.package)!=0){
+    RuntimeGameBones::RegisterModFaceOwner(renderer,spec.package);
+  }
   if(renderers.count(renderer))return;
   try{
     if(!RuntimeShapes::Alive(renderer)||RuntimeShapes::RendererKind(renderer)!=137)return;
@@ -619,7 +624,7 @@ void RefreshControls(const std::set<std::string>& packages) {
     if(renderer!=row.first)continue;
     auto spec=RuntimeControls::FindPartSpec(binding.marker);
     if(!spec||RuntimeControls::disabledAppearanceMods.count(spec->package)){
-      if(renderers.count(renderer))Forget(renderer);
+      if(renderers.count(renderer)||RuntimeGameBones::HasModFaceRenderer(renderer))Forget(renderer);
       continue;
     }
     if(!packages.count(spec->package))continue;

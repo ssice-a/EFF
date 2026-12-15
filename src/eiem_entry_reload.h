@@ -8,8 +8,10 @@ void ReportRuntimeMemory() noexcept {
   next=now+30000;
   try{
     StartupDependencies::PruneProxySnapshots();
-    FullResourceReload::PruneExpiredCaches([](void* deadRoot) noexcept {
-      Entry::NotifyOwnerReleasing(deadRoot, Entry::ReleaseKind::HelperRelease);
+    FullResourceReload::PruneExpiredCaches([](void* deadRoot, bool rootStillAlive) noexcept {
+      Entry::NotifyOwnerReleasing(
+          deadRoot,
+          rootStillAlive ? Entry::ReleaseKind::HelperRelease : Entry::ReleaseKind::DeadKeyPrune);
     });
     RuntimeShapes::SweepDeadRuntimeState();
     RuntimeShapes::PruneCached();
@@ -21,21 +23,20 @@ void ReportRuntimeMemory() noexcept {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     DemandLoadingProbe::PruneDeadVersionedProxies();
 #endif
-    using MemoryFn=BOOL(WINAPI*)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
-    static const auto query=reinterpret_cast<MemoryFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
-    PROCESS_MEMORY_COUNTERS_EX memory{};memory.cb=sizeof(memory);
-    const bool measured=query&&query(GetCurrentProcess(),reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&memory),sizeof(memory));
-    size_t bundleRequests=0,bundles=0,bundleUnloads=0;
-    {std::lock_guard<std::mutex> lock(NativeBundle::memoryMutex);
-      bundleRequests=NativeBundle::memoryRequests.size();bundles=NativeBundle::memoryBundles.size();
-      bundleUnloads=NativeBundle::memoryUnloads.size();}
-    Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu dissolveMasks=%zu",
-      RuntimeShapes::lastFrame,int(measured),(unsigned long long)memory.PrivateUsage,
-      (unsigned long long)memory.WorkingSetSize,bundleRequests,bundles,bundleUnloads,
-      RuntimeMaterials::DissolveTextureCount());
-#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-    if(!settings.Get().detailedDiagnostics)DemandLoadingProbe::ReportGameTextureMemory(RuntimeShapes::lastFrame);
-#endif
+    if(settings.Get().detailedDiagnostics){
+      using MemoryFn=BOOL(WINAPI*)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
+      static const auto query=reinterpret_cast<MemoryFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
+      PROCESS_MEMORY_COUNTERS_EX memory{};memory.cb=sizeof(memory);
+      const bool measured=query&&query(GetCurrentProcess(),reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&memory),sizeof(memory));
+      size_t bundleRequests=0,bundles=0,bundleUnloads=0;
+      {std::lock_guard<std::mutex> lock(NativeBundle::memoryMutex);
+        bundleRequests=NativeBundle::memoryRequests.size();bundles=NativeBundle::memoryBundles.size();
+        bundleUnloads=NativeBundle::memoryUnloads.size();}
+      Log("[EFF-RUNTIME-MEMORY] frame=%d processCounters=%d privateBytes=%llu workingSetBytes=%llu nativeRequests=%zu nativeBundles=%zu nativeUnloads=%zu dissolveMasks=%zu",
+        RuntimeShapes::lastFrame,int(measured),(unsigned long long)memory.PrivateUsage,
+        (unsigned long long)memory.WorkingSetSize,bundleRequests,bundles,bundleUnloads,
+        RuntimeMaterials::DissolveTextureCount());
+    }
   }catch(const std::exception& error){Log("[EFF-RUNTIME-MEMORY-GAP] reason=%s",error.what());}
 }
 

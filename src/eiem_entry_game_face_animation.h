@@ -645,6 +645,8 @@ struct DynamicDirectFacePose {
       static constexpr MouthFallback kMouthFallbacks[]={
         {"mouth_surprised_l_a_ctrl",     {"mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
         {"mouth_surprised_l_b_ctrl",     {"mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
+        {"mouth_surprised_s_a_ctrl",     {"mouth_surprised_l_a_ctrl","mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr,nullptr}},
+        {"mouth_surprised_s_b_ctrl",     {"mouth_surprised_l_b_ctrl","mouth_surprised_l_a_ctrl","mouth_a_surprised_ctrl","mouth_a_normal_ctrl",nullptr}},
         {"mouth_laugh_a_ctrl",           {"mouth_a_happy_ctrl","mouth_a_normal_ctrl",nullptr,nullptr,nullptr}},
         {"mouth_happy_m_ctrl",           {"mouth_happy_s_ctrl","mouth_happy_l_ctrl","mouth_favour_a_ctrl","mouth_relax_a_M_ctrl","mouth_fightidle_a_ctrl"}},
         {"mouth_happy_l_ctrl",           {"mouth_happy_m_ctrl","mouth_happy_s_ctrl","mouth_favour_a_ctrl","mouth_relax_a_M_ctrl",nullptr}},
@@ -685,6 +687,7 @@ struct DynamicDirectFacePose {
         {"afraid_l",     {"afraid_s","worried_a","sad_s","relax_a",nullptr,nullptr}},
         {"sad_m",        {"worried_a","sad_s","shy_a","relax_a","thinkcloseeyes_a",nullptr}},
         {"sad_s",        {"shy_a","worried_a","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
+        {"shy_a",        {"sad_s","worried_a","relax_a","thinkcloseeyes_a",nullptr,nullptr}},
         {"despise_a",    {"serious_a","attack_a","fightidle_a",nullptr,nullptr,nullptr}},
       };
       for(const auto& row:kEyeFallbacks){
@@ -706,6 +709,7 @@ struct DynamicDirectFacePose {
         {"offset_d",  {"serious_a","angry_s","angry_m","attack_a","fightidle_a",nullptr}},
         {"offset_u",  {"surprised_s","surprised_l","happy_s","happy_m","favour_a",nullptr}},
         {"worried_a", {"sad_m","sad_s","afraid_s","fightidle_a","attack_a",nullptr}},
+        {"shy_a",     {"worried_a","sad_s","sad_m","relax_a",nullptr,nullptr}},
         {"angry_m",   {"angry_s","attack_a","serious_a","fightidle_a",nullptr,nullptr}},
         {"angry_l",   {"angry_m","angry_s","attack_a","fightidle_a",nullptr,nullptr}},
         {"serious_a", {"attack_a","angry_s","angry_m","fightidle_a",nullptr,nullptr}},

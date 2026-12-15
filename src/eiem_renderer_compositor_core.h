@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -91,6 +92,10 @@ struct MaterialIntentInputs {
   HandleId nativeSlot0Mat = 0;
   HandleId nativeSlot0Shader = 0;
   bool externalMaterialOverride = false;
+  // True when slot 0 currently holds a same-shader game MeshMaterialController clone
+  // (e.g. *_VFXInstance during dash dissolve). Preserve slot 0 so the game's VFX
+  // controller animates natively, while still writing Layer 2 anim props directly + MPB.
+  bool gameReplacingSlot0 = false;
 
   // Layer 0 (MaterialSwitch / LazyMaterial)
   HandleId layer0SwitchMat = 0;
@@ -120,6 +125,8 @@ struct MaterialIntent {
   bool materialDirectPropsNeeded = false;
   bool needsClone = false;
   bool needsCopyFromBase = false;
+  bool preserveCurrentSlot0 = false;
+  bool writeDirectToCurrentSlot0 = false;
 };
 
 inline void UpsertKeywordSorted(KeywordList& list, const std::string& kw, bool enabled) {
@@ -140,6 +147,16 @@ inline MaterialIntent ComposeMaterialIntent(const MaterialIntentInputs& in) {
   const bool dissolveActive = !in.externalMaterialOverride && in.layer2DissolveActive;
   const bool animActive = !in.externalMaterialOverride && in.layer2HasAnimProps;
   const bool layer1Allowed = !in.externalMaterialOverride;
+
+  if (in.gameReplacingSlot0 && !in.externalMaterialOverride) {
+    out.effectiveShader = out.baseShader;
+    out.materialDirectPropsNeeded = animActive;
+    out.needsClone = false;
+    out.needsCopyFromBase = false;
+    out.preserveCurrentSlot0 = true;
+    out.writeDirectToCurrentSlot0 = animActive;
+    return out;
+  }
 
   if (dissolveActive && in.layer2DissolveRequiresBaseShader) {
     out.effectiveShader = out.baseShader;
@@ -166,6 +183,46 @@ inline MaterialIntent ComposeMaterialIntent(const MaterialIntentInputs& in) {
                           in.wasCloneHasDirectPropWrites &&
                           (!out.materialDirectPropsNeeded || in.layer2PropSetShrank || in.dissolveJustEnded);
   return out;
+}
+
+inline std::string StripMaterialInstanceSuffix(std::string_view name, std::string_view extraPostfix = {}) {
+  while (!name.empty()) {
+    if (!extraPostfix.empty() && name.size() > extraPostfix.size() &&
+        name.substr(name.size() - extraPostfix.size()) == extraPostfix) {
+      name.remove_suffix(extraPostfix.size());
+    } else if (name.size() > 12 && name.substr(name.size() - 12) == "_VFXInstance") {
+      name.remove_suffix(12);
+    } else if (name.size() > 8 && name.substr(name.size() - 8) == "_RHClone") {
+      name.remove_suffix(8);
+    } else if (name.size() > 11 && name.substr(name.size() - 11) == " (Instance)") {
+      name.remove_suffix(11);
+    } else if (name.size() > 10 && name.substr(name.size() - 10) == "(Instance)") {
+      name.remove_suffix(10);
+    } else if (name.size() > 8 && name.substr(name.size() - 8) == " (Clone)") {
+      name.remove_suffix(8);
+    } else if (name.size() > 7 && name.substr(name.size() - 7) == "(Clone)") {
+      name.remove_suffix(7);
+    } else {
+      break;
+    }
+  }
+  return std::string(name);
+}
+
+inline bool HasVfxMaterialSuffix(std::string_view name, std::string_view extraPostfix = {}) noexcept {
+  if (name.empty()) return false;
+  auto endsWith = [&](std::string_view s, std::string_view pfx) noexcept {
+    return !pfx.empty() && s.size() > pfx.size() && s.substr(s.size() - pfx.size()) == pfx;
+  };
+  // Strip trailing Unity (Instance)/(Clone) first in case Unity cloned a _VFXInstance material.
+  while (!name.empty()) {
+    if (endsWith(name, " (Instance)")) name.remove_suffix(11);
+    else if (endsWith(name, "(Instance)")) name.remove_suffix(10);
+    else if (endsWith(name, " (Clone)")) name.remove_suffix(8);
+    else if (endsWith(name, "(Clone)")) name.remove_suffix(7);
+    else break;
+  }
+  return endsWith(name, extraPostfix) || endsWith(name, "_VFXInstance") || endsWith(name, "_RHClone");
 }
 
 struct PropOverrideTier {

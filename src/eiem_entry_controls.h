@@ -3603,6 +3603,7 @@ std::vector<FaceDirective> CollectFaceDirectives(const std::string& character,
   std::vector<FaceDirective> out;
   if(panel.modsHidden||panel.stopping||!hasFaceRules)return out;
   for(const auto& id:modPackages){
+    if(disabledAppearanceMods.count(id))continue;
     auto found=modFaceRules.find(id);
     if(found==modFaceRules.end())continue;
     for(const auto* rule:found->second)EvaluateFaceRule(id,*rule,out);

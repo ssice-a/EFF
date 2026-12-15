@@ -326,6 +326,69 @@ void TestScenarioE_DynamicPropsAndCloneSafety() {
   std::puts("PASS Scenario E: MPB-only dynamic props (zero clone), shrink reset & upper PerDraw channels");
 }
 
+void TestScenarioF_GameMeshMaterialControllerCoexistence() {
+  constexpr HandleId kOrigMat = 3001;
+  constexpr HandleId kOrigSh = 3101;
+  constexpr HandleId kSheerMat = 3002;
+  constexpr HandleId kSheerSh = 3102;
+  constexpr HandleId kRainSh = 3103;
+
+  // 1. Suffix stripping covers Endfield's MeshMaterialController VFX_MATERIAL_POSTFIX (_VFXInstance),
+  //    _RHClone, Unity (Instance)/(Clone), and custom runtime postfixes, including stacked suffixes.
+  Check(StripMaterialInstanceSuffix("M_actor_zhuangfy_cloth_02_VFXInstance") == "M_actor_zhuangfy_cloth_02",
+        "Scenario F.1 strip _VFXInstance");
+  Check(StripMaterialInstanceSuffix("M_actor_zhuangfy_cloth_02_VFXInstance (Instance)") == "M_actor_zhuangfy_cloth_02",
+        "Scenario F.1 strip stacked _VFXInstance + (Instance)");
+  Check(StripMaterialInstanceSuffix("M_actor_zhuangfy_cloth_02_RHClone(Clone)") == "M_actor_zhuangfy_cloth_02",
+        "Scenario F.1 strip _RHClone(Clone)");
+  Check(StripMaterialInstanceSuffix("M_sheer_CustomVfx", "_CustomVfx") == "M_sheer",
+        "Scenario F.1 strip runtime-read custom postfix");
+  Check(HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02_VFXInstance"),
+        "Scenario F.1 HasVfxMaterialSuffix detects _VFXInstance");
+  Check(HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02_VFXInstance (Instance)"),
+        "Scenario F.1 HasVfxMaterialSuffix detects stacked _VFXInstance (Instance)");
+  Check(!HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02 (Instance)"),
+        "Scenario F.1 HasVfxMaterialSuffix ignores plain Unity (Instance)");
+
+  // 2. During dash dissolve (gameReplacingSlot0 == true), MeshMaterialController owns slot 0
+  //    (M_sheer_VFXInstance). Compositor MUST preserve slot 0 (no EFF clone overwriting it)
+  //    AND still write Layer 2 _BaseColor.a directly to slot 0 + MPB!
+  MaterialIntentInputs mi;
+  mi.nativeSlot0Mat = kOrigMat;
+  mi.nativeSlot0Shader = kOrigSh;
+  mi.layer0SwitchMat = kSheerMat;
+  mi.layer0SwitchShader = kSheerSh;
+  mi.layer1Shader = kRainSh;
+  mi.layer1Keywords = {{"_RAIN_FLOW_ON", true}};
+  mi.layer2HasAnimProps = true;
+  mi.gameReplacingSlot0 = true;
+
+  auto dashIntent = ComposeMaterialIntent(mi);
+  Check(dashIntent.baseMaterial == kSheerMat && dashIntent.baseShader == kSheerSh,
+        "Scenario F.2 switchMaterial remains logical base during game dash dissolve");
+  Check(!dashIntent.needsClone && dashIntent.preserveCurrentSlot0 && dashIntent.writeDirectToCurrentSlot0,
+        "Scenario F.2 preserves game _VFXInstance in slot 0 and writes Layer 2 props directly");
+  Check(dashIntent.composedKeywords.empty() && dashIntent.effectiveShader == kSheerSh,
+        "Scenario F.2 yields Layer 1 shader/keywords cleanly while game replacing material is active");
+
+  // 3. When dash ends (gameReplacingSlot0 == false), normal Layer 1 + Layer 2 clone resumes cleanly.
+  mi.gameReplacingSlot0 = false;
+  auto postDashIntent = ComposeMaterialIntent(mi);
+  Check(postDashIntent.needsClone && !postDashIntent.preserveCurrentSlot0 && !postDashIntent.writeDirectToCurrentSlot0,
+        "Scenario F.3 resumes normal EFF clone immediately after dash dissolve finishes");
+  Check(postDashIntent.effectiveShader == kRainSh && postDashIntent.materialDirectPropsNeeded,
+        "Scenario F.3 Layer 1 shader and Layer 2 _BaseColor.a both resume cleanly");
+
+  // 4. Incompatible external override still suspends everything even if gameReplacingSlot0 was set.
+  mi.gameReplacingSlot0 = true;
+  mi.externalMaterialOverride = true;
+  auto extIntent = ComposeMaterialIntent(mi);
+  Check(!extIntent.preserveCurrentSlot0 && !extIntent.writeDirectToCurrentSlot0 && !extIntent.needsClone,
+        "Scenario F.4 externalMaterialOverride takes precedence over gameReplacingSlot0");
+
+  std::puts("PASS Scenario F: Game MeshMaterialController (_VFXInstance) & MaterialSwitch coexistence");
+}
+
 }  // namespace
 
 int main() {
@@ -334,6 +397,7 @@ int main() {
   TestScenarioB_MaterialSwitchAndExternalOverride();
   TestScenarioCAndD_PerDrawAndFullRestore();
   TestScenarioE_DynamicPropsAndCloneSafety();
+  TestScenarioF_GameMeshMaterialControllerCoexistence();
   std::puts("ALL RENDERER COMPOSITOR CORE SMOKE TESTS PASSED!");
   return 0;
 }

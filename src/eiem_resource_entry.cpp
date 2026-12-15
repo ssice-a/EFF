@@ -1305,6 +1305,7 @@ enum class ReleaseKind : uint8_t {
   StageDespawn,      // RuntimeStage::SafeDestroySpawnedObject
   ReloadRetire,      // DemandGenerationReload::RetireOwnerBindings
   ProvisionalRetire, // UIComplete staged candidate
+  DeadKeyPrune,      // PruneExpiredCaches: raw map key already destroyed/GC-collected (NEVER dereference!)
 };
 #endif
 size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept;
@@ -1384,6 +1385,8 @@ size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept {
     ~ReentrancyGuard() { set.erase(key); }
   } guard{releasingRoots, root};
 
+  const bool deadKey = (kind == ReleaseKind::DeadKeyPrune);
+  UnityApi::DeadReleasingKeyScope deadScope(root, deadKey);
   const bool provisional = (kind == ReleaseKind::ProvisionalRetire);
   const bool suspendOnly = (kind == ReleaseKind::ReloadRetire || provisional);
   const bool engaged = UnityApi::IsEngagedRoot(root);
@@ -1412,7 +1415,7 @@ size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept {
   // 6. Single shared renderer walk: ONLY run GetComponentsInChildren<Renderer>(true) if this root
   //    (or a descendant under it) was actually engaged by a mod/compositor/material/bone binding!
   size_t visitedRenderers = 0;
-  if (engaged && UnityApi::Alive(root) &&
+  if (!deadKey && engaged && UnityApi::Alive(root) &&
       (!RuntimeShapes::bound.empty() || RuntimeMaterials::BoundCount() > 0 ||
        !RendererCompositor::Empty() || RuntimeBones::HasAnyBones())) {
     try {
@@ -1431,11 +1434,12 @@ size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept {
   }
   // 7. Owner-registry cleanup (kept intact on ReloadRetire/ProvisionalRetire until game release runs).
   if (!suspendOnly) {
-    if (engaged && (kind == ReleaseKind::PartRelease || kind == ReleaseKind::UIUnload || kind == ReleaseKind::StageDespawn)) {
+    if (!deadKey && engaged && (kind == ReleaseKind::PartRelease || kind == ReleaseKind::UIUnload || kind == ReleaseKind::StageDespawn)) {
       FullResourceReload::ForgetHelperModels(root);
     }
     FullResourceReload::ForgetControlledClone(root);
     FullResourceReload::liveMaterialClones.erase(root);
+    if (deadKey) UnityApi::EraseDeadEngagedRoot(root);
   }
   return visitedRenderers;
 }
