@@ -1455,6 +1455,27 @@ class Window {
     }
     ImGui::PopID();
   }
+  void DrawCameraTuningControls(const char* prefix){
+    double distScale=view->stageGlobal.cameraDistanceScale;
+    double hOff=view->stageGlobal.cameraHeightOffset;
+    const bool tuned=std::abs(distScale-1.0)>1e-3||std::abs(hOff)>1e-3;
+    ImGui::PushID(prefix);
+    ImGui::PushID("cam_dist");
+    if(SliderWithNumber(Localized(u8"镜距倍率","Cam distance"),distScale,0.5,2.0,"%.2fx",Action::CameraDistanceScale,{},{}))
+      Send(Action::CameraDistanceScale,{},{},distScale);
+    ImGui::PopID();
+    ImGui::PushID("cam_height");
+    if(SliderWithNumber(Localized(u8"机位高度偏移","Cam height"),hOff,-0.5,0.5,"%+.2f m",Action::CameraHeightOffset,{},{}))
+      Send(Action::CameraHeightOffset,{},{},hOff);
+    ImGui::PopID();
+    if(tuned){
+      if(ImGui::SmallButton(Localized(u8"重置镜头微调##cam_reset","Reset camera##cam_reset"))){
+        Send(Action::CameraDistanceScale,{},{},1.0);
+        Send(Action::CameraHeightOffset,{},{},0.0);
+      }
+    }
+    ImGui::PopID();
+  }
   void DrawPlaybackSessionCard(const EiemDirectory::Package& p,const EiemAnim::AnimSession& session,
                                size_t displayOrdinal,bool showProfile,bool showSpeed,
                                bool showCamera,bool showAudio,bool showModPrefix,
@@ -1635,6 +1656,7 @@ class Window {
           }
           Item(Action::CameraSessionLock,p.id,sidTag);
         }
+        if(camOn)DrawCameraTuningControls("grp_cam_tune");
       }
       if(!tlId.empty()&&TimelineHasAudio(p,tlId)){
         DrawSessionAudioControls(p,session,tlId,hasPrevChk);
@@ -1901,6 +1923,10 @@ class Window {
       if(CheckboxWrapped("bar_cam",camLbl,&camOn))
         Send(Action::CameraToggle,p.id,{},camOn?1.0:0.0);
       Item(Action::CameraToggle,p.id);
+      if(camOn){
+        const std::string barCamId="bar_cam_tune_"+timelineId;
+        DrawCameraTuningControls(barCamId.c_str());
+      }
     }
     const bool hasAudio=TimelineHasAudio(p,timelineId);
     bool hasRowChk=false;
@@ -2947,8 +2973,8 @@ class Window {
         if(currentCat==Cat::Characters){
           const auto appChoices=store.Appearance();
           size_t totalCharApp=0,disabledCharApp=0;
-          for(const auto& cid:catIds){
-            const auto& cg=groups.at(cid);
+          for(const auto& [cid,cg]:groups){
+            if(!EiemCharacterMods::IsCharacterOrNpcGroup(cid))continue;
             const bool hasBase=std::any_of(cg.members.begin(),cg.members.end(),
                 [](const EiemCharacterMods::Member& m){return m.appearance;});
             if(!hasBase)continue;
@@ -2971,8 +2997,8 @@ class Window {
               ImGui::PopStyleColor(2);
               Item(Action::AppearanceAllCharacters,"","disable_all_characters");
               if(TooltipHovered())WrappedTooltip(Localized(
-                  u8"一键将所有角色恢复原版外观（仅关闭角色外观 Mod，不影响动作、武器、特效与全局功能 Mod），并保存至 eff_appearance.ini。",
-                  "Switch every character to Original appearance in one click (character skin Mods only; keeps Actions, Weapons, Effects & Global Functions)."));
+                  u8"一键将所有角色（含 NPC）恢复原版外观（仅关闭角色与 NPC 外观 Mod，不影响动作、武器、特效与全局功能 Mod），并保存至 eff_appearance.ini。",
+                  "Switch every character and NPC to Original appearance in one click (character/NPC skin Mods only; keeps Actions, Weapons, Effects & Global Functions)."));
             }
             if(disabledCharApp>0){
               const char* onLbl=Localized(u8"恢复角色 Mod","Restore Character Mods");
@@ -2983,8 +3009,8 @@ class Window {
               ImGui::PopStyleColor(2);
               Item(Action::AppearanceAllCharacters,"","restore_all_characters");
               if(TooltipHovered())WrappedTooltip(Localized(
-                  u8"恢复已关闭的角色外观 Mod（优先恢复关闭前各角色所选的外观）。",
-                  "Restore disabled character appearance Mods (restores previous per-character selections when available)."));
+                  u8"恢复已关闭的角色与 NPC 外观 Mod（优先恢复关闭前各角色所选的外观）。",
+                  "Restore disabled character and NPC appearance Mods (restores previous per-character selections when available)."));
             }
             ImGui::EndDisabled();
             if(disabledCharApp>0){

@@ -29,6 +29,9 @@ inline Category CategoryOf(std::string_view id) noexcept {
   if(id.empty()||id==UiMods||id.front()=='@'||IsNpcId(id))return Category::Other;
   return Category::Characters;
 }
+inline bool IsCharacterOrNpcGroup(std::string_view id) noexcept {
+  return CategoryOf(id)==Category::Characters || IsNpcId(id);
+}
 inline const char* CategoryLabel(Category cat,bool english) noexcept {
   switch(cat){
     case Category::Characters:return english?"Characters":u8"角色";

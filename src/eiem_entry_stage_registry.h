@@ -614,6 +614,8 @@ void ScoreAndAppendActor(CachedSceneActor& entry, bool hasCam,
   if (!vis && !isUi && hasCam && dist > 20.f) return;
   if (entry.fromSquad && vis) score -= 2.5f;
   if (isUi && vis) score += 200.f;  // Prefer live World/Story as primary anchor when both World + UI exist; UI mirrors smoothly!
+  if ((entry.domain == ActorDomain::NPC || EiemCharacterMods::IsNpcId(entry.stem)) && !entry.fromSquad)
+    score += 500.f;  // Always rank playable characters ahead of NPCs in stage auto-fill and scene lead selection.
   out.push_back({rootGo, anim, entry.path, entry.stem, entry.shortCode,
                  score, dist, vis, entry.fromSquad, entry.domain == ActorDomain::Story, isUi});
 }

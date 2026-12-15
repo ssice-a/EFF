@@ -311,7 +311,7 @@ private:
  }
 public:
  static bool Compatible(const EiemDirectory::ShapeAnimation& x,const EiemDirectory::ShapeAnimation& y){
-  if(x.duration!=y.duration||x.loop!=y.loop||x.gameClock!=y.gameClock||x.clipClock!=y.clipClock||x.speedVariable!=y.speedVariable||x.tracks!=y.tracks||x.boneTracks.size()!=y.boneTracks.size()||x.transformTracks.size()!=y.transformTracks.size()||x.faceTracks.size()!=y.faceTracks.size()||x.scalarChannels!=y.scalarChannels||x.nativeOutputs.size()!=y.nativeOutputs.size()||x.HasCamera()!=y.HasCamera()||x.HasAudio()!=y.HasAudio())return false;
+  if(x.duration!=y.duration||x.loop!=y.loop||x.gameClock!=y.gameClock||x.clipClock!=y.clipClock||x.speedVariable!=y.speedVariable||x.tracks!=y.tracks||x.boneTracks.size()!=y.boneTracks.size()||x.transformTracks.size()!=y.transformTracks.size()||x.faceTracks.size()!=y.faceTracks.size()||x.parentBoneSchedule!=y.parentBoneSchedule||x.scalarChannels!=y.scalarChannels||x.nativeOutputs.size()!=y.nativeOutputs.size()||x.HasCamera()!=y.HasCamera()||x.HasAudio()!=y.HasAudio())return false;
   for(size_t i=0;i<x.nativeOutputs.size();++i){const auto& u=x.nativeOutputs[i];const auto& v=y.nativeOutputs[i];if(u.hierarchy!=v.hierarchy||u.file!=v.file||u.asset!=v.asset||u.revision!=v.revision)return false;}
   if(bool(x.sampleSource)!=bool(y.sampleSource)||(x.sampleSource&&x.sampleSource->identity!=y.sampleSource->identity))return false;
   for(size_t i=0;i<x.boneTracks.size();++i){const auto& u=x.boneTracks[i];const auto& v=y.boneTracks[i];if(u.skeleton!=v.skeleton||u.path!=v.path||u.samples!=v.samples||u.channel!=v.channel||u.node!=v.node)return false;}

@@ -255,6 +255,7 @@ void PruneDeadVersionedProxies() noexcept;
 void PruneDeadState() noexcept;
 bool HasObservedMeshTargets() noexcept;
 bool MayBeTrackedClearKey(uint64_t hash) noexcept;
+void RecordObservedPrefab(uint64_t pathHash, uint64_t bundle, const std::string& path) noexcept;
 }
 
 namespace DemandGenerationReload {

@@ -308,6 +308,8 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
 
           [&](SlotInstance& inst) {
           if (!inst.active) return;
+          inst.hasDynamicParentBone = false;
+          inst.dynamicParentBone.clear();
 
           std::array<float, 3> totalOffset = slotDef.offset;
           std::array<float, 3> totalScale{1.f, 1.f, 1.f};
@@ -653,7 +655,8 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
             //   - >45m: 4-frame stride (cloth already auto-paused >25m).
             // NEVER skip paused frames so Animator/ContactIK/GlobalBonePoses cannot corrupt frozen poses.
             float camDist2 = -1.f;
-            if (inst.isSpawned && inst.hasWorldPlacement && !anchorIsUiOnly && !inst.isUiActor &&
+            if (inst.isSpawned && !inst.isParentAttached && inst.hasWorldPlacement &&
+                !anchorIsUiOnly && !inst.isUiActor &&
                 !inst.followIsUi && !HasActiveUIModel() &&
                 (!eng.global.gizmoTarget || *eng.global.gizmoTarget != sid)) {
               std::array<float, 3> liveCamPos = lastCameraPos;
@@ -690,6 +693,20 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
             static const std::map<void*, EiemAuthorBoneAnimation::TransformSample> kEmptyBonePoses;
             static thread_local std::map<void*, EiemAuthorBoneAnimation::TransformSample> overlayBonePoses;
             const std::map<void*, EiemAuthorBoneAnimation::TransformSample>* activeBonePoses = &kEmptyBonePoses;
+            bool baseHasParentSeg = false;
+            size_t baseMinIdx = 0, baseMaxIdx = 0;
+            if (!baseClip.parentBoneSchedule.empty()) {
+              const size_t baseSampleCount =
+                  !baseClip.boneTracks.empty()
+                      ? baseClip.BoneSamples(baseClip.boneTracks.front(), baseData).size()
+                      : 0;
+              std::string dynBone;
+              if (baseClip.ResolveParentBoneSegment(baseTime, baseSampleCount, dynBone, baseMinIdx, baseMaxIdx)) {
+                baseHasParentSeg = true;
+                inst.hasDynamicParentBone = true;
+                inst.dynamicParentBone = std::move(dynBone);
+              }
+            }
             if (overlays.empty()) {
               // Fast zero-allocation path:
               //   - ALWAYS write EVERY bone track every frame (including constant limbs/feet/clavicles
@@ -701,8 +718,10 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                 auto& cb = cachedBones[tIdx];
                 auto* boneTr = cb.tr.Get();
                 if (!Alive(boneTr)) continue;
-                const auto pose = EiemAuthorBoneAnimation::Sample(
-                    baseClip.BoneSamples(baseClip.boneTracks[tIdx], baseData), phase);
+                const auto& samps = baseClip.BoneSamples(baseClip.boneTracks[tIdx], baseData);
+                const auto pose = baseHasParentSeg
+                                      ? EiemAuthorBoneAnimation::SampleClamped(samps, phase, baseMinIdx, baseMaxIdx)
+                                      : EiemAuthorBoneAnimation::Sample(samps, phase);
                 if (cb.hasScale) {
                   RuntimeBones::Write(boneTr, pose);
                 } else if (forceLocalPos || cb.hasPos || !cb.constantApplied) {
@@ -720,8 +739,10 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
               for (size_t tIdx = 0; tIdx < baseClip.boneTracks.size(); ++tIdx) {
                 auto* boneTr = cachedBones[tIdx].tr.Get();
                 if (!Alive(boneTr)) continue;
-                bonePoses[boneTr] = EiemAuthorBoneAnimation::Sample(
-                    baseClip.BoneSamples(baseClip.boneTracks[tIdx], baseData), phase);
+                const auto& samps = baseClip.BoneSamples(baseClip.boneTracks[tIdx], baseData);
+                bonePoses[boneTr] = baseHasParentSeg
+                                        ? EiemAuthorBoneAnimation::SampleClamped(samps, phase, baseMinIdx, baseMaxIdx)
+                                        : EiemAuthorBoneAnimation::Sample(samps, phase);
               }
               for (const auto& ov : overlays) {
                 const auto& ovClip = p.shapeAnimations.at(ov.clipId);
@@ -730,6 +751,22 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                                           ? std::fmod((std::max)(0.0, tlTime), ovClip.duration)
                                           : std::clamp(tlTime, 0.0, ovClip.duration);
                 const double ovPhase = ovClip.duration > 0.0 ? ovTime / ovClip.duration : 0.0;
+                bool ovHasParentSeg = false;
+                size_t ovMinIdx = 0, ovMaxIdx = 0;
+                if (!ovClip.parentBoneSchedule.empty()) {
+                  const size_t ovSampleCount =
+                      !ovClip.boneTracks.empty()
+                          ? ovClip.BoneSamples(ovClip.boneTracks.front(), ovData).size()
+                          : 0;
+                  std::string ovDynBone;
+                  if (ovClip.ResolveParentBoneSegment(ovTime, ovSampleCount, ovDynBone, ovMinIdx, ovMaxIdx)) {
+                    ovHasParentSeg = true;
+                    if (ov.blend == EiemContactIk::BlendMode::Override && ov.weight >= 0.5f) {
+                      inst.hasDynamicParentBone = true;
+                      inst.dynamicParentBone = std::move(ovDynBone);
+                    }
+                  }
+                }
                 auto& ovBones = inst.clipBoneCache[ovClip.id];
                 if (ovBones.size() != ovClip.boneTracks.size()) {
                   ovBones.clear();
@@ -743,7 +780,10 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                   auto* boneTr = ovBones[tIdx].tr.Get();
                   if (!Alive(boneTr)) continue;
                   const auto& track = ovClip.boneTracks[tIdx];
-                  const auto ovPose = EiemAuthorBoneAnimation::Sample(ovClip.BoneSamples(track, ovData), ovPhase);
+                  const auto& ovSamps = ovClip.BoneSamples(track, ovData);
+                  const auto ovPose = ovHasParentSeg
+                                          ? EiemAuthorBoneAnimation::SampleClamped(ovSamps, ovPhase, ovMinIdx, ovMaxIdx)
+                                          : EiemAuthorBoneAnimation::Sample(ovSamps, ovPhase);
                   const auto slash = track.path.find_last_of('/');
                   const auto leaf = EiemRigProfile::NormalizeKey(
                       slash == std::string::npos ? track.path : track.path.substr(slash + 1));
@@ -842,8 +882,10 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
             detachChild();
             continue;
           }
-          void* pbTr = !slotDef.parentBone.empty()
-                           ? FindSlotBone(*parentPtr, slotDef.parentBone)
+          const std::string& effParentBone =
+              childInst.hasDynamicParentBone ? childInst.dynamicParentBone : slotDef.parentBone;
+          void* pbTr = !effParentBone.empty()
+                           ? FindSlotBone(*parentPtr, effParentBone)
                            : CachedPlacementTransform(*parentPtr);
           if (!Alive(pbTr) || !Alive(childTr)) {
             detachChild();
@@ -855,7 +897,7 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
           if (needRestRefresh) {
             childInst.parentBoneInvRestRot = {0.f, 0.f, 0.f, 1.f};
             childInst.parentBoneSkeletonId = parentPtr->activeSkeletonId;
-            if (!slotDef.parentBone.empty() && !parentPtr->activeSkeletonId.empty()) {
+            if (!effParentBone.empty() && !parentPtr->activeSkeletonId.empty()) {
               try {
                 if (auto gen = DemandLoadingProbe::CurrentInstalledGeneration()) {
                   const std::string& skelMod =
@@ -867,7 +909,7 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                   if (aIt != gen->authors.end() && aIt->second && aIt->second->catalog) {
                     if (auto sk = aIt->second->catalog->GetSkeleton(parentPtr->activeSkeletonId)) {
                       childInst.parentBoneInvRestRot =
-                          ComputeSkeletonBoneInvRestWorldRot(*sk, slotDef.parentBone);
+                          ComputeSkeletonBoneInvRestWorldRot(*sk, effParentBone);
                     }
                   }
                 }
@@ -886,13 +928,15 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
               std::abs(childInst.parentLocalYaw - effYaw) > 1e-3f;
           childInst.parentLocalOffset = effOffset;
           childInst.parentLocalYaw = effYaw;
+          childInst.lastWorldPos = parentPtr->lastWorldPos;
           childInst.lastWorldScale = parentPtr->lastWorldScale;
           const bool canUnityParent = childInst.isSpawned &&
                                       (api.setParent != nullptr || EffectDebug::SetParentMethod() != nullptr) &&
                                       api.setLocalPos != nullptr && api.setLocalRot != nullptr;
           if (canUnityParent) {
             try {
-              const bool parentChanged = !childInst.unityParented || childInst.unityParentTr.Get() != pbTr;
+              const bool wasParented = childInst.unityParented;
+              const bool parentChanged = !wasParented || childInst.unityParentTr.Get() != pbTr;
               if (parentChanged) {
                 SetTransformParent(childTr, pbTr);
                 childInst.unityParented = true;
@@ -927,7 +971,7 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                   childInst.scaleInitialized = true;
                 }
               }
-              if (parentChanged) {
+              if (parentChanged && !wasParented) {
                 int pLayer = -1;
                 uint32_t pMask = 0;
                 if (parentPtr->isSpawned) {
@@ -971,7 +1015,7 @@ void ApplyStagePosesAndContacts(int frame) noexcept {
                   }
                 }
                 Log("[STAGE-PARENT-ATTACH] slot=%s parent=%s bone=%s skel=%s layer=%d mask=0x%X perDraw=%zu",
-                    slotId.c_str(), slotDef.parentSlot.c_str(), slotDef.parentBone.c_str(),
+                    slotId.c_str(), slotDef.parentSlot.c_str(), effParentBone.c_str(),
                     parentPtr->activeSkeletonId.c_str(), pLayer, pMask, perDrawCopied);
               } else if (hasGroupNativePerDraw) {
                 // Keep parent-attached props (fans, soft props, accessories) continuously synced with live scene weather!

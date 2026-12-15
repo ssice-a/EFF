@@ -363,6 +363,28 @@ class EiemEntryPreferences {
       hasDirty.store(true,std::memory_order_release);
     }
   }
+  void SeedEntry(const EiemDirectory::Package& p,const FileData& full) {
+    if(p.root.empty())return;
+    const bool wantValues=!p.persistent.empty();
+    const bool wantStage=HasStageFeatures(p);
+    const bool wantSettings=HasKeyOrGuiFeatures(p);
+    if(!wantValues && !wantStage && !wantSettings)return;
+    const auto path=Path(p);
+    const auto owner=EiemDirectory::DeclaredId(p);
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& entry=entries[path];
+    if(entry.owner==owner && entry.dirty)return;
+    entry.owner=owner;
+    entry.values.clear();
+    if(wantValues) {
+      for(const auto& key:p.persistent) {
+        if(auto it=full.values.find(key);it!=full.values.end())entry.values[key]=it->second;
+      }
+    }
+    if(wantStage)entry.stage=full.stage;
+    if(wantSettings)entry.settings=full.settings;
+    entry.dirty=false;
+  }
   EiemVariables Load(const EiemDirectory::Package& p) {
     auto full=PreviewFull(p);
     if(p.persistent.empty() && !HasStageFeatures(p) && !HasKeyOrGuiFeatures(p)) return full.values;

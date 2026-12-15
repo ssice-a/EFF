@@ -804,6 +804,36 @@ void CacheCandidate(const std::shared_ptr<Manifest>& state,uint64_t bundle,Q::Ca
 }
 std::atomic<unsigned> prefabCandidateObservations{0};
 std::atomic<unsigned> assetTreeRouteObservations{0};
+struct ObservedPrefabRecord {
+  uint64_t pathHash = 0;
+  uint64_t bundle = 0;
+  std::string path;
+};
+std::mutex observedPrefabsMutex;
+std::unordered_map<uint64_t, ObservedPrefabRecord> observedPrefabs;
+void RecordObservedPrefab(uint64_t pathHash, uint64_t bundle, const std::string& path) noexcept {
+  if (!pathHash) return;
+  try {
+    std::lock_guard<std::mutex> lock(observedPrefabsMutex);
+    auto it = observedPrefabs.find(pathHash);
+    if (it != observedPrefabs.end()) {
+      if (bundle) it->second.bundle = bundle;
+      if (!path.empty()) it->second.path = path;
+      return;
+    }
+    if (observedPrefabs.size() >= 1024) return;
+    observedPrefabs.emplace(pathHash, ObservedPrefabRecord{pathHash, bundle, path});
+  } catch (...) {}
+}
+std::vector<ObservedPrefabRecord> ObservedPrefabsSnapshot() noexcept {
+  std::vector<ObservedPrefabRecord> out;
+  try {
+    std::lock_guard<std::mutex> lock(observedPrefabsMutex);
+    out.reserve(observedPrefabs.size());
+    for (const auto& [h, rec] : observedPrefabs) out.push_back(rec);
+  } catch (...) {}
+  return out;
+}
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
 bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t hash,void* prototype);
 #endif
@@ -820,6 +850,7 @@ Q::Record PrefabAssetRequest(void* manager,void* asset) noexcept {
     if(!EndsWithPrefabUtf16(rawPath))return {};
     uint64_t bundle=0;std::memcpy(&bundle,(char*)info+api.bundleOffset,sizeof(bundle));
     if(!bundle)return {};
+    uint64_t pathHash=0;std::memcpy(&pathHash,(char*)info+api.assetOffset,sizeof(pathHash));
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);if(!manifest)return {};
     auto state=Current(manifest);
     const bool hasUnresolved=state->HasUnresolvedTargets();
@@ -847,6 +878,7 @@ Q::Record PrefabAssetRequest(void* manager,void* asset) noexcept {
 #endif
     }
     auto path=Q::Name(String(rawPath));
+    RecordObservedPrefab(pathHash,bundle,path);
     auto routeOrdinal=++prefabCandidateObservations;
     if(routeOrdinal<=256&&settings.DetailedDiagnostics())Log("[DEMAND-PREFAB-ROUTE-DECISION] ordinal=%u path=%s bundle=%016llX cached=%d selfTarget=%d dependencyTarget=%d dependencyCount=%zu complete=%d verdict=%d",
       routeOrdinal,path.c_str(),(unsigned long long)bundle,int(cached),int(state->bundles.count(bundle)!=0),int(dependencyTarget),dependencyCount,int(complete),int(verdict));

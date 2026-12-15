@@ -453,7 +453,7 @@ void Prepare(bool toggle=false,bool readConfig=true) {
         }();
         if(requested->disableAllCharacters){
           for(const auto& [cid,grp]:groups){
-            if(EiemCharacterMods::CategoryOf(cid)!=EiemCharacterMods::Category::Characters)continue;
+            if(!EiemCharacterMods::IsCharacterOrNpcGroup(cid))continue;
             const bool hasBase=std::any_of(grp.members.begin(),grp.members.end(),
               [](const EiemCharacterMods::Member& m){return m.appearance;});
             if(!hasBase)continue;
@@ -467,7 +467,7 @@ void Prepare(bool toggle=false,bool readConfig=true) {
           }
         }else{
           for(const auto& [cid,grp]:groups){
-            if(EiemCharacterMods::CategoryOf(cid)!=EiemCharacterMods::Category::Characters)continue;
+            if(!EiemCharacterMods::IsCharacterOrNpcGroup(cid))continue;
             auto saved=stagedSaved.find(cid);
             if(saved!=stagedSaved.end()){
               if(saved->second.has_value())ch.insert_or_assign(cid,*saved->second);
@@ -951,7 +951,74 @@ void Commit(std::shared_ptr<Prepared> candidate) {
   const auto selectionBegin=std::chrono::steady_clock::now();
   AddAffectedOwners(*candidate->generation);
   std::vector<uint64_t> prefabPaths;
-  if(candidate->generation->delta.changed)for(const auto& batch:reloads)prefabPaths.push_back(batch.hash);
+  const bool visibilityToggled=(candidate->modsHidden!=modsHidden);
+  if(candidate->generation->delta.changed||visibilityToggled){
+    std::unordered_set<uint64_t> seenHashes;
+    for(const auto& batch:reloads){
+      if(batch.hash&&seenHashes.insert(batch.hash).second)prefabPaths.push_back(batch.hash);
+    }
+    // Also isolate any hit-observed modded or Free-Mode-spawned Prefab whose stale AssetProxy
+    // may still sit uninstantiated in BundleProxyContainer.assetPools (e.g. startup-preloaded
+    // character prefabs like endminf that have no live world/UI instance yet).
+    const auto observed=DemandLoadingProbe::ObservedPrefabsSnapshot();
+    if(!observed.empty()){
+      if(visibilityToggled){
+        for(const auto& obs:observed){
+          if(obs.pathHash&&seenHashes.insert(obs.pathHash).second)prefabPaths.push_back(obs.pathHash);
+        }
+      }else{
+        namespace D=DemandLoadingProbe;
+        SelectionContext obsSel(*candidate->generation);
+        if(!obsSel.targetsByMesh.empty()&&D::api.lookup&&D::api.subLookup&&StartupDependencies::originalAll){
+          std::vector<Ref> manifests;
+          {std::lock_guard<std::mutex> lock(D::mutex);for(const auto& row:D::manifests)
+            if(row.second->object.Get())manifests.push_back(row.second->object);}
+          for(const auto& manifest:manifests)try{
+            std::unordered_set<uint64_t> changedTargetBundles;
+            for(const auto& [meshName,routes]:obsSel.targetsByMesh){
+              for(const auto& [target,hints]:routes){
+                Bytes targetInfo;bool exact=false;
+                bool foundBundle=false;
+                if(D::LookupTarget(manifest.Get(),target,targetInfo,exact)){
+                  uint64_t key=0;
+                  std::memcpy(&key,targetInfo.data()+D::api.bundleOffset,sizeof(key));
+                  if(key){changedTargetBundles.insert(key);foundBundle=true;}
+                }
+                if(!foundBundle&&!hints.empty()){
+                  StartupDependencies::Names names;
+                  for(const auto& hint:hints)names[hint];
+                  for(const auto& kv:StartupDependencies::ManifestKeys(manifest.Get(),StartupDependencies::State(manifest.Get()),names,false))
+                    if(kv.second)changedTargetBundles.insert(kv.second);
+                }
+              }
+            }
+            if(changedTargetBundles.empty())continue;
+            auto depList=StartupDependencies::NewListForManifest(manifest.Get());
+            for(const auto& obs:observed){
+              if(!obs.pathHash||seenHashes.count(obs.pathHash))continue;
+              const uint64_t ownerBundle=obs.bundle?obs.bundle:D::PrefabBundle(manifest.Get(),obs.path,obs.pathHash);
+              if(!ownerBundle)continue;
+              bool hit=changedTargetBundles.count(ownerBundle)!=0;
+              if(!hit){
+                StartupDependencies::originalAll(manifest.Get(),ownerBundle,depList.Get(),StartupDependencies::api.allInfo);
+                for(uint64_t dep:StartupDependencies::ReadList(depList.Get())){
+                  if(changedTargetBundles.count(dep)){hit=true;break;}
+                }
+              }
+              if(hit&&seenHashes.insert(obs.pathHash).second){
+                prefabPaths.push_back(obs.pathHash);
+                Log("[DEMAND-F10-OBSERVED-PREFAB-REFRESH] path=%s hash=%016llX bundle=%016llX",
+                  obs.path.empty()?"<unknown>":obs.path.c_str(),
+                  (unsigned long long)obs.pathHash,(unsigned long long)ownerBundle);
+              }
+            }
+          }catch(const std::exception& error){
+            Log("[DEMAND-F10-SELECTION-GAP] phase=observed-prefabs reason=%s",error.what());
+          }
+        }
+      }
+    }
+  }
   const auto selectionEnd=std::chrono::steady_clock::now();
   // Detect packages whose mod.ini defaults changed while live values followed the new default
   // so state.ini is updated and doesn't revert to stale old defaults on next game launch.

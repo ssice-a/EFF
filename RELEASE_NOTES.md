@@ -1,3 +1,14 @@
+# EFF v2.0.32
+
+- Adds dynamic prop `parent_bone.N = <time>:<bone>` attachment schedules (`script_version=3`) with segment-clamped bone animation sampling (`SampleClamped`) so held props (such as dance fans) switch cleanly between hands without cross-boundary interpolation smear, supported across both runtime and Format 3 authoring tools.
+- Adds body-height-aware stage camera adaptation and live panel controls for **Camera Distance (`0.5x–2.0x`)** and **Camera Height Offset (`-0.50m..+0.50m`)** with one-click reset.
+- Fixes one-click "Disable / Restore All Character Mods" leaving NPC appearance Mods active (`IsCharacterOrNpcGroup`), and eliminates stale modded prefabs leaking into Free Mode spawns after disabling character Mods by tracking hit-only `observedPrefabs` and verifying `BundleProxyContainer.assetPools` occupancy outside `prefabCacheMutex` during route pruning.
+- Enforces strict character-before-NPC ordering across all Stage actor pickers and scene auto-fill scoring (`charLive -> charModded -> charStock -> npcLive -> npcModded -> npcStock`).
+- Eliminates first-hotkey-switch hitching by seeding `EiemEntryPreferences` on swap, deferring cold async `MaterialSwitch` / lazy-material loads on inactive LOD1–3 renderers while still applying warm cached materials immediately (`IsSwitchMaterialWarm`), expanding idle switch cache (`2 -> 12`) with throttled async submissions (`<= 2/frame`), and asynchronously pre-warming dissolve mask textures.
+- Adds bounded hit-only `RendererCompositor::HealPerDrawDrift()` so UI Formation / scene activations preserve active rain/wetness PerDraw overrides, and upgrades `examples/EFF-Functions/Material-Control/mod.ini` (`blob 695`) with full-width flowing water streaks (`_SilkStockingsColor.a = 0.20`), energy-conserving micro-metallic + neutral linear `_BaseColor` balance (zero dry-skin whitening, jet-black body straps, `3.6x–4.5x` higher streak visibility), and a 3-tier **Body Water Streak Clarity** dropdown (`Natural` / `Clear` / `Enhanced`).
+
+Download `EFF_v2.0.32_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible.
+
 # EFF v2.0.31
 
 - Fixes a `100%` `0xC0000005` crash on the first facial expression rule trigger (`ApplyCoreFaceOverride` calling `UnityApi::MarkEngagedComponent(core)` on `Beyond.Gameplay.Core.SkeletalMorphCore`, which is a plain managed C# class rather than a `UnityEngine.Component`), along with 4 sibling `SkeletalMorphCore` type-confusion sites in `OwnerReleasing`, `Tail`, `IdentifyCharacter`, and `Alive(core)` checks ([#27](https://github.com/ssice-a/EFF/issues/27)).

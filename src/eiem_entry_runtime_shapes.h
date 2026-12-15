@@ -140,10 +140,12 @@ struct SwitchMaterialLease {
 };
 using MaterialSwitchOwner=std::shared_ptr<DemandLoadingProbe::Manifest>;
 using RequestSwitchMaterial=SwitchMaterialLease(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool);
+using IsSwitchMaterialWarmFn=bool(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool) noexcept;
 #endif
 std::atomic<uint64_t> switchLeaseReleaseRevision{0};
 MaterialSwitchOwner (*materialSwitchOwner)(uint64_t)=nullptr;
 RequestSwitchMaterial requestSwitchMaterial=nullptr;
+IsSwitchMaterialWarmFn isSwitchMaterialWarm=nullptr;
 struct Cached {
   Ref mesh;
   Geometry base;
@@ -189,7 +191,7 @@ struct Bound {
     uint64_t revision=~uint64_t(0);
     uint64_t controlsRevision=0;
     bool waiting=false;
-    bool slotBlocked=false,slotChanged=false;
+    bool slotBlocked=false,slotChanged=false,deferredForInactive=false;
     ULONGLONG failedAt=0;
   };
   std::shared_ptr<MaterialSwitch> materialSwitch;
@@ -203,7 +205,7 @@ struct Bound {
     uint64_t failedStateRev=~uint64_t(0);
     uint64_t failedControlsRev=~uint64_t(0);
     bool pendingTarget=false,settled=false,prevWantVisible=false;
-    bool scoped=false,waiting=false,slotChanged=false,holdingForSibling=false;
+    bool scoped=false,waiting=false,slotChanged=false,holdingForSibling=false,deferredForInactive=false;
     ULONGLONG failedAt=0;
   };
   std::shared_ptr<LazyMaterial> lazyMaterial;
@@ -1192,6 +1194,18 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
       state.selectedPart=part;
     }
     const auto material=choice?controlOwners.at(spec.package)->parts.at(*choice).material:std::string{};
+    const bool warmCached=!choice||!isSwitchMaterialWarm||
+                          isSwitchMaterialWarm(state.owner,spec.package,material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+    if(choice&&!binding.nativeEnabled&&!warmCached){
+      if(state.material!=material||!state.requested||state.requested->status!=SwitchMaterial::Ready){
+        state.deferredForInactive=true;
+        state.waiting=false;
+        state.revision=revision;
+        binding.authorVisible=false;
+        return;
+      }
+    }
+    state.deferredForInactive=false;
     if(state.material!=material||(choice&&!state.requested)||
        (state.requested&&state.requested->status==SwitchMaterial::Failed)){
       state.requested.reset();
@@ -1332,6 +1346,18 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
     }
     if(lm.requested&&lm.requested->status==SwitchMaterial::Ready&&!Alive(lm.requested->object.Get()))
       lm.requested.reset();
+    // Skip cold async switch loads on disabled LOD1/2/3 renderers until Unity enables them;
+    // warm cached materials still bind immediately with zero I/O, and OnNativeEnabledChanged
+    // wakes deferred renderers with zero placeholder flash.
+    const bool warmCached=!isSwitchMaterialWarm||
+                          isSwitchMaterialWarm(lm.owner,spec.package,spec.material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+    if(!binding.nativeEnabled&&!warmCached&&(!lm.requested||lm.requested->status!=SwitchMaterial::Ready||lm.material!=spec.material)){
+      lm.deferredForInactive=true;
+      lm.waiting=false;
+      binding.authorVisible=false;
+      return;
+    }
+    lm.deferredForInactive=false;
     const uint64_t curStateRev=StateRevision(spec.package);
     const bool isFailed=(lm.requested&&lm.requested->status==SwitchMaterial::Failed)||(!lm.requested&&lm.failedAt!=0);
     const ULONGLONG now=GetTickCount64();
@@ -1408,6 +1434,7 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
   // Hidden branch: zero-flicker sibling handoff — keep outgoing outfit visible for the
   // 1-4 frames while a sibling lazy outfit in the same model is asynchronously loading.
   lm.waiting=false;
+  lm.deferredForInactive=false;
   if(previous&&SiblingLazyWaiting(binding,spec.package)){
     lm.holdingForSibling=true;
     binding.authorVisible=true;
@@ -1487,6 +1514,19 @@ void OnNativeEnabledChanged(void* renderer,bool nativeRequest) noexcept {
       if(state.outgoingMaterial)StopSwitchOutgoing(state.outgoingRenderer.Get(),binding);
       RuntimeMaterials::RetireDissolve(renderer);
     }
+    if(nativeRequest&&binding.lazyMaterial&&binding.lazyMaterial->deferredForInactive){
+      binding.lazyMaterial->deferredForInactive=false;
+      binding.visibilityRevision=~uint64_t(0);
+      lazyActiveRenderers.insert(renderer);
+      anyLazyInFlight=true;
+    }
+    if(nativeRequest&&binding.materialSwitch&&binding.materialSwitch->deferredForInactive){
+      binding.materialSwitch->deferredForInactive=false;
+      binding.materialSwitch->revision=~uint64_t(0);
+      binding.visibilityRevision=~uint64_t(0);
+      switchActiveRenderers.insert(renderer);
+      anySwitchInFlight=true;
+    }
     const auto* spec=SpecFor(binding);
     if(spec&&spec->visible&&nativeRequest&&binding.modelReady&&
        !binding.materialSwitch&&!binding.lazyMaterial){
@@ -1526,12 +1566,13 @@ bool LazyActive(const Bound& binding) noexcept {
   const bool displayedDead = lm.displayed && !Alive(lm.displayed->object.Get());
   const bool retryDue = lm.prevWantVisible && lm.failedAt != 0 && (GetTickCount64() - lm.failedAt >= 2000);
   return lm.waiting||lm.slotChanged||lm.holdingForSibling||displayedDead||retryDue||
+         (lm.deferredForInactive&&binding.nativeEnabled)||
          ((lm.displayed||reqPending)&&!binding.authorVisible);
 }
 bool SwitchRetryOrDead(const Bound& binding) noexcept {
   if(!binding.materialSwitch)return false;
   const auto& st=*binding.materialSwitch;
-  if(st.waiting||st.slotChanged)return true;
+  if(st.waiting||st.slotChanged||(st.deferredForInactive&&binding.nativeEnabled))return true;
   if(st.displayed&&!Alive(st.displayed->object.Get()))return true;
   if(!st.selectedPart.empty()&&st.failedAt!=0&&(GetTickCount64()-st.failedAt>=2000))return true;
   return false;
@@ -1540,6 +1581,7 @@ void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfC
   if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial)) return;
   if(onlyIfChanged&&!SwitchRetryOrDead(binding)&&!LazyActive(binding)&&!VisibilityDirty(binding,spec))return;
   const auto first=binding.visibilityRevision==~uint64_t(0);
+  if(first)binding.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
   UpdateAuthorVisibility(renderer,binding,spec);
   const bool changed=WriteVisibility(renderer,binding);
   auto revIt=RuntimeControls::shapeStateRevisions.find(spec.package);

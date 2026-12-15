@@ -545,6 +545,19 @@ inline TransformSample Sample(const std::vector<TransformSample>& samples, doubl
   const size_t left = std::min(size_t(position), samples.size() - 2);
   return Interpolate(samples[left],samples[left+1],position-double(left));
 }
+inline TransformSample SampleClamped(const std::vector<TransformSample>& samples, double phase,
+                                     size_t minIdx, size_t maxIdx) {
+  if (samples.size() < 2 || !std::isfinite(phase))
+    throw std::runtime_error("BoneAnimation sample input differs");
+  const size_t lastIdx = samples.size() - 1;
+  minIdx = std::min(minIdx, lastIdx);
+  maxIdx = std::clamp(maxIdx, minIdx, lastIdx);
+  if (minIdx == maxIdx) return samples[minIdx];
+  const double position = std::clamp(
+      std::clamp(phase, 0.0, 1.0) * double(lastIdx), double(minIdx), double(maxIdx));
+  const size_t left = std::min(size_t(position), maxIdx - 1);
+  return Interpolate(samples[left], samples[left + 1], position - double(left));
+}
 inline TransformSample Sample(const Track& track, double phase) {
   return Sample(track.samples, phase);
 }

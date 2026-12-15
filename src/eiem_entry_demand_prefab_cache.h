@@ -13,10 +13,11 @@ PrefabKeyFn originalPrefabKey=nullptr;
 PrefabInstanceKeyFn originalPrefabInstanceKey=nullptr;
 PrefabFreeFn originalPrefabFree=nullptr;
 void *prefabPackManifest=nullptr,*prefabPools=nullptr,*prefabPoolLookup=nullptr;
-std::atomic<bool> prefabCacheReady{false},prefabCacheHasRoutes{false},prefabCacheHasProxies{false};
+std::atomic<bool> prefabCacheReady{false},prefabCacheHasRoutes{false},prefabCacheHasProxies{false},prefabContainerCaptured{false};
 std::atomic<unsigned> prefabCacheDiagnostics{0};
 std::mutex prefabCacheMutex;
 std::map<uint64_t,uint64_t> refreshedPrefabPaths;
+Ref prefabContainerRef;
 
 struct PrefabCacheIdentity {
   uint64_t logical=0,isolated=0,path=0;
@@ -72,14 +73,51 @@ void PruneDeadVersionedProxies() noexcept {
   }
   prefabCacheHasProxies=!versionedPrefabProxies.empty();
 }
+bool IsLogicalPrefabSlotOccupied(uint64_t pathHash) noexcept {
+  if(!pathHash||!prefabPools||!prefabPoolLookup||!originalPrefabKey||!FullResourceReload::prefabType.Get())
+    return true;
+  void* container=nullptr;
+  {
+    std::lock_guard<std::mutex> lock(prefabCacheMutex);
+    container=prefabContainerRef.Get();
+  }
+  if(!container)return true;
+  try{
+    auto pools=Ref::Make(Call(prefabPools,container),false);
+    if(!pools.Get())return true;
+    uint64_t logKey=originalPrefabKey(pathHash,FullResourceReload::prefabType.Get(),nullptr);
+    void* existing=nullptr;
+    void* args[]={&logKey,&existing};
+    return RuntimeShapes::Scalar<unsigned char>(prefabPoolLookup,pools.Get(),args)!=0&&existing!=nullptr;
+  }catch(...){
+    return true;
+  }
+}
 void PruneRefreshedPrefabCachePaths(uint64_t currentGeneration,
                                     const std::unordered_set<uint64_t>* keepHashes) noexcept {
   if(!prefabCacheReady)return;
+  std::vector<uint64_t> candidates;
+  {
+    std::lock_guard<std::mutex> lock(prefabCacheMutex);
+    for(const auto& [hash,epoch]:refreshedPrefabPaths){
+      if(epoch<=currentGeneration&&(!keepHashes||!keepHashes->count(hash)))
+        candidates.push_back(hash);
+    }
+  }
+  // Never erase a refreshed route while a stale AssetProxy still occupies the native
+  // key.logical slot in BundleProxyContainer.assetPools (e.g. startup-preloaded character
+  // prefabs that have no live world/UI instance yet and are later spawned in Free Mode).
+  // Query IL2CPP strictly outside prefabCacheMutex to avoid lock inversion.
+  std::vector<uint64_t> unoccupied;
+  unoccupied.reserve(candidates.size());
+  for(uint64_t hash:candidates){
+    if(!IsLogicalPrefabSlotOccupied(hash))unoccupied.push_back(hash);
+  }
   std::lock_guard<std::mutex> lock(prefabCacheMutex);
-  for(auto it=refreshedPrefabPaths.begin();it!=refreshedPrefabPaths.end();){
-    if(it->second<=currentGeneration&&(!keepHashes||!keepHashes->count(it->first)))
-      it=refreshedPrefabPaths.erase(it);
-    else ++it;
+  for(uint64_t hash:unoccupied){
+    auto it=refreshedPrefabPaths.find(hash);
+    if(it!=refreshedPrefabPaths.end()&&it->second<=currentGeneration&&(!keepHashes||!keepHashes->count(hash)))
+      refreshedPrefabPaths.erase(it);
   }
   prefabCacheHasRoutes=!refreshedPrefabPaths.empty();
   for(auto it=versionedPrefabProxies.begin();it!=versionedPrefabProxies.end();){
@@ -210,6 +248,11 @@ void GetPrefabCacheProxy(void* container,void* pack,void* type,void** proxy,void
   }else if(!scope.used&&prior.isolated)SetPrefabProxyKey(*proxy,{});
 }
 void LookupPrefabCacheProxy(void* container,void* pack,void* type,void** proxy,void* info) {
+  if(container&&!prefabContainerCaptured.load(std::memory_order_acquire)){
+    std::lock_guard<std::mutex> lock(prefabCacheMutex);
+    if(!prefabContainerRef.Get())prefabContainerRef=Ref::Make(container,true);
+    prefabContainerCaptured.store(prefabContainerRef.Get()!=nullptr,std::memory_order_release);
+  }
   if(!prefabCacheReady.load(std::memory_order_acquire)||
      (!prefabCacheHasRoutes.load(std::memory_order_acquire)&&!prefabCacheHasProxies.load(std::memory_order_acquire))){
     originalPrefabLookup(container,pack,type,proxy,info);

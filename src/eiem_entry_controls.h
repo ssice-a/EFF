@@ -576,6 +576,7 @@ struct State {
   std::map<std::string,uint64_t> stateRevisions,effectiveRevisions,shapeStateRevisions;
   std::unordered_set<std::string> materialOnlyAnimPackages;
   std::map<std::string,const Package*> owners;
+  std::map<std::string,EiemEntryPreferences::FileData> prefSeeds;
 };
 #endif
 bool AnimationKeyDown(const EiemKeyChord& key,bool (*sample)(const EiemKeyChord&));
@@ -917,6 +918,7 @@ void PreviewPreferences(State& state,const std::shared_ptr<const std::vector<Pac
     if(auto it=liveRootToId.find(p.root);it!=liveRootToId.end()&&it->second!=p.id) changedOwner=true;
     try {
       auto full=preferences.PreviewFull(p,changedOwner);
+      state.prefSeeds[p.id]=full;
       state.variables.at(p.id)=std::move(full.values);
       const auto& st=full.stage;
       auto& prefs=state.stageEngine.packagePrefs[p.id];
@@ -1315,6 +1317,13 @@ void Swap(State& state) noexcept {
   specs.swap(state.specs);variables.swap(state.variables);keys.swap(state.keys);animations.swap(state.animations);
   primaryMeshNames.swap(state.primaryMeshNames);
   held.swap(state.held);controlGraph.swap(state.graph);
+  if(controlGraph&&!state.prefSeeds.empty()){
+    for(const auto& p:*controlGraph){
+      if(auto it=state.prefSeeds.find(p.id);it!=state.prefSeeds.end()){
+        try{preferences.SeedEntry(p,it->second);}catch(...){}
+      }
+    }
+  }
   disabledAppearanceMods.swap(state.disabledAppearanceMods);
   animationKeys.swap(state.animationKeys);animationPackages.swap(state.animationPackages);
   unsigned inputFeatures=0;
@@ -2743,6 +2752,26 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
         if(next&&!stageEngine.FindSession(*next))next.reset();
         if(stageEngine.global.cameraSessionOverride!=next){
           stageEngine.global.cameraSessionOverride=next;
+          publish=true;
+        }
+      }
+      continue;
+    }
+    if(command.action==Action::CameraDistanceScale){
+      if(std::isfinite(command.value)){
+        const float next=float(std::clamp(command.value,0.5,2.0));
+        if(std::abs(stageEngine.global.cameraDistanceScale-next)>1e-4f){
+          stageEngine.global.cameraDistanceScale=next;
+          publish=true;
+        }
+      }
+      continue;
+    }
+    if(command.action==Action::CameraHeightOffset){
+      if(std::isfinite(command.value)){
+        const float next=float(std::clamp(command.value,-0.5,0.5));
+        if(std::abs(stageEngine.global.cameraHeightOffset-next)>1e-4f){
+          stageEngine.global.cameraHeightOffset=next;
           publish=true;
         }
       }

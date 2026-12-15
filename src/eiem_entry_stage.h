@@ -874,6 +874,8 @@ struct SlotInstance {
   void* appliedWorldTr = nullptr;
   bool isParentAttached = false;
   bool unityParented = false;
+  bool hasDynamicParentBone = false;
+  std::string dynamicParentBone;
   Ref unityParentTr;
   Ref parentBoneTr;
   std::array<float, 4> parentBoneInvRestRot{0.f, 0.f, 0.f, 1.f};
@@ -1006,6 +1008,8 @@ struct SlotInstance {
     profileEvalBodyType.clear();
     profileEvalHeight = -1.0;
     isParentAttached = false;
+    hasDynamicParentBone = false;
+    dynamicParentBone.clear();
     parentBoneTr = {};
     parentBoneInvRestRot = {0.f, 0.f, 0.f, 1.f};
     parentBoneSkeletonId.clear();

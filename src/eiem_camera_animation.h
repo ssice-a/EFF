@@ -23,6 +23,11 @@ enum class HeightScaleMode : uint8_t {
   YOnly = 1,    // Scale only vertical Y elevation (preserves multi-actor horizontal framing!)
 };
 
+struct UserAdjust {
+  float distanceScale = 1.f;  // polar orbit distance multiplier (1.0 = native VMD distance)
+  float heightOffset = 0.f;   // vertical target/camera offset in meters (0.0 = native)
+};
+
 struct Pose {
   Vec3 position{0.f, 0.f, 0.f};
   Quat rotation{0.f, 0.f, 0.f, 1.f};
@@ -176,7 +181,8 @@ inline void ValidateCurve(const CurveData& curve) {
 
 inline Pose SampleCurve(const CurveData& curve, double timeSec,
                         float heightScale = 1.f,
-                        HeightScaleMode heightMode = HeightScaleMode::Uniform) {
+                        HeightScaleMode heightMode = HeightScaleMode::Uniform,
+                        UserAdjust adjust = {}) {
   if (curve.keys.empty() || !std::isfinite(timeSec) || !Finite(heightScale) || heightScale <= 0.f)
     throw std::runtime_error("camera curve sample input invalid");
   const double vmdFrame = double(curve.startFrame) + std::max(0.0, timeSec) * double(curve.fps);
@@ -261,11 +267,19 @@ inline Pose SampleCurve(const CurveData& curve, double timeSec,
   const double sx = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
   const double sy = double(heightScale);
   const double sz = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
-  const double sd = (heightMode == HeightScaleMode::Uniform) ? double(heightScale) : 1.0;
+  // Scale polar framing distance proportionally to character height in BOTH Uniform and YOnly modes
+  // so tall/short actors preserve exact head-to-foot framing without disturbing multi-actor X/Z layout.
+  const double sd = double(heightScale);
+  const double distAdj = (Finite(adjust.distanceScale) && adjust.distanceScale > 0.f)
+                             ? std::clamp(double(adjust.distanceScale), 0.25, 4.0)
+                             : 1.0;
+  const double heightOff = Finite(adjust.heightOffset)
+                               ? std::clamp(double(adjust.heightOffset), -2.0, 2.0)
+                               : 0.0;
   const Vec3 tgtU{float(-double(target[0]) * s * sx),
-                  float(double(target[1]) * s * sy),
+                  float(double(target[1]) * s * sy + heightOff),
                   float(-double(target[2]) * s * sz)};
-  const Vec3 offsetU = RotateVec3(qU, {0.f, 0.f, float(dist * s * sd)});
+  const Vec3 offsetU = RotateVec3(qU, {0.f, 0.f, float(dist * s * sd * distAdj)});
 
   Pose result;
   result.position = {tgtU[0] + offsetU[0], tgtU[1] + offsetU[1], tgtU[2] + offsetU[2]};
@@ -357,7 +371,8 @@ inline Pose Sample(const std::vector<TransformSample>& transforms,
 
 inline Pose ComposeWorldPose(const Pose& local, const Vec3& anchorPos, const Quat& anchorRot,
                              float heightScale = 1.f,
-                             HeightScaleMode heightMode = HeightScaleMode::Uniform) {
+                             HeightScaleMode heightMode = HeightScaleMode::Uniform,
+                             UserAdjust adjust = {}) {
   if (!ValidPose(local) || !FiniteVec3(anchorPos) || !ValidQuat(anchorRot) ||
       !Finite(heightScale) || heightScale <= 0.f)
     throw std::runtime_error("camera world pose composition received invalid inputs");
@@ -365,8 +380,11 @@ inline Pose ComposeWorldPose(const Pose& local, const Vec3& anchorPos, const Qua
   const float sx = (heightMode == HeightScaleMode::Uniform) ? heightScale : 1.f;
   const float sy = heightScale;
   const float sz = (heightMode == HeightScaleMode::Uniform) ? heightScale : 1.f;
+  const float heightOff = Finite(adjust.heightOffset)
+                              ? std::clamp(adjust.heightOffset, -2.f, 2.f)
+                              : 0.f;
   const Vec3 scaled{local.position[0] * sx,
-                    local.position[1] * sy,
+                    local.position[1] * sy + heightOff,
                     local.position[2] * sz};
   const Vec3 rotated = RotateVec3(normAnchor, scaled);
   Pose world;

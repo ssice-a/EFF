@@ -416,14 +416,16 @@ void Frame() noexcept {
   pendingCurve = winOut.curve;
   pendingTimeSec = winOut.timeSec;
   try {
+    const EiemCameraAnimation::UserAdjust userAdj{
+        eng.global.cameraDistanceScale, eng.global.cameraHeightOffset};
     if (pendingCurve) {
       const auto localPose = EiemCameraAnimation::SampleCurve(
-          *pendingCurve, pendingTimeSec, heightScale, pendingHeightMode);
+          *pendingCurve, pendingTimeSec, heightScale, pendingHeightMode, userAdj);
       pendingPose = EiemCameraAnimation::ComposeWorldPose(
           localPose, anchorPos, anchorRot, 1.f, EiemCameraAnimation::HeightScaleMode::Uniform);
     } else {
       pendingPose = EiemCameraAnimation::ComposeWorldPose(
-          winOut.pose, anchorPos, anchorRot, heightScale, pendingHeightMode);
+          winOut.pose, anchorPos, anchorRot, heightScale, pendingHeightMode, userAdj);
     }
     hasPendingPose = true;
   } catch (const std::exception& error) {
@@ -478,14 +480,17 @@ void __fastcall TailLateTick(void* self, float dt, void* info) {
       float liveHeightScale = 1.f;
       if (ResolveAnchor(pendingSession, pendingPackage, pendingSpace, pendingHeightRef,
                         livePos, liveRot, liveHeightScale, pendingStage)) {
+        const EiemCameraAnimation::UserAdjust liveAdj{
+            RuntimeControls::stageEngine.global.cameraDistanceScale,
+            RuntimeControls::stageEngine.global.cameraHeightOffset};
         if (pendingCurve) {
           const auto localPose = EiemCameraAnimation::SampleCurve(
-              *pendingCurve, pendingTimeSec, liveHeightScale, pendingHeightMode);
+              *pendingCurve, pendingTimeSec, liveHeightScale, pendingHeightMode, liveAdj);
           pendingPose = EiemCameraAnimation::ComposeWorldPose(
               localPose, livePos, liveRot, 1.f, EiemCameraAnimation::HeightScaleMode::Uniform);
         } else {
           pendingPose = EiemCameraAnimation::ComposeWorldPose(
-              pendingLocalPose, livePos, liveRot, liveHeightScale, pendingHeightMode);
+              pendingLocalPose, livePos, liveRot, liveHeightScale, pendingHeightMode, liveAdj);
         }
       }
     }

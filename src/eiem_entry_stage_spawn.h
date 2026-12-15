@@ -2146,6 +2146,11 @@ void EnsureGameStandInSpawned(const Package& pkg,
   }
   try {
     sp->lease.pathHash = FullResourceReload::Path(sp->logicalPath);
+    if (sp->lease.pathHash.Get() && FullResourceReload::api.pathHashField) {
+      uint64_t rawPathHash = 0;
+      il2cpp_field_get_value(sp->lease.pathHash.Get(), FullResourceReload::api.pathHashField, &rawPathHash);
+      if (rawPathHash) DemandLoadingProbe::RecordObservedPrefab(rawPathHash, 0, sp->logicalPath);
+    }
     void* args[] = {
         FullResourceReload::Self(sp->lease.pathHash, FullResourceReload::api.pathClass),
         FullResourceReload::prefabType.Get(),
@@ -2166,6 +2171,60 @@ void EnsureGameStandInSpawned(const Package& pkg,
   inst.gameSpawn = std::move(sp);
 }
 
+void AppendSortedGameChoices(const std::map<std::string, std::string>& allGame,
+                             std::vector<EiemControlPanel::StageActorChoice>& out) {
+  std::vector<EiemControlPanel::StageActorChoice> charLive;
+  std::vector<EiemControlPanel::StageActorChoice> charModded;
+  std::vector<EiemControlPanel::StageActorChoice> charStock;
+  std::vector<EiemControlPanel::StageActorChoice> npcLive;
+  std::vector<EiemControlPanel::StageActorChoice> npcModded;
+  std::vector<EiemControlPanel::StageActorChoice> npcStock;
+  for (const auto& [stem, path] : allGame) {
+    const auto shortCode = EiemRigProfile::ShortCharacter(stem);
+    const bool isNpc = EiemCharacterMods::IsNpcId(stem) ||
+                       path.rfind("npc-avatar:", 0) == 0 ||
+                       discoveredMajorNpcs.count(stem) != 0;
+    const auto strippedNpc = isNpc ? StripNpcPrefix(stem) : std::string{};
+    const bool hasMod = RuntimeControls::characterGroups &&
+                        ((!shortCode.empty() && RuntimeControls::characterGroups->count(shortCode) != 0) ||
+                         (!strippedNpc.empty() && RuntimeControls::characterGroups->count(strippedNpc) != 0) ||
+                         RuntimeControls::characterGroups->count(stem) != 0);
+    const bool inScene = visibleSceneStems.count(stem) != 0 ||
+                         (!shortCode.empty() && visibleSceneShortCodes.count(shortCode) != 0) ||
+                         (!strippedNpc.empty() && visibleSceneShortCodes.count(strippedNpc) != 0);
+    std::string label = EiemCharacterMods::TargetDisplayLabel(stem, false, &RuntimeControls::liveDisplayNames);
+    if (!shortCode.empty() && shortCode != stem && label == stem) label = shortCode + " (" + stem + ")";
+    if (isNpc && label.rfind("NPC", 0) != 0 && label.rfind("[NPC]", 0) != 0) label = "[NPC] " + label;
+    if (hasMod) label += " [Mod]";
+    if (isNpc) {
+      if (inScene) npcLive.push_back({"game:" + stem, std::string(u8"[在场] ") + label});
+      else if (hasMod) npcModded.push_back({"game:" + stem, std::move(label)});
+      else npcStock.push_back({"game:" + stem, std::move(label)});
+    } else {
+      if (inScene) charLive.push_back({"game:" + stem, std::string(u8"[在场] ") + label});
+      else if (hasMod) charModded.push_back({"game:" + stem, std::move(label)});
+      else charStock.push_back({"game:" + stem, std::move(label)});
+    }
+  }
+  auto byLabel = [](const EiemControlPanel::StageActorChoice& a, const EiemControlPanel::StageActorChoice& b) {
+    return a.label < b.label;
+  };
+  std::sort(charLive.begin(), charLive.end(), byLabel);
+  std::sort(charModded.begin(), charModded.end(), byLabel);
+  std::sort(charStock.begin(), charStock.end(), byLabel);
+  std::sort(npcLive.begin(), npcLive.end(), byLabel);
+  std::sort(npcModded.begin(), npcModded.end(), byLabel);
+  std::sort(npcStock.begin(), npcStock.end(), byLabel);
+  out.reserve(out.size() + charLive.size() + charModded.size() + charStock.size() +
+              npcLive.size() + npcModded.size() + npcStock.size());
+  out.insert(out.end(), charLive.begin(), charLive.end());
+  out.insert(out.end(), charModded.begin(), charModded.end());
+  out.insert(out.end(), charStock.begin(), charStock.end());
+  out.insert(out.end(), npcLive.begin(), npcLive.end());
+  out.insert(out.end(), npcModded.begin(), npcModded.end());
+  out.insert(out.end(), npcStock.begin(), npcStock.end());
+}
+
 bool PublishGlobalStageChoices() noexcept {
   if (publishedGlobalChoicesRev == choicesRevision &&
       RuntimeControls::stageEngine.choices.squadChoices &&
@@ -2180,43 +2239,7 @@ bool PublishGlobalStageChoices() noexcept {
                           std::string(sq.visible ? u8"[在场小队] " : u8"[小队·暂离] ") + squadLbl});
   }
   auto gameList = std::make_shared<std::vector<EiemControlPanel::StageActorChoice>>();
-  std::map<std::string, std::string> allGame = discoveredGamePrefabs;
-  std::vector<EiemControlPanel::StageActorChoice> liveChoices;
-  std::vector<EiemControlPanel::StageActorChoice> moddedChoices;
-  std::vector<EiemControlPanel::StageActorChoice> stockChoices;
-  std::vector<EiemControlPanel::StageActorChoice> npcChoices;
-  for (const auto& [stem, path] : allGame) {
-    const auto shortCode = EiemRigProfile::ShortCharacter(stem);
-    const bool isNpc = EiemCharacterMods::IsNpcId(stem);
-    const auto strippedNpc = isNpc ? StripNpcPrefix(stem) : std::string{};
-    const bool hasMod = RuntimeControls::characterGroups &&
-                        ((!shortCode.empty() && RuntimeControls::characterGroups->count(shortCode) != 0) ||
-                         (!strippedNpc.empty() && RuntimeControls::characterGroups->count(strippedNpc) != 0) ||
-                         RuntimeControls::characterGroups->count(stem) != 0);
-    const bool inScene = visibleSceneStems.count(stem) != 0 ||
-                         (!shortCode.empty() && visibleSceneShortCodes.count(shortCode) != 0) ||
-                         (!strippedNpc.empty() && visibleSceneShortCodes.count(strippedNpc) != 0);
-    std::string label = EiemCharacterMods::TargetDisplayLabel(stem, false, &RuntimeControls::liveDisplayNames);
-    if (!shortCode.empty() && shortCode != stem && label == stem) label = shortCode + " (" + stem + ")";
-    if (isNpc && label.rfind("NPC", 0) != 0 && label.rfind("[NPC]", 0) != 0) label = "[NPC] " + label;
-    if (hasMod) label += " [Mod]";
-    if (inScene) liveChoices.push_back({"game:" + stem, std::string(u8"[在场] ") + label});
-    else if (hasMod) moddedChoices.push_back({"game:" + stem, std::move(label)});
-    else if (isNpc) npcChoices.push_back({"game:" + stem, std::move(label)});
-    else stockChoices.push_back({"game:" + stem, std::move(label)});
-  }
-  auto byLabel = [](const EiemControlPanel::StageActorChoice& a, const EiemControlPanel::StageActorChoice& b) {
-    return a.label < b.label;
-  };
-  std::sort(liveChoices.begin(), liveChoices.end(), byLabel);
-  std::sort(moddedChoices.begin(), moddedChoices.end(), byLabel);
-  std::sort(stockChoices.begin(), stockChoices.end(), byLabel);
-  std::sort(npcChoices.begin(), npcChoices.end(), byLabel);
-  gameList->reserve(liveChoices.size() + moddedChoices.size() + stockChoices.size() + npcChoices.size());
-  gameList->insert(gameList->end(), liveChoices.begin(), liveChoices.end());
-  gameList->insert(gameList->end(), moddedChoices.begin(), moddedChoices.end());
-  gameList->insert(gameList->end(), stockChoices.begin(), stockChoices.end());
-  gameList->insert(gameList->end(), npcChoices.begin(), npcChoices.end());
+  AppendSortedGameChoices(discoveredGamePrefabs, *gameList);
 
   RuntimeControls::stageEngine.choices.squadChoices = std::move(squadList);
   RuntimeControls::stageEngine.choices.gameChoices = std::move(gameList);
@@ -2253,46 +2276,7 @@ void BuildChoicesForSlot(const EiemControlProgram::Program& prog,
       const auto defStem = EiemRigProfile::NormalizeKey(slot.defaultSource.substr(5));
       if (!defStem.empty() && !allGame.count(defStem)) allGame[defStem] = {};
     }
-    std::vector<EiemControlPanel::StageActorChoice> liveChoices;
-    std::vector<EiemControlPanel::StageActorChoice> moddedChoices;
-    std::vector<EiemControlPanel::StageActorChoice> stockChoices;
-    std::vector<EiemControlPanel::StageActorChoice> npcChoices;
-    for (const auto& [stem, path] : allGame) {
-      const auto shortCode = EiemRigProfile::ShortCharacter(stem);
-      const bool isNpc = EiemCharacterMods::IsNpcId(stem);
-      const auto strippedNpc = isNpc ? StripNpcPrefix(stem) : std::string{};
-      const bool hasMod = RuntimeControls::characterGroups &&
-                          ((!shortCode.empty() && RuntimeControls::characterGroups->count(shortCode) != 0) ||
-                           (!strippedNpc.empty() && RuntimeControls::characterGroups->count(strippedNpc) != 0) ||
-                           RuntimeControls::characterGroups->count(stem) != 0);
-      const bool inScene = visibleSceneStems.count(stem) != 0 ||
-                           (!shortCode.empty() && visibleSceneShortCodes.count(shortCode) != 0) ||
-                           (!strippedNpc.empty() && visibleSceneShortCodes.count(strippedNpc) != 0);
-      std::string label = EiemCharacterMods::TargetDisplayLabel(stem, false, &RuntimeControls::liveDisplayNames);
-      if (!shortCode.empty() && shortCode != stem && label == stem) label = shortCode + " (" + stem + ")";
-      if (isNpc && label.rfind("NPC", 0) != 0 && label.rfind("[NPC]", 0) != 0) label = "[NPC] " + label;
-      if (hasMod) label += " [Mod]";
-      if (inScene) {
-        liveChoices.push_back({"game:" + stem, std::string(u8"[在场] ") + label});
-      } else if (hasMod) {
-        moddedChoices.push_back({"game:" + stem, std::move(label)});
-      } else if (isNpc) {
-        npcChoices.push_back({"game:" + stem, std::move(label)});
-      } else {
-        stockChoices.push_back({"game:" + stem, std::move(label)});
-      }
-    }
-    auto byLabel = [](const EiemControlPanel::StageActorChoice& a, const EiemControlPanel::StageActorChoice& b) {
-      return a.label < b.label;
-    };
-    std::sort(liveChoices.begin(), liveChoices.end(), byLabel);
-    std::sort(moddedChoices.begin(), moddedChoices.end(), byLabel);
-    std::sort(stockChoices.begin(), stockChoices.end(), byLabel);
-    std::sort(npcChoices.begin(), npcChoices.end(), byLabel);
-    out.insert(out.end(), liveChoices.begin(), liveChoices.end());
-    out.insert(out.end(), moddedChoices.begin(), moddedChoices.end());
-    out.insert(out.end(), stockChoices.begin(), stockChoices.end());
-    out.insert(out.end(), npcChoices.begin(), npcChoices.end());
+    AppendSortedGameChoices(allGame, out);
   }
 }
 

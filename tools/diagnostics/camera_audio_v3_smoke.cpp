@@ -158,6 +158,17 @@ void TestCameraCore() {
     Check(Near(hold.fov, 30.0) && !hold.cut && hold.segmentIndex == 1, "curve cut hold keeps old shot");
     const auto land = SampleCurve(curve, 11.25 / 30.0);
     Check(Near(land.fov, 50.0) && land.cut && land.segmentIndex == 2, "curve cut landing fires at 11.25");
+
+    // YOnly mode must keep horizontal X/Z at 1.0 while scaling BOTH target Y and orbit distance by heightScale,
+    // plus UserAdjust { distanceScale, heightOffset } scales polar orbit distance and offsets vertical elevation.
+    const auto yOnly = SampleCurve(curve, 12.0 / 30.0, 1.2f, HeightScaleMode::YOnly);
+    // At k=2: target=(20,15,0), rot=(0,0,0) -> Ry(pi) looks along -Z, dist=-20 -> offset along +Z = +20*0.08*1.2 = +1.92
+    // tgtU = (-20*0.08*1.0, +15*0.08*1.2, 0) = (-1.60, +1.44, 0); eye = (-1.60, +1.44, +1.92)
+    Check(Near(yOnly.position[0], -1.60, 1e-4) && Near(yOnly.position[1], 1.44, 1e-4) && Near(yOnly.position[2], 1.92, 1e-4),
+          "YOnly scales target Y and polar distance while preserving horizontal X/Z");
+    const auto adj = SampleCurve(curve, 12.0 / 30.0, 1.2f, HeightScaleMode::YOnly, UserAdjust{1.25f, 0.15f});
+    Check(Near(adj.position[0], -1.60, 1e-4) && Near(adj.position[1], 1.59, 1e-4) && Near(adj.position[2], 2.40, 1e-4),
+          "UserAdjust applies polar distance multiplier and vertical elevation offset");
   }
 
   // SampleCameraOverlay must wrap time modulo clip.duration when clip.loop == true.
@@ -1219,6 +1230,72 @@ void TestGenericChainPoseAndStandaloneIni() {
   const float sideMinus = ComputeDriverLiftRad(sideBind, wobbleMinus, p);
   Check(sidePlus < 0.05f && sideMinus < 0.05f && std::fabs(sidePlus - sideMinus) < 0.05f,
         "side panel has ZERO atan2(0,0) flip near horizontal 90-deg lift");
+
+  // 3. Verify Animation dynamic parent_bone outside-parent schedule parsing & segment-clamped sampling.
+  {
+    const auto tempRoot = std::filesystem::temp_directory_path() / "eff_parent_bone_smoke_mod";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot / "assets");
+    // 5 samples at t=0, 1, 2, 3, 4s: segment 0 [0..1] at x=10, segment 1 [2..3] at x=20, segment 2 [4..4] at x=30
+    std::vector<std::array<float, 10>> tr = {
+        {10.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f},
+        {10.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f},
+        {20.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f},
+        {20.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f},
+        {30.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f},
+    };
+    auto encoded = EncodeAnimationSamplesV1({}, {tr});
+    {
+      std::ofstream f(tempRoot / "assets/fan.effanim", std::ios::binary);
+      f.write(reinterpret_cast<const char*>(encoded.data()), std::streamsize(encoded.size()));
+    }
+    const std::string ini =
+        "[Mod]\nformat=3\nid=ParentBoneDemo\ntype=logic\ncontrols=ini\nscript_version=3\n\n"
+        "[Constants]\npersist $sp_fan=1\n\n"
+        "[SkeletonRigFan]\ntype=skeleton\npath=assets/fan.effres\n"
+        "[ResourceFan]\ntype=animation-samples\npath=assets/fan.effanim\n\n"
+        "[AnimationFan]\nduration=4.0\nspeed_variable=$sp_fan\nspeed=1\nloop=0\nautoplay=0\n"
+        "parent_bone.0=0:Bip001_R_Hand\nparent_bone.1=2.0:Bip001_L_Hand\nparent_bone.2=4.0:\n"
+        "samples=ResourceFan\nbone.0.skeleton=RigFan\nbone.0.path=FanRoot\n";
+    {
+      std::ofstream f(tempRoot / "mod.ini", std::ios::binary);
+      f.write(ini.data(), std::streamsize(ini.size()));
+    }
+    EiemDemandAuthorResources::Catalog catalog(tempRoot);
+    const auto& clip = catalog.Directory().runtime.animations.at("Fan");
+    Check(clip.parentBoneSchedule.size() == 3 &&
+          clip.parentBoneSchedule[0].bone == "Bip001_R_Hand" &&
+          clip.parentBoneSchedule[1].bone == "Bip001_L_Hand" &&
+          clip.parentBoneSchedule[2].bone.empty(),
+          "parent_bone schedule parsed cleanly");
+    std::string activeBone;
+    size_t minIdx = 0, maxIdx = 0;
+    // Right before switch (t=1.5s, phase=1.5/4): MUST stay in R_Hand [0..1] and sample x=10 (NOT 15!)
+    Check(clip.ResolveParentBoneSegment(1.5, tr.size(), activeBone, minIdx, maxIdx) &&
+          activeBone == "Bip001_R_Hand" && minIdx == 0 && maxIdx == 1,
+          "pre-switch segment stays strictly in R_Hand [0..1]");
+    const auto sBefore = EiemAuthorBoneAnimation::SampleClamped(tr, 1.5 / 4.0, minIdx, maxIdx);
+    Check(Near(sBefore[0], 10.0, 1e-4), "SampleClamped prevents cross-parent interpolation before handoff");
+    // At switch (t=2.0s, phase=2.0/4): snaps instantaneously to L_Hand [2..3] at x=20
+    Check(clip.ResolveParentBoneSegment(2.0, tr.size(), activeBone, minIdx, maxIdx) &&
+          activeBone == "Bip001_L_Hand" && minIdx == 2 && maxIdx == 3,
+          "at-switch segment snaps cleanly to L_Hand [2..3]");
+    const auto sAfter = EiemAuthorBoneAnimation::SampleClamped(tr, 2.0 / 4.0, minIdx, maxIdx);
+    Check(Near(sAfter[0], 20.0, 1e-4), "SampleClamped lands cleanly on new parent frame");
+    // Final detach key at t=4.0s -> empty bone [4..4] at x=30
+    Check(clip.ResolveParentBoneSegment(4.0, tr.size(), activeBone, minIdx, maxIdx) &&
+          activeBone.empty() && minIdx == 4 && maxIdx == 4,
+          "empty parent_bone detaches cleanly to parent_slot root");
+    const auto sEnd = EiemAuthorBoneAnimation::SampleClamped(tr, 1.0, minIdx, maxIdx);
+    Check(Near(sEnd[0], 30.0, 1e-4), "single-sample end segment samples cleanly");
+    auto mutated = clip;
+    mutated.parentBoneSchedule[1].time = 2.5;
+    Check(EiemShapeAnimation::Player::Compatible(clip, clip) &&
+          !EiemShapeAnimation::Player::Compatible(clip, mutated),
+          "Player::Compatible detects parentBoneSchedule changes across F10 reload");
+    std::filesystem::remove_all(tempRoot, ec);
+  }
 }
 }  // namespace
 

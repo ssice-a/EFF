@@ -186,6 +186,8 @@ struct StagePackagePrefs {
 
 struct StageGlobalSettings {
   bool defaultCameraEnabled = true;
+  float cameraDistanceScale = 1.f; // 0.5..2.0 polar orbit framing distance multiplier
+  float cameraHeightOffset = 0.f;  // -0.5..+0.5 vertical target elevation offset (meters)
   StageMode defaultStageMode = StageMode::Replace;
   int audioMixMode = 1;           // 0=mix all, 1=3D distance attenuation, 2=solo latest
   double audioMaxDist = 20.0;     // meters for 3D falloff

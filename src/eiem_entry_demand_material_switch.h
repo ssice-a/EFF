@@ -40,11 +40,21 @@ bool lastSwitchPurge=false;
 
 bool CanSwitchMaterials() {return materialSwitchEnabled.load(std::memory_order_acquire);}
 RuntimeShapes::SwitchMaterialLease RequestMaterialSwitch(const RuntimeShapes::MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool);
+bool IsSwitchMaterialWarm(const RuntimeShapes::MaterialSwitchOwner& manifest,const std::string& mod,
+                          const std::string& material,bool scoped,bool clampShadowQueue) noexcept {
+  if(!manifest)return false;
+  const SwitchKey key{manifest->serial,mod,material,scoped,clampShadowQueue};
+  const auto it=switchLoads.find(key);
+  if(it==switchLoads.end()||!it->second||!it->second->value)return false;
+  return it->second->value->status==RuntimeShapes::SwitchMaterial::Ready&&
+         UnityApi::Alive(it->second->value->object.Get());
+}
 void BindMaterialSwitch(bool materialSetterReady) {
   if(!materialSetterReady||!RuntimeShapes::enabled||!sharedInputsEnabled||
      !sharedApi.operationGroup||!sharedApi.materialTree||!sharedApi.dependenciesReady||
      !sharedApi.switchMaterialType.Get())return;
   RuntimeShapes::requestSwitchMaterial=RequestMaterialSwitch;
+  RuntimeShapes::isSwitchMaterialWarm=IsSwitchMaterialWarm;
   RuntimeShapes::materialSwitchOwner=ManifestForScope;
   materialSwitchEnabled.store(true,std::memory_order_release);
 }
@@ -416,7 +426,8 @@ void MaterialSwitchFrame() noexcept {
     return;
   }
   using Status=RuntimeShapes::SwitchMaterial;
-  constexpr size_t kMaxIdleSwitchCache=2;
+  constexpr size_t kMaxIdleSwitchCache=12;
+  constexpr size_t kMaxSubmitsPerFrame=2;
   const bool purgeIdle=RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping;
   const uint64_t curReleaseRev=RuntimeShapes::switchLeaseReleaseRevision.load(std::memory_order_acquire);
   const uint64_t curSceneRev=RuntimeStage::SceneTransitionRevision();
@@ -481,6 +492,7 @@ void MaterialSwitchFrame() noexcept {
   if(!switchHasInFlight&&evictKeys.empty())return;
 
   bool stillInFlight=false;
+  size_t submitsThisFrame=0;
   for(auto it=switchLoads.begin();it!=switchLoads.end();){
     auto& load=*it->second;
     const bool evictNow=evictKeys.count(it->first)!=0;
@@ -507,8 +519,14 @@ void MaterialSwitchFrame() noexcept {
             ++it;
             continue;
           }
+          if(submitsThisFrame>=kMaxSubmitsPerFrame){
+            stillInFlight=true;
+            ++it;
+            continue;
+          }
           Require(bool(load.lease),"material switch preparation was cancelled");
           SubmitSwitchLoad(load);
+          ++submitsThisFrame;
         }
         if(load.submitted)AdvanceSwitchLoad(load);
       }

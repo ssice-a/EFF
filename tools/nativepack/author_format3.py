@@ -485,6 +485,8 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             if face_ctrls:
                 require(len(face_ctrls) <= 128, 'Too many facial channels: ' + identity)
                 animation['faceTracks'] = [dict(skeleton=skeleton, control=ctrl) for ctrl in face_ctrls]
+            if source.get('parent_bones'):
+                animation['parentBones'] = [(float(t), str(b)) for t, b in source['parent_bones']]
             continue
         face = source.get('face_tracks', {})
         decoded = (_decode_bone_animation_payload(source["data"], source["id"]) if source.get("data")
@@ -525,6 +527,8 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                         'Invalid facial channel: ' + control)
                 targets.append(dict(skeleton=skeleton, control=control, samples=values))
             require(len(targets) <= 128, 'Too many facial channels: ' + identity)
+        if source.get('parent_bones'):
+            animation['parentBones'] = [(float(t), str(b)) for t, b in source['parent_bones']]
 
     author_mounts = {}
     for effect in effects:
@@ -1568,6 +1572,23 @@ def read_controls_ini(root, ini, native_library=None):
                 nativeOutputs=outputs)
             if faces:
                 animations[identity]['faceTracks'] = faces
+            pb_keys = {k for k in row if k.startswith('parent_bone.')}
+            if pb_keys:
+                require(script_version_int >= 3, 'Animation parent_bone requires script_version=3: ' + section)
+                pb_indices = {int(k.split('.', 1)[1]) for k in pb_keys}
+                require(pb_indices == set(range(len(pb_indices))), 'INI animation parent_bone indices differ: ' + section)
+                parent_bones = []
+                for i in range(len(pb_indices)):
+                    raw_pb = row['parent_bone.' + str(i)]
+                    require(':' in raw_pb, 'INI animation parent_bone value invalid: ' + raw_pb)
+                    t_str, b_name = raw_pb.split(':', 1)
+                    pb_t = number(t_str)
+                    b_name = b_name.strip()
+                    require(0.0 <= pb_t <= duration + 1e-3 and len(b_name) <= 256 and
+                            (not parent_bones or pb_t > parent_bones[-1][0] + 1e-6),
+                            'INI animation parent_bone schedule invalid: ' + raw_pb)
+                    parent_bones.append((pb_t, b_name))
+                animations[identity]['parentBones'] = parent_bones
             if camera_data is not None:
                 animations[identity]['camera'] = camera_data
             if clock != 'eff':
@@ -1853,6 +1874,8 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             values['key'] = clip['key']
         if clip.get('clock') in ('game', 'clip'):
             values['clock'] = clip['clock']
+        for pb_idx, (pb_t, pb_name) in enumerate(clip.get('parentBones', ())):
+            values['parent_bone.' + str(pb_idx)] = _number(pb_t) + ':' + str(pb_name)
         if clip.get('preencodedAcl') is not None:
             for index, track in enumerate(faces):
                 prefix = 'face.' + str(index) + '.'

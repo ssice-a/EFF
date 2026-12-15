@@ -180,6 +180,31 @@ inline C::State Read(const std::vector<Section>& inputSections,const ReadSamples
                 index.count("Skeleton"+fields.at("skeleton")),"facial channel Skeleton or control absent");
         clip.faceTracks.push_back({fields.at("skeleton"),fields.at("control"),{},channel});
       }
+      {
+        std::map<size_t,std::string> parentBones;
+        for(const auto& field:v)if(Begins(field.first,"parent_bone.")){
+          const auto idxStr=field.first.substr(12);
+          Require(!idxStr.empty(),"invalid Animation parent_bone key: "+field.first);
+          parentBones.emplace(Integer(idxStr),field.second);
+        }
+        if(!parentBones.empty()){
+          Require(program->scriptVersion>=3,"Animation parent_bone schedule requires script_version=3");
+          for(const auto& [idx,rawSpec]:parentBones){
+            Require(idx==clip.parentBoneSchedule.size(),"Animation parent_bone indices must be contiguous");
+            const auto colon=rawSpec.find(':');
+            Require(colon!=std::string::npos,"invalid Animation parent_bone value (expected <time>:<bone>): "+rawSpec);
+            const double t=Number(rawSpec.substr(0,colon));
+            std::string bone=rawSpec.substr(colon+1);
+            while(!bone.empty()&&std::isspace(static_cast<unsigned char>(bone.front())))bone.erase(bone.begin());
+            while(!bone.empty()&&std::isspace(static_cast<unsigned char>(bone.back())))bone.pop_back();
+            Require(std::isfinite(t)&&t>=0.0&&t<=clip.duration+1e-3&&bone.size()<=256,
+                    "invalid Animation parent_bone timestamp or bone name: "+rawSpec);
+            Require(clip.parentBoneSchedule.empty()||t>clip.parentBoneSchedule.back().time+1e-6,
+                    "Animation parent_bone timestamps must be strictly increasing");
+            clip.parentBoneSchedule.push_back({t,std::move(bone)});
+          }
+        }
+      }
       bool hasCamera=false;
       for(const auto& row:v)if(Begins(row.first,"camera.")){
         Require(row.first=="camera.transform"||row.first=="camera.fov"||row.first=="camera.near"||

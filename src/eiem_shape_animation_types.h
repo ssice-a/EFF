@@ -45,8 +45,42 @@ struct ShapeAnimation {
  std::map<std::string,size_t> scalarChannels;
  struct FaceTrack {std::string skeleton,control;std::vector<float> samples;size_t channel=0;};
  std::vector<FaceTrack> faceTracks;
+ struct ParentBoneKey {
+  double time=0.0;std::string bone;
+  bool operator==(const ParentBoneKey& o)const noexcept{return time==o.time&&bone==o.bone;}
+  bool operator!=(const ParentBoneKey& o)const noexcept{return !(*this==o);}
+ };
+ std::vector<ParentBoneKey> parentBoneSchedule;
  std::optional<EiemCameraAnimation::Track> camera;
  std::optional<AudioTrack> audio;
+ bool ResolveParentBoneSegment(double clipTime,size_t sampleCount,std::string& outBone,
+                               size_t& outMinIdx,size_t& outMaxIdx)const noexcept{
+  if(parentBoneSchedule.empty())return false;
+  size_t seg=0;
+  for(size_t i=1;i<parentBoneSchedule.size();++i){
+   if(clipTime+1e-5>=parentBoneSchedule[i].time)seg=i;
+   else break;
+  }
+  outBone=parentBoneSchedule[seg].bone;
+  if(sampleCount<2||!(duration>0.0)){
+   outMinIdx=0;outMaxIdx=sampleCount?sampleCount-1:0;
+   return true;
+  }
+  const size_t lastIdx=sampleCount-1;
+  auto boundaryIdx=[&](double t) noexcept -> size_t {
+   const double raw=(std::clamp(t,0.0,duration)/duration)*double(lastIdx);
+   const auto r=static_cast<long long>(std::llround(raw));
+   return r<=0?0:size_t(std::min<long long>(r,static_cast<long long>(lastIdx)));
+  };
+  outMinIdx=(seg==0)?0:boundaryIdx(parentBoneSchedule[seg].time);
+  if(seg+1>=parentBoneSchedule.size()){
+   outMaxIdx=lastIdx;
+  }else{
+   const size_t nextStart=boundaryIdx(parentBoneSchedule[seg+1].time);
+   outMaxIdx=nextStart>outMinIdx?nextStart-1:outMinIdx;
+  }
+  return true;
+ }
  bool SamplesActive()const noexcept{return !sampleSource||sampleSource->Active();}
  const std::vector<float>& ScalarSamples(const std::string& name,const EiemAnimationSamples::Data* data)const{return data?data->scalar.at(scalarChannels.at(name)):tracks.at(name);}
  const std::vector<float>& FaceSamples(const FaceTrack& track,const EiemAnimationSamples::Data* data)const{return data?data->scalar.at(track.channel):track.samples;}

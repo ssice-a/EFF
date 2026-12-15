@@ -548,6 +548,14 @@ void UpdateDissolveTextures() {
         break;
       }
     }
+    if (!waitingInUse && !stale && RuntimeControls::renderRules.activeDissolves && !RuntimeShapes::bound.empty()) {
+      for (const auto& prof : *RuntimeControls::renderRules.activeDissolves) {
+        if (prof && prof->texture == it->first) {
+          waitingInUse = true;
+          break;
+        }
+      }
+    }
     if (waitingInUse) it->second.lastUsed = now;
     if (lease.done && (stale || !lease.source.Get() || (!waitingInUse && now - it->second.lastUsed > 300000))) {
       auto retired = dissolveTextures.extract(it++);
@@ -628,11 +636,9 @@ bool TryDissolve(void* renderer, void* mesh, const RuntimeControls::Spec& spec, 
   if (!effSupports && !baseSupports) return false;
 
   auto property = [&](const std::string& name) -> std::optional<int> {
-    auto text = Ref::Make(il2cpp_string_new(name.c_str()), false);
-    void* args[] = {text.Get()};
-    if (!UnityApi::matHasPropertyByName || !Scalar<unsigned char>(UnityApi::matHasPropertyByName, source.Get(), args))
-      return {};
-    return UnityApi::PropertyId(name);
+    const int pid = UnityApi::PropertyId(name);
+    if (!UnityApi::MatHasPropertyId(source.Get(), pid)) return {};
+    return pid;
   };
   auto progress = property(profile->progress);
   if (!progress) return false;
@@ -780,6 +786,21 @@ void DissolveFrame(double elapsed) {
   RuntimeControls::RefreshDissolveRules();
   const auto generation = RuntimeControls::revision;
   const auto rulesRevision = RuntimeControls::dissolveRulesRevision;
+  static uint64_t prewarmedGen = ~uint64_t(0);
+  static uint64_t prewarmedRulesRev = ~uint64_t(0);
+  if ((prewarmedGen != generation || prewarmedRulesRev != rulesRevision) &&
+      !RuntimeControls::panel.modsHidden && FullResourceReload::enabled &&
+      dissolveTextureType.Get() && !RuntimeShapes::bound.empty()) {
+    prewarmedGen = generation;
+    prewarmedRulesRev = rulesRevision;
+    if (const auto& activeProfs = RuntimeControls::renderRules.activeDissolves) {
+      for (const auto& prof : *activeProfs) {
+        if (prof && !prof->texture.empty()) {
+          try { RequestDissolveTexture(prof->texture); } catch (...) {}
+        }
+      }
+    }
+  }
   if (!dissolveTextures.empty()) {
     try { UpdateDissolveTextures(); }
     catch (const std::exception& error) { Log("[LUA-DISSOLVE-GAP] texture=%s", error.what()); }

@@ -104,7 +104,7 @@ enum class Action {
   StageSessionPauseToggle, StageSessionSeek, StageSessionSpeed,
   StageSessionAudioToggle, StageSessionAudioVolume, StageSessionTransformSet,
   StageFreeMoveToggle, StagePlacementConfirm,
-  CameraToggle, CameraSessionLock, StageFollowToggle, StageModeSet,
+  CameraToggle, CameraSessionLock, CameraDistanceScale, CameraHeightOffset, StageFollowToggle, StageModeSet,
   AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageStandInClothToggle
 };
 enum class AppearanceStatus { Ready, Pending, Failed };

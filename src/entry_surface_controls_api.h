@@ -122,6 +122,7 @@ struct State {
   std::map<std::string, uint64_t> stateRevisions, effectiveRevisions, shapeStateRevisions;
   std::unordered_set<std::string> materialOnlyAnimPackages;
   std::map<std::string, const Package*> owners;
+  std::map<std::string, EiemEntryPreferences::FileData> prefSeeds;
 };
 #define EIEM_RUNTIME_CONTROLS_TYPES_DEFINED 1
 
@@ -275,6 +276,8 @@ struct SwitchMaterialLease {
 using MaterialSwitchOwner = std::shared_ptr<DemandLoadingProbe::Manifest>;
 using RequestSwitchMaterial = SwitchMaterialLease (*)(const MaterialSwitchOwner&, const std::string&,
                                                       const std::string&, bool, bool);
+using IsSwitchMaterialWarmFn = bool (*)(const MaterialSwitchOwner&, const std::string&,
+                                        const std::string&, bool, bool) noexcept;
 struct ModelVisibility {
   std::vector<Ref> renderers;
   int sampledFrame = -2;
@@ -312,7 +315,7 @@ struct Bound {
     uint64_t revision = ~uint64_t(0);
     uint64_t controlsRevision = 0;
     bool waiting = false;
-    bool slotBlocked = false, slotChanged = false;
+    bool slotBlocked = false, slotChanged = false, deferredForInactive = false;
     ULONGLONG failedAt = 0;
   };
   std::shared_ptr<MaterialSwitch> materialSwitch;
@@ -326,7 +329,7 @@ struct Bound {
     uint64_t failedStateRev = ~uint64_t(0);
     uint64_t failedControlsRev = ~uint64_t(0);
     bool pendingTarget = false, settled = false, prevWantVisible = false;
-    bool scoped = false, waiting = false, slotChanged = false, holdingForSibling = false;
+    bool scoped = false, waiting = false, slotChanged = false, holdingForSibling = false, deferredForInactive = false;
     ULONGLONG failedAt = 0;
   };
   std::shared_ptr<LazyMaterial> lazyMaterial;
@@ -367,6 +370,7 @@ struct Api {
 
 extern MaterialSwitchOwner (*materialSwitchOwner)(uint64_t);
 extern RequestSwitchMaterial requestSwitchMaterial;
+extern IsSwitchMaterialWarmFn isSwitchMaterialWarm;
 extern Api api;
 extern std::unordered_map<void*, Bound> bound;
 extern std::atomic<bool> enabled;

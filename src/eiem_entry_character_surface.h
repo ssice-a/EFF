@@ -2134,6 +2134,13 @@ void Frame(int frame, double dt) noexcept {
       }
     }
 
+    // Fast path: 2.6) Bounded hit-only PerDraw drift self-heal (checks <= perDrawKeys.size()/64
+    // renderers per frame, 0 work when no PerDraw rule is active) so UI Formation / scene
+    // activations can never silently clear applied rain/wetness PerDraw channels.
+    if (!RendererCompositor::perDrawKeys.empty()) {
+      RendererCompositor::HealPerDrawDrift();
+    }
+
     // Fast path: 3) Dead rootMetas / rendererMetas sweep strictly on scene transitions
     // (active despawns use OwnerReleasing; 30s safety sweep runs in ReportRuntimeMemory).
     static uint64_t seenSurfaceSceneRev = RuntimeStage::SceneTransitionRevision();
