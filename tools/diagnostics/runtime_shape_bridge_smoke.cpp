@@ -1198,8 +1198,20 @@ void FaceOverrideRegression() {
   FaceFixture fixture;
   fx=&fixture;
   struct Guard {
+    void* savedUnityCompGo=UnityApi::componentGo;
+    void* savedUnityCompClass=UnityApi::componentClass;
+    decltype(il2cpp_object_get_class) savedObjClass=il2cpp_object_get_class;
+    decltype(il2cpp_class_get_parent) savedClassParent=il2cpp_class_get_parent;
     ~Guard(){
       fx=nullptr;
+      UnityApi::componentGo=savedUnityCompGo;
+      UnityApi::componentClass=savedUnityCompClass;
+      UnityApi::engagedRoots.clear();
+      UnityApi::engagedRootsOverflow=false;
+      UnityApi::detachableHelperRoots.clear();
+      UnityApi::detachableHelperRootsOverflow=false;
+      il2cpp_object_get_class=savedObjClass;
+      il2cpp_class_get_parent=savedClassParent;
       RuntimeGameBones::coreFaceOverrides.clear();
       RuntimeGameBones::negCoreFaceCache.clear();
       RuntimeGameBones::previewFaceOverrides.clear();
@@ -1228,6 +1240,11 @@ void FaceOverrideRegression() {
   il2cpp_gchandle_get_target=HandleTarget;
   il2cpp_gchandle_free=FreeHandle;
   il2cpp_object_unbox=[](void* p){return p;};
+  il2cpp_object_get_class=[](void* obj)->void*{
+    if(obj==fx->core)return (void*)0x7C91; // plain C# SkeletalMorphCore (NOT UnityEngine.Component)
+    return (void*)0x7C90;                  // mock UnityEngine.Component / subclass
+  };
+  il2cpp_class_get_parent=[](void*)->void*{return nullptr;};
   il2cpp_field_get_value=[](void* self,void* field,void* out){
     using F=FaceFixture::Field;
     switch(uintptr_t(field)){
@@ -1257,7 +1274,9 @@ void FaceOverrideRegression() {
     static int intOut;
     static float floatOut;
     switch(uintptr_t(method)){
-      case M::Alive: return &fx->aliveVal;
+      case M::Alive:
+        Require(!args||args[0]!=fx->core,"UnityEngine.Object::Alive called on plain C# SkeletalMorphCore");
+        return &fx->aliveVal;
       case M::Frame: return &fx->curFrame;
       case M::CompleteJob: ++fx->completeCalls;return nullptr;
       case M::BoneIndex: intOut=*static_cast<int*>(args[0]);return &intOut;
@@ -1268,8 +1287,12 @@ void FaceOverrideRegression() {
       case M::SetRot: {auto& p=fx->poses.at(self);const auto r=*static_cast<Rotation*>(args[0]);p[3]=r[0];p[4]=r[1];p[5]=r[2];p[6]=r[3];return nullptr;}
       case M::SetScale: {auto& p=fx->poses.at(self);const auto v=*static_cast<FaceVector*>(args[0]);p[7]=v[0];p[8]=v[1];p[9]=v[2];return nullptr;}
       case M::IsReady: return &fx->isReady;
-      case M::CompTransform: return fx->goTransform;
-      case M::CompGo: return fx->go;
+      case M::CompTransform:
+        Require(self!=fx->core,"Component::get_transform called on plain C# SkeletalMorphCore");
+        return fx->goTransform;
+      case M::CompGo:
+        Require(self!=fx->core,"Component::get_gameObject called on plain C# SkeletalMorphCore (Issue #27)");
+        return fx->go;
       case M::ObjName: return fx->objNames.at(self).buf.data();
       case M::TransformParent: return nullptr;
       case M::GoTransform: return fx->uiRootTrans;
@@ -1288,6 +1311,8 @@ void FaceOverrideRegression() {
   UnityApi::mainThreadId.store(GetCurrentThreadId(),std::memory_order_release);
   UnityApi::objectAlive=(void*)M::Alive;
   UnityApi::objectName=(void*)M::ObjName;
+  UnityApi::componentClass=(void*)0x7C90;
+  UnityApi::componentGo=(void*)M::CompGo;
   RuntimeShapes::api.alive=(void*)M::Alive;
   RuntimeShapes::api.frame=(void*)M::Frame;
   RuntimeShapes::api.name=(void*)M::ObjName;
@@ -1494,6 +1519,28 @@ void FaceOverrideRegression() {
   RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
   Require(closeTo(fixture.poses[(void*)0x7B02][1],0.09f),
           "face bone did not restore to story pose after pure character Mod renderer retired");
+
+  // 6. Plain C# SkeletalMorphCore safety across MarkEngagedComponent, IdentifyCharacter,
+  //    Tail() cross-frame refresh, and OwnerReleasing() (Issue #27 + sibling sites)
+  UnityApi::MarkEngagedComponent(fixture.core);
+  UnityApi::MarkDetachableHelperComponent(fixture.core);
+  Require(RuntimeGameBones::IdentifyCharacter(nullptr,fixture.core,nullptr)=="endminf",
+          "IdentifyCharacter(nullptr, core, nullptr) did not resolve character via core animator");
+  RuntimeGameBones::RegisterModFaceOwner(mockRenderer,"PureCharFaceMod");
+  ++fixture.curFrame;
+  RuntimeGameBones::FaceUpdated(fixture.core,0.016f,nullptr);
+  Require(RuntimeGameBones::coreFaceOverrides.count(fixture.core)==1&&
+          closeTo(fixture.poses[(void*)0x7B02][1],-0.15f),
+          "re-registered pure character Mod face rule did not apply");
+  // Advance frame WITHOUT calling FaceUpdated so Tail() enters the lastSeenFrame != frame branch
+  ++fixture.curFrame;
+  RuntimeGameBones::Tail();
+  Require(closeTo(fixture.poses[(void*)0x7B02][1],-0.15f),
+          "Tail() cross-frame refresh failed or lost face override");
+  // OwnerReleasing(go) must match via animator without calling componentGo(core), and restore story pose
+  RuntimeGameBones::OwnerReleasing(fixture.go);
+  Require(RuntimeGameBones::coreFaceOverrides.empty()&&closeTo(fixture.poses[(void*)0x7B02][1],0.09f),
+          "OwnerReleasing did not cleanly restore and erase coreFaceOverrides");
 }
 }
 int main(int argc,char** argv) {

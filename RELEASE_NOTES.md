@@ -1,3 +1,10 @@
+# EFF v2.0.31
+
+- Fixes a `100%` `0xC0000005` crash on the first facial expression rule trigger (`ApplyCoreFaceOverride` calling `UnityApi::MarkEngagedComponent(core)` on `Beyond.Gameplay.Core.SkeletalMorphCore`, which is a plain managed C# class rather than a `UnityEngine.Component`), along with 4 sibling `SkeletalMorphCore` type-confusion sites in `OwnerReleasing`, `Tail`, `IdentifyCharacter`, and `Alive(core)` checks ([#27](https://github.com/ssice-a/EFF/issues/27)).
+- Replaces `UnityApi::Alive(core)` on `SkeletalMorphCore` with `GameFaceAnimation::CoreReady(core)` (managed `Ref` + `IsInited()`) so plain C# fields at offset `+0x10` are never misinterpreted as `UnityEngine.Object::m_CachedPtr`, and adds an IL2CPP `UnityEngine.Component` inheritance guard to `UnityApi::MarkEngagedComponent` and `MarkDetachableHelperComponent`. Thanks to [BakaMai](https://github.com/BakaMai) for the immediate root-cause report.
+
+Download `EFF_v2.0.31_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible.
+
 # EFF v2.0.30
 
 - Fixes sporadic `0xC0000005` crashes in `UnityEngine.GameObject::get_transform` during periodic cache pruning and `EntityRenderHelper.OnRelease` by introducing `ReleaseKind::DeadKeyPrune` (preventing dereferencing of Boehm-GC-reclaimed raw map keys), storing true `GameObject*` refs in `RuntimeCharacterSurface::RootMeta`, adding IL2CPP runtime class checks in `FullResourceReload::RootContains`, and hardening weak-ref raw-key checks across `RuntimeGameBones` and `RuntimeAttachments` ([#24](https://github.com/ssice-a/EFF/issues/24)).

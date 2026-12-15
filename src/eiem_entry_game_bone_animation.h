@@ -1802,7 +1802,7 @@ std::string IdentifyCharacter(void* animator,void* core,AnimatorRigs* group) {
   std::string nameFallback;
   void* rootGo=nullptr;
   if(api.componentTransform&&R::api.componentGo){
-    void* startComponent=Alive(animator)?animator:Alive(core)?core:nullptr;
+    void* startComponent=Alive(animator)?animator:GameFaceAnimation::CoreAnimator(core);
     if(startComponent){
       auto node=Call(api.componentTransform,startComponent);
       for(int depth=0;depth<16&&Alive(node);++depth){
@@ -2018,7 +2018,7 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
   void* avatar=nullptr;
   if(needFace&&GameFaceAnimation::directFaceApi.complete)try {
     auto faceCore=nativeFaceCore.Get();
-    if(Alive(faceCore)&&Scalar<unsigned char>(GameFaceAnimation::api.ready,faceCore)){
+    if(GameFaceAnimation::CoreReady(faceCore)){
       avatar=GameFaceAnimation::ReadReference(faceCore,GameFaceAnimation::api.avatar);
       if(avatar)core=faceCore;
     }
@@ -2137,7 +2137,7 @@ void OnControlsSwapped() noexcept {
       if(removed){
         if(rig.display)ClearDisplay(rig);
         ReleaseSkinBounds(rig);
-        if(rig.facePose.core.Get()&&Alive(rig.facePose.core.Get())){
+        if(rig.facePose.core.Get()){
           try{rig.facePose.Restore();}catch(...){}
         }
         for(auto& [bk,b]:rig.bones)RestoreBoneSafely(b);
@@ -2764,8 +2764,8 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,const ModFaceOwner* mo
         return;
       }
     }
-    if(!Alive(core)||(GameFaceAnimation::api.ready&&!Scalar<unsigned char>(GameFaceAnimation::api.ready,core))){
-      if(existing!=coreFaceOverrides.end())existing->second.pose.Restore(Alive(core)?core:nullptr);
+    if(!GameFaceAnimation::CoreReady(core)){
+      if(existing!=coreFaceOverrides.end())existing->second.pose.Restore(nullptr);
       return;
     }
     auto avatar=ReadReference(core,GameFaceAnimation::api.avatar);
@@ -2794,7 +2794,7 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,const ModFaceOwner* mo
       else if(!state.pendingPreset) {
         if(negCoreFaceCache.size()>256){
           for(auto it=negCoreFaceCache.begin();it!=negCoreFaceCache.end();){
-            if(it->second.core.Get()!=it->first||!Alive(it->first))it=negCoreFaceCache.erase(it);
+            if(it->second.core.Get()!=it->first||!GameFaceAnimation::CoreReady(it->first))it=negCoreFaceCache.erase(it);
             else ++it;
           }
         }
@@ -2820,17 +2820,19 @@ void ApplyCoreFaceOverride(void* core,AnimatorRigs* group,const ModFaceOwner* mo
     entry.lastSeenFrame=frame;
     if(entry.core.Get()!=core||entry.avatar.Get()!=avatar){
       auto prevCore=entry.core.Get();
-      entry.pose.Restore(Alive(prevCore)?prevCore:nullptr);
+      entry.pose.Restore(GameFaceAnimation::CoreReady(prevCore)?prevCore:nullptr);
       entry.core=Ref::Make(core,true);
       entry.avatar=Ref::Make(avatar,true);
       entry.animator=Alive(animator)?Ref::Make(animator,true):Ref{};
-      UnityApi::MarkEngagedComponent(core);
       if(Alive(animator))UnityApi::MarkEngagedComponent(animator);
       entry.pose.BuildForCore(core,avatar);
+    }else if(!Alive(entry.animator.Get())&&Alive(animator)){
+      entry.animator=Ref::Make(animator,true);
+      UnityApi::MarkEngagedComponent(animator);
     }
     entry.pose.Apply(core,state,false);
   }catch(const std::exception& error){
-    if(auto found=coreFaceOverrides.find(core);found!=coreFaceOverrides.end())found->second.pose.Restore(Alive(core)?core:nullptr);
+    if(auto found=coreFaceOverrides.find(core);found!=coreFaceOverrides.end())found->second.pose.Restore(GameFaceAnimation::CoreReady(core)?core:nullptr);
     static std::string lastError;
     if(lastError!=error.what()){lastError=error.what();Log("[GAME-FACE-GAP] visual override=%s",error.what());}
   }
@@ -2933,7 +2935,7 @@ void FaceUpdated(void* core,float delta,void* info) {
     if(found==rigs.end())found=rigs.find(faceAnim);
     if(found!=rigs.end()){
       groupPtr=&found->second;
-      if(groupPtr->displayFaceCore.Get()!=core&&Scalar<unsigned char>(GameFaceAnimation::api.ready,core))
+      if(groupPtr->displayFaceCore.Get()!=core&&GameFaceAnimation::CoreReady(core))
         groupPtr->displayFaceCore=Ref::Make(core,true);
       if(!displayOwner&&useDisplayPlayback){
         if(auto rig=SelectActive(*groupPtr);rig){
@@ -3419,13 +3421,14 @@ void OwnerReleasing(void* root) noexcept {
     for(auto it=coreFaceOverrides.begin();it!=coreFaceOverrides.end();){
       void* corePtr=it->first;
       void* liveCore=it->second.core.Get();
-      const bool coreAlive=(liveCore==corePtr)&&Alive(liveCore);
+      const bool coreAlive=(liveCore==corePtr)&&GameFaceAnimation::CoreReady(liveCore);
       void* animPtr=it->second.animator.Get();
-      void* animGo=(animPtr&&Alive(animPtr)&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,animPtr):nullptr;
-      void* coreGo=(coreAlive&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,liveCore):nullptr;
-      if(!coreAlive||
-         (animGo&&containsSafe(animGo))||(coreGo&&containsSafe(coreGo))){
-        if(coreAlive)try{it->second.pose.Restore(liveCore);}catch(...){}
+      const bool hadAnimator=bool(it->second.animator.handle);
+      if(!Alive(animPtr)&&coreAlive)animPtr=GameFaceAnimation::CoreAnimator(liveCore);
+      const bool animAlive=Alive(animPtr);
+      void* animGo=(animAlive&&FullResourceReload::api.componentGo)?Call(FullResourceReload::api.componentGo,animPtr):nullptr;
+      if(!coreAlive||(hadAnimator&&!animAlive)||(animGo&&containsSafe(animGo))){
+        try{it->second.pose.Restore(coreAlive?liveCore:nullptr);}catch(...){}
         it=coreFaceOverrides.erase(it);
       }else ++it;
     }
@@ -3438,7 +3441,7 @@ void OwnerReleasing(void* root) noexcept {
       }else ++it;
     }
     for(auto it=negCoreFaceCache.begin();it!=negCoreFaceCache.end();){
-      if(it->second.core.Get()!=it->first||!Alive(it->first))it=negCoreFaceCache.erase(it);
+      if(it->second.core.Get()!=it->first||!GameFaceAnimation::CoreReady(it->first))it=negCoreFaceCache.erase(it);
       else ++it;
     }
     ClearFallbackRigMetrics(root);
@@ -3565,7 +3568,8 @@ void Tail() noexcept {
     }
     YieldToGame();
     for(auto it=coreFaceOverrides.begin();it!=coreFaceOverrides.end();){
-      if(it->second.core.Get()==it->first&&Alive(it->first))it->second.pose.Restore(it->first);
+      if(it->second.core.Get()==it->first&&GameFaceAnimation::CoreReady(it->first))it->second.pose.Restore(it->first);
+      else it->second.pose.Restore(nullptr);
       it=coreFaceOverrides.erase(it);
     }
     for(auto it=previewFaceOverrides.begin();it!=previewFaceOverrides.end();){
@@ -3606,11 +3610,17 @@ void Tail() noexcept {
     for(auto it=coreFaceOverrides.begin();it!=coreFaceOverrides.end();){
       auto corePtr=it->first;
       auto& entry=it->second;
-      if(entry.core.Get()!=corePtr||!Alive(corePtr)){it=coreFaceOverrides.erase(it);continue;}
+      if(entry.core.Get()!=corePtr||!GameFaceAnimation::CoreReady(corePtr)){
+        entry.pose.Restore(nullptr);
+        it=coreFaceOverrides.erase(it);
+        continue;
+      }
       AnimatorRigs* group=nullptr;
       const ModFaceOwner* modFace=nullptr;
       bool stageOwned=false;
-      if(auto anim=entry.animator.Get();Alive(anim)){
+      void* anim=entry.animator.Get();
+      if(!Alive(anim))anim=GameFaceAnimation::CoreAnimator(corePtr);
+      if(Alive(anim)){
         stageOwned=RuntimeStage::OwnsLiveAnimator(anim);
         if(auto found=rigs.find(anim);found!=rigs.end())group=&found->second;
         if(auto mf=modFaceOwners.find(anim);mf!=modFaceOwners.end())modFace=&mf->second;
@@ -3619,10 +3629,10 @@ void Tail() noexcept {
         entry.pose.Restore(corePtr);
       }else if(entry.lastSeenFrame!=frame){
         bool coreActive=true;
-        if(FullResourceReload::api.componentGo){
+        if(Alive(anim)&&FullResourceReload::api.componentGo){
           try{
-            void* cgo=Call(FullResourceReload::api.componentGo,corePtr);
-            if(Alive(cgo)&&!RuntimeShapes::ActiveInHierarchy(cgo))coreActive=false;
+            void* ago=Call(FullResourceReload::api.componentGo,anim);
+            if(Alive(ago)&&!RuntimeShapes::ActiveInHierarchy(ago))coreActive=false;
           }catch(...){}
         }
         if(coreActive)ApplyCoreFaceOverride(corePtr,group,modFace,frame);

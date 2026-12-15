@@ -207,6 +207,28 @@ void* ReadReference(void* object,void* field) {
   return value;
 }
 
+// SkeletalMorphCore is a plain managed C# class (not UnityEngine.Object or
+// UnityEngine.Component), so UnityApi::Alive() must never read +0x10 on it.
+inline bool CoreReady(void* core) noexcept {
+  if(!core)return false;
+  if(!api.ready)return true;
+  try {return Scalar<unsigned char>(api.ready,core)!=0;}
+  catch(...) {return false;}
+}
+
+inline void* CoreAnimator(void* core) noexcept {
+  if(!core)return nullptr;
+  try {
+    if(api.baseAnimator){
+      if(auto a=ReadReference(core,api.baseAnimator);RuntimeShapes::Alive(a))return a;
+    }
+    if(api.faceAnimator){
+      if(auto a=ReadReference(core,api.faceAnimator);RuntimeShapes::Alive(a))return a;
+    }
+  } catch(...) {}
+  return nullptr;
+}
+
 using FaceVector=std::array<float,3>;
 using EiemAuthorBoneAnimation::Rotation;
 using EiemAuthorBoneAnimation::TransformSample;
@@ -413,8 +435,8 @@ struct DirectFacePose {
   }
 
   void Restore(void* core) noexcept {
-    if(!bones.empty()&&RuntimeShapes::Alive(core))try {
-      if(Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
+    if(!bones.empty()&&CoreReady(core))try {
+      Call(directFaceApi.complete,core);
     }
     catch(const std::exception& error){
       Log("[GAME-FACE-GAP] complete direct pose=%s",error.what());
@@ -999,8 +1021,8 @@ struct DynamicDirectFacePose {
 
   void Restore(void* core) noexcept {
     if(dirtyBones.empty())return;
-    if(RuntimeShapes::Alive(core)&&directFaceApi.complete)try {
-      if(!api.ready||Scalar<unsigned char>(api.ready,core))Call(directFaceApi.complete,core);
+    if(directFaceApi.complete&&CoreReady(core))try {
+      Call(directFaceApi.complete,core);
     }catch(const std::exception& error){
       Log("[GAME-FACE-GAP] complete dynamic pose=%s",error.what());
       for(int id:dirtyBones)if(auto found=bones.find(id);found!=bones.end())found->second.dirty=false;
@@ -1535,7 +1557,7 @@ struct TrackPlayback {
 
   void Stop(void* core,FullResourceReload::NativeEnum& track) noexcept {
     if(applied)try {
-      if(RuntimeShapes::Alive(core)&&Scalar<unsigned char>(api.ready,core)){
+      if(CoreReady(core)){
         void* args[]={track.Data()};
         Call(api.stop,core,args);
       }

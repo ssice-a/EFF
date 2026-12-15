@@ -999,11 +999,26 @@ inline void PruneDeadEngagedRoots() noexcept {
   detachableHelperRootsOverflow = detachableHelperRoots.size() >= 32768;
 }
 
+inline bool InheritsClass(void* obj, void* targetClass) noexcept {
+  if (!obj || !targetClass || !il2cpp_object_get_class || !il2cpp_class_get_parent) return false;
+  void* k = il2cpp_object_get_class(obj);
+  for (unsigned depth = 0; k && depth < 32; ++depth, k = il2cpp_class_get_parent(k)) {
+    if (k == targetClass) return true;
+  }
+  return false;
+}
+inline bool IsComponent(void* obj) noexcept {
+  if (!obj) return false;
+  if (componentClass && il2cpp_object_get_class && il2cpp_class_get_parent) {
+    return InheritsClass(obj, componentClass);
+  }
+  return true;
+}
 inline void MarkEngagedObject(void* go) noexcept {
   MarkHierarchySet(engagedRoots, engagedRootsOverflow, go);
 }
 inline void MarkEngagedComponent(void* comp) noexcept {
-  if (!comp || !componentGo) return;
+  if (!comp || !componentGo || !IsComponent(comp) || !Alive(comp)) return;
   try {
     if (void* go = Call(componentGo, comp); Alive(go)) MarkEngagedObject(go);
   } catch (...) {}
@@ -1012,7 +1027,7 @@ inline bool IsEngagedRoot(void* root) noexcept {
   return root && (engagedRootsOverflow || engagedRoots.count(root) != 0);
 }
 inline void MarkDetachableHelperComponent(void* comp) noexcept {
-  if (!comp || !componentGo || detachableHelperRootsOverflow) return;
+  if (!comp || !componentGo || detachableHelperRootsOverflow || !IsComponent(comp) || !Alive(comp)) return;
   try {
     if (void* go = Call(componentGo, comp); Alive(go))
       MarkHierarchySet(detachableHelperRoots, detachableHelperRootsOverflow, go);
