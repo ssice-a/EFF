@@ -1,3 +1,12 @@
+# EFF v2.0.29
+
+- Adds native `BeyondBoneCapsuleCollider` / `BeyondBoneSphereCollider` support to `[ClothProfile*]` (`colliders=` and `collider_mode=point|edge`), extending `[Collider*]` to accept both single-bone native collider parameters (`bone`, `shape=CAPSULE|SPHERE`, `radius`, `end_radius`/`endRadius`, `span`, `aligned_on_center`/`alignedOnCenter`, `direction`, `reverse`, `offset`, `rotation`) and existing two-bone segments (`bone_a` + `bone_b`), solved natively by the game's BeyondDynamicBone engine with zero per-frame polling overhead ([#20](https://github.com/ssice-a/EFF/issues/20)).
+- Fixes secondary/global cloth physics freezing or culling during combat skills and ultimate animations by configuring high `LOD` / `AbilityLOD` thresholds (`999`), disabling camera/distance culling on `GlobalCloth`, excluding `GlobalCloth` from `CharacterAnimationComponent.m_boneCloths` skill zero-weight sweeps, protecting `GlobalCloth` weight/LOD in `PhysicsRuntime`, starting `Timeline`/`Performance` cloth immediately in `Normal` mode, tuning teleport reset thresholds, and dirtying cached shadow weight before restoring authored cloth weight.
+- Fixes dynamic material property overrides (such as sheer `_BaseColor.a` sliders) resetting to baked defaults and locking out after special dashes by recognizing same-shader, same-base-name runtime material clones (` (Instance)` / `(Clone)`) inside `RendererCompositor`, hooking Unity's 2-argument `Renderer.SetMaterialArray(Material[], int)`, and recovering restored base materials automatically ([#19](https://github.com/ssice-a/EFF/issues/19)).
+- Fixes effect prefab replacement fallback when resolving `source.prefab` materials in preload closures containing Unity built-in resources (`unity default resources`, `unity_builtin_extra`, `unity editor resources`), and guards shader/dependency lookups against built-in CABs ([#21](https://github.com/ssice-a/EFF/issues/21)). Thanks to [sfyx2233](https://github.com/sfyx2233) and [Aditems](https://github.com/Aditems) for detailed diagnostics and reproduction logs.
+
+Download `EFF_v2.0.29_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible.
+
 # EFF v2.0.28
 
 - Consolidates Renderer visibility, shared-Renderer material switches, material animations/dissolve, character surface rules, and per-draw rain/snow overrides into a unified 3-tier `RendererCompositor` with zero-clone MPB dynamic properties, preserved render queues, and mesh-handoff native visibility recovery.

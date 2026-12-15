@@ -30,6 +30,7 @@ std::unordered_map<void*, Component> components;
 std::unordered_map<void*, StageWeightLock> stageLocks;
 std::unordered_map<void*, AuthoredZeroState> authoredZeroed;
 std::unordered_set<void*> registeredAuthored;
+std::unordered_set<void*> registeredGlobalCloth;
 struct AuthoredPtrBloom {
   static constexpr size_t kWords = 64;
   std::array<std::atomic<uint64_t>, kWords> bits{};
@@ -56,6 +57,7 @@ std::atomic<bool> hasStageLocks{false};
 std::atomic<bool> hasAuthoredZeroed{false};
 std::atomic<bool> hasModPhysicsGroups{false};
 std::atomic<bool> hasRegisteredAuthored{false};
+std::atomic<bool> hasRegisteredGlobalCloth{false};
 std::mutex componentsMutex;
 std::atomic<bool> classificationGapReported{false};
 constexpr size_t MaximumTrackedComponents = 4096;
@@ -218,6 +220,32 @@ void UnregisterAuthoredComponent(void* component) noexcept {
     hasAuthoredZeroed.store(!authoredZeroed.empty(), std::memory_order_release);
 }
 
+void RegisterGlobalClothComponent(void* component) noexcept {
+  if (!component) return;
+  registeredAuthoredBloom.Add(component);
+  {
+    std::lock_guard<std::mutex> lock(componentsMutex);
+    registeredGlobalCloth.insert(component);
+  }
+  hasRegisteredGlobalCloth.store(true, std::memory_order_release);
+}
+
+void UnregisterGlobalClothComponent(void* component) noexcept {
+  if (!component) return;
+  if (!hasRegisteredGlobalCloth.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lock(componentsMutex);
+  registeredGlobalCloth.erase(component);
+  if (registeredGlobalCloth.empty())
+    hasRegisteredGlobalCloth.store(false, std::memory_order_release);
+}
+
+bool IsRegisteredGlobalCloth(void* self) noexcept {
+  if (!self || !hasRegisteredGlobalCloth.load(std::memory_order_acquire)) return false;
+  if (!registeredAuthoredBloom.MayContain(self)) return false;
+  std::lock_guard<std::mutex> lock(componentsMutex);
+  return registeredGlobalCloth.count(self) != 0;
+}
+
 bool IsAuthoredGroup(void* self) noexcept {
   if (!self || !enabled.load(std::memory_order_acquire)) return false;
   const bool regActive = hasRegisteredAuthored.load(std::memory_order_acquire);
@@ -307,12 +335,23 @@ void HandleAuthoredWeight(void* self, float value, void* methodInfo, WeightSette
         hasAuthoredZeroed.store(!authoredZeroed.empty(), std::memory_order_release);
       }
     }
-    if (restoreWeight) original(self, *restoreWeight, methodInfo);
+    if (restoreWeight) {
+      // Dirty _clothSimulateWeightProperty before restoring so BeyondBoneCloth never
+      // early-returns on a stale shadow cache after skill/ult weight zeroing.
+      if (shadowSimField && il2cpp_field_set_value) {
+        float dirty = -1.f;
+        il2cpp_field_set_value(self, shadowSimField, &dirty);
+      }
+      original(self, *restoreWeight, methodInfo);
+    }
   }
 }
 
 void SetWeight(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
+  // GlobalCloth (e.g. secondary/breast physics) manages its own blend weight and uses
+  // native teleport reset; ignore game skill/ult zero-weight sweeps for capes/skirts.
+  if (IsRegisteredGlobalCloth(self)) return;
   if (!IsAuthoredGroup(self)) {
     if (originalSetWeight) originalSetWeight(self, value, methodInfo);
     return;
@@ -322,6 +361,7 @@ void SetWeight(void* self, float value, void* methodInfo) {
 
 void SetWeightIgnorePlaying(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
+  if (IsRegisteredGlobalCloth(self)) return;
   if (!IsAuthoredGroup(self)) {
     if (originalSetWeightIgnorePlaying) originalSetWeightIgnorePlaying(self, value, methodInfo);
     return;
@@ -333,11 +373,13 @@ void SetWeightIgnorePlaying(void* self, float value, void* methodInfo) {
 // OnDidApplyAnimationProperties(), bypassing SetClothSimulateWeight* entirely!
 // While a cloth component is stage-locked, record the Animator's weight for later restore
 // and re-pin simulation weight=1.0, blend=targetBlend, LOD=999 before letting the game commit.
+// For GlobalCloth components, also keep simulation weight=1.0 and LOD/AbilityLOD=999 so
+// combat skills and ultimate cutscenes cannot zero or LOD-cull secondary physics.
 void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
-  if (!inInternalApply && self && hasStageLocks.load(std::memory_order_acquire)) {
+  if (!inInternalApply && self) {
     bool locked = false;
     float targetBlend = 1.f;
-    {
+    if (hasStageLocks.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lock(componentsMutex);
       auto found = stageLocks.find(self);
       if (found != stageLocks.end()) {
@@ -365,6 +407,12 @@ void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
       if (blendField) il2cpp_field_set_value(self, blendField, &targetBlend);
       if (lodField) { int32_t hi = kStageLod; il2cpp_field_set_value(self, lodField, &hi); }
       if (abilityLodField) { int32_t hi = kStageLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
+    } else if (!locked && il2cpp_field_set_value && IsRegisteredGlobalCloth(self)) {
+      constexpr int32_t kGlobalLod = 999;
+      float one = 1.f;
+      if (simField) il2cpp_field_set_value(self, simField, &one);
+      if (lodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, lodField, &hi); }
+      if (abilityLodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
     }
   }
   if (originalApplyAnimProps) originalApplyAnimProps(self, methodInfo);

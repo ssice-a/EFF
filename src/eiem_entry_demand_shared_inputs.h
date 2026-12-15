@@ -2081,6 +2081,7 @@ struct DependencyGroup {
       std::map<std::string,std::pair<std::shared_ptr<GroupSource>,size_t>> locations;
       uint64_t selectedBundle=0;
       for(const auto& reference:candidates){
+        if(!EiemDemandTargetLookup::Inspection::GameBundleSource(reference.first))continue;
         auto found=locations.find(reference.first);
         if(found==locations.end())found=locations.emplace(reference.first,DependencySource(reference.first,source->key)).first;
         const auto& location=found->second;auto& reader=*location.first->reader;const auto& member=reader.directory.members.at(location.second);
@@ -2200,6 +2201,7 @@ struct DependencyGroup {
       auto fields=source->reader->Fields(member,layout,current.reference.second,{"m_Shader"});
       const auto ref=NullableReference(type,fields.at("m_Shader"),layout,member.name);
       if(!ref.second)return true;
+      if(!EiemDemandTargetLookup::Inspection::GameBundleSource(ref.first))continue;
       auto [shader,shaderIndex]=DependencySource(ref.first,source->key);
       std::string name;
       if(!manifest->meshRoutes||!manifest->meshRoutes->ReadShaderName(shader->key,ref.second,name)){
@@ -2352,7 +2354,9 @@ struct DependencyGroup {
       }
       std::set<uint64_t> dependencies;
       auto origin=materialSourceBundles.find(row.first);
-      for(const auto& ref:row.second.dependencies){auto own=authored.find(ref.first);
+      for(const auto& ref:row.second.dependencies){
+        if(!EiemDemandTargetLookup::Inspection::GameBundleSource(ref.first))continue;
+        auto own=authored.find(ref.first);
         dependencies.insert(own==authored.end()?DependencyKey(ref.first,origin==materialSourceBundles.end()?0:origin->second):own->second.key);}
       output.dependencies.assign(dependencies.begin(),dependencies.end());}
     if(attachToConsumer){

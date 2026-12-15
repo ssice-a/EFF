@@ -68,6 +68,7 @@ struct Binding {
   OwnerKind ownerKind=OwnerKind::Standalone;
   const Profile* activeProfile=nullptr;
   Ref host,component;
+  std::vector<Ref> colliderHosts;
   EiemControlProgram::ClothProfile settings;
   float blend=0;
   bool destroying=false,failed=false,ready=false,forceNormalMode=false,registeredInCharAnim=false;
@@ -109,6 +110,16 @@ struct InertiaFields {
 struct MotionLimitFields {
   void *constraint=nullptr,*enabled=nullptr,*distance=nullptr;
 };
+struct ColliderFields {
+  void *constraint=nullptr,*mode=nullptr,*list=nullptr,*listAdd=nullptr;
+  int32_t modePoint=1,modeEdge=2;
+  Ref capsuleType,sphereType;
+  void *capsuleCenter=nullptr,*capsuleSize=nullptr,*capsuleDir=nullptr;
+  void *capsuleReverse=nullptr,*capsuleRadSep=nullptr,*capsuleAligned=nullptr;
+  void *sphereCenter=nullptr,*sphereSize=nullptr;
+  void *updateParams=nullptr;
+  bool ready=false;
+};
 struct Api {
   void *gameObject=nullptr,*ctor=nullptr,*setActive=nullptr,*setParent=nullptr,*add=nullptr;
   void *dataClass=nullptr,*dataCtor=nullptr,*listAdd=nullptr,*setData=nullptr;
@@ -131,6 +142,7 @@ struct Api {
   AngleLimitFields angleLimit;
   InertiaFields inertia;
   MotionLimitFields motionLimit;
+  ColliderFields collider;
 } api;
 
 using PerformInitFn=void(*)(void*,void*,void*);
@@ -272,6 +284,51 @@ void Bind(void** assemblies,size_t count) noexcept {
       Require(referenceClass(motion.distance)==curve,"cloth maximum distance curve type differs");
       next.motionLimit=motion;
     }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] maximum distance metadata=%s",error.what());}
+    try {
+      ColliderFields col;
+      col.constraint=field("colliderCollisionConstraint",nullptr);
+      const auto constraint=referenceClass(col.constraint);
+      col.mode=Models::Field(constraint,"mode",nullptr);
+      if(auto modeType=il2cpp_field_get_type(col.mode);auto modeClass=modeType?il2cpp_class_from_type(modeType):nullptr){
+        try { auto ev=Models::Enum(modeClass,"Point"); if(ev.width==4)col.modePoint=int32_t(ev.bits); } catch(...){}
+        try { auto ev=Models::Enum(modeClass,"Edge"); if(ev.width==4)col.modeEdge=int32_t(ev.bits); } catch(...){}
+      }
+      col.list=Models::Field(constraint,"colliderList",nullptr);
+      const auto listType=il2cpp_field_get_type(col.list);
+      const auto listKind=listType?il2cpp_type_get_type(listType):0;
+      Require(listType&&(listKind==0x12||listKind==0x15),"cloth colliderList requires a class or generic List field");
+      const auto listClass=il2cpp_class_from_type(listType);
+      Require(listClass,"cloth colliderList class absent");
+      void* lit=nullptr;
+      while(auto m=il2cpp_class_get_methods(listClass,&lit)){
+        const char* mn=il2cpp_method_get_name(m);
+        if(mn&&!std::strcmp(mn,"Add")&&il2cpp_method_get_param_count(m)==1){col.listAdd=m;break;}
+      }
+      auto capClass=find("BeyondDynamicBone","BeyondBoneCapsuleCollider");
+      auto sphClass=find("BeyondDynamicBone","BeyondBoneSphereCollider");
+      if(capClass){
+        col.capsuleType=Models::Type(capClass);
+        col.capsuleCenter=Models::Field(capClass,"center","UnityEngine.Vector3");
+        col.capsuleSize=Models::Field(capClass,"size","UnityEngine.Vector3");
+        col.capsuleDir=Models::Field(capClass,"direction",nullptr);
+        col.capsuleReverse=Models::Field(capClass,"reverseDirection","System.Boolean");
+        col.capsuleRadSep=Models::Field(capClass,"radiusSeparation","System.Boolean");
+        col.capsuleAligned=Models::Field(capClass,"alignedOnCenter","System.Boolean");
+        try { col.updateParams=Exact(capClass,"UpdateParameters",{},"System.Void",false); } catch(...){}
+      }
+      if(sphClass){
+        col.sphereType=Models::Type(sphClass);
+        col.sphereCenter=Models::Field(sphClass,"center","UnityEngine.Vector3");
+        col.sphereSize=Models::Field(sphClass,"size","UnityEngine.Vector3");
+        if(!col.updateParams)try { col.updateParams=Exact(sphClass,"UpdateParameters",{},"System.Void",false); } catch(...){}
+      }
+      col.ready=(col.constraint&&col.mode&&col.list&&col.listAdd&&
+                 (col.capsuleType.Get()||col.sphereType.Get()));
+      Log("[GLOBAL-CLOTH-COLLIDER-META] ready=%d cap=%d sph=%d mode=(%d,%d) updateParams=%d",
+          int(col.ready),int(col.capsuleType.Get()!=nullptr),int(col.sphereType.Get()!=nullptr),
+          col.modePoint,col.modeEdge,int(col.updateParams!=nullptr));
+      next.collider=std::move(col);
+    }catch(const std::exception& error){Log("[GLOBAL-CLOTH-GAP] collider metadata=%s",error.what());}
     try {
       const auto object=find("Beyond.Gameplay.Core.CharInteractPerform","TmpObjectInst");
       const auto root=Models::Field(object,"go","UnityEngine.GameObject");
@@ -470,8 +527,22 @@ void CompleteMasterJob() noexcept {
   }catch(...){}
 }
 
+void DestroyColliderHosts(Binding& binding) noexcept {
+  for(auto& ref:binding.colliderHosts){
+    try {
+      if(auto h=ref.Get();Alive(h)){
+        Active(h,0);
+        void* args[]={h};
+        Call(RuntimeShapes::api.destroy,nullptr,args);
+      }
+    }catch(...){}
+  }
+  binding.colliderHosts.clear();
+}
+
 void Retire(Binding& binding) {
   UnregisterFromCharAnim(binding);
+  DestroyColliderHosts(binding);
   const auto host=binding.host.Get();
   if(binding.destroying||!Alive(host))return;
   // Invalidate the animation view only after the host is inactive. Unity
@@ -485,9 +556,10 @@ void Retire(Binding& binding) {
 
 void Reset(Binding& binding) {
   UnregisterFromCharAnim(binding);
+  DestroyColliderHosts(binding);
   if(auto comp=binding.component.Get()){
     GameAnimationCloth::UnregisterGlobalClothComponent(comp);
-    PhysicsRuntime::UnregisterAuthoredComponent(comp);
+    PhysicsRuntime::UnregisterGlobalClothComponent(comp);
   }
   binding.host={};
   binding.component={};
@@ -606,6 +678,164 @@ const EiemControlProgram::ClothProfile& Settings(const Binding& binding,const Pr
   return binding.preview?profile.previewSettings:profile.settings;
 }
 
+std::array<float,4> EulerDegToQuat(const std::array<float,3>& deg) noexcept {
+  constexpr double kHalfRad=3.14159265358979323846/360.0;
+  const double hx=double(deg[0])*kHalfRad,hy=double(deg[1])*kHalfRad,hz=double(deg[2])*kHalfRad;
+  const double sx=std::sin(hx),cx=std::cos(hx),sy=std::sin(hy),cy=std::cos(hy),sz=std::sin(hz),cz=std::cos(hz);
+  return {float(cy*sx*cz+sy*cx*sz),float(sy*cx*cz-cy*sx*sz),
+          float(cy*cx*sz-sy*sx*cz),float(cy*cx*cz+sy*sx*sz)};
+}
+
+std::array<float,4> QuatFromToY(float dx,float dy,float dz) noexcept {
+  const float len=std::sqrt(dx*dx+dy*dy+dz*dz);
+  if(len<1e-6f)return {0.f,0.f,0.f,1.f};
+  dx/=len;dy/=len;dz/=len;
+  if(dy>0.9999f)return {0.f,0.f,0.f,1.f};
+  if(dy<-0.9999f)return {1.f,0.f,0.f,0.f};
+  float qx=dz,qy=0.f,qz=-dx,qw=1.f+dy;
+  const float ql=std::sqrt(qx*qx+qy*qy+qz*qz+qw*qw);
+  return {qx/ql,qy/ql,qz/ql,qw/ql};
+}
+
+std::array<float,3> RotateByInvQuat(const std::array<float,4>& q,const std::array<float,3>& v) noexcept {
+  const float qx=-q[0],qy=-q[1],qz=-q[2],qw=q[3];
+  const float tx=2.f*(qy*v[2]-qz*v[1]);
+  const float ty=2.f*(qz*v[0]-qx*v[2]);
+  const float tz=2.f*(qx*v[1]-qy*v[0]);
+  return {v[0]+qw*tx+(qy*tz-qz*ty),v[1]+qw*ty+(qz*tx-qx*tz),v[2]+qw*tz+(qx*ty-qy*tx)};
+}
+
+void* MatchColliderBone(const std::vector<std::pair<void*,std::string>>& hierarchy,const std::string& pattern) noexcept {
+  if(pattern.empty())return nullptr;
+  std::string pat=pattern;
+  if(pat.compare(0,3,"**/")==0)pat=pat.substr(3);
+  if(pat.empty())return nullptr;
+  for(const auto& [tr,rel]:hierarchy){
+    if(rel==pat)return tr;
+    if(rel.size()>pat.size()&&rel[rel.size()-pat.size()-1]=='/'&&
+       rel.compare(rel.size()-pat.size(),pat.size(),pat)==0)return tr;
+  }
+  return nullptr;
+}
+
+size_t AttachNativeColliders(Binding& binding,const Profile& profile,void* data,void* animatorRoot) {
+  DestroyColliderHosts(binding);
+  auto& native=RuntimeGlobalCloth::api;
+  const auto& defs=profile.rule->colliders;
+  if(defs.empty()||!native.collider.ready||!Alive(animatorRoot))return 0;
+  std::vector<std::pair<void*,std::string>> hierarchy;
+  std::vector<std::pair<void*,std::string>> queue;
+  queue.reserve(256);
+  hierarchy.reserve(256);
+  queue.emplace_back(animatorRoot,"");
+  for(size_t i=0;i<queue.size()&&hierarchy.size()<2048;++i){
+    auto [node,prefix]=queue[i];
+    const int cc=Scalar<int>(Models::api.childCount,node);
+    for(int c=0;c<cc;++c){
+      void* idx[]={&c};
+      void* child=Call(Models::api.getChild,node,idx);
+      if(!Alive(child))continue;
+      std::string nm=String(Call(RuntimeShapes::api.name,child));
+      std::transform(nm.begin(),nm.end(),nm.begin(),[](unsigned char ch){return char(std::tolower(ch));});
+      std::string rel=prefix.empty()?std::move(nm):(prefix+"/"+nm);
+      hierarchy.emplace_back(child,rel);
+      queue.emplace_back(child,std::move(rel));
+    }
+  }
+  auto constraint=ReadConfigObject(data,native.collider.constraint);
+  auto colliderList=ReadConfigObject(constraint.Get(),native.collider.list);
+  RuntimeBones::BindMethods();
+  size_t attached=0;
+  for(const auto& def:defs){
+    void* trA=MatchColliderBone(hierarchy,def.bone);
+    if(!trA&&!def.fallbackA.empty())trA=MatchColliderBone(hierarchy,def.fallbackA);
+    if(!Alive(trA))continue;
+    const bool isSphere=(!def.twoBone&&def.shape==EiemControlProgram::ClothColliderDef::Shape::Sphere);
+    void* compType=isSphere?native.collider.sphereType.Get():native.collider.capsuleType.Get();
+    if(!compType)continue;
+    std::array<float,3> localPos{0.f,0.f,0.f};
+    std::array<float,4> localRot{0.f,0.f,0.f,1.f};
+    std::array<float,3> center=def.offset;
+    float radius=def.radius,endRadius=def.endRadius,span=def.span;
+    int32_t direction=def.direction;
+    bool alignedOnCenter=def.alignedOnCenter;
+    bool reverseDir=def.reverseDirection;
+    if(def.twoBone){
+      if(!RuntimeBones::methods.getWorldRotIcall||
+         (!RuntimeBones::methods.getWorldPosIcall&&!RuntimeGameBones::api.worldPosition))continue;
+      void* trB=MatchColliderBone(hierarchy,def.boneB);
+      if(!trB&&!def.fallbackB.empty())trB=MatchColliderBone(hierarchy,def.fallbackB);
+      if(!Alive(trB)||trB==trA)continue;
+      const auto pA=RuntimeBones::ReadWorldPos(trA,RuntimeGameBones::api.worldPosition);
+      const auto pB=RuntimeBones::ReadWorldPos(trB,RuntimeGameBones::api.worldPosition);
+      const auto qA=RuntimeBones::ReadWorldRot(trA,nullptr);
+      const std::array<float,3> wDiff{pB[0]-pA[0],pB[1]-pA[1],pB[2]-pA[2]};
+      const auto lDiff=RotateByInvQuat(qA,wDiff);
+      const float segLen=std::sqrt(lDiff[0]*lDiff[0]+lDiff[1]*lDiff[1]+lDiff[2]*lDiff[2]);
+      if(segLen<1e-4f)continue;
+      const float inv=1.f/segLen;
+      const float dx=lDiff[0]*inv,dy=lDiff[1]*inv,dz=lDiff[2]*inv;
+      const float t0=-def.extendA,t1=segLen+def.extendB;
+      const float effSpan=std::max(0.f,t1-t0);
+      const float mid=0.5f*(t0+t1);
+      localPos={dx*mid,dy*mid,dz*mid};
+      localRot=QuatFromToY(dx,dy,dz);
+      center={0.f,0.f,0.f};
+      span=effSpan;
+      direction=1;
+      alignedOnCenter=true;
+      reverseDir=false;
+    }else if(def.rotation[0]!=0.f||def.rotation[1]!=0.f||def.rotation[2]!=0.f){
+      localRot=EulerDegToQuat(def.rotation);
+    }
+    const std::string hostName="__EFF_GlobalClothCollider_"+def.id;
+    auto label=Ref::Make(il2cpp_string_new(hostName.c_str()),false);
+    auto colHost=Ref::Make(il2cpp_object_new(native.gameObject),false);
+    if(!label.Get()||!colHost.Get())continue;
+    void* ctorArgs[]={label.Get()};
+    Call(native.ctor,colHost.Get(),ctorArgs);
+    Active(colHost.Get(),0);
+    unsigned char keepWorld=0;
+    void* colTr=Call(Models::api.goTransform,colHost.Get());
+    void* pArgs[]={trA,&keepWorld};
+    Call(native.setParent,colTr,pArgs);
+    RuntimeBones::WriteLocalPosRot(colTr,localPos.data(),localRot.data());
+    void* addArgs[]={compType};
+    auto colComp=Ref::Make(Call(native.add,colHost.Get(),addArgs),false);
+    if(!Alive(colComp.Get())){
+      void* dArgs[]={colHost.Get()};
+      Call(RuntimeShapes::api.destroy,nullptr,dArgs);
+      continue;
+    }
+    if(isSphere){
+      const std::array<float,3> sz{radius,0.f,0.f};
+      Set(colComp.Get(),native.collider.sphereCenter,center);
+      Set(colComp.Get(),native.collider.sphereSize,sz);
+    }else{
+      const std::array<float,3> sz{radius,endRadius,span+radius+endRadius};
+      Set(colComp.Get(),native.collider.capsuleCenter,center);
+      Set(colComp.Get(),native.collider.capsuleSize,sz);
+      Set(colComp.Get(),native.collider.capsuleDir,direction);
+      Set(colComp.Get(),native.collider.capsuleReverse,uint8_t(reverseDir?1:0));
+      Set(colComp.Get(),native.collider.capsuleRadSep,uint8_t(std::fabs(radius-endRadius)>1e-5f?1:0));
+      Set(colComp.Get(),native.collider.capsuleAligned,uint8_t(alignedOnCenter?1:0));
+    }
+    if(native.collider.updateParams){
+      try { Call(native.collider.updateParams,colComp.Get()); } catch(...){}
+    }
+    Active(colHost.Get(),1);
+    void* listArgs[]={colComp.Get()};
+    Call(native.collider.listAdd,colliderList.Get(),listArgs);
+    binding.colliderHosts.push_back(Ref::Make(colHost.Get(),true));
+    ++attached;
+  }
+  if(attached>0){
+    const int32_t modeVal=(profile.rule->colliderMode==2)?native.collider.modeEdge:native.collider.modePoint;
+    Set(constraint.Get(),native.collider.mode,modeVal);
+  }
+  return attached;
+}
+
 void Start(Binding& binding,const Profile& profile) {
   using GameAnimationCloth::api;
   auto& native=RuntimeGlobalCloth::api;
@@ -646,23 +876,41 @@ void Start(Binding& binding,const Profile& profile) {
   }
   Set(data.Get(),native.type,int32_t(1));        // BoneCloth
   Set(data.Get(),native.connection,int32_t(0));  // Line
-  const bool useNormalMode=binding.forceNormalMode||RuntimeStage::IsAnimatorSpawned(animator);
-  Set(data.Get(),native.mode,int32_t(useNormalMode?0:10));       // Normal for spawned stand-ins / fallback actors, AnimatorLinkage for live rigs
+  const bool useNormalMode=binding.forceNormalMode||RuntimeStage::IsAnimatorSpawned(animator)||
+      binding.ownerKind==OwnerKind::Timeline||binding.ownerKind==OwnerKind::Performance;
+  Set(data.Get(),native.mode,int32_t(useNormalMode?0:10));       // Normal for stand-ins/timelines/performances, AnimatorLinkage for live rigs
   Set(data.Get(),native.rootRotation,0.f);
   const auto& settings=Settings(binding,profile);
   WriteSettings(data.Get(),settings);
-  // Enable native teleport reset, low-weight pose reset, and a safe max-distance
-  // clamp so open-world teleports, squad swaps, and skill blinks never stretch bones.
+  // Prevent AbilityLOD / AnimatorLOD / camera-culling from turning off secondary physics
+  // during combat skills, tight ultimate camera cuts, and Timeline-driven cutscenes.
+  constexpr int32_t kGlobalClothLodThreshold=999;
+  if(api.dataLod)Set(data.Get(),api.dataLod,kGlobalClothLodThreshold);
+  if(api.dataAbilityLod)Set(data.Get(),api.dataAbilityLod,kGlobalClothLodThreshold);
+  if(api.cullingSettings){
+    try {
+      void* culling=nullptr;
+      il2cpp_field_get_value(data.Get(),api.cullingSettings,&culling);
+      if(culling){
+        if(api.cameraCullingMode)Set(culling,api.cameraCullingMode,int32_t(0));
+        if(api.cameraCullingMethod)Set(culling,api.cameraCullingMethod,int32_t(0));
+        if(api.useDistanceCulling)Set(culling,api.useDistanceCulling,uint8_t(0));
+        if(api.distanceCullingLength)Set(culling,api.distanceCullingLength,0.f);
+      }
+    }catch(...){}
+  }
+  // Enable native teleport reset and a safe max-distance clamp so open-world teleports
+  // and squad swaps never stretch bones, while allowing fast combat dashes & ult turns.
   if(native.inertia.constraint&&native.inertia.teleportMode&&
      native.inertia.teleportDistance&&native.inertia.teleportRotation){
     try {
       auto inertiaObj=ReadConfigObject(data.Get(),native.inertia.constraint);
       Set(inertiaObj.Get(),native.inertia.teleportMode,native.inertia.teleportResetValue);
-      Set(inertiaObj.Get(),native.inertia.teleportDistance,0.5f);
-      Set(inertiaObj.Get(),native.inertia.teleportRotation,90.f);
+      Set(inertiaObj.Get(),native.inertia.teleportDistance,1.5f);
+      Set(inertiaObj.Get(),native.inertia.teleportRotation,135.f);
     }catch(...){}
   }
-  if(api.resetWhenWeightLow)Set(data.Get(),api.resetWhenWeightLow,uint8_t(1));
+  if(api.resetWhenWeightLow)Set(data.Get(),api.resetWhenWeightLow,uint8_t(0));
   if(!settings.maxDistance&&native.motionLimit.constraint&&
      native.motionLimit.enabled&&native.motionLimit.distance){
     try {
@@ -676,6 +924,15 @@ void Start(Binding& binding,const Profile& profile) {
   // The native team can build with zero blend. Enable bone output once
   // TeamManager confirms this instance owns the team.
   Set(data.Get(),native.blend,0.f);
+  size_t attachedColliders=0;
+  if(!profile.rule->colliders.empty()){
+    try {
+      void* animTr=Call(Models::api.goTransform,object);
+      attachedColliders=AttachNativeColliders(binding,profile,data.Get(),animTr);
+    }catch(const std::exception& error){
+      Log("[GLOBAL-CLOTH-GAP] rule=%s colliders=%s",profile.rule->id.c_str(),error.what());
+    }
+  }
 
   const auto name=EiemPhysicsComponentIdentity::Name("GlobalCloth","00000000000000000000000000000000");
   auto label=Ref::Make(il2cpp_string_new(name.c_str()),false);
@@ -694,20 +951,24 @@ void Start(Binding& binding,const Profile& profile) {
   auto component=binding.component.Get();
   Require(Alive(component),"native cloth AddComponent failed");
   GameAnimationCloth::RegisterGlobalClothComponent(component);
-  PhysicsRuntime::RegisterAuthoredComponent(component);
+  PhysicsRuntime::RegisterGlobalClothComponent(component);
   Call(native.disableAutoBuild,component);
   void* dataArgs[]={data.Get()};
   Call(native.setData,component,dataArgs);
   Require(Call(api.data,component)==data.Get(),"native cloth configuration readback differs");
+  if(api.lodProp)Set(component,api.lodProp,kGlobalClothLodThreshold);
+  if(api.abilityLodProp)Set(component,api.abilityLodProp,kGlobalClothLodThreshold);
   Call(native.initProperties,component);
   Active(host,1);
   Require(Scalar<unsigned char>(native.build,component),"native cloth BuildAndRun rejected the chain");
-  RegisterWithCharAnim(binding);
+  // Do NOT register GlobalCloth into CharacterAnimationComponent.m_boneCloths:
+  // combat skills & ultimates sweep m_boneCloths with SetClothSimulateWeight(0) to freeze
+  // capes/skirts, while GlobalCloth handles teleports natively via teleportMode=Reset.
   binding.settings=settings;
   binding.blend=0.f;
   InvalidateAnimationCloth(animator);
-  Log("[GLOBAL-CLOTH-BUILD] rule=%s animator=%p bones=%zu component=%p",
-      profile.rule->id.c_str(),animator,liveBones.size(),component);
+  Log("[GLOBAL-CLOTH-BUILD] rule=%s animator=%p bones=%zu colliders=%zu component=%p",
+      profile.rule->id.c_str(),animator,liveBones.size(),attachedColliders,component);
 }
 
 void RefreshProfiles(bool stageActive,bool customAnimActive,bool storyActive) {
@@ -1225,7 +1486,8 @@ bool Update(Binding& binding,const Profile* profile,int& buildsRemaining) {
     if(!process.Get()||!Scalar<unsigned char>(GameAnimationCloth::api.running,process.Get()))return true;
     auto team=Scalar<int>(api.team,process.Get());
     if(team<=0)return true;
-    if(!binding.forceNormalMode&&!RuntimeStage::IsAnimatorSpawned(animator)){
+    if(!binding.forceNormalMode&&!RuntimeStage::IsAnimatorSpawned(animator)&&
+       binding.ownerKind!=OwnerKind::Timeline&&binding.ownerKind!=OwnerKind::Performance){
       auto manager=Ref::Make(Call(api.teamManager),false);
       if(!manager.Get())return true;
       void* registry=nullptr;

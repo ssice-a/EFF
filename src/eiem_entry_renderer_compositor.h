@@ -64,6 +64,7 @@ struct NativeBaseline {
   Ref slot0Material;                 // Strong Ref to game's unwrapped slot-0 Material (heals dead pooled handles)
   Ref slot0Shader;                   // Weak Ref to slot0Material's Shader
   std::string slot0ShaderName;
+  std::string slot0BaseName;         // Stripped base material name for same-family runtime clone recognition
   bool externalMaterialOverride = false;
 
   Ref block;                         // Strong Ref to native slot-0 MaterialPropertyBlock (allocated lazily)
@@ -122,6 +123,8 @@ struct SurfaceLayer {
 struct MaterialAnimLayer {
   bool active = false;
   Ref expectedSourceMaterial;        // Unwrapped base material expected by Layer 2
+  Ref expectedSourceShader;          // Weak Ref to expectedSourceMaterial's Shader
+  std::string expectedSourceBaseName; // Stripped base name so same-shader runtime clones (Instance/Clone) keep Layer 2
   EiemRender::FloatPropList animFloats;
   EiemRender::VecPropList animVecs;
 
@@ -240,6 +243,7 @@ inline EnabledSetterFn originalSetEnabled = nullptr;
 inline EnabledGetterFn originalGetEnabled = nullptr;
 inline GlobalSetterFn  originalSetMaterial = nullptr;
 inline GlobalSetterFn  originalSetMaterialArray = nullptr;
+inline SlotSetterFn    originalSetMaterialArrayLen = nullptr;
 inline SlotSetterFn    originalSetSlot = nullptr;
 inline GlobalSetterFn  originalSetGlobal = nullptr;
 inline SlotSetterFn    originalGetSlot = nullptr;
@@ -482,11 +486,51 @@ inline void CaptureShaderInfo(void* mat, Ref& outShader, std::string& outName) n
   } catch (...) {}
 }
 
+inline std::string StripMaterialInstanceSuffix(std::string_view name) {
+  while (!name.empty()) {
+    if (name.size() >= 11 && name.substr(name.size() - 11) == " (Instance)") {
+      name.remove_suffix(11);
+    } else if (name.size() >= 10 && name.substr(name.size() - 10) == "(Instance)") {
+      name.remove_suffix(10);
+    } else if (name.size() >= 8 && name.substr(name.size() - 8) == " (Clone)") {
+      name.remove_suffix(8);
+    } else if (name.size() >= 7 && name.substr(name.size() - 7) == "(Clone)") {
+      name.remove_suffix(7);
+    } else {
+      break;
+    }
+  }
+  return std::string(name);
+}
+
+inline bool MatchesMaterialFamily(void* candidate, void* expectedMat,
+                                  void* expectedShader, const std::string& expectedBaseName) noexcept {
+  if (!UnityApi::Alive(candidate)) return false;
+  if (expectedMat && candidate == expectedMat) return true;
+  if (!UnityApi::matShaderGet) return false;
+  try {
+    void* candSh = Call(UnityApi::matShaderGet, candidate);
+    void* refSh = UnityApi::Alive(expectedShader)
+                      ? expectedShader
+                      : (UnityApi::Alive(expectedMat) ? Call(UnityApi::matShaderGet, expectedMat) : nullptr);
+    if (!UnityApi::Alive(candSh) || !UnityApi::Alive(refSh) || candSh != refSh) return false;
+    const std::string candBase = StripMaterialInstanceSuffix(UnityApi::Name(candidate));
+    if (candBase.empty()) return false;
+    const std::string refBase = !expectedBaseName.empty()
+                                    ? expectedBaseName
+                                    : (UnityApi::Alive(expectedMat) ? StripMaterialInstanceSuffix(UnityApi::Name(expectedMat)) : std::string{});
+    return !refBase.empty() && candBase == refBase;
+  } catch (...) {
+    return false;
+  }
+}
+
 inline void CaptureNativeSlot0(RendererRecord& rec, void* mat) noexcept {
   if (!UnityApi::Alive(mat)) return;
   if (rec.native.slot0Material.Get() == mat) return;
   rec.native.slot0Material = Ref::Make(mat, false);
   CaptureShaderInfo(mat, rec.native.slot0Shader, rec.native.slot0ShaderName);
+  try { rec.native.slot0BaseName = StripMaterialInstanceSuffix(UnityApi::Name(mat)); } catch (...) { rec.native.slot0BaseName.clear(); }
 }
 
 // Write a VecPropOverride onto a MaterialPropertyBlock, cleanly handling Color (sRGB->linear)
@@ -1308,6 +1352,56 @@ inline bool HasExternalMaterialOverride(void* r) noexcept {
   return rec && rec->native.externalMaterialOverride;
 }
 
+inline void* CurrentLayer2BaseMaterial(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->layer2.active) return nullptr;
+  void* mat = rec->layer2.expectedSourceMaterial.Get();
+  return UnityApi::Alive(mat) ? mat : nullptr;
+}
+
+inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  if (!rec || !rec->native.externalMaterialOverride || !UnityApi::Alive(r) || !UnityApi::rendererSharedMaterial)
+    return false;
+  try {
+    void* cur = UnityApi::GetSharedMaterial(r);
+    if (!UnityApi::Alive(cur) || cur == rec->hw.clonedMaterial.Get()) return false;
+    bool matched = false;
+    if (rec->layer0.switchMaterial.Get()) {
+      matched = (cur == rec->layer0.switchMaterial.Get() ||
+                 cur == rec->layer0.originalMaterial.Get() ||
+                 MatchesMaterialFamily(cur, rec->layer0.originalMaterial.Get(),
+                                       rec->native.slot0Shader.Get(), rec->native.slot0BaseName));
+    } else if (rec->layer2.active) {
+      matched = MatchesMaterialFamily(cur, rec->layer2.expectedSourceMaterial.Get(),
+                                      rec->layer2.expectedSourceShader.Get(), rec->layer2.expectedSourceBaseName);
+    } else if (rec->layer1.active) {
+      matched = MatchesMaterialFamily(cur, rec->native.slot0Material.Get(),
+                                      rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
+    }
+    if (!matched) return false;
+    rec->native.externalMaterialOverride = false;
+    if (cur != rec->layer0.switchMaterial.Get()) {
+      CaptureNativeSlot0(*rec, cur);
+      if (rec->layer2.active && cur != rec->layer2.expectedSourceMaterial.Get()) {
+        rec->layer2.expectedSourceMaterial = Ref::Make(cur, false);
+        std::string unused;
+        CaptureShaderInfo(cur, rec->layer2.expectedSourceShader, unused);
+        rec->layer2.expectedSourceBaseName = StripMaterialInstanceSuffix(UnityApi::Name(cur));
+      }
+      if (rec->layer0.originalMaterial.Get() && cur != rec->layer0.originalMaterial.Get()) {
+        rec->layer0.originalMaterial = Ref::Make(cur, false);
+      }
+    }
+    rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
+                  EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
+    FlushRecord(*rec);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 inline bool HasInstalledBlock(void* r) noexcept {
   auto* rec = FindRecord(r);
   return rec && rec->hw.blockInstalled;
@@ -1472,8 +1566,28 @@ inline void SetMaterialAnimLayer(void* r, const MaterialAnimLayer& layer) {
   const bool wasActive = rec.layer2.active;
   const bool pureBlockAnim = wasActive && !hadDissolve && !nowDissolve && !rec.hw.layer2PropSetShrank &&
                              !rec.hw.usingPooledClone && !rec.hw.clonedMaterial.Get() && !rec.layer1.HasCloneNeed();
+  Ref prevAdoptedMat = rec.layer2.expectedSourceMaterial;
+  Ref prevAdoptedShader = rec.layer2.expectedSourceShader;
+  std::string prevAdoptedBase = rec.layer2.expectedSourceBaseName;
   rec.layer2 = layer;
   rec.layer2.active = true;
+  if (UnityApi::Alive(prevAdoptedMat.Get()) &&
+      prevAdoptedMat.Get() != rec.layer2.expectedSourceMaterial.Get() &&
+      MatchesMaterialFamily(prevAdoptedMat.Get(), rec.layer2.expectedSourceMaterial.Get(),
+                            nullptr, std::string{})) {
+    rec.layer2.expectedSourceMaterial = std::move(prevAdoptedMat);
+    rec.layer2.expectedSourceShader = std::move(prevAdoptedShader);
+    rec.layer2.expectedSourceBaseName = std::move(prevAdoptedBase);
+  } else if (void* expMat = rec.layer2.expectedSourceMaterial.Get(); UnityApi::Alive(expMat)) {
+    if (expMat == prevAdoptedMat.Get() && UnityApi::Alive(prevAdoptedShader.Get()) && !prevAdoptedBase.empty()) {
+      rec.layer2.expectedSourceShader = std::move(prevAdoptedShader);
+      rec.layer2.expectedSourceBaseName = std::move(prevAdoptedBase);
+    } else {
+      std::string unused;
+      CaptureShaderInfo(expMat, rec.layer2.expectedSourceShader, unused);
+      try { rec.layer2.expectedSourceBaseName = StripMaterialInstanceSuffix(UnityApi::Name(expMat)); } catch (...) {}
+    }
+  }
   if (UnityApi::Alive(rec.layer2.expectedSourceMaterial.Get()) && !rec.native.slot0Material.Get()) {
     CaptureNativeSlot0(rec, rec.layer2.expectedSourceMaterial.Get());
   }
@@ -2117,22 +2231,23 @@ inline bool HookGetEnabled(void* r) {
   return originalGetEnabled(r);
 }
 
-// 3. Renderer::SetMaterial & SetMaterialArray
-inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
+// 3. Renderer::SetMaterial & SetMaterialArray (1-arg and 2-arg List<Material> overloads)
+template<typename CallOriginal>
+inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
   if ((internalWriteMask & WriteMat) || !UnityApi::OnMainThreadFast()) {
-    original(r, arg);
+    callOriginal();
     return;
   }
   const bool hasTracked = activeMatCount.load(std::memory_order_relaxed) != 0 ||
                           activePerDrawCount.load(std::memory_order_relaxed) != 0;
   const bool watch = watchMaterialChanges.load(std::memory_order_relaxed);
   if (!hasTracked && !watch) {
-    original(r, arg);
+    callOriginal();
     return;
   }
   RendererRecord* rec = hasTracked ? FindRecord(r) : nullptr;
   if (!rec) {
-    original(r, arg);
+    callOriginal();
     if (watch) RuntimeCharacterSurface::OnMaterialsChanged(r);
     return;
   }
@@ -2145,7 +2260,7 @@ inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
   }
   {
     WriteScope ws(WriteMat);
-    original(r, arg);
+    callOriginal();
   }
   try {
     rec = FindRecord(r);
@@ -2164,20 +2279,29 @@ inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
           rec->hw.cloneHasDirectPropWrites = false;
         }
         const bool isSwitchMat = rec->layer0.switchMaterial.Get() && cur == rec->layer0.switchMaterial.Get();
-        const bool isOrigMat = rec->layer0.originalMaterial.Get() && cur == rec->layer0.originalMaterial.Get();
-        const bool isExpectedL2 = rec->layer2.expectedSourceMaterial.Get() && cur == rec->layer2.expectedSourceMaterial.Get();
-        const bool hasNativeBase = UnityApi::Alive(rec->native.slot0Material.Get());
-        const bool isNativeBase = hasNativeBase && cur == rec->native.slot0Material.Get();
+        const bool hasOrigMat = rec->layer0.originalMaterial.Get() || !rec->native.slot0BaseName.empty();
+        const bool isOrigMat = hasOrigMat &&
+                               MatchesMaterialFamily(cur, rec->layer0.originalMaterial.Get(),
+                                                     rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
+        const bool hasExpectedL2 = rec->layer2.expectedSourceMaterial.Get() || !rec->layer2.expectedSourceBaseName.empty();
+        const bool isExpectedL2 = hasExpectedL2 &&
+                                  MatchesMaterialFamily(cur, rec->layer2.expectedSourceMaterial.Get(),
+                                                        rec->layer2.expectedSourceShader.Get(),
+                                                        rec->layer2.expectedSourceBaseName);
+        const bool hasNativeBase = UnityApi::Alive(rec->native.slot0Material.Get()) || !rec->native.slot0BaseName.empty();
+        const bool isNativeBase = hasNativeBase &&
+                                  MatchesMaterialFamily(cur, rec->native.slot0Material.Get(),
+                                                        rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
         bool extOverride = false;
         // Yield immediately whenever the game swaps slot 0 to a transient combat/skill VFX
-        // material (e.g. MeshMaterialController._ReplaceSharedMaterial) — across Layer 0,
-        // Layer 1 AND Layer 2 — so we never clone/re-shader live skill VFX materials!
+        // material (different shader or unrelated material), while seamlessly adopting
+        // same-shader runtime clones (e.g. "<Name> (Instance)" / "<Name>(Clone)" after dash).
         if (!rec->helperInitDetached) {
           if (!UnityApi::Alive(cur)) {
             extOverride = true;
           } else if (rec->layer0.switchMaterial.Get()) {
             if (!isSwitchMat && !isOrigMat) extOverride = true;
-          } else if (rec->layer2.active && rec->layer2.expectedSourceMaterial.Get() && !isExpectedL2) {
+          } else if (rec->layer2.active && hasExpectedL2 && !isExpectedL2) {
             extOverride = true;
           } else if (rec->layer1.active && hasNativeBase && !isNativeBase) {
             extOverride = true;
@@ -2186,6 +2310,15 @@ inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
         rec->native.externalMaterialOverride = extOverride;
         if (!isSwitchMat && !extOverride && UnityApi::Alive(cur)) {
           CaptureNativeSlot0(*rec, cur);
+          if (rec->layer2.active && isExpectedL2 && cur != rec->layer2.expectedSourceMaterial.Get()) {
+            rec->layer2.expectedSourceMaterial = Ref::Make(cur, false);
+            std::string unused;
+            CaptureShaderInfo(cur, rec->layer2.expectedSourceShader, unused);
+            try { rec->layer2.expectedSourceBaseName = StripMaterialInstanceSuffix(UnityApi::Name(cur)); } catch (...) {}
+          }
+          if (rec->layer0.originalMaterial.Get() && isOrigMat && cur != rec->layer0.originalMaterial.Get()) {
+            rec->layer0.originalMaterial = Ref::Make(cur, false);
+          }
         }
         if (extOverride && rec->layer2.hasDissolve) {
           RuntimeMaterials::OnExternalSlotReplaced(r);
@@ -2206,11 +2339,15 @@ inline void HandleSetMaterials(void* r, void* arg, GlobalSetterFn original) {
 }
 
 inline void HookSetMaterial(void* r, void* mat) {
-  HandleSetMaterials(r, mat, originalSetMaterial);
+  HandleSetMaterialsImpl(r, [&] { originalSetMaterial(r, mat); });
 }
 
 inline void HookSetMaterialArray(void* r, void* mats) {
-  HandleSetMaterials(r, mats, originalSetMaterialArray);
+  HandleSetMaterialsImpl(r, [&] { originalSetMaterialArray(r, mats); });
+}
+
+inline void HookSetMaterialArrayLen(void* r, void* mats, int len) {
+  HandleSetMaterialsImpl(r, [&] { originalSetMaterialArrayLen(r, mats, len); });
 }
 
 // 4. Renderer::Internal_SetPropertyBlockMaterialIndex(block, slot)
@@ -2338,11 +2475,15 @@ void Install(void** assemblies, size_t count) noexcept {
     }
     auto setMat = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::SetMaterial(UnityEngine.Material)");
     auto setArr = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])");
+    auto setArrLen = UnityApi::ResolveIcall<void*>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[],System.Int32)");
     if (setMat && !installed.count(setMat)) {
       Entry::InstallAddress(setMat, "Renderer.SetMaterial", (void*)HookSetMaterial, (void**)&originalSetMaterial);
     }
     if (setArr && !installed.count(setArr)) {
       Entry::InstallAddress(setArr, "Renderer.SetMaterialArray", (void*)HookSetMaterialArray, (void**)&originalSetMaterialArray);
+    }
+    if (setArrLen && !installed.count(setArrLen)) {
+      Entry::InstallAddress(setArrLen, "Renderer.SetMaterialArrayLen", (void*)HookSetMaterialArrayLen, (void**)&originalSetMaterialArrayLen);
     }
     materialHooksEnabled = (originalSetMaterial != nullptr);
   } catch (const std::exception& e) {

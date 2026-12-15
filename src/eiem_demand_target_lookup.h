@@ -152,7 +152,8 @@ public:
  static bool GameBundleSourceKey(std::string_view key){
   // Engine built-ins are resolved by Unity, not a CAB in the game's native
   // dependency closure; they cannot own an authored assets/packages target.
-  return key!="unity default resources"&&key!="unity_builtin_extra";
+  if(const auto slash=key.find_last_of("/\\");slash!=key.npos)key.remove_prefix(slash+1);
+  return key!="unity default resources"&&key!="unity_builtin_extra"&&key!="unity editor resources";
  }
  static bool GameBundleSource(const std::string& cab){
   return GameBundleSourceKey(SerializedAssetCabKey(cab));

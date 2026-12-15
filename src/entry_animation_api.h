@@ -15,6 +15,8 @@ void ClearStageLocks() noexcept;
 void SetHasModPhysicsGroups(bool value) noexcept;
 void RegisterAuthoredComponent(void* component) noexcept;
 void UnregisterAuthoredComponent(void* component) noexcept;
+void RegisterGlobalClothComponent(void* component) noexcept;
+void UnregisterGlobalClothComponent(void* component) noexcept;
 void PruneExpired() noexcept;
 }
 

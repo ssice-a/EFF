@@ -201,6 +201,27 @@ struct ClothInertia {
     return world==other.world&&local==other.local&&worldSmoothing==other.worldSmoothing;
   }
 };
+struct ClothColliderDef {
+  enum class Shape { Capsule, Sphere } shape=Shape::Capsule;
+  std::string id;
+  bool twoBone=false;
+  std::string bone,fallbackA,boneB,fallbackB;
+  float radius=0.04f,endRadius=0.04f,span=0.f;
+  float extendA=0.f,extendB=0.f;
+  int32_t direction=1; // 0=X, 1=Y, 2=Z
+  bool reverseDirection=false;
+  bool alignedOnCenter=true;
+  std::array<float,3> offset{0.f,0.f,0.f};
+  std::array<float,3> rotation{0.f,0.f,0.f};
+  bool operator==(const ClothColliderDef& o) const {
+    return shape==o.shape&&id==o.id&&twoBone==o.twoBone&&
+           bone==o.bone&&fallbackA==o.fallbackA&&boneB==o.boneB&&fallbackB==o.fallbackB&&
+           radius==o.radius&&endRadius==o.endRadius&&span==o.span&&
+           extendA==o.extendA&&extendB==o.extendB&&direction==o.direction&&
+           reverseDirection==o.reverseDirection&&alignedOnCenter==o.alignedOnCenter&&
+           offset==o.offset&&rotation==o.rotation;
+  }
+};
 struct ClothProfile {
   float gravity=0,damping=.15f,animationPoseRatio=1;
   std::optional<float> angleRestoration;
@@ -218,6 +239,8 @@ struct ClothProfileInputs {
   Expr angleLimit,angleLimitStiffness;
   Expr worldInertia,localInertia,worldInertiaSmoothing,previewWorldInertia;
   Expr maxDistance,previewMaxDistance;
+  std::vector<std::string> colliderRefs;
+  int32_t colliderMode=1; // 1=Point, 2=Edge
   bool HasPreviewOverrides() const {return previewWorldInertia||previewMaxDistance;}
   ClothProfile Evaluate(const EiemVariables& values,bool preview=false) const {
     const auto read=[&](const Expr& expr,double maximum,const char* field){
@@ -248,6 +271,8 @@ struct GlobalCloth {
   std::string id;
   bool usesRuntimeVars=false;
   bool requiresCustomAnimation=false;
+  std::vector<ClothColliderDef> colliders;
+  int32_t colliderMode=1;
 };
 struct FaceRule {
   enum class Kind { Control, Expression } kind=Kind::Control;
@@ -326,8 +351,10 @@ inline constexpr std::array<const char*,13> GlobalBoneInputs{
 struct ColliderCapsuleDef {
   std::string id;
   std::string group;
+  bool singleBone=false;
   std::string boneA,fallbackA,boneB,fallbackB;
   EiemChainPose::CapsuleSpec spec;
+  ClothColliderDef nativeDef;
 };
 struct ChainDriverDef {
   std::string id;
@@ -1287,7 +1314,8 @@ EIEM_CP_LINKAGE ClothProfileInputs ReadClothProfile(const RuleFields& fields,con
     Check(row.first=="gravity"||row.first=="damping"||row.first=="animation_pose_ratio"||row.first=="angle_restoration"||
           row.first=="angle_limit"||row.first=="angle_limit_stiffness"||
           row.first=="world_inertia"||row.first=="local_inertia"||row.first=="world_inertia_smoothing"||
-          row.first=="preview_world_inertia"||row.first=="max_distance"||row.first=="preview_max_distance",
+          row.first=="preview_world_inertia"||row.first=="max_distance"||row.first=="preview_max_distance"||
+          row.first=="colliders"||row.first=="collider_mode",
           "unknown ClothProfile field: "+row.first);
   const bool hasLimit=fields.count("angle_limit")!=0;
   Check(hasLimit||!fields.count("angle_limit_stiffness"),"angle_limit_stiffness requires angle_limit");
@@ -1295,11 +1323,24 @@ EIEM_CP_LINKAGE ClothProfileInputs ReadClothProfile(const RuleFields& fields,con
     return Expression(Field(fields,field,fallback),declared,id+"."+field,scriptVersion>=2);
   };
   const auto optional=[&](const char* field){return fields.count(field)?read(field,""):Expr{};};
+  std::vector<std::string> colliderRefs;
+  if(fields.count("colliders")&&!Trim(fields.at("colliders")).empty()){
+    colliderRefs=EiemControlRenderRules::List(fields.at("colliders"));
+  }
+  int32_t colliderMode=1;
+  if(fields.count("collider_mode")&&!Trim(fields.at("collider_mode")).empty()){
+    std::string mode=Trim(fields.at("collider_mode"));
+    std::transform(mode.begin(),mode.end(),mode.begin(),[](unsigned char c){return char(std::tolower(c));});
+    if(mode=="point")colliderMode=1;
+    else if(mode=="edge")colliderMode=2;
+    else Check(false,"ClothProfile collider_mode must be point or edge: "+mode);
+  }
   return {read("gravity","0"),read("damping","0.15"),read("animation_pose_ratio","1"),
           optional("angle_restoration"),optional("angle_limit"),
           hasLimit?read("angle_limit_stiffness","0.5"):Expr{},
           optional("world_inertia"),optional("local_inertia"),optional("world_inertia_smoothing"),
-          optional("preview_world_inertia"),optional("max_distance"),optional("preview_max_distance")};
+          optional("preview_world_inertia"),optional("max_distance"),optional("preview_max_distance"),
+          std::move(colliderRefs),colliderMode};
 }
 inline EiemAuthorBoneAnimation::Axis UnitBoneAxis(EiemAuthorBoneAnimation::Axis axis){
   const double length=std::hypot(double(axis[0]),double(axis[1]),double(axis[2]));
@@ -1617,6 +1658,7 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
         const auto tok=lowerToken(raw);
         if(tok=="none"||tok=="off")continue;
         if(p.colliders.count(raw)){
+          Check(!p.colliders.at(raw).singleBone,"chain.colliders requires two-bone Collider (bone_a + bone_b): "+raw);
           if(uniq.insert(raw).second){
             Check(cfg.colliderIds.size()<EiemChainPose::kMaxCapsules,"chain.colliders exceeds maximum capsule count");
             cfg.colliderIds.push_back(raw);
@@ -1625,6 +1667,7 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
         }
         bool matchedGroup=false;
         for(const auto& [cid,cdef]:p.colliders){
+          if(cdef.singleBone)continue;
           if(tok=="all"||(!cdef.group.empty()&&cdef.group==tok)){
             matchedGroup=true;
             if(uniq.insert(cid).second){
@@ -2318,10 +2361,41 @@ EIEM_CP_LINKAGE void AddRule(Program& p,const std::string& id,const RuleFields& 
           usesRuntimeVars=true;
       });
       const bool reqCustom=condExpr&&GlobalBonePoseRule::ConditionRequiresCustomAnim(condExpr.get());
+      std::vector<ClothColliderDef> resolvedColliders;
+      if(!profile->second.colliderRefs.empty()){
+        std::set<std::string> uniqCol;
+        auto pushCollider=[&](const std::string& cid,const ColliderCapsuleDef& cdef){
+          if(uniqCol.insert(cid).second){
+            Check(resolvedColliders.size()<32,"ClothProfile colliders exceeds maximum count (32)");
+            resolvedColliders.push_back(cdef.nativeDef);
+          }
+        };
+        for(const auto& raw:profile->second.colliderRefs){
+          std::string tok=Trim(raw);
+          std::transform(tok.begin(),tok.end(),tok.begin(),[](unsigned char c){return char(std::tolower(c));});
+          if(tok.empty()||tok=="none"||tok=="off")continue;
+          if(auto direct=p.colliders.find(raw);direct!=p.colliders.end()){
+            pushCollider(direct->first,direct->second);
+            continue;
+          }
+          if(auto prefixed=p.colliders.find("Collider"+raw);prefixed!=p.colliders.end()){
+            pushCollider(prefixed->first,prefixed->second);
+            continue;
+          }
+          bool matched=false;
+          for(const auto& [cid,cdef]:p.colliders){
+            if(tok=="all"||(!cdef.group.empty()&&cdef.group==tok)){
+              matched=true;
+              pushCollider(cid,cdef);
+            }
+          }
+          Check(matched,"ClothProfile colliders references undeclared Collider or group: "+raw);
+        }
+      }
       p.globalCloths.push_back({profile->second,
         std::move(condExpr),Expression(blend,defaults,id,p.scriptVersion>=2),
         {paths.begin(),paths.end()},EiemControlRenderRules::Priority(Field(fields,"priority","0")),id,
-        usesRuntimeVars,reqCustom});
+        usesRuntimeVars,reqCustom,std::move(resolvedColliders),profile->second.colliderMode});
       return;
     }
     if(on=="part.visibility.changed"){
@@ -2607,51 +2681,128 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     return s;
   };
   for(const auto& section:sections)if(Starts(section.id,"Collider"))try{
-    Check(p.scriptVersion>=3&&section.id.size()>8,"Collider requires script_version=3 and a named section");
+    Check(section.id.size()>8,"Collider requires a named section");
     Check(p.colliders.size()<128,"too many Collider sections");
     const auto& fields=section.values;
+    const bool hasSingleBone=fields.count("bone")!=0;
+    const bool hasTwoBone=fields.count("bone_a")!=0||fields.count("bone_b")!=0;
+    Check(hasSingleBone!=hasTwoBone,"Collider requires either bone (native cloth collider) or bone_a + bone_b");
+    if(hasTwoBone&&!hasSingleBone)Check(p.scriptVersion>=3||!clothProfiles.empty(),"two-bone Collider requires script_version=3 or a ClothProfile");
     for(const auto& [name,value]:fields)
-      Check(name=="group"||name=="bone_a"||name=="fallback_a"||name=="bone_b"||name=="fallback_b"||
+      Check(name=="group"||name=="bone"||name=="shape"||name=="radius"||
+            name=="end_radius"||name=="endRadius"||name=="endradius"||
+            name=="span"||name=="aligned_on_center"||name=="alignedOnCenter"||name=="alignedoncenter"||
+            name=="direction"||name=="reverse"||name=="reverseDirection"||name=="reversedirection"||
+            name=="offset"||name=="rotation"||
+            name=="bone_a"||name=="fallback_a"||name=="bone_b"||name=="fallback_b"||
             name=="extend_a"||name=="extend_b"||name=="radius_a"||name=="radius_b"||
             name=="scale_bias"||name=="lever_slope"||name=="outward_guard",
             "unknown Collider field: "+name);
-    Check(fields.count("bone_a")&&fields.count("bone_b"),"Collider requires bone_a and bone_b");
     ColliderCapsuleDef def;
     def.id=section.id;
+    def.singleBone=hasSingleBone;
     if(fields.count("group")&&!Trim(fields.at("group")).empty()){
       def.group=Trim(fields.at("group"));
       std::transform(def.group.begin(),def.group.end(),def.group.begin(),[](unsigned char c){return char(std::tolower(c));});
     }
-    def.boneA=normBonePatSection(fields.at("bone_a"));
-    if(fields.count("fallback_a")&&!Trim(fields.at("fallback_a")).empty())def.fallbackA=normBonePatSection(fields.at("fallback_a"));
-    def.boneB=normBonePatSection(fields.at("bone_b"));
-    if(fields.count("fallback_b")&&!Trim(fields.at("fallback_b")).empty())def.fallbackB=normBonePatSection(fields.at("fallback_b"));
-    if(fields.count("extend_a"))def.spec.extendA=float(Number(fields.at("extend_a")));
-    if(fields.count("extend_b"))def.spec.extendB=float(Number(fields.at("extend_b")));
-    if(fields.count("radius_a")){
-      const double r=Number(fields.at("radius_a"));
-      Check(r>=0.0&&r<=2.0,"Collider radius_a must be in [0, 2]");
-      def.spec.radiusA=float(r);
-    }
-    if(fields.count("radius_b")){
-      const double r=Number(fields.at("radius_b"));
-      Check(r>=0.0&&r<=2.0,"Collider radius_b must be in [0, 2]");
-      def.spec.radiusB=float(r);
-    }
-    if(fields.count("scale_bias")){
-      const double sb=Number(fields.at("scale_bias"));
-      Check(sb>=0.0&&sb<=1.0,"Collider scale_bias must be in [0, 1]");
-      def.spec.scaleBias=float(sb);
-    }
-    if(fields.count("lever_slope")){
-      const double ls=Number(fields.at("lever_slope"));
-      Check(ls>=0.05&&ls<=2.0,"Collider lever_slope must be in [0.05, 2]");
-      def.spec.leverSlope=float(ls);
-    }
-    if(fields.count("outward_guard")){
-      const double og=Number(fields.at("outward_guard"));
-      Check(og>=0.0&&og<=2.0,"Collider outward_guard must be in [0, 2]");
-      def.spec.outwardGuard=float(og);
+    if(hasSingleBone){
+      def.boneA=normBonePatSection(fields.at("bone"));
+      def.nativeDef.id=def.id;
+      def.nativeDef.twoBone=false;
+      def.nativeDef.bone=def.boneA;
+      if(fields.count("fallback_a")&&!Trim(fields.at("fallback_a")).empty())def.nativeDef.fallbackA=normBonePatSection(fields.at("fallback_a"));
+      if(fields.count("shape")&&!Trim(fields.at("shape")).empty()){
+        std::string sh=Trim(fields.at("shape"));
+        std::transform(sh.begin(),sh.end(),sh.begin(),[](unsigned char c){return char(std::tolower(c));});
+        if(sh=="capsule")def.nativeDef.shape=ClothColliderDef::Shape::Capsule;
+        else if(sh=="sphere")def.nativeDef.shape=ClothColliderDef::Shape::Sphere;
+        else Check(false,"Collider shape must be CAPSULE or SPHERE: "+sh);
+      }
+      if(fields.count("radius")){
+        const double r=Number(fields.at("radius"));
+        Check(r>=0.001&&r<=2.0,"Collider radius must be in [0.001, 2]");
+        def.nativeDef.radius=float(r);
+      }
+      def.nativeDef.endRadius=def.nativeDef.radius;
+      const std::string* endRadVal=nullptr;
+      if(fields.count("end_radius"))endRadVal=&fields.at("end_radius");
+      else if(fields.count("endRadius"))endRadVal=&fields.at("endRadius");
+      else if(fields.count("endradius"))endRadVal=&fields.at("endradius");
+      if(endRadVal){
+        const double r=Number(*endRadVal);
+        Check(r>=0.001&&r<=2.0,"Collider end_radius must be in [0.001, 2]");
+        def.nativeDef.endRadius=float(r);
+      }
+      if(fields.count("span")){
+        const double s=Number(fields.at("span"));
+        Check(s>=0.0&&s<=5.0,"Collider span must be in [0, 5]");
+        def.nativeDef.span=float(s);
+      }
+      const std::string* alignedVal=nullptr;
+      if(fields.count("aligned_on_center"))alignedVal=&fields.at("aligned_on_center");
+      else if(fields.count("alignedOnCenter"))alignedVal=&fields.at("alignedOnCenter");
+      else if(fields.count("alignedoncenter"))alignedVal=&fields.at("alignedoncenter");
+      if(alignedVal)def.nativeDef.alignedOnCenter=Boolean(*alignedVal);
+      if(fields.count("direction")&&!Trim(fields.at("direction")).empty()){
+        std::string dir=Trim(fields.at("direction"));
+        std::transform(dir.begin(),dir.end(),dir.begin(),[](unsigned char c){return char(std::tolower(c));});
+        if(dir=="x"||dir=="0")def.nativeDef.direction=0;
+        else if(dir=="y"||dir=="1")def.nativeDef.direction=1;
+        else if(dir=="z"||dir=="2")def.nativeDef.direction=2;
+        else Check(false,"Collider direction must be x, y, or z: "+dir);
+      }
+      const std::string* revVal=nullptr;
+      if(fields.count("reverse"))revVal=&fields.at("reverse");
+      else if(fields.count("reverseDirection"))revVal=&fields.at("reverseDirection");
+      else if(fields.count("reversedirection"))revVal=&fields.at("reversedirection");
+      if(revVal)def.nativeDef.reverseDirection=Boolean(*revVal);
+      if(fields.count("offset"))def.nativeDef.offset=EiemControlRenderRules::Vector<3>(fields.at("offset"));
+      if(fields.count("rotation"))def.nativeDef.rotation=EiemControlRenderRules::Vector<3>(fields.at("rotation"));
+    }else{
+      Check(fields.count("bone_a")&&fields.count("bone_b"),"Collider requires bone_a and bone_b");
+      def.boneA=normBonePatSection(fields.at("bone_a"));
+      if(fields.count("fallback_a")&&!Trim(fields.at("fallback_a")).empty())def.fallbackA=normBonePatSection(fields.at("fallback_a"));
+      def.boneB=normBonePatSection(fields.at("bone_b"));
+      if(fields.count("fallback_b")&&!Trim(fields.at("fallback_b")).empty())def.fallbackB=normBonePatSection(fields.at("fallback_b"));
+      if(fields.count("extend_a"))def.spec.extendA=float(Number(fields.at("extend_a")));
+      if(fields.count("extend_b"))def.spec.extendB=float(Number(fields.at("extend_b")));
+      if(fields.count("radius_a")){
+        const double r=Number(fields.at("radius_a"));
+        Check(r>=0.0&&r<=2.0,"Collider radius_a must be in [0, 2]");
+        def.spec.radiusA=float(r);
+      }
+      if(fields.count("radius_b")){
+        const double r=Number(fields.at("radius_b"));
+        Check(r>=0.0&&r<=2.0,"Collider radius_b must be in [0, 2]");
+        def.spec.radiusB=float(r);
+      }
+      if(fields.count("scale_bias")){
+        const double sb=Number(fields.at("scale_bias"));
+        Check(sb>=0.0&&sb<=1.0,"Collider scale_bias must be in [0, 1]");
+        def.spec.scaleBias=float(sb);
+      }
+      if(fields.count("lever_slope")){
+        const double ls=Number(fields.at("lever_slope"));
+        Check(ls>=0.05&&ls<=2.0,"Collider lever_slope must be in [0.05, 2]");
+        def.spec.leverSlope=float(ls);
+      }
+      if(fields.count("outward_guard")){
+        const double og=Number(fields.at("outward_guard"));
+        Check(og>=0.0&&og<=2.0,"Collider outward_guard must be in [0, 2]");
+        def.spec.outwardGuard=float(og);
+      }
+      def.nativeDef.id=def.id;
+      def.nativeDef.shape=ClothColliderDef::Shape::Capsule;
+      def.nativeDef.twoBone=true;
+      def.nativeDef.bone=def.boneA;
+      def.nativeDef.fallbackA=def.fallbackA;
+      def.nativeDef.boneB=def.boneB;
+      def.nativeDef.fallbackB=def.fallbackB;
+      def.nativeDef.radius=std::max(0.001f,def.spec.radiusA);
+      def.nativeDef.endRadius=std::max(0.001f,def.spec.radiusB);
+      def.nativeDef.extendA=def.spec.extendA;
+      def.nativeDef.extendB=def.spec.extendB;
+      def.nativeDef.alignedOnCenter=true;
     }
     Check(p.colliders.emplace(def.id,std::move(def)).second,"duplicate Collider section: "+section.id);
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}

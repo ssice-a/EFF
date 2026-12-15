@@ -127,6 +127,10 @@ void SubmitLayer2(Bound& b, Samples samples) {
     b.lastValues.clear();
     return;
   }
+  if (void* adopted = RendererCompositor::CurrentLayer2BaseMaterial(r);
+      UnityApi::Alive(adopted) && adopted != b.sourceMaterial.Get()) {
+    b.sourceMaterial = Ref::Make(adopted, false);
+  }
   RendererCompositor::MaterialAnimLayer l2;
   l2.expectedSourceMaterial = b.sourceMaterial;
 
@@ -882,7 +886,10 @@ void Frame() {
                                    RuntimeControls::StateRevision(b.package);
       const bool hasTween = !RuntimeControls::materialTweens.empty() &&
                             RuntimeControls::materialTweens.count(b.package) != 0;
-      const bool extOverride = RendererCompositor::HasExternalMaterialOverride(renderer);
+      bool extOverride = RendererCompositor::HasExternalMaterialOverride(renderer);
+      if (extOverride && assigned && RendererCompositor::SyncExternalOverrideIfRestored(renderer)) {
+        extOverride = false;
+      }
       if (assigned && b.observed && !extOverride && !b.dissolve && !hasTween && b.lastCheckedStateRev == curStateRev)
         continue;
       // Throttle disabled LOD1/2/3 or inactive/off-field renderer probes to every 8 frames
