@@ -51,7 +51,8 @@ private:
   SnapshotKey snapshotKey_{};
   struct SourceHandle {
     HANDLE value;
-    ~SourceHandle() { CloseHandle(value); }
+    HANDLE Release() noexcept { HANDLE h = value; value = INVALID_HANDLE_VALUE; return h; }
+    ~SourceHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
   };
   static constexpr size_t snapshotChunkBytes = 256 * 1024;
   static uint64_t QueryUsn(HANDLE file) noexcept {
@@ -136,6 +137,65 @@ public:
     if (!hasSnapshotKey_) return false;
     out = snapshotKey_;
     return true;
+  }
+  // Zero-copy read-only sub-range lease backed directly by the source file via ReOpenFile.
+  // Eliminates multi-GB synchronous temp-file disk copies on heavy hub loads (e.g. Dijiang)
+  // while preserving NTFS SnapshotKey identity for dds_digest_v1.cache, atomic-replace
+  // immunity (FILE_SHARE_DELETE), in-place edit compatibility (FILE_SHARE_WRITE), and
+  // mid-read stability checks (VerifyStable).
+  std::shared_ptr<File> LeaseDirectRange(size_t start, size_t length) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Require(start <= available_ && length <= available_ - start, "author direct range exceeds source");
+    VerifyStable();
+    FILE_BASIC_INFO info{};
+    const bool hasKey = GetFileInformationByHandleEx(handle_, FileBasicInfo, &info, sizeof(info)) &&
+                        info.ChangeTime.QuadPart && (stamp_.nFileIndexHigh || stamp_.nFileIndexLow);
+    SnapshotKey key{};
+    static std::mutex directIndexMutex;
+    static std::map<SnapshotKey, std::weak_ptr<File>> directLeases;
+    if (hasKey) {
+      const uint64_t usn = QueryUsn(handle_);
+      key = SnapshotKey{stamp_.dwVolumeSerialNumber,
+        (uint64_t(stamp_.nFileIndexHigh) << 32) | stamp_.nFileIndexLow,
+        uint64_t(offset_ + available_), uint64_t(info.CreationTime.QuadPart),
+        uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length, usn};
+      if (usn != 0) {
+        std::lock_guard<std::mutex> indexLock(directIndexMutex);
+        if (auto found = directLeases.find(key); found != directLeases.end()) {
+          if (auto live = found->second.lock(); live && live->Size() == length) return live;
+          directLeases.erase(found);
+        }
+      }
+    }
+    SourceHandle reopened{ReOpenFile(handle_, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN)};
+    Require(reopened.value != INVALID_HANDLE_VALUE, "author direct range reopen failed");
+    std::shared_ptr<File> lease(new File);
+    lease->handle_ = reopened.Release();
+    lease->offset_ = offset_ + start;
+    lease->available_ = length;
+    lease->stamp_ = stamp_;
+    lease->frozen_ = false;
+    if (hasKey) {
+      lease->snapshotKey_ = key;
+      lease->hasSnapshotKey_ = true;
+      if (key[8] != 0) {
+        std::lock_guard<std::mutex> indexLock(directIndexMutex);
+        constexpr size_t indexLimit = 4096;
+        if (directLeases.size() >= indexLimit) {
+          for (auto it = directLeases.begin(); it != directLeases.end();) {
+            if (it->second.expired()) it = directLeases.erase(it);
+            else ++it;
+          }
+        }
+        if (directLeases.size() < indexLimit) {
+          auto& slot = directLeases[key];
+          if (auto live = slot.lock(); live && live->Size() == length) return live;
+          slot = lease;
+        }
+      }
+    }
+    return lease;
   }
   std::shared_ptr<File> LeaseSnapshot(size_t start, size_t length) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -329,7 +389,8 @@ public:
     Require(GetFileInformationByHandle(handle_, &now) &&
         now.nFileSizeHigh == stamp_.nFileSizeHigh && now.nFileSizeLow == stamp_.nFileSizeLow &&
         now.ftLastWriteTime.dwHighDateTime == stamp_.ftLastWriteTime.dwHighDateTime &&
-        now.ftLastWriteTime.dwLowDateTime == stamp_.ftLastWriteTime.dwLowDateTime,
+        now.ftLastWriteTime.dwLowDateTime == stamp_.ftLastWriteTime.dwLowDateTime &&
+        (!hasSnapshotKey_ || !snapshotKey_[8] || QueryUsn(handle_) == snapshotKey_[8]),
         "native range source changed during inspection");
   }
 };
@@ -479,6 +540,9 @@ public:
   }
   void DiscardDecodedCache() {
     cache_.clear();pinned_.reset();pinnedIndex_=SIZE_MAX;stats.cacheResident=0;stats.pinnedBytes=0;
+  }
+  void ResetRequestBudget() noexcept {
+    stats.encodedBytes=0;
   }
 private:
   Bytes MetadataPrefix(const EiemNativeViewWriter::Member& member) {

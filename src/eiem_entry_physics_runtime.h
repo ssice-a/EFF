@@ -12,6 +12,7 @@ using WeightSetter = void (*)(void*, float, void*);
 struct Component {
   RuntimeShapes::Ref weakObject;
   bool authored = false;
+  float serializedWeight = 1.f;
 };
 
 struct StageWeightLock {
@@ -269,6 +270,12 @@ bool IsAuthoredGroup(void* self) noexcept {
 
     const auto name = String(RuntimeShapes::Call(getName, self));
     const bool authored = EiemPhysicsComponentIdentity::IsGeneratedName(name);
+    float initialWeight = 1.f;
+    if (authored && simField && il2cpp_field_get_value) {
+      float cur = 1.f;
+      il2cpp_field_get_value(self, simField, &cur);
+      if (std::isfinite(cur) && cur > 0.05f) initialWeight = cur;
+    }
     {
       std::lock_guard<std::mutex> lock(componentsMutex);
       auto found = components.find(self);
@@ -276,7 +283,7 @@ bool IsAuthoredGroup(void* self) noexcept {
         return found->second.authored;
       if (components.size() >= MaximumTrackedComponents) PruneExpiredLocked();
       if (components.size() >= MaximumTrackedComponents) return authored;
-      components.insert_or_assign(self, Component{RuntimeShapes::Ref::Make(self, true), authored});
+      components.insert_or_assign(self, Component{RuntimeShapes::Ref::Make(self, true), authored, initialWeight});
     }
     if (authored)
       Log("[PHYSICS-RUNTIME-POLICY] component=%s gameSetter=resetPassThrough authoredValue=serialized", name.c_str());
@@ -369,12 +376,31 @@ void SetWeightIgnorePlaying(void* self, float value, void* methodInfo) {
   HandleAuthoredWeight(self, value, methodInfo, originalSetWeightIgnorePlaying);
 }
 
+bool IsAuthoredZeroed(void* self) noexcept {
+  if (!self || !hasAuthoredZeroed.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(componentsMutex);
+  auto found = authoredZeroed.find(self);
+  return found != authoredZeroed.end() && found->second.weakObject.Get() == self;
+}
+
+float AuthoredSerializedWeight(void* self) noexcept {
+  if (!self) return 1.f;
+  std::lock_guard<std::mutex> lock(componentsMutex);
+  auto found = components.find(self);
+  if (found != components.end() && found->second.weakObject.Get() == self &&
+      std::isfinite(found->second.serializedWeight) && found->second.serializedWeight > 0.05f) {
+    return found->second.serializedWeight;
+  }
+  return 1.f;
+}
+
 // Unity's Animator writes BeyondBoneCloth.*Property fields directly in C++ and invokes
 // OnDidApplyAnimationProperties(), bypassing SetClothSimulateWeight* entirely!
 // While a cloth component is stage-locked, record the Animator's weight for later restore
 // and re-pin simulation weight=1.0, blend=targetBlend, LOD=999 before letting the game commit.
-// For GlobalCloth components, also keep simulation weight=1.0 and LOD/AbilityLOD=999 so
-// combat skills and ultimate cutscenes cannot zero or LOD-cull secondary physics.
+// For GlobalCloth and authored Mod cloth components (unless intentionally zeroed by a game
+// teleport/cutscene reset), keep simulation weight and LOD/AbilityLOD pinned so combat skills
+// and ultimate cutscenes cannot zero or LOD-cull Mod physics.
 void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
   if (!inInternalApply && self) {
     bool locked = false;
@@ -413,6 +439,12 @@ void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
       if (simField) il2cpp_field_set_value(self, simField, &one);
       if (lodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, lodField, &hi); }
       if (abilityLodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
+    } else if (!locked && il2cpp_field_set_value && !IsAuthoredZeroed(self) && IsAuthoredGroup(self)) {
+      constexpr int32_t kAuthoredLod = 999;
+      float targetWeight = AuthoredSerializedWeight(self);
+      if (simField) il2cpp_field_set_value(self, simField, &targetWeight);
+      if (lodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, lodField, &hi); }
+      if (abilityLodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
     }
   }
   if (originalApplyAnimProps) originalApplyAnimProps(self, methodInfo);

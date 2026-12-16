@@ -188,6 +188,14 @@ void PrepareSwitchLoad(SwitchLoad& load) {
   // worker-thread IL2CPP queries so login/logout manifest swaps cannot collect it mid-call.
   auto manifestObjPin=Ref::Make(manifest->object.Get(),false);
   Require(manifestObjPin.Get(),"material switch owning manifest was collected");
+  const auto& author=*manifest->catalog->authors.at(load.mod);
+  // Pre-warm cold 4K DDS SHA-256 digests BEFORE acquiring shared->preparation so
+  // background outfit switches never stall spawning operators on the Unity main thread.
+  {
+    std::vector<std::shared_ptr<const EiemDemandAuthorResources::Texture>> ddsTextures;
+    author.CollectUnresolvedDdsTextures(load.material,ddsTextures);
+    if(ddsTextures.size()>=2)EiemDemandTextureBuild::PrewarmDigestsParallel(ddsTextures);
+  }
   auto shared=SharedFor(manifest);
   SharedPreparation transaction(shared);
   const bool useHeapList=StartupDependencies::CanNewHeapList();
@@ -199,7 +207,6 @@ void PrepareSwitchLoad(SwitchLoad& load) {
   group.prototype=useHeapList?nullptr:prototype.Get();
   group.useHeapList=useHeapList;
   group.poolSources=true;
-  const auto& author=*manifest->catalog->authors.at(load.mod);
   M::Use use{{1,load.material},load.material,{},load.scoped};
   auto built=M::PrepareShared(author,{use},
     [&](const auto& material,const auto&){return group.MaterialInput(material,{},load.scoped,load.clampShadowQueue);},

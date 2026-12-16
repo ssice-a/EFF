@@ -135,6 +135,10 @@ struct Author {
   std::shared_ptr<const A::Material> GetMaterial(const std::string& material,const A::TextureResolver& resolve={})const {
     const auto& source=materialSources.at(material);return source.first->GetMaterial(source.second,resolve);
   }
+  void CollectUnresolvedDdsTextures(const std::string& material,std::vector<std::shared_ptr<const A::Texture>>& out)const {
+    auto it=materialSources.find(material);
+    if(it!=materialSources.end()&&it->second.first)it->second.first->CollectUnresolvedDdsTextures(it->second.second,out);
+  }
   std::vector<EiemPhysicsInput::Document> PhysicsDocuments(const std::set<Identity>& relevant)const {
     std::vector<std::pair<std::string,EiemPhysicsInput::Document>> loaded;
     for(const auto& source:catalogs){

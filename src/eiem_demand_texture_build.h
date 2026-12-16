@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <deque>
+#include <thread>
 #include "eiem_demand_author_resources.h"
 #include "eiem_demand_generation_diff.h"
 #include "eiem_native_standalone_input.h"
@@ -11,6 +13,239 @@ using namespace EiemNativeInput;
 namespace A=EiemDemandAuthorResources;namespace R=EiemNativeRandomAccess;
 namespace P=EiemNativeSerializedSplice;
 namespace S=EiemNativeStandaloneInput;
+
+namespace detail {
+struct DigestKey {
+  R::File::SnapshotKey snap{};
+  uint64_t off=0,len=0;
+  bool operator<(const DigestKey& o)const noexcept {
+    if(snap!=o.snap)return snap<o.snap;
+    if(off!=o.off)return off<o.off;
+    return len<o.len;
+  }
+};
+struct DigestDiskRecord {
+  uint64_t snap[9]{};
+  uint64_t off=0,len=0;
+  unsigned char digest[32]{};
+};
+static_assert(sizeof(DigestDiskRecord)==120,"DigestDiskRecord must stay 120 bytes");
+struct DigestStore {
+  static constexpr size_t kMaxDigestEntries=16384;
+  std::mutex mutex;
+  std::map<DigestKey,std::array<unsigned char,32>> cache;
+  std::deque<DigestKey> order;
+  size_t diskRecordCount=0;
+  bool loaded=false;
+  bool writeDisabled=false;
+  std::filesystem::path loadedDir;
+
+  void InsertBoundedLocked(const DigestKey& k,const std::array<unsigned char,32>& dg){
+    auto [it,inserted]=cache.emplace(k,dg);
+    if(!inserted){it->second=dg;return;}
+    order.push_back(k);
+    while(cache.size()>kMaxDigestEntries&&!order.empty()){
+      cache.erase(order.front());
+      order.pop_front();
+    }
+  }
+  void EnsureLoadedLocked(){
+    if(R::snapshotDirectory.empty())return;
+    if(loaded&&loadedDir==R::snapshotDirectory)return;
+    loaded=true;
+    writeDisabled=false;
+    loadedDir=R::snapshotDirectory;
+    cache.clear();
+    order.clear();
+    diskRecordCount=0;
+    std::error_code ec;
+    const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
+    if(!std::filesystem::is_regular_file(cachePath,ec))return;
+    const auto fileBytes=std::filesystem::file_size(cachePath,ec);
+    const size_t totalRecs=(!ec&&fileBytes>=sizeof(DigestDiskRecord))?size_t(fileBytes/sizeof(DigestDiskRecord)):0;
+    if(!ec&&(fileBytes%sizeof(DigestDiskRecord))!=0){
+      // Truncate any torn trailing record from a prior crash so future appends stay aligned.
+      std::filesystem::resize_file(cachePath,totalRecs*sizeof(DigestDiskRecord),ec);
+    }
+    diskRecordCount=totalRecs;
+    std::ifstream in(cachePath,std::ios::binary);
+    if(totalRecs>kMaxDigestEntries){
+      in.seekg(std::streamoff((totalRecs-kMaxDigestEntries)*sizeof(DigestDiskRecord)),std::ios::beg);
+    }
+    DigestDiskRecord rec{};
+    while(in.read(reinterpret_cast<char*>(&rec),sizeof(rec))){
+      if(rec.snap[8]==0||rec.len==0||rec.off>rec.snap[7]||rec.len>rec.snap[7]-rec.off)continue;
+      DigestKey k{};
+      for(size_t i=0;i<9;++i)k.snap[i]=rec.snap[i];
+      k.off=rec.off;k.len=rec.len;
+      std::array<unsigned char,32> dg{};
+      std::memcpy(dg.data(),rec.digest,32);
+      InsertBoundedLocked(k,dg);
+    }
+  }
+  void PersistBatchLocked(const std::vector<std::pair<DigestKey,std::array<unsigned char,32>>>& batch){
+    if(batch.empty()||writeDisabled||R::snapshotDirectory.empty())return;
+    std::vector<DigestDiskRecord> recs;
+    recs.reserve(batch.size());
+    for(const auto& [dKey,pixelDigest]:batch){
+      if(dKey.snap[8]==0)continue;
+      DigestDiskRecord rec{};
+      for(size_t i=0;i<9;++i)rec.snap[i]=dKey.snap[i];
+      rec.off=dKey.off;rec.len=dKey.len;
+      std::memcpy(rec.digest,pixelDigest.data(),32);
+      recs.push_back(rec);
+    }
+    if(recs.empty())return;
+    std::error_code ec;
+    std::filesystem::create_directories(R::snapshotDirectory,ec);
+    if(ec){writeDisabled=true;return;}
+    const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
+    if(diskRecordCount+recs.size()>=kMaxDigestEntries*2){
+      const auto tmpPath=R::snapshotDirectory/L"dds_digest_v1.cache.tmp";
+      std::ofstream out(tmpPath,std::ios::binary|std::ios::trunc);
+      if(!out){writeDisabled=true;return;}
+      size_t written=0;
+      for(const auto& k:order){
+        auto it=cache.find(k);
+        if(it==cache.end()||k.snap[8]==0)continue;
+        DigestDiskRecord rec{};
+        for(size_t i=0;i<9;++i)rec.snap[i]=k.snap[i];
+        rec.off=k.off;rec.len=k.len;
+        std::memcpy(rec.digest,it->second.data(),32);
+        out.write(reinterpret_cast<const char*>(&rec),sizeof(rec));
+        ++written;
+      }
+      out.flush();
+      const bool ok=out.good();
+      out.close();
+      if(ok&&MoveFileExW(tmpPath.c_str(),cachePath.c_str(),MOVEFILE_REPLACE_EXISTING)){
+        diskRecordCount=written;
+      }else{
+        std::filesystem::remove(tmpPath,ec);
+        if(!ok)writeDisabled=true;
+      }
+    }else{
+      std::ofstream out(cachePath,std::ios::binary|std::ios::app);
+      if(!out){writeDisabled=true;return;}
+      out.write(reinterpret_cast<const char*>(recs.data()),std::streamsize(recs.size()*sizeof(DigestDiskRecord)));
+      out.flush();
+      if(out.good())diskRecordCount+=recs.size();
+      else writeDisabled=true;
+    }
+  }
+  void PersistLocked(const DigestKey& dKey,const std::array<unsigned char,32>& pixelDigest){
+    if(dKey.snap[8]==0||writeDisabled||R::snapshotDirectory.empty())return;
+    PersistBatchLocked({{dKey,pixelDigest}});
+  }
+};
+inline DigestStore& GlobalDigestStore(){
+  static DigestStore store;
+  return store;
+}
+} // namespace detail
+
+// Thread-safe content-addressed DDS pixel digest lookup & computation.
+// Cache hit takes microseconds with zero disk I/O; cache miss hashes in 256 KiB
+// chunks outside any lock, verifies file stability (size + LastWrite + NTFS USN)
+// before caching, and persists NTFS USN-keyed records to dds_digest_v1.cache.
+inline std::array<unsigned char,32> ComputeOrLoadDigest(const A::Texture& author,bool persistNow=true){
+  const auto& d=author.replacement;
+  auto dds=author.dds;
+  R::File::SnapshotKey snapKey{};
+  const bool hasTrustedKey=dds&&dds->GetSnapshotKey(snapKey)&&snapKey[8]!=0;
+  const detail::DigestKey dKey{snapKey,uint64_t(author.ddsReadOffset),uint64_t(d.bytes)};
+  auto& store=detail::GlobalDigestStore();
+  if(hasTrustedKey){
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.EnsureLoadedLocked();
+    if(auto it=store.cache.find(dKey);it!=store.cache.end())return it->second;
+  }
+  auto pixelDigest=ShaStream(d.bytes,[&](size_t at,unsigned char* out,size_t n){
+    dds->ReadAt(author.ddsReadOffset+at,out,n);
+  });
+  // Verify the source DDS was not modified in-place mid-hash before trusting or persisting the digest.
+  dds->VerifyStable();
+  if(hasTrustedKey){
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.EnsureLoadedLocked();
+    store.InsertBoundedLocked(dKey,pixelDigest);
+    if(persistNow)store.PersistLocked(dKey,pixelDigest);
+  }
+  return pixelDigest;
+}
+
+// Pre-warm cold 4K DDS digests in parallel across worker threads (pure C++ File::ReadAt
+// + BCrypt SHA-256, zero IL2CPP calls). Spawns zero threads when all digests are warm,
+// runs work on the calling thread as well (spawning workers-1 helpers), safely joins on
+// any thread-creation error, and flushes all newly computed digests in one batched write.
+inline void PrewarmDigestsParallel(const std::vector<std::shared_ptr<const A::Texture>>& textures){
+  if(textures.size()<2)return;
+  auto& store=detail::GlobalDigestStore();
+  struct ColdJob {
+    std::shared_ptr<const A::Texture> tex;
+    detail::DigestKey key{};
+    std::array<unsigned char,32> digest{};
+    bool ok=false;
+  };
+  std::vector<ColdJob> cold;
+  std::set<detail::DigestKey> seen;
+  {
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.EnsureLoadedLocked();
+    for(const auto& tex:textures){
+      if(!tex||!tex->dds||tex->input||tex->replacement.bytes<256*1024)continue;
+      R::File::SnapshotKey snapKey{};
+      if(!tex->dds->GetSnapshotKey(snapKey)||snapKey[8]==0)continue;
+      const detail::DigestKey dKey{snapKey,uint64_t(tex->ddsReadOffset),uint64_t(tex->replacement.bytes)};
+      if(store.cache.count(dKey)||!seen.insert(dKey).second)continue;
+      ColdJob job{};job.tex=tex;job.key=dKey;
+      cold.push_back(std::move(job));
+    }
+  }
+  if(cold.size()<2)return;
+  const unsigned hw=std::thread::hardware_concurrency();
+  const size_t workers=std::min<size_t>(cold.size(),std::max<size_t>(2,std::min<size_t>(6,hw?hw:4)));
+  std::atomic<size_t> next{0};
+  auto runWorker=[&]{
+    for(;;){
+      const size_t idx=next.fetch_add(1,std::memory_order_relaxed);
+      if(idx>=cold.size())break;
+      try{
+        const auto& tex=*cold[idx].tex;
+        auto dg=ShaStream(tex.replacement.bytes,[&](size_t at,unsigned char* out,size_t n){
+          tex.dds->ReadAt(tex.ddsReadOffset+at,out,n);
+        });
+        tex.dds->VerifyStable();
+        cold[idx].digest=dg;
+        cold[idx].ok=true;
+      }catch(...){}
+    }
+  };
+  struct ThreadJoinGuard {
+    std::vector<std::thread> pool;
+    ~ThreadJoinGuard(){for(auto& t:pool)if(t.joinable())t.join();}
+  } guard;
+  guard.pool.reserve(workers-1);
+  for(size_t w=1;w<workers;++w){
+    try{ guard.pool.emplace_back(runWorker); }
+    catch(...){ break; }
+  }
+  runWorker();
+  for(auto& t:guard.pool)if(t.joinable())t.join();
+  std::vector<std::pair<detail::DigestKey,std::array<unsigned char,32>>> batch;
+  batch.reserve(cold.size());
+  {
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.EnsureLoadedLocked();
+    for(const auto& job:cold){
+      if(!job.ok)continue;
+      if(!store.cache.count(job.key))batch.emplace_back(job.key,job.digest);
+      store.InsertBoundedLocked(job.key,job.digest);
+    }
+    if(!batch.empty())store.PersistBatchLocked(batch);
+  }
+}
+
 inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reader& reader,
     size_t memberIndex,const SerializedLayout& layout,int64_t sourceId,R::ReadRange lease){
   Require(author.dds&&!author.input,"DDS Texture builder requires an unopened native input");
@@ -38,118 +273,7 @@ inline std::shared_ptr<const A::Texture> Build(const A::Texture& author,R::Reade
     readable!=fields.end()&&!Integer(readable->second);
   auto dds=author.dds;
   // Content-addressed CAB/PathID deduplicates identical textures across outfits and across Mods in VRAM.
-  // Cache exact 32-byte SHA-256 digests keyed by NTFS SnapshotKey (vol, fileId, size, timestamps, range, USN)
-  // + pixel slice offset/length in memory AND `.eff-cache/snapshots/dds_digest_v1.cache` so repeated spawns,
-  // F10 reloads, and subsequent game launches skip synchronous 200-350 MB main-thread disk hashing!
-  std::array<unsigned char,32> pixelDigest{};
-  bool digestHit=false;
-  R::File::SnapshotKey snapKey{};
-  const bool hasSnapKey=dds->GetSnapshotKey(snapKey);
-  struct DigestKey {
-    R::File::SnapshotKey snap{};
-    uint64_t off=0,len=0;
-    bool operator<(const DigestKey& o)const noexcept {
-      if(snap!=o.snap)return snap<o.snap;
-      if(off!=o.off)return off<o.off;
-      return len<o.len;
-    }
-  };
-  struct DigestDiskRecord {
-    uint64_t snap[9]{};
-    uint64_t off=0,len=0;
-    unsigned char digest[32]{};
-  };
-  constexpr size_t kMaxDigestEntries=16384;
-  static std::mutex digestCacheMutex;
-  static std::map<DigestKey,std::array<unsigned char,32>> digestCache;
-  static std::deque<DigestKey> digestOrder;
-  static size_t diskRecordCount=0;
-  static bool digestCacheLoaded=false;
-  auto insertBounded=[&](const DigestKey& k,const std::array<unsigned char,32>& dg){
-    auto [it,inserted]=digestCache.emplace(k,dg);
-    if(!inserted){it->second=dg;return;}
-    digestOrder.push_back(k);
-    while(digestCache.size()>kMaxDigestEntries&&!digestOrder.empty()){
-      digestCache.erase(digestOrder.front());
-      digestOrder.pop_front();
-    }
-  };
-  const DigestKey dKey{snapKey,uint64_t(author.ddsReadOffset),uint64_t(d.bytes)};
-  if(hasSnapKey){
-    std::lock_guard<std::mutex> lock(digestCacheMutex);
-    if(!digestCacheLoaded&&!R::snapshotDirectory.empty()){
-      digestCacheLoaded=true;
-      std::error_code ec;
-      const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
-      if(std::filesystem::is_regular_file(cachePath,ec)){
-        const auto fileBytes=std::filesystem::file_size(cachePath,ec);
-        const size_t totalRecs=(!ec&&fileBytes>=sizeof(DigestDiskRecord))?size_t(fileBytes/sizeof(DigestDiskRecord)):0;
-        diskRecordCount=totalRecs;
-        std::ifstream in(cachePath,std::ios::binary);
-        // If disk cache grew beyond kMaxDigestEntries, read the MOST RECENT kMaxDigestEntries records!
-        if(totalRecs>kMaxDigestEntries){
-          in.seekg(std::streamoff((totalRecs-kMaxDigestEntries)*sizeof(DigestDiskRecord)),std::ios::beg);
-        }
-        DigestDiskRecord rec{};
-        while(in.read(reinterpret_cast<char*>(&rec),sizeof(rec))){
-          DigestKey k{};
-          for(size_t i=0;i<9;++i)k.snap[i]=rec.snap[i];
-          k.off=rec.off;k.len=rec.len;
-          std::array<unsigned char,32> dg{};
-          std::memcpy(dg.data(),rec.digest,32);
-          insertBounded(k,dg);
-        }
-      }
-    }
-    if(auto it=digestCache.find(dKey);it!=digestCache.end()){
-      pixelDigest=it->second;
-      digestHit=true;
-    }
-  }
-  if(!digestHit){
-    // Stream-hash the active DDS pixel payload in 64 KiB chunks (zero full-file RAM copy).
-    pixelDigest=ShaStream(d.bytes,[&](size_t at,unsigned char* out,size_t n){
-      dds->ReadAt(author.ddsReadOffset+at,out,n);
-    });
-    if(hasSnapKey){
-      std::lock_guard<std::mutex> lock(digestCacheMutex);
-      insertBounded(dKey,pixelDigest);
-      // Persist only when NTFS USN (snapKey[8]) is non-zero so file edits invalidate deterministically.
-      if(snapKey[8]!=0&&!R::snapshotDirectory.empty()){
-        std::error_code ec;
-        std::filesystem::create_directories(R::snapshotDirectory,ec);
-        const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
-        if(diskRecordCount>=kMaxDigestEntries*2){
-          // Compact on-disk cache back down to deduplicated live entries (bounded size forever).
-          std::ofstream out(cachePath,std::ios::binary|std::ios::trunc);
-          if(out){
-            size_t written=0;
-            for(const auto& k:digestOrder){
-              auto it=digestCache.find(k);
-              if(it==digestCache.end())continue;
-              DigestDiskRecord rec{};
-              for(size_t i=0;i<9;++i)rec.snap[i]=k.snap[i];
-              rec.off=k.off;rec.len=k.len;
-              std::memcpy(rec.digest,it->second.data(),32);
-              out.write(reinterpret_cast<const char*>(&rec),sizeof(rec));
-              ++written;
-            }
-            diskRecordCount=written;
-          }
-        }else{
-          std::ofstream out(cachePath,std::ios::binary|std::ios::app);
-          if(out){
-            DigestDiskRecord rec{};
-            for(size_t i=0;i<9;++i)rec.snap[i]=snapKey[i];
-            rec.off=dKey.off;rec.len=dKey.len;
-            std::memcpy(rec.digest,pixelDigest.data(),32);
-            out.write(reinterpret_cast<const char*>(&rec),sizeof(rec));
-            ++diskRecordCount;
-          }
-        }
-      }
-    }
-  }
+  const auto pixelDigest=ComputeOrLoadDigest(author);
   auto contentHex=Hex(pixelDigest.data(),pixelDigest.size());
   std::transform(contentHex.begin(),contentHex.end(),contentHex.begin(),[](unsigned char c){return char(std::tolower(c));});
   const std::string canonicalName="eff_tex_"+contentHex.substr(0,16);

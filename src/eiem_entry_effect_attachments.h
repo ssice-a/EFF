@@ -22,7 +22,7 @@ void* InstalledNativeRootBone(void* renderer) noexcept;
 namespace RuntimeAttachments {
 using RuntimeShapes::Ref;using FullResourceReload::Call;namespace Native=EffectDebug;
 struct AnchorPin {std::shared_ptr<RuntimeAuthorTransforms::Basis> basis;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;};
-struct Binding {std::shared_ptr<AnchorPin> anchor;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;std::string package,id,variable,contextPath;Ref owner,parent,activeParent;std::vector<Ref> renderers;std::vector<Ref> rendererGos;EffectAttachment attachment;std::shared_ptr<Native::Generation> generation;std::shared_ptr<Native::Instance> instance;uint64_t displayTopologyRev=~uint64_t(0);uint64_t audioLoopKey=0;ULONGLONG hiddenAt=0;ULONGLONG recoverCooldownUntil=0;unsigned recoverCount=0;bool failed=false,changed=false;};
+struct Binding {std::shared_ptr<AnchorPin> anchor;std::shared_ptr<RuntimeAuthorTransforms::Tree> mount;std::string package,id,variable,contextPath;Ref owner,parent,activeParent;std::vector<Ref> renderers;std::vector<Ref> rendererGos;EffectAttachment attachment;std::shared_ptr<Native::Generation> generation;std::shared_ptr<Native::Instance> instance;uint64_t displayTopologyRev=~uint64_t(0);uint64_t audioLoopKey=0;ULONGLONG hiddenAt=0;ULONGLONG instanceBornAt=0;ULONGLONG recoverCooldownUntil=0;unsigned recoverCount=0;bool failed=false,changed=false;};
 inline uint64_t nextEffectAudioKey = 1;
 inline bool TryGetEffectWorldPos(const Binding& b, std::array<float, 3>& outPos) noexcept {
  if(!RuntimeShapes::managedAlive||!FullResourceReload::api.goTransform)return false;
@@ -170,6 +170,7 @@ void Stop(Binding& b,bool playStopAudio=false){
   RuntimeAudio::TriggerAudio(b.package,b.attachment.audioStop,1.f,1.f,hasPos?&pos:nullptr);
  }
  if(b.instance){--b.instance->generation->externalPins;Native::Retire(b.instance);b.instance.reset();}
+ b.instanceBornAt=0;
  if(!b.mount&&!(b.anchor&&b.anchor->basis))b.activeParent={};
  b.displayTopologyRev=~uint64_t(0);
 }
@@ -485,7 +486,7 @@ void Frame(){
   if(!b.failed&&g.phase==Native::Phase::Ready&&(b.changed||!b.instance||b.instance->generation!=b.generation)&&
      (!b.recoverCooldownUntil||frameNow>=b.recoverCooldownUntil))try{
    const bool firstStart=!b.instance;
-   if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;Stop(b,false);++b.generation->externalPins;b.instance=std::move(next);if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;b.recoverCooldownUntil=0;
+   if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;Stop(b,false);++b.generation->externalPins;b.instance=std::move(next);b.instanceBornAt=frameNow;if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;b.recoverCooldownUntil=0;
    if((firstStart&&!b.attachment.audioSpawn.empty())||!b.attachment.audioLoop.empty()){
     std::array<float,3> pos{};
     const bool hasPos=TryGetEffectWorldPos(b,pos);
@@ -500,6 +501,7 @@ void Frame(){
   }
    catch(const std::exception& e){b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] play=%s previousInstanceRetained=1",e.what());}
   if(b.instance&&!b.failed)try{
+   if(b.recoverCount>0&&b.instanceBornAt!=0&&frameNow>=b.instanceBornAt+5000ULL)b.recoverCount=0;
    SyncBindingDisplayParent(b);Native::FollowLayer(*b.instance,layerSourceGo);Native::Observation::Tick(*b.instance);
    if(b.audioLoopKey){
     std::array<float,3> pos{};

@@ -402,8 +402,9 @@ void TextureMipCapVariants(){
    Require(emitted.ReadAt(pixels.offset,1,1).front()==(limit?firstRetained:0x12)&&
      emitted.ReadAt(pixels.offset+expectedBytes-1,1,1).front()==lastRetained,
      "native Texture2D points to the wrong DDS mip bytes");
-   Require(author->dds->SnapshotBytes()==(limit?cappedBytes:header.size()+originalBytes),
-     "DDS snapshot retained bytes outside its allowed extent");
+   Require(author->dds->Size()==(limit?cappedBytes:header.size()+originalBytes)&&
+     author->dds->SnapshotBytes()==0,
+     "DDS direct lease extent differs or unexpectedly created a disk snapshot");
    (limit?cappedTotal:fullTotal)+=expectedBytes;
   }
   Require(std::filesystem::file_size(path)==header.size()+originalBytes,"DDS limit changed the fixture file");

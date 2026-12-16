@@ -15,6 +15,37 @@ static Bytes LegacyDuplicateShapeBindings(bool conflict){
   w.N(0);w.N(0);w.N(0);w.N(0);w.N(0);return std::move(w.b);
 }
 
+// Golden pre-v2.0.28 wire bytes using raw numeric EiemExpression::Op values:
+// ($outfit == 1) && ($mask != 2) -> And(10), Equal(4), Var(1), Num(0), NotEqual(5), Var(1), Num(0).
+static Bytes LegacyKeySwitchWireOpcodes(){
+  auto w=M::Start(6);
+  w.N(1); // keySwitchEnabled
+  w.N(2); w.S("$mask"); w.D(0); w.S("$outfit"); w.D(0); // defaults
+  w.N(0); // persistent
+  w.N(0); // controls
+  w.N(1); // bindings
+  w.S("KeyOutfit"); w.S("$outfit"); w.S("cycle"); w.N(0x31); w.N(0); w.D(1); w.S("Outfit"); w.N(2); w.D(0); w.D(1);
+  w.N(1); // parts
+  w.S("PartOutfit");
+  auto emitNode=[&](uint64_t op,double num,const char* var){ w.N(1); w.N(op); w.D(num); w.S(var); };
+  auto emitNull=[&](){ w.N(0); };
+  // Pre-order DFS matching Writer::Expr (pushes right then left -> pops left first):
+  // And(10) -> left=Equal(4) -> left=Var("$outfit"), right=Num(1); right=NotEqual(5) -> left=Var("$mask"), right=Num(2)
+  emitNode(10,0,"");          // And
+  emitNode(4,0,"");           // Equal
+  emitNode(1,0,"$outfit");    emitNull(); emitNull();
+  emitNode(0,1.0,"");         emitNull(); emitNull();
+  emitNode(5,0,"");           // NotEqual
+  emitNode(1,0,"$mask");      emitNull(); emitNull();
+  emitNode(0,2.0,"");         emitNull(); emitNull();
+  w.N(0); // part shapes
+  w.N(0); // animations
+  w.N(0); // materialAnimations
+  w.N(0); // materialTracks
+  w.N(0); // effects
+  return std::move(w.b);
+}
+
 int main(int argc,char** argv){try{
   if(argc==2){
     std::ifstream input(argv[1],std::ios::binary);Require(bool(input),"cannot open controls resource");
@@ -108,6 +139,17 @@ int main(int argc,char** argv){try{
   bool conflictingLegacyRejected=false;try{M::DecodeControls(LegacyDuplicateShapeBindings(true));}
     catch(const std::runtime_error&){conflictingLegacyRejected=true;}
   Require(conflictingLegacyRejected,"legacy duplicate binding ID with conflicting key semantics was accepted");
+  auto legacyWire=M::DecodeControls(LegacyKeySwitchWireOpcodes());
+  Require(legacyWire.parts.count("PartOutfit")==1&&legacyWire.parts.at("PartOutfit").visible!=nullptr,
+    "legacy controls.effres binary key-switch visibility failed to decode");
+  const auto& vis=*legacyWire.parts.at("PartOutfit").visible;
+  Require(vis.op==EiemExpression::And&&vis.left&&vis.left->op==EiemExpression::Equal&&
+          vis.right&&vis.right->op==EiemExpression::NotEqual,
+    "legacy controls.effres wire opcodes decoded to wrong EiemExpression::Op");
+  Require(vis.Evaluate({{"$outfit",0},{"$mask",0}})==0.0 &&
+          vis.Evaluate({{"$outfit",1},{"$mask",0}})==1.0 &&
+          vis.Evaluate({{"$outfit",1},{"$mask",2}})==0.0,
+    "legacy controls.effres visibility expression evaluation differs");
   std::string effectAuthorHash(64,'F');
   auto effectAuthor=M::DecodeEffectAuthor(M::EncodeEffectAuthor(
     "ResourceEffectAuthor_Test","effects/author/test.effres",256,effectAuthorHash));

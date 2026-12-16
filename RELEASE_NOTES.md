@@ -1,3 +1,13 @@
+# EFF v2.0.33
+
+- Dramatically accelerates multi-operator scene loading (such as Dijiang with many 4K DDS Mods) via zero-copy direct DDS range leasing (`LeaseDirectRange`), persistent cross-restart NTFS-USN-validated DDS SHA-256 caching (`dds_digest_v1.cache`), parallel multi-core texture digest prewarming before shared preparation (`PrewarmDigestsParallel`), persistent verified-on-use CAB-to-bundle hint caching (`cab_hints_v1.cache`), expanded native source handle pooling (`192`), and lock-free read-side shared-input index lookups. In real-world 35-Mod Dijiang tests, multi-operator load bursts drop from `5.14 s` to `1.56 s` (`3.3x` faster even on cold first run) and average shared bundle completion drops from `1591 ms` to `467 ms` (`3.4x` faster).
+- Restores `100%` backward compatibility with early Format 3 binary `controls.effres` key-switch Mods by restoring `EiemExpression::Op` wire values (`Equal=4`, `NotEqual=5`, `And=10`, `Or=11`, `Modulo=16`, `Lerp=20`, moving `Abs`/`Sqrt` after `Lerp` with compile-time `static_assert` guards). This also fixes `eiem_author_controls_ini.h` missing `usesFunctions` detection for `abs()`/`sqrt()`.
+- Fixes `[ShapeControl*]` / `[Part*] shape.*` blendshape channels losing their weights after the first frame when overwritten by Unity's Animator (`RuntimeShapes::ApplyOutputs` now maintains `shapeControlKeys` every frame with zero cost for Mods without shape controls).
+- Fixes conditional `[Part*]` (`LazyMaterial` / `MaterialSwitch`) permanent invisibility traps by refreshing live hardware `enabled` state via `RendererCompositor::RefreshNativeEnabledFromHardware()` on `modelReady` promotion and waking `deferredInactiveRenderers` when Unity C++ (`LODGroup` or native prefab activation) enables renderers without managed `Renderer.set_enabled`.
+- Protects legacy Format 3 `[Resource*] type=physics` authored cloth components in `PhysicsRuntime::OnDidApplyAnimationPropertiesHook` against combat/ultimate Animator zeroing and LOD culling, resets `[Effect*]` attachment `recoverCount` after `5 s` of stable playback so long sessions never permanently disable effects after 10 UI/cutscene recoveries, and aligns startup global shortcut conflict checks with F10 reload (matching full `EiemKeyChord` with modifiers and skipping only conflicting Mods instead of aborting startup).
+
+Download `EFF_v2.0.33_dll.zip` for Windows x64. Existing Format 3 Mods remain compatible.
+
 # EFF v2.0.32
 
 - Adds dynamic prop `parent_bone.N = <time>:<bone>` attachment schedules (`script_version=3`) with segment-clamped bone animation sampling (`SampleClamped`) so held props (such as dance fans) switch cleanly between hands without cross-boundary interpolation smear, supported across both runtime and Format 3 authoring tools.

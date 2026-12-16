@@ -304,37 +304,7 @@ PathReload& AddPath(const std::string& path,uint64_t hash) {
 std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> ExcludeMods(
     const std::shared_ptr<const DemandLoadingProbe::InstalledGeneration>& source,
     const std::set<std::string>& excluded) {
-  if(excluded.empty())return source;
-  auto next=std::make_shared<DemandLoadingProbe::InstalledGeneration>(*source);
-  for(const auto& id:excluded){next->authors.erase(id);next->snapshot.erase(id);}
-  auto removeExcluded=[&](auto& targets){
-    targets.erase(std::remove_if(targets.begin(),targets.end(),[&](const auto& target){
-      return excluded.count(target.mod)!=0;
-    }),targets.end());
-  };
-  removeExcluded(next->declaredTargets);
-  removeExcluded(next->targets);
-  auto packages=std::make_shared<std::vector<Package>>();
-  for(const auto& package:*source->packages)if(!excluded.count(package.id))packages->push_back(package);
-  next->packages=packages;
-  auto standalone=std::make_shared<std::vector<Package>>();
-  for(const auto& package:*source->standalone)if(!excluded.count(package.id))standalone->push_back(package);
-  next->standalone=standalone;
-  next->observedMeshTargets.clear();
-  next->dissolveShaders.clear();
-  for(const auto& author:next->authors){
-    EiemMaterialSwitch::CollectDissolveShaders(author.second->package,next->dissolveShaders);
-    for(const auto& row:author.second->package.effects){
-      const auto& effect=row.second;
-      if(IsGamePrefabReplacement(effect))continue;
-      if(!effect.targetPath.empty()&&!effect.targetAsset.empty())next->observedMeshTargets.insert({effect.targetPath,effect.targetAsset});
-      for(const auto& lod:effect.lodTargets)next->observedMeshTargets.insert({lod.path,lod.asset});
-    }
-  }
-  auto previous=DemandLoadingProbe::CurrentInstalledGeneration();
-  if(!next->appearanceChoices.empty())DemandLoadingProbe::ApplyAppearance(*next);
-  DemandLoadingProbe::RefreshGenerationDelta(*next,previous.get());
-  return next;
+  return DemandLoadingProbe::ExcludeModsFromGeneration(source,excluded);
 }
 
 Owner MakePartOwner(void* part,const FullResourceReload::LivePart& live) {
@@ -509,18 +479,8 @@ void Prepare(bool toggle=false,bool readConfig=true) {
     Require(bool(candidate->generation),"Format 3 F10 candidate generation is absent");
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
       "Format 3 Mod files changed while F10 declarations were prepared");
-    std::set<std::string> excluded;auto expected=candidate->config.reload.vk,gui=candidate->config.gui.vk;
-    for(const auto& package:*candidate->generation->packages){
-      try{
-        for(const auto& key:package.bindings)Require(key.key.vk!=expected&&key.key.vk!=gui,
-          "Mod shortcut overlaps a global shortcut: "+key.id);
-        for(const auto& animation:package.shapeAnimations)Require(animation.second.key.vk!=expected&&animation.second.key.vk!=gui,
-          "Mod animation shortcut overlaps a global shortcut: "+animation.first);
-        if(package.program)for(const auto& event:package.program->events)
-          Require(event.key.vk!=expected&&event.key.vk!=gui,"Mod event shortcut overlaps a global shortcut: "+event.id);
-      }
-      catch(const std::exception& error){excluded.insert(package.id);Log("[DEMAND-F10-MOD-SKIP] mod=%s reason=%s otherModsContinue=1",package.id.c_str(),error.what());}
-    }
+    auto excluded=DemandLoadingProbe::FindGlobalShortcutConflicts(
+        *candidate->generation->packages,candidate->config,"DEMAND-F10-MOD-SKIP");
     if(!excluded.empty()){
       candidate->generation=ExcludeMods(candidate->generation,excluded);
       Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),

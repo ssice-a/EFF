@@ -1,4 +1,6 @@
 #pragma once
+#include <deque>
+#include <fstream>
 #include <list>
 #include <thread>
 #include "eiem_target_mod_precedence.h"
@@ -22,6 +24,145 @@ struct GroupSource {
   uint64_t key=0,offset=0,length=0;std::string name,physical;
   std::shared_ptr<R::File> file;std::unique_ptr<R::Reader> reader;
 };
+// Persistent verified-on-use CAB->bundle hint cache (cab_hints_v1.cache).
+// Hints are strictly advisory: EiemDemandDependencySource::Resolve always opens
+// the hinted bundle and verifies the CAB member is actually present, seamlessly
+// falling back and overwriting stale hints after any game update.
+struct PersistedCabHintStore {
+  static constexpr uint64_t kMagic=0x3148424143464645ULL; // "EFFCABH1"
+  static constexpr size_t kMaxEntries=16384;
+  struct DiskRecord {
+    uint64_t magic=kMagic;
+    uint64_t bundleKey=0;
+    uint32_t cabLen=0;
+    uint32_t reserved=0;
+    char cab[104]{};
+  };
+  static_assert(sizeof(DiskRecord)==128,"CabHint DiskRecord must stay 128 bytes");
+  std::mutex mutex;
+  std::map<std::string,uint64_t> hints;
+  std::deque<std::string> order;
+  size_t diskRecordCount=0;
+  bool loaded=false;
+  bool writeDisabled=false;
+  std::filesystem::path loadedDir;
+
+  void InsertBoundedLocked(const std::string& cab,uint64_t key){
+    auto [it,inserted]=hints.emplace(cab,key);
+    if(!inserted){it->second=key;return;}
+    order.push_back(cab);
+    while(hints.size()>kMaxEntries&&!order.empty()){
+      hints.erase(order.front());
+      order.pop_front();
+    }
+  }
+  void EnsureLoadedLocked(){
+    if(R::snapshotDirectory.empty())return;
+    if(loaded&&loadedDir==R::snapshotDirectory)return;
+    loaded=true;
+    writeDisabled=false;
+    loadedDir=R::snapshotDirectory;
+    hints.clear();
+    order.clear();
+    diskRecordCount=0;
+    std::error_code ec;
+    const auto cachePath=R::snapshotDirectory/L"cab_hints_v1.cache";
+    if(!std::filesystem::is_regular_file(cachePath,ec))return;
+    const auto fileBytes=std::filesystem::file_size(cachePath,ec);
+    const size_t totalRecs=(!ec&&fileBytes>=sizeof(DiskRecord))?size_t(fileBytes/sizeof(DiskRecord)):0;
+    if(!ec&&(fileBytes%sizeof(DiskRecord))!=0){
+      std::filesystem::resize_file(cachePath,totalRecs*sizeof(DiskRecord),ec);
+    }
+    diskRecordCount=totalRecs;
+    std::ifstream in(cachePath,std::ios::binary);
+    if(totalRecs>kMaxEntries){
+      in.seekg(std::streamoff((totalRecs-kMaxEntries)*sizeof(DiskRecord)),std::ios::beg);
+    }
+    DiskRecord rec{};
+    while(in.read(reinterpret_cast<char*>(&rec),sizeof(rec))){
+      if(rec.magic!=kMagic||rec.bundleKey==0||rec.cabLen==0||rec.cabLen>sizeof(rec.cab))continue;
+      InsertBoundedLocked(std::string(rec.cab,rec.cabLen),rec.bundleKey);
+    }
+  }
+  uint64_t Lookup(const std::string& cab){
+    if(cab.empty()||cab.size()>sizeof(DiskRecord::cab))return 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    EnsureLoadedLocked();
+    auto it=hints.find(cab);
+    return it==hints.end()?0:it->second;
+  }
+  void FlushRecordsLocked(const std::vector<DiskRecord>& toWrite){
+    if(toWrite.empty()||writeDisabled||R::snapshotDirectory.empty())return;
+    std::error_code ec;
+    std::filesystem::create_directories(R::snapshotDirectory,ec);
+    if(ec){writeDisabled=true;return;}
+    const auto cachePath=R::snapshotDirectory/L"cab_hints_v1.cache";
+    if(diskRecordCount+toWrite.size()>kMaxEntries*2){
+      const auto tmpPath=R::snapshotDirectory/L"cab_hints_v1.cache.tmp";
+      std::ofstream out(tmpPath,std::ios::binary|std::ios::trunc);
+      if(!out){writeDisabled=true;return;}
+      size_t written=0;
+      for(const auto& cab:order){
+        auto it=hints.find(cab);
+        if(it==hints.end()||cab.empty()||cab.size()>sizeof(DiskRecord::cab))continue;
+        DiskRecord rec{};
+        rec.magic=kMagic;
+        rec.bundleKey=it->second;
+        rec.cabLen=uint32_t(cab.size());
+        std::memcpy(rec.cab,cab.data(),cab.size());
+        out.write(reinterpret_cast<const char*>(&rec),sizeof(rec));
+        ++written;
+      }
+      out.flush();
+      const bool ok=out.good();
+      out.close();
+      if(ok&&MoveFileExW(tmpPath.c_str(),cachePath.c_str(),MOVEFILE_REPLACE_EXISTING)){
+        diskRecordCount=written;
+      }else{
+        std::filesystem::remove(tmpPath,ec);
+        if(!ok)writeDisabled=true;
+      }
+    }else{
+      std::ofstream out(cachePath,std::ios::binary|std::ios::app);
+      if(!out){writeDisabled=true;return;}
+      out.write(reinterpret_cast<const char*>(toWrite.data()),std::streamsize(toWrite.size()*sizeof(DiskRecord)));
+      out.flush();
+      if(out.good())diskRecordCount+=toWrite.size();
+      else writeDisabled=true;
+    }
+  }
+  void RememberPairs(const std::vector<std::pair<uint64_t,std::string>>& pairs){
+    if(pairs.empty())return;
+    std::lock_guard<std::mutex> lock(mutex);
+    EnsureLoadedLocked();
+    std::vector<DiskRecord> toWrite;
+    toWrite.reserve(pairs.size());
+    for(const auto& [key,cab]:pairs){
+      if(!key||cab.empty()||cab.size()>sizeof(DiskRecord::cab))continue;
+      auto it=hints.find(cab);
+      if(it!=hints.end()&&it->second==key)continue;
+      InsertBoundedLocked(cab,key);
+      DiskRecord rec{};
+      rec.magic=kMagic;
+      rec.bundleKey=key;
+      rec.cabLen=uint32_t(cab.size());
+      std::memcpy(rec.cab,cab.data(),cab.size());
+      toWrite.push_back(rec);
+    }
+    FlushRecordsLocked(toWrite);
+  }
+  void RememberBatch(uint64_t key,const std::vector<std::string>& cabs){
+    if(!key||cabs.empty())return;
+    std::vector<std::pair<uint64_t,std::string>> pairs;
+    pairs.reserve(cabs.size());
+    for(const auto& cab:cabs)pairs.emplace_back(key,cab);
+    RememberPairs(pairs);
+  }
+};
+inline PersistedCabHintStore& GlobalCabHintStore(){
+  static PersistedCabHintStore store;
+  return store;
+}
 struct NativeMeshRoutes {
   struct CachedVfsEntry { std::string name; std::string physical; uint64_t offset=0,length=0; };
   using Addresses=std::vector<NativeMeshAddress>;
@@ -35,8 +176,9 @@ struct NativeMeshRoutes {
   std::map<std::pair<uint64_t,int64_t>,std::string> shaderNames;
   std::map<std::pair<uint64_t,int64_t>,std::string> materialShaderNames;
   // Bounded LRU of parsed native game bundle headers (read-only game archives;
-  // decoded block buffers are discarded on ReturnSource). Keeps OS handle count small.
-  static constexpr size_t kMaxPooledSources = 32;
+  // decoded block buffers are discarded on ReturnSource). Sized to hold shared
+  // shader/dependency bundles across multi-operator scenes like Dijiang without eviction thrash.
+  static constexpr size_t kMaxPooledSources = 192;
   std::mutex pooledSourcesMutex;
   std::list<uint64_t> pooledSourceOrder;
   std::unordered_map<uint64_t,std::pair<std::shared_ptr<GroupSource>,std::list<uint64_t>::iterator>> pooledSources;
@@ -46,12 +188,18 @@ struct NativeMeshRoutes {
     auto src=std::move(it->second.first);
     pooledSourceOrder.erase(it->second.second);
     pooledSources.erase(it);
+    if(src&&src->reader)src->reader->ResetRequestBudget();
     return src;
   }
   void ReturnSource(std::shared_ptr<GroupSource> src){
     if(!src||!src->key||!src->reader)return;
+    // Never pool a source whose read budget was exhausted; reset per-request
+    // read counter on healthy return so pooled shared bundles never accumulate
+    // across requests into a false InspectionBudgetExceeded failure.
+    if(src->reader->stats.encodedBytes>=src->reader->limits.readBytes)return;
     const uint64_t key=src->key;
     src->reader->DiscardDecodedCache();
+    src->reader->ResetRequestBudget();
     std::lock_guard<std::mutex> lock(pooledSourcesMutex);
     if(pooledSources.count(key))return;
     while(pooledSources.size()>=kMaxPooledSources&&!pooledSourceOrder.empty()){
@@ -88,10 +236,29 @@ struct NativeMeshRoutes {
     std::lock_guard<std::mutex> lock(mutex);
     if(vfsEntries.size()<8192)vfsEntries.try_emplace(key,entry);
   }
-  void RememberBundleCabs(uint64_t key,const std::vector<std::string>& cabs){
-    std::lock_guard<std::mutex> lock(mutex);
-    if(bundleCabs.size()<8192)bundleCabs.try_emplace(key,cabs);
-    for(const auto& cab:cabs)if(cabHints.size()<8192)cabHints.try_emplace(cab,key);
+  void RememberBundleCabs(uint64_t key,const std::vector<std::string>& cabs,
+                          std::vector<std::pair<uint64_t,std::string>>* deferredPersist=nullptr){
+    std::vector<std::string> updated;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if(bundleCabs.size()<8192)bundleCabs.try_emplace(key,cabs);
+      for(const auto& cab:cabs){
+        auto it=cabHints.find(cab);
+        if(it==cabHints.end()){
+          if(cabHints.size()<16384)cabHints.emplace(cab,key);
+          updated.push_back(cab);
+        }else if(it->second!=key){
+          it->second=key;
+          updated.push_back(cab);
+        }
+      }
+    }
+    if(updated.empty())return;
+    if(deferredPersist){
+      for(auto& cab:updated)deferredPersist->emplace_back(key,std::move(cab));
+    }else{
+      GlobalCabHintStore().RememberBatch(key,updated);
+    }
   }
   bool ReadShaderName(uint64_t bundleKey,int64_t pathId,std::string& out){
     std::lock_guard<std::mutex> lock(mutex);
@@ -1486,11 +1653,72 @@ void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next)
 }
 std::shared_ptr<const std::vector<Package>> StandalonePackages(const std::shared_ptr<const InstalledGeneration>& value){return value?value->standalone:nullptr;}
 std::set<std::string> DisabledAppearanceMods(const std::shared_ptr<const InstalledGeneration>& value){return value?value->disabledAppearanceMods:std::set<std::string>{};}
+std::set<std::string> FindGlobalShortcutConflicts(
+    const std::vector<Package>& packages,const EiemGlobalConfig& config,const char* logTag){
+  std::set<std::string> excluded;
+  const auto overlaps=[&](const EiemKeyChord& chord){
+    return chord.vk!=0&&(chord==config.reload||chord==config.gui);
+  };
+  for(const auto& package:packages){
+    try{
+      for(const auto& key:package.bindings)
+        Require(!overlaps(key.key),"Mod shortcut overlaps a global shortcut: "+key.id);
+      for(const auto& animation:package.shapeAnimations)
+        Require(!overlaps(animation.second.key),"Mod animation shortcut overlaps a global shortcut: "+animation.first);
+      if(package.program){
+        for(const auto& event:package.program->events)
+          Require(!overlaps(event.key),"Mod event shortcut overlaps a global shortcut: "+event.id);
+      }
+    }catch(const std::exception& error){
+      excluded.insert(package.id);
+      Log("[%s] mod=%s reason=%s otherModsContinue=1",logTag,package.id.c_str(),error.what());
+    }
+  }
+  return excluded;
+}
+std::shared_ptr<const InstalledGeneration> ExcludeModsFromGeneration(
+    const std::shared_ptr<const InstalledGeneration>& source,const std::set<std::string>& excluded){
+  if(!source||excluded.empty())return source;
+  auto next=std::make_shared<InstalledGeneration>(*source);
+  for(const auto& id:excluded){next->authors.erase(id);next->snapshot.erase(id);}
+  auto removeExcluded=[&](auto& targets){
+    targets.erase(std::remove_if(targets.begin(),targets.end(),[&](const auto& target){
+      return excluded.count(target.mod)!=0;
+    }),targets.end());
+  };
+  removeExcluded(next->declaredTargets);
+  removeExcluded(next->targets);
+  auto packages=std::make_shared<std::vector<Package>>();
+  for(const auto& package:*source->packages)if(!excluded.count(package.id))packages->push_back(package);
+  next->packages=packages;
+  auto standalone=std::make_shared<std::vector<Package>>();
+  for(const auto& package:*source->standalone)if(!excluded.count(package.id))standalone->push_back(package);
+  next->standalone=standalone;
+  next->observedMeshTargets.clear();
+  next->dissolveShaders.clear();
+  for(const auto& author:next->authors){
+    EiemMaterialSwitch::CollectDissolveShaders(author.second->package,next->dissolveShaders);
+    for(const auto& row:author.second->package.effects){
+      const auto& effect=row.second;
+      if(IsGamePrefabReplacement(effect))continue;
+      if(!effect.targetPath.empty()&&!effect.targetAsset.empty())next->observedMeshTargets.insert({effect.targetPath,effect.targetAsset});
+      for(const auto& lod:effect.lodTargets)next->observedMeshTargets.insert({lod.path,lod.asset});
+    }
+  }
+  auto previous=CurrentInstalledGeneration();
+  ApplyAppearance(*next);
+  RefreshGenerationDelta(*next,previous.get());
+  return next;
+}
 std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(const EiemGlobalConfig& config){
   EiemCharacterMods::Choices choices;
   try{choices=EiemCharacterMods::ReadChoices(gameDirectory/"plugin"/"eff_appearance.ini");}
   catch(const std::exception& error){Log("[EFF-APPEARANCE] settings=%s",error.what());}
   auto next=BuildInstalledGeneration({},config.modTextureMaxSize,choices,config.legacyLuaPanels);
+  if(next&&next->packages){
+    auto excluded=FindGlobalShortcutConflicts(*next->packages,config,"DEMAND-INIT-MOD-SKIP");
+    if(!excluded.empty())next=ExcludeModsFromGeneration(next,excluded);
+  }
   RuntimeControls::panel.PublishAppearance(std::make_shared<const EiemCharacterMods::Choices>(next->appearance));
   auto packages=next->packages;PublishInstalledGeneration(std::move(next));return packages;
 }

@@ -703,14 +703,6 @@ bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory);
   auto next=DemandLoadingProbe::ReadInstalledPackages(config);
-  for(const auto& p:*next){
-    for(const auto& key:p.bindings)
-      Require(key.key.vk!=config.reload.vk && key.key.vk!=config.gui.vk,"Mod key overlaps reserved global shortcut: "+p.id+"/"+key.id);
-    for(const auto& anim:p.shapeAnimations)
-      Require(anim.second.key.vk!=config.reload.vk && anim.second.key.vk!=config.gui.vk,"Mod animation key overlaps reserved global shortcut: "+p.id+"/"+anim.first);
-    if(p.program)for(const auto& ev:p.program->events)
-      Require(ev.key.vk!=config.reload.vk && ev.key.vk!=config.gui.vk,"Mod event key overlaps reserved global shortcut: "+p.id+"/"+ev.id);
-  }
   settings.Publish(config);
   std::atomic_store(&published,next);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)

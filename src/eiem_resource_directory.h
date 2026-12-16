@@ -125,12 +125,14 @@ inline Digest ShaStream(size_t total, ReadFn&& readAt) {
   BCRYPT_HASH_HANDLE hash = nullptr;
   Digest d{};
   NTSTATUS status = BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0);
-  unsigned char buf[65536];
+  constexpr size_t kChunk = 256 * 1024;
+  const size_t bufSize = total ? std::min(kChunk, total) : 1;
+  std::unique_ptr<unsigned char[]> buf(new unsigned char[bufSize]);
   size_t pos = 0;
   while (pos < total && status >= 0) {
-    const size_t step = std::min(sizeof(buf), total - pos);
-    readAt(pos, buf, step);
-    status = BCryptHashData(hash, buf, static_cast<ULONG>(step), 0);
+    const size_t step = std::min(bufSize, total - pos);
+    readAt(pos, buf.get(), step);
+    status = BCryptHashData(hash, buf.get(), static_cast<ULONG>(step), 0);
     pos += step;
   }
   if (status >= 0) status = BCryptFinishHash(hash, d.data(), (ULONG)d.size(), 0);

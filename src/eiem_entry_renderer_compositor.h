@@ -1940,6 +1940,18 @@ inline bool ReadNativeEnabled(void* r) {
   return ReadHardwareEnabled(r);
 }
 
+inline bool RefreshNativeEnabledFromHardware(void* r) {
+  const bool hw = ReadHardwareEnabled(r);
+  if (auto* rec = FindRecord(r)) {
+    if (!rec->hw.suppressed) {
+      rec->native.enabled = hw;
+      rec->native.enabledCaptured = true;
+    }
+    return rec->native.enabled;
+  }
+  return hw;
+}
+
 inline bool TryQueryNativeEnabled(void* r, bool& outNative) noexcept {
   auto* rec = FindRecord(r);
   if (!rec || !rec->native.enabledCaptured) return false;

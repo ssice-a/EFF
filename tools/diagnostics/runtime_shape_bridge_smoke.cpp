@@ -1769,12 +1769,12 @@ int main(int argc,char** argv) {
       const auto api=RuntimeShapes::api;const auto variables=RuntimeShapes::variables;
       const auto keys=RuntimeShapes::keys;const auto held=RuntimeShapes::held;
       const auto bound=RuntimeShapes::bound;const auto boundKeys=RuntimeShapes::boundKeys;const auto boundByPkg=RuntimeShapes::boundByPackage;const auto specs=RuntimeShapes::specs;
-      const auto shapeKeys=RuntimeShapes::shapeControlKeys;const auto shapeRev=RuntimeShapes::shapeControlAppliedRev;
+      const auto shapeKeys=RuntimeShapes::shapeControlKeys;
       const auto animations=RuntimeControls::animations;
       const auto lastFrame=RuntimeShapes::lastFrame;
       const auto packageGeneration=RuntimeShapes::packageGeneration;
       const auto boundCount=RuntimeShapes::boundCount.load();
-      RuntimeShapes::bound.clear();RuntimeShapes::boundKeys.clear();RuntimeShapes::boundByPackage.clear();RuntimeShapes::shapeControlKeys.clear();RuntimeShapes::shapeControlAppliedRev.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
+      RuntimeShapes::bound.clear();RuntimeShapes::boundKeys.clear();RuntimeShapes::boundByPackage.clear();RuntimeShapes::shapeControlKeys.clear();RuntimeShapes::specs.clear();RuntimeShapes::keys.clear();
       RuntimeShapes::variables={{"fixture",{{"shape",.75}}}};
       RuntimeControls::Changed("fixture");
       Package animationOwner;animationOwner.id="fixture";RuntimeControls::animations[animationOwner.id].Prepare(animationOwner);
@@ -1806,7 +1806,11 @@ int main(int argc,char** argv) {
       RuntimeControls::Changed("fixture");
       ++Test::frame;RuntimeShapes::FrameTick(self,info);
       Require(Test::weightWrites==3 && Test::weight==-25,"valid negative weight did not recover after overflow");
-      RuntimeShapes::bound=bound;RuntimeShapes::boundKeys=boundKeys;RuntimeShapes::boundByPackage=boundByPkg;RuntimeShapes::shapeControlKeys=shapeKeys;RuntimeShapes::shapeControlAppliedRev=shapeRev;RuntimeShapes::specs=specs;RuntimeShapes::api=api;
+      // Simulate Unity Animator overwriting the blendshape back to 0 without any control variable change.
+      Test::weight=0;
+      ++Test::frame;RuntimeShapes::FrameTick(self,info);
+      Require(Test::weightWrites==4 && Test::weight==-25,"steady-state frame failed to restore Animator-overwritten shape weight");
+      RuntimeShapes::bound=bound;RuntimeShapes::boundKeys=boundKeys;RuntimeShapes::boundByPackage=boundByPkg;RuntimeShapes::shapeControlKeys=shapeKeys;RuntimeShapes::specs=specs;RuntimeShapes::api=api;
       RuntimeShapes::variables=variables;RuntimeShapes::keys=keys;RuntimeShapes::held=held;
       RuntimeControls::animations=animations;
       RuntimeShapes::lastFrame=lastFrame;RuntimeShapes::packageGeneration=packageGeneration;

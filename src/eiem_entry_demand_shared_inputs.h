@@ -95,8 +95,12 @@ struct SharedScope {
   std::mutex lifetimeMutex;
   std::mutex usageMutex;
   std::mutex vfsRouteMutex;
+  std::mutex fastIndexMutex;
   EiemDemandGenerationRoutes::GenerationNamespace bundleNamespace;
   std::map<uint64_t,uint64_t> preparedGroups;
+  std::unordered_map<uint64_t,uint64_t> fastPreparedGroups;
+  std::unordered_set<uint64_t> fastMisses;
+  std::atomic<uint32_t> activeRetires{0};
   std::map<uint64_t,RootUsage> rootUsage;
   std::map<uint64_t,size_t> effectRoots;
   std::set<uint64_t> activeAuthorProxies,pendingRetires;
@@ -130,7 +134,16 @@ struct SharedScope {
   };
   std::unique_ptr<ActiveScopePlanner> planner=std::make_unique<ActiveScopePlanner>();
   ActiveScopePlanner& Planner(){if(!planner)planner=std::make_unique<ActiveScopePlanner>();return *planner;}
-  void ReleasePlanner() noexcept {planner.reset();dependencyExpansions.Clear();}
+  void FastSetPrepared(uint64_t hash,uint64_t token){std::lock_guard<std::mutex> lock(fastIndexMutex);fastPreparedGroups[hash]=token;fastMisses.erase(hash);}
+  void FastErasePrepared(uint64_t hash){std::lock_guard<std::mutex> lock(fastIndexMutex);fastPreparedGroups.erase(hash);}
+  void FastEraseMiss(uint64_t hash){std::lock_guard<std::mutex> lock(fastIndexMutex);fastMisses.erase(hash);}
+  void FastAddMiss(uint64_t hash){std::lock_guard<std::mutex> lock(fastIndexMutex);if(fastMisses.size()<ActiveScopePlanner::kMaxCacheEntries*2)fastMisses.insert(hash);}
+  void FastAddUnresolvedFreeMiss(uint64_t hash,const Manifest& m){std::lock_guard<std::mutex> lock(fastIndexMutex);if(!m.HasUnresolvedTargets()&&fastMisses.size()<ActiveScopePlanner::kMaxCacheEntries*2)fastMisses.insert(hash);}
+  void FastClearMisses(){std::lock_guard<std::mutex> lock(fastIndexMutex);fastMisses.clear();}
+  void ReleasePlanner() noexcept {
+    planner.reset();dependencyExpansions.Clear();
+    std::lock_guard<std::mutex> lock(fastIndexMutex);fastMisses.clear();
+  }
   EiemNativeGenerationIdentity::Names generationNames;
   std::map<uint64_t,uint64_t> vfsRoutes;
   std::map<Identity,LogicalDependencyBinding> logicalDependencies;
@@ -181,9 +194,17 @@ template<class Inspect>bool InspectTargetInput(SharedScope& shared,uint64_t key,
 void InvalidateTargetDiscoveryMisses(SharedScope& shared,const NativeMeshAddress& address){
  auto& p=shared.Planner();
  const auto mesh=CanonicalSerializedAssetReference({address.cab,address.object});
+ std::vector<uint64_t> invalidated;
  for(auto it=p.targetDiscoveryMisses.begin();it!=p.targetDiscoveryMisses.end();){
-  if(!it->second||it->second->count(mesh))it=p.targetDiscoveryMisses.erase(it);
+  if(!it->second||it->second->count(mesh)){
+    if(!p.preparationFailures.count(it->first))invalidated.push_back(it->first);
+    it=p.targetDiscoveryMisses.erase(it);
+  }
   else ++it;
+ }
+ if(!invalidated.empty()){
+  std::lock_guard<std::mutex> lock(shared.fastIndexMutex);
+  for(auto key:invalidated)shared.fastMisses.erase(key);
  }
 }
 // Only deterministic inspection failures are retained. Transient VFS/dependency
@@ -193,7 +214,7 @@ bool RememberPreparationFailure(SharedScope& shared,uint64_t key,std::exception_
  catch(const R::InspectionBudgetExceeded&){}
  catch(const EiemNativeViewWriter::UnsupportedStorageFlags&){}
  catch(...){return false;}
- shared.Planner().preparationFailures.emplace(key,failure);return true;
+ shared.Planner().preparationFailures.emplace(key,failure);shared.FastAddMiss(key);return true;
 }
 thread_local SharedLoadRouteContext* activeSharedLoadRoute=nullptr;
 thread_local SharedTreeMetadataContext* activeSharedTreeMetadata=nullptr;
@@ -1555,6 +1576,11 @@ void ReportShared(int frame){
 }
 void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const uint64_t* hashes,size_t count,
     bool proxyRetired,bool queued) {
+  struct RetireGuard {
+    std::shared_ptr<SharedScope> s;
+    explicit RetireGuard(const std::shared_ptr<SharedScope>& v):s(v){s->activeRetires.fetch_add(1,std::memory_order_acq_rel);}
+    ~RetireGuard(){s->activeRetires.fetch_sub(1,std::memory_order_acq_rel);}
+  } retireGuard(shared);
   size_t retired=0,prepared=0,active=0,authored=0;
   uint64_t first=0;
   for(size_t i=0;i<count;++i){
@@ -1576,6 +1602,7 @@ void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const ui
       }
     }
     const bool wasPrepared=shared->preparedGroups.erase(rootHash)!=0;
+    if(wasPrepared)shared->FastErasePrepared(rootHash);
     const bool wasAuthored=shared->graph.Contains(hash);
     {std::lock_guard<std::mutex> lock(shared->usageMutex);
       if(!shared->effectRoots.count(rootHash)&&(proxyRetired||!wasActive))shared->rootUsage.erase(rootHash);}
@@ -1760,13 +1787,19 @@ void Watchdog() noexcept {
 struct DependencyGroup {
   std::shared_ptr<Manifest> manifest;std::shared_ptr<SharedScope> shared;void* prototype=nullptr;uint64_t root=0,consumer=0;
   bool poolSources=false;
+  std::vector<std::pair<uint64_t,std::string>> pendingCabHints;
   ~DependencyGroup() noexcept {
     // Release cabs first so GroupSource refcounts drop to 1 before returning to pooledSources!
     cabs.clear();
+    if(!pendingCabHints.empty()){
+      try{ GlobalCabHintStore().RememberPairs(pendingCabHints); }catch(...){}
+    }
     if(poolSources&&manifest&&manifest->meshRoutes){
+      const bool unwinding=std::uncaught_exceptions()>0;
       try{
         auto& routes=*manifest->meshRoutes;
         for(auto& [k,src]:sources){
+          if(unwinding&&k==openingKey)continue;
           if(src&&src.use_count()==1)routes.ReturnSource(std::move(src));
         }
       }catch(...){}
@@ -1919,7 +1952,7 @@ struct DependencyGroup {
     if(firstInspection&&manifest->meshRoutes){
       std::vector<std::string> memberCabs;
       for(const auto& member:source->reader->directory.members)if(member.flags&4)memberCabs.push_back(member.name);
-      manifest->meshRoutes->RememberBundleCabs(key,memberCabs);
+      manifest->meshRoutes->RememberBundleCabs(key,memberCabs,&pendingCabHints);
     }
     planner.inspectedBundleDirectories.insert(key);
     Stage("cache-vfs-input");sources.emplace(key,source);++headerReads;return source;
@@ -1939,6 +1972,7 @@ struct DependencyGroup {
       auto known=manifest->meshRoutes->cabHints.find(cab);
       if(known!=manifest->meshRoutes->cabHints.end())hint=known->second;
     }
+    if(!hint)hint=GlobalCabHintStore().Lookup(cab);
     auto& planner=shared->Planner();
     auto found=EiemDemandDependencySource::Resolve(cab,candidates,cabs,planner.cabKeys,planner.inspectedBundleDirectories,
       [&]()->const auto&{return DirectNative(sourceBundle);},[&](uint64_t key){
@@ -2368,7 +2402,15 @@ struct DependencyGroup {
   }
   M::Shared PrepareMaterials(const N::Author& author,const std::vector<M::Use>& uses){
     EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterials);
-    Stage("open-authored-material-edits");auto result=M::PrepareShared(author,uses,
+    Stage("open-authored-material-edits");
+    {
+      std::set<std::string> uniqueMaterials;
+      std::vector<std::shared_ptr<const EiemDemandAuthorResources::Texture>> ddsTextures;
+      for(const auto& use:uses)if(uniqueMaterials.insert(use.material).second)
+        author.CollectUnresolvedDdsTextures(use.material,ddsTextures);
+      if(ddsTextures.size()>=2)EiemDemandTextureBuild::PrewarmDigestsParallel(ddsTextures);
+    }
+    auto result=M::PrepareShared(author,uses,
       [&](const auto& material,const auto& use){return MaterialInput(material,use.legacyShadowSlot,use.scoped);},
       [&](const auto& texture){return TextureInput(texture);});
     Stage("prepare-materials-for-matched-prefab");AddResourceInputs(result);return result;
@@ -2786,10 +2828,61 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   EiemDemandSharedGraph::Input published;
   if(SharedInput(manifest->object.Get(),hash,published))return false;
   EiemLoadPerformance::DemandSample sample(manifest->serial,hash);
+  // Lock-free/short-lock fast path before serializing on shared->preparation so
+  // already-prepared roots, cached misses, and unrelated bundles on busy scenes
+  // (e.g., Dijiang with 15+ operators) never stall behind in-flight preparations
+  // or background lazy MaterialSwitch loads.
+  auto shared=SharedFor(manifest);
+  {
+    uint64_t fastToken=0;
+    bool fastMiss=false;
+    {
+      std::lock_guard<std::mutex> lock(shared->fastIndexMutex);
+      if(auto it=shared->fastPreparedGroups.find(hash);it!=shared->fastPreparedGroups.end())fastToken=it->second;
+      else fastMiss=shared->fastMisses.count(hash)!=0;
+    }
+    // Check published alias BEFORE fastMiss (matching slow-path precedence so a
+    // carrier bundle published via its consumer PFB never gets stuck in fastMisses),
+    // and verify neither active retirement nor queued pendingRetires can evict it
+    // concurrently from a background MaterialSwitch worker.
+    uint64_t fastAlias=0;
+    const bool hasPublishedAlias=PublishedRootAlias(*shared,hash,fastAlias);
+    if(hasPublishedAlias&&(!fastToken||registry.Get(fastToken).token)&&
+       shared->activeRetires.load(std::memory_order_acquire)==0){
+      std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
+      if(shared->activeRetires.load(std::memory_order_acquire)==0&&
+         !shared->pendingRetires.count(hash)&&!shared->pendingRetires.count(fastAlias)){
+        return true;
+      }
+    }
+    if(!hasPublishedAlias&&fastMiss)return false;
+  }
+  bool hasPrefetchedNative=false;
+  bool prefetchedComplete=false;
+  std::vector<uint64_t> prefetchedNative;
+  if(!manifest->HasUnresolvedTargets()){
+    try{
+      if(shared->graph.Native(hash,prefetchedNative)){
+        hasPrefetchedNative=true;prefetchedComplete=true;
+      }else{
+        prefetchedNative=NativeDependencies(manifest->object.Get(),hash,prototype,prefetchedComplete,false);
+        hasPrefetchedNative=true;
+      }
+      if(prefetchedComplete){
+        bool overlaps=manifest->bundles.count(hash)!=0;
+        if(!overlaps)for(auto dep:prefetchedNative)if(manifest->bundles.count(dep)){overlaps=true;break;}
+        if(!overlaps&&!manifest->HasUnresolvedTargets()){
+          shared->FastAddUnresolvedFreeMiss(hash,*manifest);
+          sample.Outcome("unrelated");
+          return false;
+        }
+      }
+    }catch(...){hasPrefetchedNative=false;prefetchedComplete=false;prefetchedNative.clear();}
+  }
   EiemLoadPerformance::Scope sharedWait(EiemLoadPerformance::DemandSharedWait);
   // This request may be reusing a proxy before the frame pump has processed
   // its previous unload. Let the actual game lookup confirm reuse.
-  auto shared=SharedFor(manifest);++shared->waitingPreparations;SharedPreparation serial(shared,hash);--shared->waitingPreparations;
+  ++shared->waitingPreparations;SharedPreparation serial(shared,hash);--shared->waitingPreparations;
   sharedWait.Pause();
   shared->activeRoot=hash;shared->activeKey=hash;shared->activePhase="read-native-dependencies";shared->preparationStarted=GetTickCount64();shared->watchdogReported=0;shared->activePreparations=1;
   struct Activity {std::shared_ptr<SharedScope> scope;~Activity(){scope->activePreparations=0;scope->activePhase=nullptr;scope->activeRoot=0;scope->activeKey=0;scope->preparationStarted=0;}} activity{shared};
@@ -2799,6 +2892,10 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   auto& planner=shared->Planner();
   if(planner.targetDiscoveryMisses.count(hash)||planner.preparationFailures.count(hash))return false;
   auto begin=std::chrono::steady_clock::now();DependencyGroup group;group.manifest=manifest;group.shared=shared;group.prototype=prototype;group.root=hash;
+  if(hasPrefetchedNative){
+    if(!prefetchedComplete)group.incompleteNative.insert(hash);
+    group.native.emplace(hash,std::move(prefetchedNative));
+  }
   sample.Outcome("failed");
   EiemLoadPerformance::Scope discovery(EiemLoadPerformance::DemandDiscovery);
   const bool canDiscover=manifest->HasUnresolvedTargets();
@@ -2872,8 +2969,10 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
           source->file->VerifyStable();
           // This only rules out preparation for the root request. A PFB can
           // still reach this input through its own structural references.
-          if(planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+          if(planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries){
             planner.targetDiscoveryMisses.try_emplace(hash,std::set<NativeReference>{});
+            shared->FastAddMiss(hash);
+          }
           sample.Outcome("no-mesh-route");return false;
         }
       }catch(const std::runtime_error&){
@@ -2914,6 +3013,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
       for(const auto& address:confirmed)rememberBinding(binding.target,address);
     }else if(!binding.asset&&planner.meshCandidateMisses.count({binding.bundle,identity})){
       manifest->PromoteUnresolvedTarget(binding.target);
+      shared->FastClearMisses();
       discoveryComplete=false;
       Log("[DEMAND-TARGET-HINT-STALE] scope=%llu target=%s#%s bundle=%016llX",
         manifest->serial,identity.path.c_str(),identity.asset.c_str(),binding.bundle);
@@ -2962,8 +3062,10 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     catch(const std::runtime_error&){discoveryComplete=false;}
   }
   if(!matchedRenderers){
-    if(discoveryComplete&&planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries)
+    if(discoveryComplete&&planner.targetDiscoveryMisses.size()<SharedScope::ActiveScopePlanner::kMaxCacheEntries){
       planner.targetDiscoveryMisses.try_emplace(hash,std::move(meshReferences));
+      shared->FastAddMiss(hash);
+    }
     sample.Outcome("unrelated");return false;
   }
   group.poolSources=true;
@@ -3042,6 +3144,13 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     for(const auto& row:rootAliases){aliasSourceFilter.Add(row.first);shared->bundleNamespace.BindRoot(row.first,row.second);}
     group.Stage("publish-prepared-inputs");
     for(auto& row:group.prepared)if(group.pendingTokens.count(row.first))PublishPreparedShared(row.first,row.second);
+    for(const auto& row:rootAliases){
+      if(auto vr=versionedRoots.find(row.first);vr!=versionedRoots.end()&&vr->second.token)
+        shared->FastSetPrepared(row.first,vr->second.token);
+      else
+        shared->FastEraseMiss(row.first);
+    }
+    if(root.token)shared->FastSetPrepared(hash,root.token);
     Log("[DEMAND-SHARED-GROUP] scope=%llu bundle=%016llX nativeDependencies=%zu openedHeaders=%zu preparedInputs=%zu sharedInputs=%zu completeMaterials=%zu prepareMs=%.3f wholeGameScan=0 nativeObjectsCreatedByEff=0",
       manifest->serial,hash,native.size(),group.headerReads,group.prepared.size(),shared->graph.Size(),group.materials,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
     sample.Outcome("prepared");
@@ -3053,7 +3162,9 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     {std::lock_guard<std::mutex> lock(mutex);if(snapshot.hadAuthors)authors[manifest->serial]=std::move(snapshot.authors);else authors.erase(manifest->serial);
       if(snapshot.hadParts)scopeParts[manifest->serial]=std::move(snapshot.parts);else scopeParts.erase(manifest->serial);
       for(const auto& inspection:inspections)inspected.erase(inspection);}
-    if(insertedPreparedGroup)shared->preparedGroups.erase(hash);else if(hadPreparedGroup)shared->preparedGroups[hash]=previousPreparedGroup;
+    if(insertedPreparedGroup){shared->preparedGroups.erase(hash);shared->FastErasePrepared(hash);}
+    else if(hadPreparedGroup){shared->preparedGroups[hash]=previousPreparedGroup;if(!deterministic)shared->FastSetPrepared(hash,previousPreparedGroup);}
+    if(deterministic)shared->FastAddMiss(hash);
     {std::lock_guard<std::mutex> lock(shared->usageMutex);if(hadRootUsage)shared->rootUsage.insert_or_assign(hash,std::move(previousRootUsage));else shared->rootUsage.erase(hash);}
     for(auto token:group.pendingTokens)PublishPrepared(token,{},true,failure);
     if(!deterministic){std::lock_guard<std::mutex> lock(mutex);for(auto token:group.pendingTokens)preparedInputs.erase(token);}

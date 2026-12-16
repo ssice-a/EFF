@@ -14,9 +14,17 @@
 using EiemVariables = std::unordered_map<std::string, double>;
 
 struct EiemExpression {
-  enum Op { Number, Variable, Not, Negative, Abs, Sqrt, Equal, NotEqual, Less, LessEqual,
-            Greater, GreaterEqual, And, Or, Add, Subtract, Multiply, Divide, Modulo,
-            Min, Max, Clamp, Lerp, Smoothstep, Truth, JumpFalse, JumpTrue } op = Number;
+  // Binary controls.effres persists Op values 0..Modulo directly on disk;
+  // never reorder or insert before Lerp — append new AST ops before Truth.
+  enum Op { Number = 0, Variable = 1, Not = 2, Negative = 3,
+            Equal = 4, NotEqual = 5, Less = 6, LessEqual = 7,
+            Greater = 8, GreaterEqual = 9, And = 10, Or = 11,
+            Add = 12, Subtract = 13, Multiply = 14, Divide = 15, Modulo = 16,
+            Min = 17, Max = 18, Clamp = 19, Lerp = 20,
+            Abs = 21, Sqrt = 22, Smoothstep = 23,
+            Truth = 24, JumpFalse = 25, JumpTrue = 26 } op = Number;
+  static_assert(Equal == 4 && NotEqual == 5 && And == 10 && Or == 11 && Modulo == 16 && Lerp == 20,
+                "EiemExpression::Op wire values 0..Lerp are persisted in binary controls.effres");
   double number = 0;
   std::string variable;
   size_t localSlot=size_t(-1);

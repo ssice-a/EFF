@@ -187,8 +187,9 @@ inline std::shared_ptr<const Mesh> OpenMesh(const std::filesystem::path& root,co
   Require(!described.part.empty()&&described.nativeBytes>0&&described.authorBytes>0&&
     AddSize(described.nativeBytes,described.authorBytes)==envelope.payloadBytes,
     "native/editable author Mesh payload extents differ");
-  // The published Mesh only reads the native Bundle. The Blender payload
-  // stays with the editable resource file and is never part of the snapshot.
+  // The published Mesh only reads the native Bundle. Keep it snapshot-isolated
+  // from in-place Explorer overwrites before F10; the Blender payload stays
+  // untouched and is never copied. (Large 4K DDS textures use LeaseDirectRange.)
   auto nativeFile=file->LeaseSnapshot(envelope.payloadOffset,described.nativeBytes);
   described.part=declaration.part;described.file=declaration.file;described.material=declaration.material;
   described.materialSlot=declaration.materialSlot;described.skeleton=declaration.skeleton;
@@ -250,7 +251,7 @@ inline std::shared_ptr<const Texture> OpenTexture(const std::filesystem::path& r
       ddsLayout.format,ddsLayout.mips,ddsLayout.bytes,original.bytes,maxSize,int(aboveLimit),
       ddsLayout.format==4?"uncompressed-rgba32-4x-vram":(ddsLayout.mips==1?"single-mip-no-streaming":"ok"));
   const auto ddsReadOffset=capped?0:ddsLayout.offset;
-  auto dds=capped?file->LeaseSnapshot(ddsLayout.offset,ddsLayout.bytes):file->LeaseSnapshot(0,file->Size());
+  auto dds=capped?file->LeaseDirectRange(ddsLayout.offset,ddsLayout.bytes):file->LeaseDirectRange(0,file->Size());
   result->replacement=ddsLayout;
   if(declaration.file.empty()){
     result->dds=std::move(dds);result->ddsReadOffset=ddsReadOffset;
@@ -881,6 +882,21 @@ public:
       if(textureAsset->input||(textureAsset->GameOwned()&&textureAsset->id))asset->textures.emplace(binding.first,NativeReference{textureAsset->cab,textureAsset->id});
       asset->textureAssets.emplace(binding.first,std::move(textureAsset));}
     materials_[id]=asset;return asset;
+  }
+  // Best-effort zero-copy DDS descriptor pre-open for parallel cold SHA-256 pre-warming.
+  // Caches opened zero-copy Texture handles in textures_ without parsing Material payloads twice.
+  void CollectUnresolvedDdsTextures(const std::string& materialId,std::vector<std::shared_ptr<const Texture>>& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(auto found=materials_.find(materialId);found!=materials_.end()&&
+       found->second->textures.size()==found->second->textureAssets.size())return;
+    auto res=manifest_.resources.find(materialId);
+    if(res==manifest_.resources.end()||res->second.kind!=2)return;
+    for(const auto& binding:res->second.textureBindings){
+      try{
+        auto tex=GetTextureLocked(binding.second,{});
+        if(tex&&tex->dds&&!tex->input)out.push_back(std::move(tex));
+      }catch(...){}
+    }
   }
   size_t OpenMaterials(){std::lock_guard<std::mutex> lock(mutex_);return materials_.size();}
   bool HasPhysicsResources()const{
