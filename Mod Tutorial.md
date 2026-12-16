@@ -57,6 +57,9 @@
 
 完整规则及发布源配置见[共享索引说明](docs/shared-index-resource-management.md)。
 
+## 进阶教程
+- **MMD VMD 舞蹈动作 Mod 制作**：见 [VMD 舞蹈动作转换实战教程与避坑手册](docs/vmd-dance-conversion-guide.md)（含 Blender 一键导入舞蹈向导、无损原版镜头 `camera.curve=1`、四体型与合掌 IK 避坑、折扇等道具黑影/动态换手及 `MMD-Core` `mod.ini` 模板）。
+
 ## 注意事项
 - 游戏内按ins打开按键切换控制面板
 - F10热重载

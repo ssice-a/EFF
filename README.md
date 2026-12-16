@@ -6,7 +6,7 @@ EFF 在《明日方舟：终末地》创建资源和实例前应用 Mod。AnimeS
 
 配套发布：**EFF v2.0.26、EFF Blender v0.50.43、AnimeStudio v1.9.10**。DLL 仅接受 Format 3；旧格式由 EFF Mod Manager v0.2.9 离线迁移。
 
-首次制作 Mod 可先阅读带截图的简易教程：[中文](Mod%20Tutorial.md) · [English](Mod%20Tutorial_EN.md)。
+首次制作 Mod 可先阅读带截图的简易教程：[中文](Mod%20Tutorial.md) · [English](Mod%20Tutorial_EN.md)；制作 MMD VMD 舞蹈动作 Mod 请参考：[VMD 舞蹈动作转换实战教程与避坑手册](docs/vmd-dance-conversion-guide.md)（仓库同步提供 [Workspace Skill](.agents/skills/eff-vmd-dance-conversion/SKILL.md)）。
 
 ## 功能
 
