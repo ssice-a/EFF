@@ -5,8 +5,9 @@
 ## 当前权威
 
 - [ADR-0001](docs/adr/0001-authoritative-mod-directory.md)：Mod 目录权威、游戏请求驱动的资源准备。
-- [ADR-0002](docs/adr/0002-runtime-resource-files.md)、[INI 装配](docs/format3-ini-assembly.md)：Format 3 资源、来源与绑定。
+- [ADR-0002](docs/adr/0002-runtime-resource-files.md)、[INI 装配](docs/format3-ini-assembly.md)、[INI 规则语法](docs/ini-rule-syntax.md)：Format 3 资源、来源、`script_version=2` 规则与绑定。
 - [INI 控制程序](docs/ini-control-program.md)：变量、表达式、动作、按键和 Ins 面板共用执行层。
+- [表情系统与控制](docs/facial-expression-rig-and-control.md)、[VMD 舞蹈动作转换](docs/vmd-dance-conversion-guide.md)：终末地 `SkeletalMorph` 表情链路与 MMD 动作制作规范。
 - [四仓库边界](docs/repository-architecture.md)、[代码导航](docs/code-architecture.md)、[发布与固定本机部署](docs/release-management.md)。
 
 ## 核心对象
@@ -32,6 +33,12 @@
 8. 全部开发在四仓库 `main`，不另开分支/worktree。每次部署到固定本机目录并核对摘要；本机领先或等于远程。提交、推送、发布只按用户授权执行。
 
 ## 当前实现与未验收边界
+
+- **2026-12-17 全面代码审查、表情链路与热重载加固（`EFF v2.0.33` / `EFF Blender v0.50.44`）**：
+  - **运行时与 F10**：修复 `v2.0.28` 引入的旧快照删改文件抛异常导致 F10 拒绝整包回归（上一代快照探测统一改为不抛异常的 `TryFileFingerprint()` / `FileMatchesFingerprint()`）；补齐复用 `Catalog` 时 `PrepareForReuse()` 驱逐借用贴图与清除失败动画缓存、`FileFingerprints()`/`ControlOnlyFiles()` 覆盖 `[CustomGUI]` 脚本、工作线程 `ThreadJoinGuard` 异常安全、`dds_digest_v2.cache` 魔数/PID 原子写盘与 `directLease_` 读取前 `VerifyStable()`、全局快捷键规则 `EiemShortcutOverlapsGlobal()` 在 `Prepare`/`FindGlobalShortcutConflicts`/独立特效间完全统一，以及 `NativeFacePresets` / `PreviewFace` 在途异步租约安全退休。
+  - **Ins ImGui 面板**：确认为早期历史构建遗漏 `DrawCameraTuningControls` 的 `PushID` 导致 ID 冲突弹窗；现已在 `SliderWithNumber` 防御性压入 `action`/`name` ID、补齐 `DrawStandaloneClipControls`/`DrawFreeStageWorkspace` 的 `PushID`，并在生产构建关闭 `io.ConfigDebugHighlightIdConflicts`（`EIEM_PANEL_TEST` 回归仍保持开启）。
+  - **Blender 与 AnimeStudio 表情链路**：完整落地 `EFFSOURCE/face/` 自动导出、参数化表情导出、Blender 5.2 NumPy 实时面部解算（含 Vector4 Shader 参数与非单位基础缩放）、零 Driver 3D 表情控制板（正面 L/R 对齐、父子跟随、零帧滞后、导出忽略）、隔离式形态键烘焙与 `<= 128` INI `[Rule]` 安全导出；同时修复 `EFFMESH` v7 压缩解压边界校验、ACL 标量精度上限（`0.002`）、`type_tree.fixed_stride` 对齐校验及打包器 AST 依赖闭包检查。详见 [表情系统文档](docs/facial-expression-rig-and-control.md) 与 [测试入口](docs/hot-reload-testing.md)。
+  - **自动化验证与实机边界**：`build.bat` 8-TU 生产 DLL + `verify_production_dll.py`、`control_panel_smoke`（25 项）、`demand_generation_diff_smoke`、`demand_resource_regressions`（7 项）、`nativepack`（80 项）、Blender 纯 Python（296 项）及 Blender 5.2 实机测试（面部/动画 UI/注册 3 轮重载/VMD 重定向）、AnimeStudio `.NET 9 + .NET 10` 构建与 4 套回归（126+ 断言）全部通过。离线验证不替代实机多场景长测（大世界/帝江号/连续 F10/长时内存与显存回收、实机剧情与大招表情交接）；历史 15 份旧 smoke 脚本因未同步新架构签名已标注漂移状态，不作当前门禁依据。
 
 - 2026-11-18 F10 资源代际复用与退休记录已接入生产入口。无资源变化时保留现有代际及 Catalog，仍发布控制并重试先前失败的路径。依赖就绪状态随共享输入驱逐，最后持有者释放的回归通过。实机确认禁用、启用及修改网格可原地刷新，观察到旧模型的游戏依赖引用释放。无变更代际复用由自动回归覆盖，真实旧代际最终回收与长时间驻留仍待测量。以下日期记录保留当时构建的状态。
 

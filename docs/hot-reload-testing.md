@@ -4,7 +4,25 @@
 
 旧逐次日志、DLL 摘要、已失败尝试与历史修复证据完整保存在 [截至 2026-11-05 的测试记录](archive/testing/hot-reload-testing-through-20261105.md)。它们只证明各自日期/源码/场景，不能当作当前 DLL 的全部验收。
 
-## 当前回归入口
+## 当前权威回归清单（2026-12-17 核对）
+
+以下脚本已核对与当前 Format 3 / `EFF v2.0.33` / `EFF Blender v0.50.44` / `AnimeStudio` 源码同步，是当前有效的自动化门禁：
+
+| 层次 | 命令 / 入口 | 覆盖范围 |
+| --- | --- | --- |
+| **生产 DLL 门禁** | `build.bat` + `python tools/diagnostics/verify_production_dll.py bin/resource-directory-entry-format3/eff.dll` | 8-TU 生产 `eff.dll` 编译链接、独立静态 CRT、无诊断捕获探针、保留生命周期绑定 |
+| **C++ 控制与 UI 回归** | `tools/diagnostics/build_control_panel_smoke.cmd` → `bin/resource-directory-entry/control_panel_smoke.exe` | 25 组端到端断言：F10 控制/动画相位迁移、多组舞台、INI 规则、`state.ini` 持久化、全局保留键冲突、`EIEM_PANEL_TEST`（开启 ImGui ID 冲突检查）、CustomGUI 与 4K 贴图面板 |
+| **C++ 代际指纹回归** | `tools/diagnostics/build_demand_generation_diff_smoke.cmd` | Format 3 代际指纹 diff：无变更、同大小保时间戳覆写、INI DDS 编辑、增删换与**删/改名旧资源不抛异常** |
+| **C++ 按需资源回归** | `tools/diagnostics/build_demand_resource_regressions.cmd` | 7 组断言：外部/逻辑 CAB 依赖解析、共享原生图多 PFB 去重与回滚、作者延迟读校验、稀疏 `EFFMAT` 重放 |
+| **Python `nativepack`** | `PYTHONPATH=".;tools" python -m unittest nativepack.test_control_program nativepack.test_directory_package nativepack.test_effect_native nativepack.test_hashing nativepack.test_mesh nativepack.test_migrate_format2` | 80 项断言：Format 3 目录图、Mesh/Frame/Skin/Shape raw-array 对齐防护、哈希分块容器、Format 2 迁移 |
+| **Blender 纯 Python** | `cd tools/Blender && PYTHONPATH=".;.." python -m unittest test_author_format3 ... test_eiem_face_rig`（共 19 模块） | 296 项断言：导出核心、动画/VMD/表情数学（Maya 矩阵、Vector4 Shader、非单位缩放、阶跃曲线、INI 规则上限）、特效预览与更新器 |
+| **Blender 5.2 实机** | `blender --background --factory-startup --python-exit-code 1 --python <script>` | `test_eiem_face_rig_blender.py`（表情全链路/3D 控制板/隔离烘焙）、`test_eiem_animation_ui_blender.py`（共享 Action 动画组）、`test_eiem_vmd_retarget_blender.py`（VMD 重定向）、`test_eiem_registration.py -- <pkgDir>`（打包后发现与 3 轮热重载） |
+| **Blender 分发包校验** | `tools/Blender/ci/package_update.py` | 自动排除开发脚本（如 `eiem_pmx_actor_packer.py`）并对全部入包 `.py` 做 AST 导入闭包校验 |
+| **AnimeStudio C#** | `dotnet build AnimeStudio.GUI.csproj`（`net9.0-windows` & `net10.0-windows`）+ 4 套 `dotnet run` 回归（`FormatTests` / `IndexTests` / `UpdateTests` / `EffectsTests`） | 126+ 断言：VFS 分层、便携/增量索引、事务源包更新、原生特效与工作台回归 |
+
+> **历史/漂移脚本说明**：`tools/diagnostics/` 中保留的 `build_full_resource_reload_smoke.cmd`、`build_entry_reload_smoke.cmd` 等约 15 份早期 smoke 脚本以及 `tools/EndfieldVfsProbe` 中引用的旧 `IncrementalIndexTests.cs` 签名尚未同步 `v2.0.28+` 的 `RendererCompositor` / `StageSlotKey` / 索引重构，运行会报编译签名漂移；在单独对齐前，**不应将它们视为有效验收门禁**，优先以上表为准。
+
+## 历史回归记录（2026-11-14 ~ 2026-11-16）
 
 2026-11-14 的首次添加/移除再添加修复、外部贡献采纳边界和自动验证证据见 [Issue 6 修复记录](hot-reload-issue6-20261114.md)。
 
@@ -12,19 +30,17 @@
 
 2026-11-16 的另一条“切换后才更新”路径已确认等待 raw Prefab 引用约 20 秒；补齐角色 UI 原生武器列表的依赖捕获及重载顺序，见[共享武器 Prefab 交接](f10-shared-weapon-20261116.md)。这与仅刷新挂点的旧问题不同，实机仍需分别验证。
 
-- `tools/diagnostics/build_full_resource_reload_smoke.cmd`：游戏 owner/资源代际的模拟原生 API 回归。
 - `tools/diagnostics/build_ui_page_bind_smoke.cmd`：运行生产 Lua 适配器，覆盖待机回调重入、注视 IK、连续换模和已关闭页面的延迟完成。
-- `tools/diagnostics/build_generation_native_identity_smoke.cmd`：内部 CAB、外部引用和资源流的代际隔离；生成的 `bin/generation-native-identity/smoke.exe --game "D:/Hypergryph Launcher/games/Endfield Game"` 可额外检查本次故障对应的当前原生输入。
+- `tools/diagnostics/build_generation_native_identity_smoke.cmd`：内部 CAB、外部引用和资源流的代际隔离。
 - `tools/diagnostics/build_native_random_access_smoke.cmd`：声明与按需资源/输入读取回归。
-- `tools/diagnostics/build_demand_resource_regressions.cmd`：按需资源相关回归集合。
-- 当前控制/动画租约及目标变更覆盖见 [架构修复](architecture-repairs-20261112.md) 和 [武器重定向](weapon-retargeting.md)。旧 `build_entry_reload_smoke.cmd` 不是当前完整 Format 3 验收入口。
+- 当前控制/动画租约及目标变更覆盖见 [架构修复](architecture-repairs-20261112.md) 和 [武器重定向](weapon-retargeting.md)。
 
 ## 实机验证矩阵
 
 固定 DLL、游戏版本、Mod 内容与起始场景，保存日志和起止标记，分别测试：
 
 1. 世界、UI 展示同时存在的实例，修改 Mesh/DDS 后 F10，确认两侧实际显示新内容。
-2. 增加、删除、更改逻辑目标，及空 Mod 集合恢复原版；未命中资源不应全量预载。
+2. 增加、删除、更改逻辑目标，以及**重新导出单个 Mod 且删除/改名旧 `.effres` 或换网格哈希文件名后按 F10**，及空 Mod 集合恢复原版；未命中资源不应全量预载。
 3. 仅控制修改时保留兼容变量、选择与动画相位；资源改变时使用正确新代际。
 4. 同 Mod 多目录安装、同作者资源多目标，确认状态与绑定相互隔离。
 5. 连续 F10、切图/编队、UI 开关与 owner 退休，记录耗时、未完成加载和内存变化。
@@ -54,3 +70,15 @@
 - 实机验收先在一次新会话中连续点开多个有 Mod 的角色，再切回最先打开的角色并离开角色页。然后对当前生效的 Mod 触发一次有资源改动的 F10，重复同一组操作。检查模型和待机道具，并比对 `DEMAND-LIFETIME-RECLAIM` 的输入字节数、活动根与失败记录。进程和显存是否随游戏卸载回落须用多轮实测确认。
 - 修正版在 PID 38004 的首次实机观察中记录到 36 次角色页完成回调，覆盖 21 名角色。同一观察窗口内 309 次原生卸载回调释放了 1,496 条实际依赖引用，未记录引用释放缺口，游戏仍响应。前 256 条 EFF 回收日志合计移除 256 个输入视图，视图逻辑大小约 277 MiB。该计数不等同于进程或显存释放量。这一窗口未执行 F10。
 - 同一会话切回炼质炎时，角色页由 15 个 Mod 部件降为 6 个。原 PFB 已卸载，但游戏仍持有修改过的 Mesh 包，重新装配却丢失了目标和 Part 记录。`Player.log` 报告身体的 bindpose 数量与 Renderer 骨骼数不符。装配记录现在随共享图中的可达输入保留，游戏仍按原生生命周期卸载。回归覆盖 PFB 卸载、复用仍存活的跨包 Mesh、生成与首次一致的 PFB，以及最后一个 Mesh 包卸载后释放装配记录。本机 LZY 身体在当前游戏 PFB 的离线装配确认 84 个骨骼槽，修正后的画面仍待实机核对。
+
+## 2026-12-17 F10 旧快照指纹逃逸回归（v2.0.28 引入）
+
+- 症状：重导出 Mod 并删除或改名任一旧资源文件（如删除 `materials/M_actor_mimino_cloth_04.effres` 或网格重导换哈希名）后按 F10，触发 `[DEMAND-F10-REJECT] phase=prepare reason=cannot fingerprint declared resource file: ... previousGenerationRetained=1`，整包 36 个 Mod 全部无法热重载。
+- 根因：`v2.0.28` (`b6ff2fc`) 在 `BuildInstalledGeneration` 新增 `reusedCatalog` 快速复用优化，直接用强抛异常的 `EiemDemandGenerationDiff::FileFingerprint()` 检查上一代 `snapshot.files` 且未捕获异常；旧文件已删除导致直接跳过新 `mod.ini` 加载，随后外层 `catch` 回退校验又对同一已删除文件裸调 `FileFingerprint()`，吞掉真实错误并冲出 `BuildInstalledGeneration()` 拒绝整个 F10。
+- 防呆约束：凡拿**上一代快照**探测磁盘文件是否变化的路径（`reusedCatalog`、`InstalledGenerationFilesUnchanged`、无效编辑回退校验），一律强制调用不抛异常的 `TryFileFingerprint()` / `FileMatchesFingerprint()`；仅新 `mod.ini` 声明的现役文件允许使用强抛异常的 `FileFingerprint()`。并在回退拒绝消息中保留原始解析错误 `error.what()`。
+- 离线回归：已在 `tools/diagnostics/demand_generation_diff_smoke.cpp` 增补 `DeletedOrRenamedPreviousResourceDoesNotThrow()`，由 `tools/diagnostics/build_demand_generation_diff_smoke.cmd` 验证。注：旧 `full_resource_reload_smoke.cpp` 尚未同步 `v2.0.28` 的 `RendererCompositor` / `StageSlotKey` 签名，需后续单独对齐，不可将其当成唯一热重载回归。
+- 2026-12-17 续补加固：
+  - 复用 `Catalog` 前新增 `PrepareForReuse()` 驱逐跨代借用纹理并清空失效动画样本记录；`FileFingerprints()` / `ControlOnlyFiles()` 补齐 `[CustomGUI]` 脚本跟踪。
+  - 统一全局快捷键冲突判断 `EiemShortcutOverlapsGlobal()`（未修饰全局键如 `F10`/`Insert` 保留整个 VK，带修饰全局键按精确组合键匹配），并由 `FindGlobalShortcutConflicts` 同时扫描独立包，防止 `Prepare()` 抛异常阻断整轮 F10。
+  - `dds_digest_v2.cache`（含魔数与 PID 原子写盘）+ `directLease_` 读取/命中前 `VerifyStable()` 校验，避免外部文件变更或并发写盘引发缓存污染。
+  - 后台工作线程引入 RAII `ThreadJoinGuard` 与 `std::system_error` 捕获；`NativeFacePresets`/`PreviewFace` 异步租约增加 `retiring` 标记，防止在途请求未完成前被提前销毁。

@@ -54,9 +54,61 @@ void SameSizeWriteWithPreservedTime(bool requireUsn) {
     "F10 missed an in-place resource write with the original size and last-write time");
   Require(FileFingerprint(file)==next["mod"].files.at("replacement.dds"),"no-op fingerprint was not stable");
 }
+void DeletedOrRenamedPreviousResourceDoesNotThrow() {
+  const auto folder=std::filesystem::temp_directory_path()/
+    ("eff-f10-deleted-old-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+  Require(std::filesystem::create_directories(folder/"materials"),"cannot create deleted-resource fixture");
+  struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code error;std::filesystem::remove_all(path,error);}} cleanup{folder};
+  const auto ini=folder/"mod.ini";
+  const auto kept=folder/"materials"/"body.effres";
+  const auto removed=folder/"materials"/"cloth_04.effres";
+  {std::ofstream(ini,std::ios::binary) << "[Mod]\n";}
+  {std::ofstream(kept,std::ios::binary) << "BODY";}
+  {std::ofstream(removed,std::ios::binary) << "CLOTH";}
+
+  Snapshot old;
+  old["mimino"].root=folder.u8string();
+  old["mimino"].resourceDeclarations="body=materials/body.effres;cloth=materials/cloth_04.effres";
+  old["mimino"].files["mod.ini"]=FileFingerprint(ini);
+  old["mimino"].files["materials/body.effres"]=FileFingerprint(kept);
+  old["mimino"].files["materials/cloth_04.effres"]=FileFingerprint(removed);
+
+  // Re-export removes an old material file and updates mod.ini.
+  std::filesystem::remove(removed);
+  {std::ofstream(ini,std::ios::binary) << "[Mod]\n; updated\n";}
+
+  // Non-throwing probe must return nullopt / false instead of aborting F10 catalog reuse.
+  Require(!TryFileFingerprint(removed).has_value(),"TryFileFingerprint must return nullopt for deleted file");
+  Require(!FileMatchesFingerprint(removed,old["mimino"].files.at("materials/cloth_04.effres")),
+    "FileMatchesFingerprint must return false for deleted file");
+  Require(FileMatchesFingerprint(kept,old["mimino"].files.at("materials/body.effres")),
+    "FileMatchesFingerprint must return true for unchanged file");
+
+  // Strict FileFingerprint must still reject a missing file declared by a new manifest.
+  bool strictThrew=false;
+  try{(void)FileFingerprint(removed);}catch(const std::runtime_error&){strictThrew=true;}
+  Require(strictThrew,"strict FileFingerprint must still throw for missing declared file");
+
+  // Simulate previous-generation catalog reuse probe: must conclude !allMatch without throwing.
+  bool allMatch=true;
+  for(const auto& [rel,fp]:old["mimino"].files){
+    if(!FileMatchesFingerprint(folder/std::filesystem::u8path(rel),fp)){allMatch=false;break;}
+  }
+  Require(!allMatch,"catalog reuse probe must invalidate when a previous resource file was deleted");
+
+  Snapshot next;
+  next["mimino"].root=folder.u8string();
+  next["mimino"].resourceDeclarations="body=materials/body.effres";
+  next["mimino"].files["mod.ini"]=FileFingerprint(ini);
+  next["mimino"].files["materials/body.effres"]=FileFingerprint(kept);
+  const auto delta=Compare(old,next);
+  Require(delta.changed&&delta.modifiedPackages.count("mimino")&&delta.controlOnlyPackages.empty(),
+    "deleting a previous resource file must mark the Mod modified and non-control-only");
+}
 int main(int argc, char** argv) {
   try {
     SameSizeWriteWithPreservedTime(argc == 2 && std::string(argv[1]) == "--require-usn");
+    DeletedOrRenamedPreviousResourceDoesNotThrow();
     Snapshot old;
     old["chen"].root = "mods/chen";
     old["chen"].files["mod.ini"] = "1/10/a";

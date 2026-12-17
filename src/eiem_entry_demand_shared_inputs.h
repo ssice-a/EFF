@@ -618,6 +618,21 @@ NativeBundle::Handoff SharedHandoff(const EiemDemandSharedGraph::Input& input){
   }catch(const std::exception& e){Log("[DEMAND-SHARED-HANDOFF-GAP] phase=watch key=%016llX reason=%s",input.key,e.what());}
   return {};
 }
+// Report the actual post-limit DDS range. This is encoded payload size,
+// not an estimate of the driver's allocations or the game's total VRAM.
+bool WarnLargeSingleMip(uint64_t key,const EiemDdsTexture::Layout& layout) noexcept {
+  if(layout.mips!=1||layout.bytes<32u*1024u*1024u)return false;
+  // Bound both memory use and output across reloads. A repeated load of
+  // the same shared texture should not flood the ordinary diagnostics.
+  static std::array<uint64_t,64> seen{};
+  static size_t used=0;
+  try{
+    std::lock_guard<std::mutex> lock(sharedQueryLogMutex);
+    if(used==seen.size()||std::find(seen.begin(),seen.begin()+used,key)!=seen.begin()+used)return false;
+    seen[used++]=key;
+    return true;
+  }catch(...){return false;}
+}
 void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,bool asynchronous,const char* boundary){
   auto started=std::chrono::steady_clock::now();if(asynchronous)++sharedPendingLoads;
 #if defined(EIEM_SCRIPT_BINDING_PROBE)
@@ -651,10 +666,13 @@ void* SubmitSharedInput(const EiemDemandSharedGraph::Input& input,uint32_t crc,b
     Log(result ? "[DEMAND-SHARED-SUBMIT] route=%s key=%016llX cab=%s async=%d crc=%u result=%p inputBytes=%zu priorGenerationBundlesRetired=%zu gameProxyOwnsRequest=1" :
                  "[DEMAND-SHARED-SUBMIT-FAIL] route=%s key=%016llX cab=%s async=%d crc=%u result=%p inputBytes=%zu priorGenerationBundlesRetired=%zu gameProxyOwnsRequest=1",
       boundary,input.key,input.cab.c_str(),int(asynchronous),crc,result,input.view?input.view->Size():0,retired);
-    if(result&&input.texture&&settings.Get().detailedDiagnostics){
+    if(result&&input.texture){
       const auto& texture=*input.texture;
       const auto& layout=texture.replacement;
-      Log("[MOD-DDS-NATIVE] key=%016llX texture=%s width=%u height=%u mips=%u encodedBytes=%zu streamingLayout=%d",
+      if(WarnLargeSingleMip(input.key,layout))
+        Log("[MOD-DDS-WARNING] key=%016llX texture=%s width=%u height=%u encodedBytes=%zu mips=1 streamingLayout=0 reason=largeSingleMip",
+          input.key,texture.declaration.id.c_str(),layout.width,layout.height,layout.bytes);
+      if(settings.Get().detailedDiagnostics)Log("[MOD-DDS-NATIVE] key=%016llX texture=%s width=%u height=%u mips=%u encodedBytes=%zu streamingLayout=%d",
         input.key,texture.declaration.id.c_str(),layout.width,layout.height,layout.mips,layout.bytes,int(texture.nativeMipStreaming));
     }
     return result;
@@ -2170,6 +2188,7 @@ struct DependencyGroup {
         sharedTex->input=prior.texture->input;
         sharedTex->contentHash=prior.texture->contentHash;
         sharedTex->nativeMipStreaming=prior.texture->nativeMipStreaming;
+        sharedTex->borrowedInput=true;
         sharedTex->metadataReadBytes=built->metadataReadBytes;
         sharedTex->dds.reset();
         return sharedTex;
@@ -2573,13 +2592,16 @@ void CommitDependencyInputs(DependencyGroup& group){
     if(isolateJobs.size()>=2){
       const size_t workers=(std::min)(size_t(4),isolateJobs.size());
       std::atomic<size_t> nextIdx{0};
-      std::vector<std::thread> threads;
-      threads.reserve(workers-1);
+      struct ThreadJoinGuard {
+        std::vector<std::thread> threads;
+        ~ThreadJoinGuard(){for(auto& th:threads)if(th.joinable())th.join();}
+      } pool;
+      pool.threads.reserve(workers-1);
+      auto workerFn=[&]{for(;;){const size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);if(i>=isolateJobs.size())break;runIsolate(i);}};
       for(size_t w=1;w<workers;++w){
-        threads.emplace_back([&]{for(;;){const size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);if(i>=isolateJobs.size())break;runIsolate(i);}});
+        try{pool.threads.emplace_back(workerFn);}catch(const std::system_error&){break;}
       }
-      for(;;){const size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);if(i>=isolateJobs.size())break;runIsolate(i);}
-      for(auto& th:threads)th.join();
+      workerFn();
     }else if(isolateJobs.size()==1){
       runIsolate(0);
     }

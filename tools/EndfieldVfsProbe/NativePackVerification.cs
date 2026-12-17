@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Specialized;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AnimeStudio;
@@ -481,8 +482,34 @@ internal static partial class NativePackProbe
         AuthorShapeVertex[] ShapeVertices,AuthorShapeFrame[] ShapeFrames,AuthorShapeChannel[] ShapeChannels,float[] ShapeWeights);
     private static AuthorMesh ReadAuthorMesh(string path)
     {
-        using var reader=new BinaryReader(File.OpenRead(path));
-        Check(System.Text.Encoding.ASCII.GetString(reader.ReadBytes(8))=="EFFMESH\0" && reader.ReadInt32()==6,"Author mesh v6");
+        var rawBytes=File.ReadAllBytes(path);
+        Check(rawBytes.Length>=12 && System.Text.Encoding.ASCII.GetString(rawBytes,0,8)=="EFFMESH\0","Author mesh signature");
+        var version=BinaryPrimitives.ReadInt32LittleEndian(rawBytes.AsSpan(8,4));
+        if(version==7)
+        {
+            Check(rawBytes.Length>16,"Author mesh v7 header");
+            var expectedLen=BinaryPrimitives.ReadUInt32LittleEndian(rawBytes.AsSpan(12,4));
+            Check(expectedLen>=12 && expectedLen<=512u*1024u*1024u,"Author mesh v7 length bound");
+            using var compressed=new MemoryStream(rawBytes,16,rawBytes.Length-16,false);
+            using var zlib=new ZLibStream(compressed,CompressionMode.Decompress);
+            var bounded=new byte[expectedLen];
+            int total=0;
+            while(total<bounded.Length)
+            {
+                int read=zlib.Read(bounded,total,bounded.Length-total);
+                if(read<=0)break;
+                total+=read;
+            }
+            Check((uint)total==expectedLen && zlib.ReadByte()==-1,"Author mesh v7 exact length/EOF");
+            rawBytes=bounded;
+            Check(rawBytes.Length>=12 && System.Text.Encoding.ASCII.GetString(rawBytes,0,8)=="EFFMESH\0" && BinaryPrimitives.ReadInt32LittleEndian(rawBytes.AsSpan(8,4))==6,"Author mesh v7 payload");
+        }
+        else
+        {
+            Check(version==6,"Author mesh v6/v7");
+        }
+        using var reader=new BinaryReader(new MemoryStream(rawBytes,false));
+        reader.ReadBytes(12);
         Check(reader.ReadString()=="unity-y-up-left-handed","Author coordinate");reader.ReadString();reader.ReadString();var count=reader.ReadInt32();
         float[] Floats(){var n=reader.ReadInt32();Check(n>=0 && n<=100000000,"Author float array");return Enumerable.Range(0,n).Select(_=>reader.ReadSingle()).ToArray();}
         uint[] UInts(){var n=reader.ReadInt32();Check(n>=0 && n<=100000000,"Author index array");return Enumerable.Range(0,n).Select(_=>reader.ReadUInt32()).ToArray();}

@@ -192,6 +192,7 @@ struct Binding {
   bool authoredPhysics = false;
   bool inClothChain = false;
   bool clothMoving = false;
+  uint8_t clothBackends = 0;
   bool ownedByAuthorMod = false;
   uint64_t checkedBoneOwnerRev = ~uint64_t(0);
   std::vector<double> inputs;
@@ -217,6 +218,7 @@ struct ChainLinkBinding {
   bool authoredPhysics = false;
   bool inClothChain = false;
   bool clothMoving = false;
+  uint8_t clothBackends = 0;
   bool markedActive = false;
   std::optional<TransformSample> applied;
   std::optional<TransformSample> displayApplied;
@@ -330,6 +332,7 @@ struct InteractiveBinding {
   bool authoredPhysics = false;
   bool inClothChain = false;
   bool clothMoving = false;
+  uint8_t clothBackends = 0;
   bool ownedByAuthorMod = false;
   uint64_t checkedBoneOwnerRev = ~uint64_t(0);
   std::vector<double> inputs;
@@ -720,6 +723,10 @@ void OwnerReleasing(void* rootGo) noexcept {
   if (erased) RebuildOwnedSet();
 }
 
+constexpr uint8_t ClothBackendBit(bool isMagica) noexcept {
+  return isMagica ? 2u : 1u;
+}
+
 void ClassifyRootCloth(void* rootGo, RootCache& cache,
                        const std::vector<GameAnimationCloth::Chain>* preCollectedChains = nullptr) noexcept {
   if (!cache.HasAny() || !Alive(rootGo) || !FullResourceReload::api.goTransform) return;
@@ -762,7 +769,9 @@ void ClassifyRootCloth(void* rootGo, RootCache& cache,
       }
       return true;
     };
-    auto classifyBone = [&](void* boneTr, bool& outAuthored, bool& outInChain, bool& outMoving) {
+    auto classifyBone = [&](void* boneTr, bool& outAuthored, bool& outInChain, bool& outMoving,
+                            uint8_t& backends) {
+      backends = 0;
       outAuthored = false;
       outInChain = false;
       outMoving = false;
@@ -774,16 +783,17 @@ void ClassifyRootCloth(void* rootGo, RootCache& cache,
         const bool r = GameAnimationCloth::IsClothRoot(chain, boneTr);
         if (m) { outMoving = true; outInChain = true; }
         if (r) outInChain = true;
+        if (m || r) backends |= ClothBackendBit(chain.backend == GameAnimationCloth::Backend::Magica);
         if (chain.authored && (m || r)) outAuthored = true;
       }
       if (!outAuthored && isDedicatedAuthoredAimParent(boneTr)) outAuthored = true;
     };
     for (auto& b : cache.bindings) {
-      classifyBone(b.target.Get(), b.authoredPhysics, b.inClothChain, b.clothMoving);
+      classifyBone(b.target.Get(), b.authoredPhysics, b.inClothChain, b.clothMoving, b.clothBackends);
     }
     for (auto& ib : cache.interactiveBindings) {
       if (!ib.chain.empty()) {
-        classifyBone(ib.chain.back().bone.Get(), ib.authoredPhysics, ib.inClothChain, ib.clothMoving);
+        classifyBone(ib.chain.back().bone.Get(), ib.authoredPhysics, ib.inClothChain, ib.clothMoving, ib.clothBackends);
       }
     }
     for (auto& cr : cache.chainRules) {
@@ -792,7 +802,7 @@ void ClassifyRootCloth(void* rootGo, RootCache& cache,
         st.anyAuthoredPhysics = false;
         st.anyInClothChain = false;
         for (auto& lk : st.links) {
-          classifyBone(lk.bone.Get(), lk.authoredPhysics, lk.inClothChain, lk.clothMoving);
+          classifyBone(lk.bone.Get(), lk.authoredPhysics, lk.inClothChain, lk.clothMoving, lk.clothBackends);
           if (lk.authoredPhysics) st.anyAuthoredPhysics = true;
           if (lk.inClothChain) st.anyInClothChain = true;
         }
@@ -3459,10 +3469,8 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     if (lastPreClothFrame == frame) return;
     lastPreClothFrame = frame;
   }
-  // If the OTHER PreCloth backend (MagicaCloth vs BeyondDynamicBone) already solved this frame,
-  // never re-run Reconcile/ComputePose/SolveChain (preventing double-stepping); instead run ONLY
-  // the lightweight cached inClothChain bone rewrite so the second cloth solver receives the exact
-  // same frame-N auxiliary-bone pose!
+  // The first solver has already consumed the shared pose and may have
+  // written its results. Replay only the second solver's own inputs.
   if (!postPose && preRanThisFrame) {
     const bool baseEnabledNow = active.load(std::memory_order_relaxed) &&
                                 !RuntimeControls::panel.modsHidden &&
@@ -3474,7 +3482,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       if (!Alive(rootGo) || !RuntimeShapes::ActiveInHierarchy(rootGo)) continue;
       if (RuntimeStage::IsRootDisplayActive(rootPtr) || RuntimeGameBones::IsRootDisplayActive(rootPtr)) continue;
       for (auto& b : cache.bindings) {
-        if (b.failed || !b.inClothChain || !b.applied || b.ownedByAuthorMod) continue;
+        if (b.failed || !(b.clothBackends & ClothBackendBit(isMagica)) || !b.applied || b.ownedByAuthorMod) continue;
         auto targetTr = b.target.Get();
         if (Alive(targetTr) && !RuntimeBones::OwnsTransformFast(targetTr)) {
           try { RuntimeBones::Write(targetTr, *b.applied); } catch (...) {}
@@ -3485,7 +3493,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
         for (auto& st : cr.strands) {
           if (st.ownedByAuthorMod) continue;
           for (auto& lk : st.links) {
-            if (lk.failed || !lk.inClothChain || !lk.applied) continue;
+            if (lk.failed || !(lk.clothBackends & ClothBackendBit(isMagica)) || !lk.applied) continue;
             auto tr = lk.bone.Get();
             if (Alive(tr) && !RuntimeBones::OwnsTransformFast(tr)) {
               try { RuntimeBones::WriteLocalPosRot(tr, *lk.applied); } catch (...) {}

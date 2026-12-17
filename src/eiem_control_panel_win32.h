@@ -517,6 +517,8 @@ class Window {
   }
   bool SliderWithNumber(const char* label,double& value,double low,double high,
                         const char* format,Action action,const std::string& package,const std::string& name){
+    ImGui::PushID(int(action));
+    if(!name.empty())ImGui::PushID(name.c_str());
     ImGui::TextWrapped("%s",label);
     // ImGui asserts outside this range. The numeric input still supports the
     // author's full domain and uses the usual runtime validation.
@@ -538,6 +540,8 @@ class Window {
     const bool typed=ImGui::InputDouble("##number",&value,0,0,"%.9g");
     Item(action,package,name+"##number");
     if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",Localized(u8"直接输入数值","Enter a value"));
+    if(!name.empty())ImGui::PopID();
+    ImGui::PopID();
     return typed||changed;
   }
   void Parameter(const EiemDirectory::Package& p,const EiemControlProgram::Parameter& d,const std::string& type,const std::string& label){
@@ -1447,8 +1451,10 @@ class Window {
       const std::string speedVar=shared?timeline->speedVariable:clip.speedVariable;
       if(!speedVar.empty()&&view->values.at(p.id).count(speedVar)){
         double speed=view->values.at(p.id).at(speedVar),low=.1,high=4;
+        ImGui::PushID("speed");
         if(SliderWithNumber(Localized(u8"速度倍率","Playback speed"),speed,low,high,"%.2fx",Action::AnimationSpeed,p.id,clip.id)&&std::isfinite(speed)&&speed>0)
           Send(Action::AnimationSpeed,p.id,clip.id,speed);
+        ImGui::PopID();
         if(ImGui::Button(Localized(u8"恢复作者默认","Restore author defaults")))Send(Action::AnimationReset,p.id,clip.id);
         Item(Action::AnimationReset,p.id,clip.id);
       }
@@ -1815,8 +1821,10 @@ class Window {
           const auto& td=program.timelines.at(tid);
           const std::string lbl=!td.label.empty()?td.label:tid.substr(8);
           if(stageTimelineFilter[0]&&!ContainsInsensitive(lbl,stageTimelineFilter))continue;
+          ImGui::PushID(tid.c_str());
           if(ImGui::Selectable(lbl.c_str(),tid==createTl))
             Send(Action::AnimationSelect,p.id,tid);
+          ImGui::PopID();
         }
         ImGui::EndCombo();
       }
@@ -3325,6 +3333,9 @@ public:
     store.Report("stage=imgui-context-create");
     IMGUI_CHECKVERSION();gui=ImGui::CreateContext();ImGui::SetCurrentContext(gui);
     auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;io.IniSavingRate=.5f;io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
+#ifndef EIEM_PANEL_TEST
+    io.ConfigDebugHighlightIdConflicts=false;
+#endif
     RegisterInsSettings();
     LoadGuiSettings();
     UpdateWindowTitle();

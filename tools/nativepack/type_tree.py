@@ -17,6 +17,53 @@ PRIMITIVES = {
     "long long": "q", "SInt64": "q", "UInt64": "Q", "unsigned long long": "Q", "FileSize": "Q",
     "float": "f", "double": "d",
 }
+_PRIMITIVE_SIZES = {k: struct.calcsize("<" + v) for k, v in PRIMITIVES.items()}
+
+
+@dataclass(frozen=True)
+class RawArray:
+    """Pre-packed fixed-stride element bytes for an Array schema node."""
+    count: int
+    payload: bytes
+
+
+def _fixed_stride_info(schema: "Schema") -> tuple[int, bool] | None:
+    """Return `(stride, has_align)` if `schema` is a fixed-size record without
+    dynamic strings/arrays or internal cross-element alignment ambiguity."""
+    if schema.type in _PRIMITIVE_SIZES:
+        size = _PRIMITIVE_SIZES[schema.type]
+        if schema.align:
+            size = (size + 3) & ~3
+        return size, bool(schema.align)
+    if schema.type in ("string", "TypelessData", "Array") or not schema.children:
+        return None
+    total = 0
+    has_align = bool(schema.align)
+    for child in schema.children:
+        info = _fixed_stride_info(child)
+        if info is None:
+            return None
+        cs, child_align = info
+        if child_align and (total % 4 != 0):
+            return None
+        has_align = has_align or child_align
+        total += cs
+    if schema.align and (total % 4 != 0):
+        total = (total + 3) & ~3
+    return total, has_align
+
+
+def fixed_stride(schema: "Schema") -> int | None:
+    """Return exact wire byte stride if `schema` is a fixed-size record without
+    dynamic strings/arrays or any alignment padding (Unity `align` pads relative
+    to the object stream origin, which may not be 4-byte aligned at Array start)."""
+    info = _fixed_stride_info(schema)
+    if info is None:
+        return None
+    total, has_align = info
+    if has_align:
+        return None
+    return total
 
 
 def require(condition, message):
@@ -72,7 +119,14 @@ class Value:
         return self.data["Array"]
 
     def items(self):
-        return self.array_node().data
+        array = self.array_node()
+        if isinstance(array.data, RawArray):
+            element = array.schema.children[1]
+            reader = Reader(array.data.payload)
+            decoded = [reader.read(element) for _ in range(array.data.count)]
+            require(reader.pos == len(array.data.payload), "RawArray element extent differs")
+            array.data = decoded
+        return array.data
 
     def set_items(self, items):
         array = self.array_node()
@@ -80,10 +134,17 @@ class Value:
         if isinstance(items, bytes):
             require(element.type in ("UInt8", "char") and not element.align, "not a raw byte array")
             array.data = items
+        elif isinstance(items, RawArray):
+            stride = fixed_stride(element)
+            require(stride is not None and items.count >= 0 and len(items.payload) == items.count * stride,
+                    "RawArray schema/byte stride mismatch")
+            array.data = items
         else:
             array.data = [item if isinstance(item, Value) else from_data(element, item) for item in items]
 
     def plain(self):
+        if isinstance(self.data, RawArray):
+            return [v.plain() for v in self.items()]
         if isinstance(self.data, dict):
             return {key: value.plain() for key, value in self.data.items()}
         if isinstance(self.data, list):
@@ -99,6 +160,11 @@ def from_data(schema, data):
         require(len(schema.children) == 2 and schema.children[0].name == "size", "array schema")
         if isinstance(data, bytes):
             require(schema.children[1].type in ("UInt8", "char"), "byte array schema")
+            return Value(schema, data)
+        if isinstance(data, RawArray):
+            stride = fixed_stride(schema.children[1])
+            require(stride is not None and data.count >= 0 and len(data.payload) == data.count * stride,
+                    "RawArray schema/byte stride mismatch")
             return Value(schema, data)
         return Value(schema, [x if isinstance(x, Value) else from_data(schema.children[1], x) for x in data])
     if len(schema.children) == 1 and schema.children[0].type == "Array":
@@ -170,12 +236,16 @@ def encode(value):
             output.extend(struct.pack("<i", len(raw)))
             output.extend(raw)
         elif schema.type == "Array":
-            output.extend(struct.pack("<i", len(data)))
-            if isinstance(data, bytes):
-                output.extend(data)
+            if isinstance(data, RawArray):
+                output.extend(struct.pack("<i", data.count))
+                output.extend(data.payload)
             else:
-                for child in data:
-                    write(child)
+                output.extend(struct.pack("<i", len(data)))
+                if isinstance(data, bytes):
+                    output.extend(data)
+                else:
+                    for child in data:
+                        write(child)
         else:
             for child in schema.children:
                 write(node[child.name])

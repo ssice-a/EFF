@@ -526,6 +526,7 @@ struct DynamicDirectFacePose {
   std::string cachedClipId;
   std::string boundExcludeClipId;
   uint64_t boundExcludeControlRev=~uint64_t(0);
+  uint64_t cachedControlRev=~uint64_t(0);
   size_t cachedTrackCount=0;
   std::vector<CachedControlGroup> cachedControlGroups;
   std::vector<FaceOffset> scratchAcc;
@@ -544,6 +545,7 @@ struct DynamicDirectFacePose {
     cachedClipId.clear();
     boundExcludeClipId.clear();
     boundExcludeControlRev=~uint64_t(0);
+    cachedControlRev=~uint64_t(0);
     cachedTrackCount=0;
     cachedControlGroups.clear();
     scratchAcc.clear();
@@ -802,13 +804,15 @@ struct DynamicDirectFacePose {
     bone.dirty=false;
   }
 
-  void ApplyDirectClip(const Clip& clip,const EiemAnimationSamples::Data* data,double phase) {
+  void ApplyDirectClip(const Clip& clip,const EiemAnimationSamples::Data* data,double phase,uint64_t controlRev=0) {
     if(denseBones.empty())return;
     if(cachedClipPtr!=static_cast<const void*>(&clip)||
-       cachedTrackCount!=clip.faceTracks.size()||cachedClipId!=clip.id){
+       cachedTrackCount!=clip.faceTracks.size()||cachedClipId!=clip.id||
+       cachedControlRev!=controlRev){
       cachedClipPtr=static_cast<const void*>(&clip);
       cachedClipId=clip.id;
       cachedTrackCount=clip.faceTracks.size();
+      cachedControlRev=controlRev;
       cachedControlGroups.clear();
       bonePrevHadScale.resize(denseBones.size(),uint8_t(0));
       for(size_t bi=0;bi<boneHasScaleDelta.size()&&bi<bonePrevHadScale.size();++bi)
@@ -1051,7 +1055,7 @@ struct NativeFacePresets {
     FullResourceReload::Lease lease;
     PresetData data;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
-    bool ready=false,failed=false;
+    bool ready=false,failed=false,retiring=false;
     int used=-1;
   };
   Ref emotionType,poseType,animType,scriptableType;
@@ -1315,6 +1319,8 @@ struct NativeFacePresets {
     if(expression.empty())return;
     auto [entry,inserted]=requests.try_emplace(expression);
     auto& request=entry->second;
+    if(request.retiring)return;
+    if(request.failed)return;
     request.used=frame;
     if(inserted&&!request.ready){
       if(!installed){request.failed=true;return;}
@@ -1325,11 +1331,11 @@ struct NativeFacePresets {
         return;
       }
     }
-    if(request.failed)return;
     if(!request.ready){
       try{Poll(request,true);}
       catch(const std::exception& error){
         request.failed=true;
+        if(request.lease.done){try{FullResourceReload::Dispose(request.lease);}catch(...){} request.lease={};}
         Log("[GAME-FACE-PRESET-GAP] expr=%s poll=%s",expression.c_str(),error.what());
         return;
       }
@@ -1360,15 +1366,18 @@ struct NativeFacePresets {
     for(auto it=requests.begin();it!=requests.end();){
       auto item=it++;
       auto& request=item->second;
-      if(!forceAll&&frame>=request.used&&frame-request.used<=60)continue;
+      if(!forceAll&&!request.retiring&&frame>=request.used&&frame-request.used<=60)continue;
+      request.retiring=true;
       try {
         Poll(request,false);
-        if(!forceAll&&request.lease.handle.Get()&&!request.lease.done)continue;
+        // Never dispose or erase an in-flight lease before done; keep retiring
+        // it on subsequent ticks so FAssetProxyHandle never leaks.
+        if(request.lease.handle.Get()&&!request.lease.done)continue;
         FullResourceReload::Dispose(request.lease);
         requests.erase(item);
       }catch(const std::exception& error){
         Log("[GAME-FACE-PRESET-GAP] release=%s",error.what());
-        requests.erase(item);
+        if(!request.lease.handle.Get()||request.lease.done)requests.erase(item);
       }
     }
   }

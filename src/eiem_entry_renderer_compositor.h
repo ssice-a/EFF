@@ -239,6 +239,9 @@ inline std::unordered_map<void*, Ref> gameRendererInfos;  // Renderer* -> weak R
 
 // State storage & O(1) relaxed atomic fast-path guards
 inline std::unordered_map<void*, RendererRecord> records;
+// Poll only while a temporary material owns a slot used by a switch,
+// surface rule or animation. Unity can restore it without a setter callback.
+inline std::unordered_set<void*> pendingMaterialRestores;
 inline std::map<PooledCloneKey, std::shared_ptr<PooledCloneEntry>> pooledClones;
 inline std::vector<void*> perDrawKeys;
 inline std::unordered_map<void*, size_t> perDrawKeyIndex;
@@ -340,12 +343,19 @@ inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
                        rec.hw.suppressed;
   const bool wantMat = rec.layer0.hasSwitchCapability ||
                        rec.layer0.switchMaterial.Get() != nullptr ||
-                       rec.layer1.HasCloneNeed() ||
+                       rec.layer1.HasCloneNeed() || rec.layer1.HasBlockNeed() ||
                        rec.layer2.active ||
                        rec.hw.clonedMaterial.Get() != nullptr;
   const bool wantBlock = rec.hw.blockInstalled;
   const bool wantPerDraw = rec.hw.appliedPerDraw.mask != 0;
   const bool wasDetachable = rec.countedMat || rec.countedBlock;
+  const bool surfaceUsesSlot = rec.layer1.active &&
+      (rec.layer1.HasCloneNeed() || rec.layer1.HasBlockNeed() || rec.layer1.perDraw.mask != 0);
+  if ((rec.native.gameReplacingSlot0 || rec.native.externalMaterialOverride) &&
+      (rec.layer0.switchMaterial.Get() || rec.layer2.active || surfaceUsesSlot))
+    pendingMaterialRestores.insert(rec.rawPtr);
+  else
+    pendingMaterialRestores.erase(rec.rawPtr);
   SyncCounter(rec.countedVis, wantVis, activeVisCount);
   SyncCounter(rec.countedMat, wantMat, activeMatCount);
   SyncCounter(rec.countedBlock, wantBlock, activeBlockCount);
@@ -357,6 +367,7 @@ inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
 }
 
 inline void ClearRecordCounters(RendererRecord& rec) noexcept {
+  pendingMaterialRestores.erase(rec.rawPtr);
   SyncCounter(rec.countedVis, false, activeVisCount);
   SyncCounter(rec.countedMat, false, activeMatCount);
   SyncCounter(rec.countedBlock, false, activeBlockCount);
@@ -619,6 +630,16 @@ inline void SyncGameRendererInfoSourceSlot0(void* r, void* baseMat) noexcept {
       if (persMats && persMats != srcMats) WriteMaterialSlot0(persMats, baseMat);
     }
   } catch (...) {}
+}
+
+// Replaying an unchanged slot (e.g. after a selection overlay) can reset
+// RendererInfo's restore arrays without changing the visible material.
+// Only reconcile on material events. Never claim a live replacement.
+inline void ReconcileSwitchSource(void* r, const RendererRecord& rec) noexcept {
+  if (rec.helperInitDetached || rec.retiring || rec.retiredIntentOnly ||
+      rec.native.gameReplacingSlot0 || rec.native.externalMaterialOverride) return;
+  if (void* selected = rec.layer0.switchMaterial.Get())
+    SyncGameRendererInfoSourceSlot0(r, selected);
 }
 
 inline bool IsGameReplacingMaterial(void* r, void* cur) noexcept {
@@ -1139,7 +1160,8 @@ inline void FlushRecord(RendererRecord& rec) {
             tAnim.floats = rec.layer2.animFloats;
             tAnim.vecs = rec.layer2.animVecs;
             const auto direct = EiemRender::ComposePropertyOverrides({}, tAnim, {});
-            void* readBase = UnityApi::Alive(baseMatPtr) ? baseMatPtr : curSlot0;
+            // A partial override inherits untouched channels from the live VFX.
+            void* readBase = curSlot0;
             for (const auto& [id, val] : direct.floats) {
               UnityApi::SetMatFloat(curSlot0, id, val);
               EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
@@ -1435,7 +1457,8 @@ inline void FlushRecord(RendererRecord& rec) {
       }
       void* baseMatForVec = nullptr;
       if (!composed.vecs.empty()) {
-        baseMatForVec = rec.hw.baseMaterial.Get();
+        if (rec.native.gameReplacingSlot0) baseMatForVec = UnityApi::GetSharedMaterial(r);
+        if (!UnityApi::Alive(baseMatForVec)) baseMatForVec = rec.hw.baseMaterial.Get();
         if (!UnityApi::Alive(baseMatForVec)) baseMatForVec = rec.native.slot0Material.Get();
         if (!UnityApi::Alive(baseMatForVec)) baseMatForVec = UnityApi::GetSharedMaterial(r);
       }
@@ -1555,7 +1578,10 @@ inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switch
   } catch (...) {}
   const bool switchTargetAlive = UnityApi::Alive(switchMat.Get());
   const bool slotMismatch = switchTargetAlive && (curUnwrapped != switchMat.Get()) && !rec.native.gameReplacingSlot0;
-  if (prevSwitch == switchMat.Get() && !rec.native.externalMaterialOverride && !slotMismatch) return;
+  if (prevSwitch == switchMat.Get() && !rec.native.externalMaterialOverride && !slotMismatch) {
+    ReconcileSwitchSource(r, rec);
+    return;
+  }
   rec.layer0.switchMaterial = switchMat;
   rec.layer0.hasSwitchCapability = true;
   rec.layer0.switchShader = {};
@@ -1604,7 +1630,9 @@ inline void* CurrentLayer2BaseMaterial(void* r) noexcept {
 
 inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
   auto* rec = FindRecord(r);
-  if (!rec || !rec->native.externalMaterialOverride || !UnityApi::Alive(r) || !UnityApi::rendererSharedMaterial)
+  if (!rec || rec->helperInitDetached || rec->retiring ||
+      (!rec->native.externalMaterialOverride && !rec->native.gameReplacingSlot0) ||
+      !UnityApi::Alive(r) || !UnityApi::rendererSharedMaterial)
     return false;
   try {
     void* cur = UnityApi::GetSharedMaterial(r);
@@ -1626,7 +1654,9 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     void* activeRefMat = UnityApi::Alive(switchMat)
                              ? switchMat
                              : (rec->layer2.active ? rec->layer2.expectedSourceMaterial.Get() : rec->native.slot0Material.Get());
-    const bool isGameRepl = IsGameReplacingMaterial(r, cur) && SameMaterialShader(cur, activeRefSh, activeRefMat);
+    const bool isGameRepl = cur != switchMat && IsGameReplacingMaterial(r, cur) &&
+                            SameMaterialShader(cur, activeRefSh, activeRefMat);
+    if (isGameRepl && rec->native.gameReplacingSlot0) return false;
 
     bool matched = false;
     if (isGameRepl) {
@@ -1639,6 +1669,8 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
       matched = isNativeFamily;
     }
     if (!matched) return false;
+    if (!isGameRepl && UnityApi::Alive(switchMat))
+      SyncGameRendererInfoSourceSlot0(r, switchMat);
     rec->native.externalMaterialOverride = false;
     rec->native.gameReplacingSlot0 = isGameRepl;
     if (!isSwitchFamily && !isGameRepl) {
@@ -1659,6 +1691,21 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     return true;
   } catch (...) {
     return false;
+  }
+}
+
+inline void CheckPendingMaterialRestores(int frame) {
+  if (pendingMaterialRestores.empty() || (unsigned(frame) & 7u)) return;
+  // FlushRecord can remove the current entry or cause another renderer to bind.
+  const std::vector<void*> keys(pendingMaterialRestores.begin(), pendingMaterialRestores.end());
+  for (void* r : keys) {
+    auto* rec = FindRecord(r);
+    if (!rec || !UnityApi::Alive(r)) {
+      pendingMaterialRestores.erase(r);
+      continue;
+    }
+    if (SyncExternalOverrideIfRestored(r))
+      RuntimeShapes::OnExternalSlotChanged(r);
   }
 }
 
@@ -1751,6 +1798,16 @@ inline void SetSurfaceLayer(void* r, const SurfaceLayer& layer) {
   const bool pdChanged  = (rec.layer1.perDraw != layer.perDraw);
   const bool firstActive = !rec.layer1.active;
   if (!firstActive && !visChanged && !matChanged && !blkChanged && !pdChanged) return;
+  // Block-only rules skip the clone and per-draw stages. Remember their
+  // native slot before a temporary VFX can replace it, for family matching.
+  if (layer.HasBlockNeed() && !rec.layer1.HasBlockNeed() && UnityApi::rendererSharedMaterial &&
+      !rec.native.externalMaterialOverride && !rec.native.gameReplacingSlot0 &&
+      !UnityApi::Alive(rec.native.slot0Material.Get())) {
+    void* cur = UnityApi::GetSharedMaterial(r);
+    if (UnityApi::Alive(cur) && cur != rec.hw.clonedMaterial.Get() &&
+        cur != rec.layer0.switchMaterial.Get() && !IsGameReplacingMaterial(r, cur))
+      CaptureNativeSlot0(rec, cur);
+  }
   rec.layer1 = layer;
   rec.layer1.active = true;
   if (firstActive || visChanged) rec.dirty |= EiemRender::DirtyVisibility;
@@ -2621,7 +2678,9 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
         rec->native.gameReplacingSlot0 = (!extOverride && gameReplacing);
         if ((extOverride != prevExt || rec->native.gameReplacingSlot0 != prevRepl) &&
             settings.Get().detailedDiagnostics) {
-          static unsigned extLogs = 0;
+          // Reserve exit diagnostics even when a single dash replaces 64+ slots.
+          static unsigned enterLogs = 0, exitLogs = 0;
+          auto& extLogs = (gameReplacing || extOverride) ? enterLogs : exitLogs;
           if (extLogs < 64) {
             ++extLogs;
             std::string curName = UnityApi::Alive(cur) ? UnityApi::Name(cur) : "<null>";
@@ -2648,6 +2707,7 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
         }
       }
       if (rec) {
+        if (UnityApi::Alive(cur)) ReconcileSwitchSource(r, *rec);
         rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
                       EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
         FlushRecord(*rec);

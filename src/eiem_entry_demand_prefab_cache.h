@@ -81,7 +81,10 @@ bool IsLogicalPrefabSlotOccupied(uint64_t pathHash) noexcept {
     std::lock_guard<std::mutex> lock(prefabCacheMutex);
     container=prefabContainerRef.Get();
   }
-  if(!container)return true;
+  if(!container){
+    prefabContainerCaptured.store(false,std::memory_order_release);
+    return true;
+  }
   try{
     auto pools=Ref::Make(Call(prefabPools,container),false);
     if(!pools.Get())return true;

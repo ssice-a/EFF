@@ -103,6 +103,23 @@ int main() {
       Require(rejected, "missing or duplicate retarget pair was accepted");
     }
 
+    auto mountIni = skeletonIni;
+    mountIni.replace(mountIni.find("retarget.front_01.source="),
+                     mountIni.find("[ShapeAnimationWalk]")-mountIni.find("retarget.front_01.source="),
+                     "mount_bone=Bip001/Spine\n\n");
+    mountIni.insert(mountIni.find("[PartBody]")+strlen("[PartBody]"),"\nadditive=true");
+    { std::ofstream output(root / "mod.ini", std::ios::binary); output << mountIni; }
+    Require(EiemRuntimeAuthorManifest::Read(root).resources.at("SkeletonRig").mountBone=="Bip001/Spine",
+            "independent Skeleton mount path was not preserved");
+    for(const auto& invalidPath:{"../Spine","Bip001//Spine","/Spine","Bip001/Spine/"}){
+      auto invalid=mountIni;
+      invalid.replace(invalid.find("Bip001/Spine"),strlen("Bip001/Spine"),invalidPath);
+      { std::ofstream output(root / "mod.ini",std::ios::binary);output<<invalid; }
+      bool rejected=false;
+      try{(void)EiemRuntimeAuthorManifest::Read(root);}catch(const std::exception&){rejected=true;}
+      Require(rejected,"invalid mount_bone path was accepted");
+    }
+
     auto inheritedMaterial = ini;
     const auto oldPart = std::string("[PartBody]\nmesh=MeshBody\nmaterial=MaterialBody\nvisible=1\n");
     const auto partAt = inheritedMaterial.find(oldPart);

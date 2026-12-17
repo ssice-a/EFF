@@ -1256,7 +1256,7 @@ def decode_camera_curve_samples(data):
     return dict(fps=fps, scale=scale, start_frame=start_frame, end_frame=end_frame, keys=keys)
 
 
-def decode_animation_samples(data, native_library=None):
+def decode_animation_samples(data, native_library=None, *, _as_numpy=False):
     _, data = _animation_bindings(data)
     reader = _MetadataReader(data)
     structure = reader.string()
@@ -1273,6 +1273,10 @@ def decode_animation_samples(data, native_library=None):
         number, width_bytes = 'f', 4
     else:
         require(structure == 'EFF_ANIMATION_SAMPLES/1', 'animation samples structure differs')
+    try:
+        import numpy as np
+    except Exception:
+        np = None
     result = []
     for width in (1, 10):
         channels = []
@@ -1282,12 +1286,23 @@ def decode_animation_samples(data, native_library=None):
             size = reader.integer()
             require(2 <= size <= (len(data) - reader.offset) // (width_bytes * width),
                     'animation sample extent differs')
-            values = struct.unpack_from('<' + str(size * width) + number, data, reader.offset)
-            reader.offset += width_bytes * size * width
-            require(all(math.isfinite(v) and abs(v) <= 3.402823466e38 for v in values),
-                    'animation sample is nonfinite or exceeds float')
-            channels.append(list(values) if width == 1 else
-                            [list(values[i:i+10]) for i in range(0, len(values), 10)])
+            byte_len = width_bytes * size * width
+            if np is not None:
+                arr = np.frombuffer(data, dtype='<' + number,
+                                    count=size * width, offset=reader.offset)
+                reader.offset += byte_len
+                require(bool(np.all(np.isfinite(arr)) and np.all(np.abs(arr) <= 3.402823466e38)),
+                        'animation sample is nonfinite or exceeds float')
+                if width == 10:
+                    arr = arr.reshape(size, 10)
+                channels.append(arr if _as_numpy else arr.tolist())
+            else:
+                values = struct.unpack_from('<' + str(size * width) + number, data, reader.offset)
+                reader.offset += byte_len
+                require(all(math.isfinite(v) and abs(v) <= 3.402823466e38 for v in values),
+                        'animation sample is nonfinite or exceeds float')
+                channels.append(list(values) if width == 1 else
+                                [list(values[i:i+10]) for i in range(0, len(values), 10)])
         result.append(channels)
     reader.end()
     return result
@@ -1403,8 +1418,10 @@ def read_controls_ini(root, ini, native_library=None):
                 require(source in ini and ini[source].get('type') == 'animation-samples', 'animation sample resource is unresolved')
                 sample_data = file(ini[source]['path']).read_bytes()
                 resource_bindings, _ = _animation_bindings(sample_data)
-                scalar,bone=decode_animation_samples(sample_data, native_library)
-            else:scalar,bone,resource_bindings=[],[],{}
+                scalar_raw,bone_raw=decode_animation_samples(sample_data, native_library, _as_numpy=True)
+            else:scalar_raw,bone_raw,resource_bindings=[],[],{}
+            scalar = scalar_raw
+            bone = bone_raw
             outputs=[]
             indices={int(k.split('.')[1]) for k in row if k.startswith('native.')}
             require(indices==set(range(len(indices))), 'native Animation indices differ')
@@ -1465,15 +1482,29 @@ def read_controls_ini(root, ini, native_library=None):
                     tr_vals = bone[cam_tr]
                     fov_vals = scalar[cam_fov]
                     near_vals = scalar[cam_near] if cam_near is not None else None
-                    require(all(abs(sum(v * v for v in s[3:7]) - 1) <= .001 for s in tr_vals),
-                            'INI camera transform rotation differs: ' + section)
-                    require(all(1.0 <= v <= 179.0 for v in fov_vals), 'INI camera FOV outside [1, 179]: ' + section)
-                    if near_vals is not None:
-                        require(all(v > 0.0 for v in near_vals), 'INI camera near clip must be positive: ' + section)
+                    if hasattr(tr_vals, 'ndim'):
+                        import numpy as _np
+                        q2 = _np.sum(tr_vals[:, 3:7].astype(_np.float64) ** 2, axis=1)
+                        require(bool(_np.all(_np.abs(q2 - 1.0) <= 0.001)),
+                                'INI camera transform rotation differs: ' + section)
+                        require(bool(_np.all((fov_vals >= 1.0) & (fov_vals <= 179.0))),
+                                'INI camera FOV outside [1, 179]: ' + section)
+                        if near_vals is not None:
+                            require(bool(_np.all(near_vals > 0.0)), 'INI camera near clip must be positive: ' + section)
+                        tr_list = tr_vals.tolist()
+                        fov_list = fov_vals.tolist()
+                        near_list = near_vals.tolist() if near_vals is not None else None
+                    else:
+                        require(all(abs(sum(v * v for v in s[3:7]) - 1) <= .001 for s in tr_vals),
+                                'INI camera transform rotation differs: ' + section)
+                        require(all(1.0 <= v <= 179.0 for v in fov_vals), 'INI camera FOV outside [1, 179]: ' + section)
+                        if near_vals is not None:
+                            require(all(v > 0.0 for v in near_vals), 'INI camera near clip must be positive: ' + section)
+                        tr_list, fov_list, near_list = tr_vals, fov_vals, near_vals
                     for idx, cut in enumerate(cam_cuts):
-                        require(0 <= cut < len(tr_vals) - 1 and (idx == 0 or cut > cam_cuts[idx - 1]),
+                        require(0 <= cut < len(tr_list) - 1 and (idx == 0 or cut > cam_cuts[idx - 1]),
                                 'INI camera cut frame invalid: ' + section)
-                    camera_data = dict(transforms=tr_vals, fovs=fov_vals, nears=near_vals,
+                    camera_data = dict(transforms=tr_list, fovs=fov_list, nears=near_list,
                                        space=cam_space, height_ref=cam_height_ref,
                                        height_scale_mode=cam_height_scale_mode, cuts=cam_cuts)
             face_indices = {int(k.split('.')[1]) for k in row if k.startswith('face.')}
@@ -1487,20 +1518,37 @@ def read_controls_ini(root, ini, native_library=None):
             for i in sorted(face_indices):
                 prefix='face.'+str(i)+'.'
                 skeleton, control = row[prefix+'skeleton'],row[prefix+'control']
+                vals = scalar[i]
+                if hasattr(vals, 'ndim'):
+                    import numpy as _np
+                    ok_face = bool(_np.all((vals >= 0.0) & (vals <= 1.0)))
+                    vals_list = vals.tolist()
+                else:
+                    ok_face = all(0 <= v <= 1 for v in vals)
+                    vals_list = vals
                 require('Skeleton'+skeleton in ini and _face_control(control) and
-                        (skeleton, control) not in seen_faces and all(0 <= v <= 1 for v in scalar[i]),
+                        (skeleton, control) not in seen_faces and ok_face,
                         'INI facial channel target or weight differs')
                 seen_faces.add((skeleton, control))
-                faces.append(dict(skeleton=skeleton, control=control, samples=scalar[i]))
+                faces.append(dict(skeleton=skeleton, control=control, samples=vals_list))
             other_indices = set(range(len(scalar))) - face_indices - camera_scalar_indices
-            tracks = {row['track.' + str(i)]: scalar[i] for i in sorted(other_indices)}
+            tracks_raw = {row['track.' + str(i)]: scalar[i] for i in sorted(other_indices)}
             require({k for k in row if k.startswith('track.')} ==
                     {'track.' + str(i) for i in other_indices}, 'INI animation scalar index is absent')
-            require(len(tracks) == len(other_indices) and set(tracks) <= controls.keys(), 'INI animation track binding differs')
-            for name, values in tracks.items():
+            require(len(tracks_raw) == len(other_indices) and set(tracks_raw) <= controls.keys(), 'INI animation track binding differs')
+            tracks = {}
+            for name, values in tracks_raw.items():
                 control = controls[name]
-                require(all(control['minimum'] - 1e-6 <= v <= control['maximum'] + 1e-6 for v in values),
-                        'INI animation exceeds channel range')
+                lo_c, hi_c = control['minimum'] - 1e-6, control['maximum'] + 1e-6
+                if hasattr(values, 'ndim'):
+                    import numpy as _np
+                    require(bool(_np.all((values >= lo_c) & (values <= hi_c))),
+                            'INI animation exceeds channel range')
+                    tracks[name] = values.tolist()
+                else:
+                    require(all(lo_c <= v <= hi_c for v in values),
+                            'INI animation exceeds channel range')
+                    tracks[name] = values
             bones = []
             bone_targets = set()
             transforms = []
@@ -1539,9 +1587,16 @@ def read_controls_ini(root, ini, native_library=None):
                     require('Skeleton' + skeleton in ini and _valid_bone_path(path) and
                             (skeleton, path) not in bone_targets, 'INI bone track Skeleton/path is unresolved or duplicated')
                     bone_targets.add((skeleton, path))
-                    require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
-                                all(v > 0 for v in sample[7:]) for sample in values), 'INI bone sample transform differs')
-                    bones.append(dict(skeleton=skeleton, path=path, samples=values))
+                    if hasattr(values, 'ndim'):
+                        import numpy as _np
+                        q2 = _np.sum(values[:, 3:7].astype(_np.float64) ** 2, axis=1)
+                        require(bool(_np.all(_np.abs(q2 - 1.0) <= 0.001) and _np.all(values[:, 7:] > 0.0)),
+                                'INI bone sample transform differs')
+                        bones.append(dict(skeleton=skeleton, path=path, samples=values.tolist()))
+                    else:
+                        require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
+                                    all(v > 0 for v in sample[7:]) for sample in values), 'INI bone sample transform differs')
+                        bones.append(dict(skeleton=skeleton, path=path, samples=values))
                 else:
                     prefix = 'transform.' + str(i) + '.'
                     hierarchy, path = row[prefix + 'hierarchy'], row[prefix + 'path']
@@ -1550,9 +1605,16 @@ def read_controls_ini(root, ini, native_library=None):
                             (hierarchy, path) not in bone_targets,
                             'INI author Transform hierarchy/path is unresolved or duplicated')
                     bone_targets.add((hierarchy, path))
-                    require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
-                                all(v > 0 for v in sample[7:]) for sample in values), 'INI author Transform sample differs')
-                    transforms.append(dict(hierarchy=hierarchy, path=path, samples=values))
+                    if hasattr(values, 'ndim'):
+                        import numpy as _np
+                        q2 = _np.sum(values[:, 3:7].astype(_np.float64) ** 2, axis=1)
+                        require(bool(_np.all(_np.abs(q2 - 1.0) <= 0.001) and _np.all(values[:, 7:] > 0.0)),
+                                'INI author Transform sample differs')
+                        transforms.append(dict(hierarchy=hierarchy, path=path, samples=values.tolist()))
+                    else:
+                        require(all(abs(sum(v*v for v in sample[3:7])-1) <= .001 and
+                                    all(v > 0 for v in sample[7:]) for sample in values), 'INI author Transform sample differs')
+                        transforms.append(dict(hierarchy=hierarchy, path=path, samples=values))
             counts = {len(v) for v in scalar + bone}
             require(len(counts)<=1 and bool(scalar or bone or outputs or is_camera_curve), 'animation channels do not share a timeline')
             require(not ({o['hierarchy'] for o in outputs} &
@@ -1915,6 +1977,31 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             path.parent.mkdir(parents=True, exist_ok=True)
             sample_bytes = writer.finish()
         else:
+            try:
+                import numpy as _np_pack
+            except Exception:
+                _np_pack = None
+            def _pack_f64_1d(vals):
+                n = len(vals)
+                if _np_pack is not None:
+                    arr = _np_pack.asarray(vals, dtype='<f8')
+                    require(arr.shape == (n,), 'scalar sample stream shape differs')
+                    return arr.tobytes()
+                return struct.pack(f'<{n}d', *vals)
+            def _pack_f64_10d(vals):
+                n = len(vals)
+                if _np_pack is not None:
+                    if n == 0:
+                        return b''
+                    arr = _np_pack.asarray(vals, dtype='<f8')
+                    require(arr.shape == (n, 10), 'transform sample stream shape differs')
+                    return arr.tobytes()
+                out = bytearray()
+                pk = struct.Struct('<10d').pack
+                for s in vals:
+                    require(len(s) == 10, 'transform sample width differs')
+                    out.extend(pk(*s))
+                return bytes(out)
             writer = _ControlWriter()
             writer.string('EFF_ANIMATION_SAMPLES/1')
             cam_scalars = (1 + (1 if cam.get('nears') is not None else 0)) if cam else 0
@@ -1922,36 +2009,34 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
             for index, (variable, samples) in enumerate(sorted(clip['tracks'].items())):
                 values['track.' + str(index)] = variable
                 writer.integer(len(samples))
-                writer.data.extend(struct.pack(f'<{len(samples)}d', *samples))
+                writer.data.extend(_pack_f64_1d(samples))
             for index, track in enumerate(faces, len(clip['tracks'])):
                 prefix = 'face.' + str(index) + '.'
                 values[prefix+'skeleton'] = track['skeleton']
                 values[prefix+'control'] = track['control']
                 writer.integer(len(track['samples']))
-                writer.data.extend(struct.pack(f"<{len(track['samples'])}d", *track['samples']))
+                writer.data.extend(_pack_f64_1d(track['samples']))
             if cam:
                 fov_channel = len(clip['tracks']) + len(faces)
                 values['camera.fov'] = str(fov_channel)
                 writer.integer(len(cam['fovs']))
-                writer.data.extend(struct.pack(f"<{len(cam['fovs'])}d", *cam['fovs']))
+                writer.data.extend(_pack_f64_1d(cam['fovs']))
                 if cam.get('nears') is not None:
                     near_channel = fov_channel + 1
                     values['camera.near'] = str(near_channel)
                     writer.integer(len(cam['nears']))
-                    writer.data.extend(struct.pack(f"<{len(cam['nears'])}d", *cam['nears']))
+                    writer.data.extend(_pack_f64_1d(cam['nears']))
             writer.integer(len(clip['boneTracks']) + len(clip.get('transformTracks', ())) + (1 if cam else 0))
             for index, track in enumerate(clip['boneTracks']):
                 writer.integer(len(track['samples']))
-                for sample in track['samples']:
-                    writer.data.extend(struct.pack('<10d', *sample))
+                writer.data.extend(_pack_f64_10d(track['samples']))
             transform_offset = len(clip['boneTracks'])
             for index, track in enumerate(clip.get('transformTracks', ())):
                 channel = transform_offset + index
                 values['transform.' + str(channel) + '.hierarchy'] = track['hierarchy']
                 values['transform.' + str(channel) + '.path'] = track['path']
                 writer.integer(len(track['samples']))
-                for sample in track['samples']:
-                    writer.data.extend(struct.pack('<10d', *sample))
+                writer.data.extend(_pack_f64_10d(track['samples']))
             if cam:
                 cam_channel = transform_offset + len(clip.get('transformTracks', ()))
                 values['camera.transform'] = str(cam_channel)
@@ -1963,8 +2048,7 @@ def _write_controls_ini(root, ini, state, effect_resources, effect_ids=None, ani
                 if cam.get('cuts'):
                     values['camera.cuts'] = ','.join(str(int(c)) for c in cam['cuts'])
                 writer.integer(len(cam['transforms']))
-                for sample in cam['transforms']:
-                    writer.data.extend(struct.pack('<10d', *sample))
+                writer.data.extend(_pack_f64_10d(cam['transforms']))
             for index, output in enumerate(clip.get('nativeOutputs', ())):
                 prefix='native.'+str(index)+'.'
                 resource='ResourceNativeAnimation_'+_identifier(identity)+'_'+_identifier(output['hierarchy'])

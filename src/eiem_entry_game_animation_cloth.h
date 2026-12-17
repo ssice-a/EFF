@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 namespace Entry {
 
 namespace GameAnimationCloth {
@@ -604,30 +605,70 @@ inline bool SyncTeamDataPtr(unsigned char* td,float wantSim,float wantBlend,bool
   return true;
 }
 
+// Team indices are recycled. Retain weak identities for the deferred write,
+// and validate both links again after the solver dependency has completed.
 struct PendingTeamDataSync {
-  int32_t teamId = -1;
-  float wantSim = 1.f;
-  float wantBlend = 1.f;
+  void* key;  // Compared only. Dereference the weak handles at commit.
+  Ref component,process;
+  int32_t teamId;
+  float blend;
 };
 inline std::vector<PendingTeamDataSync> pendingTeamDataSyncs;
+
+// These three zero-argument getters have exact signatures checked in Bind.
+// Avoid boxing IDs and booleans on every active chain, as in GetTeamDataPtrById.
+template<class T>
+inline T ClothGetter(void* method,void* owner) {
+  auto fn=reinterpret_cast<T(*)(void*,void*)>(static_cast<MInfo*>(method)->mp);
+  if(fn)return fn(owner,method);
+  if constexpr(std::is_same_v<T,void*>)return Call(method,owner);
+  else return Scalar<T>(method,owner);
+}
+
+inline int32_t LiveTeam(void* component,void*& process) noexcept {
+  try{
+    if(!api.process||!api.running||!api.getTeamId||!RuntimeShapes::Alive(component))return -1;
+    process=ClothGetter<void*>(api.process,component);
+    if(!process||!ClothGetter<unsigned char>(api.running,process))return -1;
+    return ClothGetter<int32_t>(api.getTeamId,process);
+  }catch(...){return -1;}
+}
+
+inline void CancelTeamDataSync(void* component) noexcept {
+  auto& queue=pendingTeamDataSyncs;
+  queue.erase(std::remove_if(queue.begin(),queue.end(),[&](const auto& item){
+    return component ? item.key==component : !item.component.Get();
+  }),queue.end());
+}
 
 inline void FlushPendingTeamDataSyncs() noexcept {
   if(pendingTeamDataSyncs.empty())return;
   for(const auto& item:pendingTeamDataSyncs){
-    if(item.teamId<=0)continue;
-    if(auto td=static_cast<unsigned char*>(GetTeamDataPtrById(item.teamId))){
-      SyncTeamDataPtr(td,item.wantSim,item.wantBlend,nullptr);
-    }
+    void* process=nullptr;
+    if(LiveTeam(item.component.Get(),process)!=item.teamId||process!=item.process.Get())continue;
+    if(auto td=static_cast<unsigned char*>(GetTeamDataPtrById(item.teamId)))
+      SyncTeamDataPtr(td,1.f,item.blend,nullptr);
   }
   pendingTeamDataSyncs.clear();
 }
 
-inline void QueueTeamDataSync(int32_t teamId,float wantSim,float wantBlend) noexcept {
-  if(teamId<=0)return;
+inline bool QueueTeamDataSync(const Ref& owner,float blend,StageOverride* ov=nullptr) {
+  auto component=owner.Get();
+  void* process=nullptr;
+  const auto id=LiveTeam(component,process);
+  if(id<=0)return false;
+  Ref weak;
+  if(ov){
+    if(ov->cachedProcess.Get()!=process)ov->cachedProcess=Ref::Make(process,true);
+    ov->cachedTeamId=id;
+    weak=ov->cachedProcess;
+  }else weak=Ref::Make(process,true);
+  PendingTeamDataSync next{component,owner,weak,id,blend};
   for(auto& item:pendingTeamDataSyncs){
-    if(item.teamId==teamId){item.wantSim=wantSim;item.wantBlend=wantBlend;return;}
+    if(item.key==component){item=std::move(next);return true;}
   }
-  pendingTeamDataSyncs.push_back({teamId,wantSim,wantBlend});
+  pendingTeamDataSyncs.push_back(std::move(next));
+  return true;
 }
 
 inline bool SyncTeamDataDirect(void* process,float wantSim,float wantBlend,bool* driftedOut=nullptr) noexcept {
@@ -827,12 +868,8 @@ inline bool RebuildStandInClothComponent(void* component,bool authored,StandInCo
     try{Write(component,{1.f,targetBlend},Backend::Beyond);}catch(...){}
     SetSkipWriting(component,false);
     if(api.setParameterChange)try{Call(api.setParameterChange,component);}catch(...){}
-    try{
-      auto proc=Ref::Make(Call(api.process,component),false);
-      if(proc.Get()&&api.teamDataReady){
-        int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
-        if(tid>0&&GetTeamDataPtrById(tid))QueueTeamDataSync(tid,1.f,targetBlend);
-      }
+    if(api.teamDataReady)try{
+      QueueTeamDataSync(Ref::Make(component,true),targetBlend);
     }catch(...){}
     if(built&&stats)++stats->rebuilt;
     return built;
@@ -913,8 +950,7 @@ void ApplyStageOverride(Chain& chain,bool isSpawned) {
   auto& ov=*chain.stageOverride;
   const float wantBlend=forceFullBlend?1.f:((std::isfinite(ov.weights.blend)&&ov.weights.blend>0.05f)?std::clamp(ov.weights.blend,0.05f,1.f):1.f);
   const float minWantBlend=forceFullBlend?0.999f:std::min(wantBlend,0.999f)*0.95f;
-  // Steady-state zero-boxing fast path: sync live TeamData via cached teamId + direct ptr
-  // (zero il2cpp_runtime_invoke, zero GC boxing, zero GCHandle churn across ~100+ chains/frame!).
+  // Reuse weak handles, never the cached team index as proof of ownership.
   if(ov.runningSynced){
     const bool dueVerify=(ov.verifyCountdown<=0);
     if(!dueVerify)--ov.verifyCountdown;
@@ -938,35 +974,10 @@ void ApplyStageOverride(Chain& chain,bool isSpawned) {
           drifted=true;
       }
     }
-    if(!drifted&&forceSimWeight&&api.teamDataReady){
-      bool synced=false;
-      if(ov.cachedTeamId>0&&ov.cachedProcess.Get()){
-        if(GetTeamDataPtrById(ov.cachedTeamId)){
-          // Defer direct TeamData writes until ScheduleWithPose completes the Cross-Frame
-          // job dependency so we NEVER race BeyondDynamicBone Burst worker threads!
-          QueueTeamDataSync(ov.cachedTeamId,1.f,wantBlend);
-          synced=true;
-        }else{
-          ov.cachedTeamId=-1;
-          ov.cachedProcess={};
-        }
-      }
-      if(!synced){
-        try{
-          auto proc=Ref::Make(Call(api.process,comp),false);
-          if(proc.Get()){
-            int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
-            if(tid>0&&GetTeamDataPtrById(tid)){
-              ov.cachedProcess=Ref::Make(proc.Get(),true);
-              ov.cachedTeamId=tid;
-              QueueTeamDataSync(tid,1.f,wantBlend);
-            }else{
-              drifted=true;
-            }
-          }else{
-            drifted=true;
-          }
-        }catch(...){drifted=true;}
+    if(!drifted&&forceSimWeight&&api.teamDataReady&&api.getTeamId){
+      if(!QueueTeamDataSync(chain.component,wantBlend,&ov)){
+        ov.runningSynced=false;
+        drifted=true;
       }
     }
     if(!drifted){
@@ -1158,19 +1169,8 @@ void ApplyStageOverride(Chain& chain,bool isSpawned) {
     if(PhysicsRuntime::originalApplyAnimProps)PhysicsRuntime::CallOriginalApplyAnimProps(comp);
     else try{Call(api.apply,comp);}catch(...){}
     if(api.setParameterChange)try{Call(api.setParameterChange,comp);}catch(...){}
-    if(forceSimWeight&&api.teamDataReady){
-      try{
-        auto proc=Ref::Make(Call(api.process,comp),false);
-        if(proc.Get()){
-          int32_t tid=api.getTeamId?Scalar<int32_t>(api.getTeamId,proc.Get()):-1;
-          if(tid>0&&GetTeamDataPtrById(tid)){
-            ov.cachedProcess=Ref::Make(proc.Get(),true);
-            ov.cachedTeamId=tid;
-            QueueTeamDataSync(tid,1.f,wantBlend);
-          }
-        }
-      }catch(...){}
-    }
+    if(forceSimWeight&&api.teamDataReady&&api.getTeamId)
+      QueueTeamDataSync(chain.component,wantBlend,&ov);
     ov.runningSynced=true;
     ov.propCheckCountdown=8;
   }
@@ -1187,6 +1187,7 @@ void RestoreStageOverride(Chain& chain) noexcept {
   auto saved=std::exchange(chain.stageOverride,std::nullopt);
   if(!saved)return;
   auto comp=chain.component.Get();
+  CancelTeamDataSync(comp);
   std::optional<float> latestGameWeight;
   if(saved->lockedWeight)latestGameWeight=PhysicsRuntime::UnlockStageWeight(comp);
   if(!RuntimeShapes::Alive(comp))return;
@@ -1208,6 +1209,12 @@ void RestoreStageOverride(Chain& chain) noexcept {
     }
     if(saved->lockedWeight){
       float restoreSim=latestGameWeight.value_or(saved->weights.simulate);
+      // A stage lock intercepts the normal setters. Replay the same reset
+      // policy at release, including a reset that ends after the stage.
+      if(chain.authored&&latestGameWeight){
+        const auto change=PhysicsRuntime::AuthoredWeightChange(comp,*latestGameWeight);
+        restoreSim=change.value_or(PhysicsRuntime::AuthoredSerializedWeight(comp));
+      }
       if(std::isfinite(restoreSim)){
         if(!PhysicsRuntime::ForceSetWeightIgnorePlaying(comp,restoreSim))
           il2cpp_field_set_value(comp,api.simulate,&restoreSim);

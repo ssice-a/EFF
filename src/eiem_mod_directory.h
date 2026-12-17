@@ -8,22 +8,34 @@
 // author-resource validation and change detection stop at it.
 namespace EiemModDirectory {
 inline bool Reparse(const std::filesystem::directory_entry& entry) {
+  std::error_code ec;
   auto attributes=GetFileAttributesW(entry.path().c_str());
-  return entry.is_symlink()||(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_REPARSE_POINT));
+  return entry.is_symlink(ec)||(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_REPARSE_POINT));
 }
 inline bool Root(const std::filesystem::path& path) {
-  return std::filesystem::is_regular_file(path/"mod.ini");
+  std::error_code ec;
+  return std::filesystem::is_regular_file(path/"mod.ini",ec)&&!ec;
 }
 inline bool Hidden(const std::filesystem::path& path) {
   auto name=path.filename().u8string();return !name.empty()&&name.front()=='.';
 }
 inline std::vector<std::filesystem::path> Roots(const std::filesystem::path& directory) {
   std::vector<std::filesystem::path> result;
-  if(!std::filesystem::exists(directory))return result;
-  if(!std::filesystem::is_directory(directory))throw std::runtime_error("Mod path is not a directory");
-  for(auto it=std::filesystem::recursive_directory_iterator(directory);it!=std::filesystem::recursive_directory_iterator();++it){
-    if(Hidden(it->path())||Reparse(*it)){it.disable_recursion_pending();continue;}
-    if(it->is_directory()&&Root(it->path()))result.push_back(std::filesystem::canonical(it->path()));
+  std::error_code ec;
+  if(!std::filesystem::exists(directory,ec)||ec)return result;
+  if(!std::filesystem::is_directory(directory,ec)||ec)throw std::runtime_error("Mod path is not a directory");
+  std::filesystem::recursive_directory_iterator it(
+      directory,std::filesystem::directory_options::skip_permission_denied,ec),end;
+  while(!ec&&it!=end){
+    const auto entry=*it;
+    std::error_code entryEc;
+    if(Hidden(entry.path())||Reparse(entry)){
+      it.disable_recursion_pending();
+    }else if(entry.is_directory(entryEc)&&!entryEc&&Root(entry.path())){
+      const auto canon=std::filesystem::canonical(entry.path(),entryEc);
+      if(!entryEc)result.push_back(canon);
+    }
+    it.increment(ec);
   }
   std::sort(result.begin(),result.end());result.erase(std::unique(result.begin(),result.end()),result.end());return result;
 }

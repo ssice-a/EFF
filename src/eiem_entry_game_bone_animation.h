@@ -134,7 +134,7 @@ struct Rig {
   std::string previewModelPath;
   Ref previewModelRoot;
   uint64_t previewPathRevision=~uint64_t(0);
-  size_t clothReports=0;
+  size_t clothReports=0,magicaReports=0;
   uint64_t previewOwnerRevision=~uint64_t(0),idleOwnerRevision=~uint64_t(0);
 };
 struct AnimatorRigs {
@@ -233,7 +233,8 @@ void ClearDisplay(Rig& rig) noexcept {
       if(it!=skinOwners.end()&&it->second==&rig)skinOwners.erase(it);
     }
   }
-  AnimPipeline::ActorBinder::ReleaseDisplay(rig.display, rig.savedOffscreen, rig.cloth, rig.owner.Get(), /*restoreCloth=*/true);
+  AnimPipeline::ActorBinder::ReleaseDisplay(rig.display, rig.savedOffscreen, rig.cloth,
+      Alive(rig.previewModelRoot.Get())?rig.previewModelRoot.Get():rig.owner.Get(), /*restoreCloth=*/true);
   rig.displayAvatar={};
   rig.displayFace={};
   rig.displayKeyed.clear();
@@ -1148,7 +1149,7 @@ void BuildPlan(Rig& rig,const Clip* clip) {
   ReleaseSkinBounds(rig);
   for(auto& [renderer,target]:rig.shapes)for(auto& [index,shape]:target.channels)
     if(!changingProtection||(authorOnly&&OwnsShape(renderer,index,true)))RestoreShape(target,index,shape);
-  if(clip!=rig.clip)rig.clothReports=0;
+  if(clip!=rig.clip)rig.clothReports=rig.magicaReports=0;
   rig.clip=clip;
   rig.authorOnly=authorOnly;
   rig.displayMode=displayMode;
@@ -1333,6 +1334,7 @@ struct Request {
   Ref data;
   int used=-1;
   bool failed=false;
+  bool retiring=false;
 };
 std::map<std::string,Request> requests;
 
@@ -1582,15 +1584,15 @@ void* DataByCharacter(const std::string& character,int frame) {
   if(normalized.empty()||normalized.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos)return nullptr;
   auto [entry,inserted]=requests.try_emplace(normalized);
   auto& request=entry->second;
-  request.used=frame;
+  if(request.retiring)return nullptr;
   if(request.failed)return nullptr;
+  request.used=frame;
   try {
     if(inserted)Start(request.lease,normalized);
     Poll(request,true);
   }catch(const std::exception& error){
     Log("[GAME-FACE-GAP] preview Avatar=%s character=%s",error.what(),normalized.c_str());
-    try{Resources::Dispose(request.lease);}catch(...){}
-    request.lease={};
+    if(request.lease.done){try{Resources::Dispose(request.lease);}catch(...){} request.lease={};}
     request.data={};
     request.failed=true;
     return nullptr;
@@ -1607,15 +1609,16 @@ void RetireUnused(int frame,bool forceAll=false) noexcept {
   for(auto it=requests.begin();it!=requests.end();){
     auto item=it++;
     auto& request=item->second;
-    if(!forceAll&&frame>=request.used&&frame-request.used<=60)continue;
+    if(!forceAll&&!request.retiring&&frame>=request.used&&frame-request.used<=60)continue;
+    request.retiring=true;
     try {
       Poll(request,false);
-      if(!forceAll&&request.lease.handle.Get()&&!request.lease.done)continue;
+      if(request.lease.handle.Get()&&!request.lease.done)continue;
       Resources::Dispose(request.lease);
       requests.erase(item);
     }catch(const std::exception& error){
       Log("[GAME-FACE-GAP] release preview Avatar=%s",error.what());
-      requests.erase(item);
+      if(!request.lease.handle.Get()||request.lease.done)requests.erase(item);
     }
   }
 }
@@ -1674,7 +1677,11 @@ void RefreshPreviewPath(Rig& rig) {
   const auto setPreview=[&](const R::LiveUIModel* model){
     rig.previewModelPath=model?model->path:std::string{};
     rig.previewModelRoot=model?model->root:Ref{};
-    if(rig.previewModelRoot.Get()!=previousRoot)rig.clothBound=false;
+    if(rig.previewModelRoot.Get()!=previousRoot){
+      if(previousRoot)RuntimeGlobalBonePoses::ClearDisplayForRoot(previousRoot);
+      rig.clothBound=false;
+      rig.magicaReports=0;
+    }
   };
   auto root=rig.owner.Get();
   if(!Alive(root)||R::liveUIModels.empty()){setPreview(nullptr);return;}
@@ -1984,7 +1991,7 @@ bool ApplyClipFaceDirect(GameFaceAnimation::DynamicDirectFacePose& facePose,
           facePose.controls.size(),facePose.bones.size());
   }
   if(facePose.bones.empty())return false;
-  facePose.ApplyDirectClip(clip,data,phase);
+  facePose.ApplyDirectClip(clip,data,phase,RuntimeControls::revision);
   return true;
 }
 
@@ -2084,10 +2091,15 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
         RuntimeBones::Write(node.display.Get(),ReadPose(source));
     }
   }
+  // BuildPlan inserts null tracks for bind-pose ancestors. They supply
+  // input via CaptureClothInputSnapshot, but do not own moving bones.
+  std::set<void*> effectiveKeyed;
   for(const auto& [track,bone]:rig.plan)if(bone->source){
-    auto target=rig.display->Target(bone->transform.Get());
+    auto source=bone->transform.Get();
+    auto target=rig.display->Target(source);
     if(!target)continue;
     RuntimeBones::Write(target,SamplePose(clip,track,*bone,data,phase));
+    if(track)effectiveKeyed.insert(source);
   }
 
   // Passes 3 + 4 + 5 + 7a via CanonicalPosePipeline (SyncPassiveAuthorSources -> ApplyLiveToDisplay
@@ -2114,7 +2126,6 @@ void ApplyDisplay(Rig& rig,const Clip& clip,const EiemAnimationSamples::Data* da
   }, &faceCtx};
 
   void* clothOwner = Alive(rig.previewModelRoot.Get()) ? rig.previewModelRoot.Get() : rig.owner.Get();
-  std::set<void*> effectiveKeyed = rig.displayKeyed;
   const bool first = AnimPipeline::CanonicalPosePipeline::FinishDisplayPoseFrame(
       clothOwner, animator, *rig.display, cfg, effectiveKeyed,
       rig.cloth, rig.clothBound, rig.lastClothKeyedSources,
@@ -3111,8 +3122,8 @@ void ProjectDisplayCloth(void* animator,const DisplayPose::Binding* display,
   std::vector<bool> activeChains(cloth.size());
   for(size_t i=0;i<cloth.size();++i){
     const auto& chain=cloth[i];
-    const bool isRunning=(chain.stageOverride&&chain.stageOverride->runningSynced)||Running(chain);
-    if(chain.backend==projection.backend&&chain.affected&&isRunning){
+    if(chain.backend!=projection.backend||!chain.affected)continue;
+    if((chain.stageOverride&&chain.stageOverride->runningSynced)||Running(chain)){
       running.push_back(&chain);
       activeChains[i]=true;
     }
@@ -3178,8 +3189,8 @@ void ProjectDisplayCloth(void* animator,const DisplayPose::Binding* display,
   for(const auto& [transform,pose]:segmentInputs)projection.outputs.try_emplace(transform,pose);
   projection.segmentInputs.merge(segmentInputs);
   for(const auto* chain:running){
-    if(!chain->eligible||(holdBeyondExternally&&chain->backend==Backend::Beyond)||
-       IsGlobalClothComponent(chain->component.Get()))continue;
+    if(!chain->eligible||(chain->backend==Backend::Beyond&&
+       (holdBeyondExternally||chain->authored||IsGlobalClothComponent(chain->component.Get()))))continue;
     const auto previous=Read(chain->component.Get(),chain->backend);
     if(!std::isfinite(previous.simulate)||!std::isfinite(previous.blend)||
        (previous.simulate==1.f&&previous.blend==1.f))continue;
@@ -3219,14 +3230,17 @@ void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection,
   cfg.stageActive = false;
   cfg.applyStageClothOverride = cfg.replaceBody;
   cfg.holdBeyondExternally = cfg.replaceBody;
-  if(!rig.lastSourcePoses.empty()){
+  // Animator-clock overlays compose at Tail. Before Tail, the retained
+  // snapshot belongs to the previous frame, so sample this frame's phase.
+  const bool beforeOverlay=!cfg.replaceBody&&rig.lastDisplayFrame!=RuntimeShapes::CurrentFrame();
+  if(!rig.lastSourcePoses.empty()&&!beforeOverlay){
     AnimPipeline::CanonicalPosePipeline::PrepareDisplayClothProjection(
         rig.animator.Get(), rig.display.get(), cfg, rig.cloth,
         rig.displayClothBones, rig.displayClothOutputs,
         rig.lastSourcePoses, projection, project, alreadyProjected);
     return;
   }
-  // Frame-0 fallback before first FinishDisplayPoseFrame populates lastSourcePoses
+  // First frame or Animator-clock update before display composition.
   if(!project)project = projection.backend == GameAnimationCloth::Backend::Beyond
                             ? GameAnimationCloth::CanProject()
                             : GameAnimationCloth::magicaProjectionReady;
@@ -3239,6 +3253,13 @@ void PrepareClothProjection(Rig& rig,GameAnimationCloth::Projection& projection,
         for(const auto& [track,bone]:rig.plan)if(bone->source){
           auto transform=bone->transform.Get();
           if(transform!=animatorRoot)emit(transform,bone->transform,SamplePose(*rig.clip,track,*bone,data,*rig.phase));
+        }
+        // Preserve the auxiliary sources and ancestor walk. The dedup set
+        // keeps each fresh track above in preference to its retained sample.
+        if(beforeOverlay)for(const auto& [source,pose]:rig.lastSourcePoses){
+          auto node=rig.display->nodes.find(source);
+          if(node!=rig.display->nodes.end()&&node->second.source.Get()==source)
+            emit(source,node->second.source,pose);
         }
       },
       cfg.holdBeyondExternally,&alreadyProjected);
@@ -3294,7 +3315,8 @@ void PublishClothFrame(const GameAnimationCloth::Projection& next,int frame) {
       if(!rig||!rig->displayMode||rig->lastFrame!=frame||!rig->display)continue;
       const bool displayPublished=rig->lastDisplayFrame==frame;
       AnimPipeline::CanonicalPosePipeline::PublishDisplayClothOutputs(
-          rig->owner.Get(), rig->display.get(), displayPublished, cfg,
+          Alive(rig->previewModelRoot.Get())?rig->previewModelRoot.Get():rig->owner.Get(),
+          rig->display.get(), displayPublished, cfg,
           next, rig->displaySolved, rig->displayClothBones, rig->displayClothOutputs);
     }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] copy display output=%s",error.what());}
     RuntimeStage::PublishClothFrame(next,frame);
@@ -3309,9 +3331,70 @@ void PublishClothFrame(const GameAnimationCloth::Projection& next,int frame) {
   }
 }
 
+// Native UI showcases may run with no custom Rig at all. Sample the
+// prefab root, which may sit above the Animator, only in diagnostic mode.
+void ReportNativeUiCloth() noexcept {
+  namespace R=FullResourceReload;
+  if(!settings.DetailedDiagnostics()||!OnMainThread()||R::liveUIModels.empty()||
+     !R::api.goTransform||!R::api.components)return;
+  try {
+    const int frame=RuntimeShapes::CurrentFrame();
+    static int last=-1;
+    if(frame<0||(frame>=last&&last>=0&&frame-last<120))return;
+    last=frame;
+    for(const auto& [root,model]:R::liveUIModels){
+      if(model.root.Get()!=root||!IsRigRootActive(root))continue;
+      const auto tr=Call(R::api.goTransform,root);
+      if(!Alive(tr))continue;
+      const auto cloth=GameAnimationCloth::Collect(root,tr,[](void*){return true;},true);
+      size_t magica=0,running=0,low=0,moving=0,beyond=0,authored=0,beyondRunning=0;
+      for(const auto& chain:cloth){
+        const auto diag=GameAnimationCloth::InspectChain(chain);
+        if(chain.backend==GameAnimationCloth::Backend::Magica){
+          ++magica;
+          running+=diag.running;
+          low+=diag.simulate<=.05f||diag.blend<=.05f;
+          moving+=chain.moving.size();
+        }else{
+          ++beyond;
+          authored+=chain.authored;
+          beyondRunning+=diag.running;
+        }
+      }
+      Log("[GAME-UI-CLOTH] frame=%d path=%s magica=%zu active=%zu lowWeight=%zu movingBones=%zu beyond=%zu beyondRunning=%zu authored=%zu",
+          frame,model.path.c_str(),magica,running,low,moving,beyond,beyondRunning,authored);
+    }
+  }catch(const std::exception& error){Log("[GAME-ANIMATION-CLOTH-GAP] UI inspection=%s",error.what());}
+}
+
+void ReportMagicaProjection(const GameAnimationCloth::Projection& next,int frame) noexcept {
+  if(frame<0||!settings.DetailedDiagnostics())return;
+  for(auto& [animator,group]:rigs)try{
+    auto rig=group.active;
+    if(!rig||!rig->display||!rig->clip||rig->lastFrame!=frame||rig->magicaReports>=3)continue;
+    size_t chains=0,eligible=0,running=0,mapped=0,changed=0;
+    for(const auto& chain:rig->cloth)if(chain.backend==GameAnimationCloth::Backend::Magica){
+      ++chains;
+      eligible+=chain.eligible;
+      running+=GameAnimationCloth::Running(chain);
+    }
+    if(!chains&&!rig->previewModelRoot.Get())continue;
+    for(const auto& [source,pose]:next.outputs){
+      if(!Alive(rig->display->Target(source)))continue;
+      ++mapped;
+      changed+=next.writtenOutputs.count(source);
+    }
+    ++rig->magicaReports;
+    Log("[GAME-ANIMATION-MAGICA] frame=%d animator=%p preview=%d chains=%zu eligible=%zu active=%zu inputsAll=%zu wroteAny=%d failed=%d mapped=%zu changed=%zu",
+        frame,animator,int(rig->previewModelRoot.Get()!=nullptr),chains,eligible,running,
+        next.inputs.size(),int(next.wrote),int(next.failed),mapped,changed);
+  }catch(...){}
+}
+
 void UpdateMagicaCloth(void* self,void* info) {
   using namespace GameAnimationCloth;
   if(magicaProjection)return originalMagicaCloth(self,info);
+  ReportNativeUiCloth();
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&RuntimeControls::globalBonePoses.empty()){
     originalMagicaCloth(self,info);
     return;
@@ -3325,13 +3408,17 @@ void UpdateMagicaCloth(void* self,void* info) {
     const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
     RuntimeGlobalBonePoses::Apply(poseFrame, false, true);
   }
-  if(next.inputs.empty())return originalMagicaCloth(self,info);
+  if(next.inputs.empty()){
+    ReportMagicaProjection(next,frame);
+    return originalMagicaCloth(self,info);
+  }
   struct Scope {
     explicit Scope(Projection& next){magicaProjection=&next;}
     ~Scope(){magicaProjection=nullptr;}
   } scope(next);
   originalMagicaCloth(self,info);
   PublishClothFrame(next,frame);
+  ReportMagicaProjection(next,frame);
 }
 
 void UpdateCloth(void* self,void* info) {
@@ -3382,8 +3469,8 @@ void UpdateCloth(void* self,void* info) {
     double displacement=0,rotation=0;
     for(const auto& input:next.inputs){
       const auto source=input.transform.Get();
-      const auto row=rig->displaySolved.find(source);
-      if(row==rig->displaySolved.end()||row->second==input.pose)continue;
+      const auto row=next.outputs.find(source);
+      if(row==next.outputs.end()||row->second==input.pose||!rig->display->Target(source))continue;
       ++changed;
       if(!Alive(rig->display->Target(source)))continue;
       ++mapped;
@@ -3397,9 +3484,9 @@ void UpdateCloth(void* self,void* info) {
       const auto dot=double(a[0])*b[0]+double(a[1])*b[1]+double(a[2])*b[2]+double(a[3])*b[3];
       rotation=std::max(rotation,2.*std::acos(std::clamp(std::abs(dot),0.,1.))*180./3.14159265358979323846);
     }
-    Log("[GAME-ANIMATION-CLOTH-RESULT] animator=%p preview=%d seconds=%.3f chains=%zu displayBones=%zu projected=%d wrote=%d solved=%zu changed=%zu mapped=%zu maxLocalDistance=%.6g maxLocalDegrees=%.6g",
+    Log("[GAME-ANIMATION-CLOTH-RESULT] backend=BeyondDynamicBone animator=%p preview=%d seconds=%.3f chains=%zu displayBones=%zu projected=%d wrote=%d solved=%zu changed=%zu mapped=%zu maxLocalDistance=%.6g maxLocalDegrees=%.6g",
         animator,int(preview),seconds,rig->cloth.size(),rig->displayClothBones.size(),int(project.value_or(false)),
-        int(next.wrote),rig->displaySolved.size(),changed,mapped,displacement,rotation);
+        int(next.wrote),next.outputs.size(),changed,mapped,displacement,rotation);
   }
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::ClothFinished();

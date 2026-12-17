@@ -98,7 +98,7 @@ struct PersistedCabHintStore {
     if(ec){writeDisabled=true;return;}
     const auto cachePath=R::snapshotDirectory/L"cab_hints_v1.cache";
     if(diskRecordCount+toWrite.size()>kMaxEntries*2){
-      const auto tmpPath=R::snapshotDirectory/L"cab_hints_v1.cache.tmp";
+      const auto tmpPath=R::snapshotDirectory/(L"cab_hints_v1."+std::to_wstring(GetCurrentProcessId())+L".tmp");
       std::ofstream out(tmpPath,std::ios::binary|std::ios::trunc);
       if(!out){writeDisabled=true;return;}
       size_t written=0;
@@ -120,7 +120,7 @@ struct PersistedCabHintStore {
         diskRecordCount=written;
       }else{
         std::filesystem::remove(tmpPath,ec);
-        if(!ok)writeDisabled=true;
+        writeDisabled=true;
       }
     }else{
       std::ofstream out(cachePath,std::ios::binary|std::ios::app);
@@ -1437,12 +1437,13 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
             if(stampIt==previous->snapshot.end()||stampIt->second.files.empty())continue;
             bool allMatch=true;
             for(const auto& [rel,fp]:stampIt->second.files){
-              if(EiemDemandGenerationDiff::FileFingerprint(canonRoot/std::filesystem::u8path(rel))!=fp){
+              if(!EiemDemandGenerationDiff::FileMatchesFingerprint(canonRoot/std::filesystem::u8path(rel),fp)){
                 allMatch=false;break;
               }
             }
             if(allMatch){
               catalog=old.second->catalog;
+              catalog->PrepareForReuse();
               reusedCatalog=true;
             }
             break;
@@ -1482,11 +1483,16 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
     for(size_t i=0;i<roots.size();++i)loadOne(i);
   }else{
     std::atomic<size_t> cursor{0};
-    std::vector<std::thread> threads;threads.reserve(workers-1);
+    struct ThreadJoinGuard {
+      std::vector<std::thread> threads;
+      ~ThreadJoinGuard(){for(auto& th:threads)if(th.joinable())th.join();}
+    } pool;
+    pool.threads.reserve(workers-1);
     auto run=[&]{for(;;){const size_t i=cursor.fetch_add(1,std::memory_order_relaxed);if(i>=roots.size())break;loadOne(i);}};
-    for(size_t t=1;t<workers;++t)threads.emplace_back(run);
+    for(size_t t=1;t<workers;++t){
+      try{pool.threads.emplace_back(run);}catch(const std::system_error&){break;}
+    }
     run();
-    for(auto& th:threads)th.join();
   }
   for(auto& item:prepared){
     const auto& root=item.root;
@@ -1498,9 +1504,17 @@ std::shared_ptr<const InstalledGeneration> BuildInstalledGeneration(
       selected.insert(selected.end(),std::make_move_iterator(item.targets.begin()),std::make_move_iterator(item.targets.end()));
       snapshot.emplace(mod,std::move(item.fingerprint));
     }catch(const std::exception& error){
-      bool retained=false;if(previous)for(const auto& old:previous->authors)if(old.second->catalog->Root()==std::filesystem::weakly_canonical(root)){
-        auto stamp=previous->snapshot.at(old.first);for(const auto& file:stamp.files)if(file.first!="mod.ini")Require(EiemDemandGenerationDiff::FileFingerprint(root/std::filesystem::u8path(file.first))==file.second,"invalid edited Mod also changed resource files; previous generation retained");
-        stamp.files["mod.ini"]=EiemDemandGenerationDiff::FileFingerprint(root/"mod.ini");auto author=std::make_shared<N::Author>(*old.second);author->package.loadError=error.what();
+      bool retained=false;
+      std::error_code rootEc;
+      const auto canonRoot=std::filesystem::weakly_canonical(root,rootEc);
+      if(previous&&!rootEc)for(const auto& old:previous->authors)if(old.second->catalog->Root()==canonRoot){
+        auto iniStamp=EiemDemandGenerationDiff::TryFileFingerprint(root/"mod.ini");
+        if(!iniStamp.has_value())break;
+        auto stamp=previous->snapshot.at(old.first);
+        for(const auto& file:stamp.files)if(file.first!="mod.ini")
+          Require(EiemDemandGenerationDiff::FileMatchesFingerprint(root/std::filesystem::u8path(file.first),file.second),
+                  "invalid edited Mod also changed resource files ("+std::string(error.what())+"); previous generation retained");
+        stamp.files["mod.ini"]=std::move(*iniStamp);auto author=std::make_shared<N::Author>(*old.second);author->package.loadError=error.what();
         if(!legacyLuaPanels)author->package.customGui={};
         Require(!next.count(old.first),"duplicate native Mod id while retaining invalid edit");next.emplace(old.first,author);graph->push_back(author->package);snapshot.emplace(old.first,std::move(stamp));
         auto targets=author->catalog->Targets();for(auto& target:targets)target.mod=old.first;selected.insert(selected.end(),targets.begin(),targets.end());retained=true;
@@ -1583,28 +1597,39 @@ bool InstalledGenerationFilesUnchanged(const InstalledGeneration& value){
     const size_t workers=(items.size()>64&&hw>1)?std::min<size_t>(8,hw):1;
     if(workers<=1){
       for(const auto& item:items){
-        if(EiemDemandGenerationDiff::FileFingerprint((*item.root)/std::filesystem::u8path(*item.rel))!=*item.expected)return false;
+        if(!EiemDemandGenerationDiff::FileMatchesFingerprint((*item.root)/std::filesystem::u8path(*item.rel),*item.expected))return false;
       }
       return true;
     }
     std::atomic<size_t> cursor{0};
     std::atomic<bool> ok{true};
-    auto run=[&]{
-      for(;;){
-        if(!ok.load(std::memory_order_relaxed))return;
-        const size_t i=cursor.fetch_add(1,std::memory_order_relaxed);
-        if(i>=items.size())return;
-        try{
-          if(EiemDemandGenerationDiff::FileFingerprint((*items[i].root)/std::filesystem::u8path(*items[i].rel))!=*items[i].expected){
-            ok.store(false,std::memory_order_relaxed);return;
+    auto run=[&]() noexcept {
+      try{
+        while(ok.load(std::memory_order_relaxed)){
+          const size_t i=cursor.fetch_add(1,std::memory_order_relaxed);
+          if(i>=items.size())return;
+          const auto& item=items[i];
+          if(!EiemDemandGenerationDiff::FileMatchesFingerprint(
+              (*item.root)/std::filesystem::u8path(*item.rel),*item.expected)){
+            ok.store(false,std::memory_order_relaxed);
+            return;
           }
-        }catch(...){ok.store(false,std::memory_order_relaxed);return;}
-      }
+        }
+      }catch(...){ok.store(false,std::memory_order_relaxed);}
     };
-    std::vector<std::thread> threads;threads.reserve(workers-1);
-    for(size_t t=1;t<workers;++t)threads.emplace_back(run);
-    run();
-    for(auto& th:threads)th.join();
+    // A worker may still be checking its last file after the queue drains.
+    // Join before evaluating the return expression, including on fallback.
+    {
+      struct ThreadJoinGuard {
+        std::vector<std::thread> threads;
+        ~ThreadJoinGuard(){for(auto& th:threads)if(th.joinable())th.join();}
+      } pool;
+      pool.threads.reserve(workers-1);
+      for(size_t t=1;t<workers;++t){
+        try{pool.threads.emplace_back(run);}catch(const std::system_error&){break;}
+      }
+      run();
+    }
     return ok.load(std::memory_order_relaxed);
   }catch(...){return false;}
 }
@@ -1654,26 +1679,31 @@ void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next)
 std::shared_ptr<const std::vector<Package>> StandalonePackages(const std::shared_ptr<const InstalledGeneration>& value){return value?value->standalone:nullptr;}
 std::set<std::string> DisabledAppearanceMods(const std::shared_ptr<const InstalledGeneration>& value){return value?value->disabledAppearanceMods:std::set<std::string>{};}
 std::set<std::string> FindGlobalShortcutConflicts(
-    const std::vector<Package>& packages,const EiemGlobalConfig& config,const char* logTag){
+    const std::vector<Package>& packages,const EiemGlobalConfig& config,const char* logTag,
+    const std::vector<Package>* extraPackages=nullptr){
   std::set<std::string> excluded;
   const auto overlaps=[&](const EiemKeyChord& chord){
-    return chord.vk!=0&&(chord==config.reload||chord==config.gui);
+    return EiemShortcutOverlapsGlobal(chord,config.reload)||EiemShortcutOverlapsGlobal(chord,config.gui);
   };
-  for(const auto& package:packages){
-    try{
-      for(const auto& key:package.bindings)
-        Require(!overlaps(key.key),"Mod shortcut overlaps a global shortcut: "+key.id);
-      for(const auto& animation:package.shapeAnimations)
-        Require(!overlaps(animation.second.key),"Mod animation shortcut overlaps a global shortcut: "+animation.first);
-      if(package.program){
-        for(const auto& event:package.program->events)
-          Require(!overlaps(event.key),"Mod event shortcut overlaps a global shortcut: "+event.id);
+  auto scan=[&](const std::vector<Package>& list){
+    for(const auto& package:list){
+      try{
+        for(const auto& key:package.bindings)
+          Require(!overlaps(key.key),"Mod shortcut overlaps a global shortcut: "+key.id);
+        for(const auto& animation:package.shapeAnimations)
+          Require(!overlaps(animation.second.key),"Mod animation shortcut overlaps a global shortcut: "+animation.first);
+        if(package.program){
+          for(const auto& event:package.program->events)
+            Require(!overlaps(event.key),"Mod event shortcut overlaps a global shortcut: "+event.id);
+        }
+      }catch(const std::exception& error){
+        excluded.insert(package.id);
+        Log("[%s] mod=%s reason=%s otherModsContinue=1",logTag,package.id.c_str(),error.what());
       }
-    }catch(const std::exception& error){
-      excluded.insert(package.id);
-      Log("[%s] mod=%s reason=%s otherModsContinue=1",logTag,package.id.c_str(),error.what());
     }
-  }
+  };
+  scan(packages);
+  if(extraPackages)scan(*extraPackages);
   return excluded;
 }
 std::shared_ptr<const InstalledGeneration> ExcludeModsFromGeneration(
@@ -1716,7 +1746,7 @@ std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(const EiemGlob
   catch(const std::exception& error){Log("[EFF-APPEARANCE] settings=%s",error.what());}
   auto next=BuildInstalledGeneration({},config.modTextureMaxSize,choices,config.legacyLuaPanels);
   if(next&&next->packages){
-    auto excluded=FindGlobalShortcutConflicts(*next->packages,config,"DEMAND-INIT-MOD-SKIP");
+    auto excluded=FindGlobalShortcutConflicts(*next->packages,config,"DEMAND-INIT-MOD-SKIP",next->standalone.get());
     if(!excluded.empty())next=ExcludeModsFromGeneration(next,excluded);
   }
   RuntimeControls::panel.PublishAppearance(std::make_shared<const EiemCharacterMods::Choices>(next->appearance));

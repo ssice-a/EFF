@@ -39,6 +39,8 @@ struct Skeleton {
   std::set<std::string> paths;
   std::map<size_t, RotationRetarget> retargets;
   std::set<size_t> poseTargets;
+  // Optional INI placement. Never part of a clip path or the binary palette.
+  std::string mountBone;
 };
 
 using TransformSample = std::array<float, 10>;

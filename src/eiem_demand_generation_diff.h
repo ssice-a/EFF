@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -110,6 +111,28 @@ inline std::string FileFingerprint(const std::filesystem::path& path) {
     throw std::runtime_error("cannot fingerprint declared resource file: " + path.u8string());
   struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{file};
   return FileFingerprintHandle(file, path.u8string());
+}
+
+// Non-throwing probe for checking whether a file from a *previous* generation
+// still exists and matches its recorded fingerprint (e.g. F10 catalog reuse or
+// unchanged-generation checks). A deleted or renamed old file is a normal edit,
+// never a fatal error.
+inline std::optional<std::string> TryFileFingerprint(const std::filesystem::path& path) noexcept {
+  try {
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{file};
+    return FileFingerprintHandle(file, path.u8string());
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+inline bool FileMatchesFingerprint(const std::filesystem::path& path, const std::string& expected) noexcept {
+  const auto actual = TryFileFingerprint(path);
+  return actual.has_value() && *actual == expected;
 }
 
 struct Delta {

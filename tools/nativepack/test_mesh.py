@@ -4,6 +4,7 @@ from unittest.mock import patch
 import numpy as np
 from . import mesh
 from . import migrate_format2
+from . import type_tree
 from .mesh import skin_stream
 from types import SimpleNamespace
 
@@ -298,6 +299,96 @@ class SkinStreamTests(unittest.TestCase):
         author['skin'] = [([1, 0, 0, 0], [1]*4)]
         with self.assertRaisesRegex(ValueError, 'indices'):
             skin_stream(author)
+
+
+class ShapeRawArrayTests(unittest.TestCase):
+    def test_write_shapes_raw_array_matches_legacy_dict_encoding(self):
+        vec3 = lambda n: type_tree.Schema('Vector3f', n, False, [
+            type_tree.Schema('float', 'x', False),
+            type_tree.Schema('float', 'y', False),
+            type_tree.Schema('float', 'z', False),
+        ])
+        bsv = type_tree.Schema('BlendShapeVertex', 'data', False, [
+            vec3('vertex'), vec3('normal'), vec3('tangent'),
+            type_tree.Schema('unsigned int', 'index', False),
+        ])
+        arr_bsv = type_tree.Schema('vector', 'vertices', False, [
+            type_tree.Schema('Array', 'Array', False, [type_tree.Schema('int', 'size', False), bsv])
+        ])
+        frame_schema = type_tree.Schema('MeshBlendShape', 'data', False, [
+            type_tree.Schema('unsigned int', 'firstVertex', False),
+            type_tree.Schema('unsigned int', 'vertexCount', False),
+            type_tree.Schema('bool', 'hasNormals', False),
+            type_tree.Schema('bool', 'hasTangents', True),
+        ])
+        chan_schema = type_tree.Schema('MeshBlendShapeChannel', 'data', False, [
+            type_tree.Schema('string', 'name', False),
+            type_tree.Schema('unsigned int', 'nameHash', False),
+            type_tree.Schema('int', 'frameIndex', False),
+            type_tree.Schema('int', 'frameCount', False),
+        ])
+        m_shapes = type_tree.Schema('BlendShapeData', 'm_Shapes', False, [
+            arr_bsv,
+            type_tree.Schema('vector', 'shapes', False, [
+                type_tree.Schema('Array', 'Array', False, [type_tree.Schema('int', 'size', False), frame_schema])
+            ]),
+            type_tree.Schema('vector', 'channels', False, [
+                type_tree.Schema('Array', 'Array', False, [type_tree.Schema('int', 'size', False), chan_schema])
+            ]),
+            type_tree.Schema('vector', 'fullWeights', False, [
+                type_tree.Schema('Array', 'Array', False, [
+                    type_tree.Schema('int', 'size', False),
+                    type_tree.Schema('float', 'data', False),
+                ])
+            ]),
+        ])
+        bv = [
+            (0, (0.125, -0.25, 0.5), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+            (2, (-0.5, 0.0, 0.25), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ]
+        author = dict(
+            vertex_count=4,
+            blend_vertices=bv,
+            blend_frames=[('Smile', 0, 2, True, True, False)],
+            blend_channels=[('Smile', 777, 0, 1)],
+            blend_weights=[100.0],
+        )
+        root = type_tree.Value(type_tree.Schema('Mesh', 'Base', False, [m_shapes]), {
+            'm_Shapes': type_tree.from_data(m_shapes, dict(vertices=[], shapes=[], channels=[], fullWeights=[]))
+        })
+        mesh.write_shapes(root, author)
+        raw_encoded = type_tree.encode(root['m_Shapes']['vertices'])
+        legacy_items = [
+            dict(index=idx, vertex=mesh.vector(p), normal=mesh.vector(n), tangent=mesh.vector(t))
+            for idx, p, n, t in bv
+        ]
+        legacy_encoded = type_tree.encode(type_tree.from_data(arr_bsv, legacy_items))
+        self.assertEqual(raw_encoded, legacy_encoded)
+        # Verify lazy decoding of RawArray through Value.items() / plain()
+        items = root['m_Shapes']['vertices'].items()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]['index'].data, 0)
+        self.assertAlmostEqual(items[0]['vertex']['x'].data, 0.125)
+        self.assertEqual(items[1]['index'].data, 2)
+
+    def test_fixed_stride_rejects_any_aligned_element_schema(self):
+        # Unity `align` pads relative to object stream start, not element start,
+        # so any element schema carrying align=True must decline RawArray fast-path.
+        drifting = type_tree.Schema('BadRecord', 'data', False, [
+            type_tree.Schema('UInt8', 'a', True),
+            type_tree.Schema('UInt8', 'b', False),
+        ])
+        self.assertIsNone(type_tree.fixed_stride(drifting))
+        aligned_rec = type_tree.Schema('AlignedRecord', 'data', True, [
+            type_tree.Schema('UInt8', 'a', True),
+            type_tree.Schema('UInt8', 'b', False),
+        ])
+        self.assertIsNone(type_tree.fixed_stride(aligned_rec))
+        unaligned_fixed = type_tree.Schema('FixedRecord', 'data', False, [
+            type_tree.Schema('float', 'x', False),
+            type_tree.Schema('unsigned int', 'idx', False),
+        ])
+        self.assertEqual(type_tree.fixed_stride(unaligned_fixed), 8)
 
 
 if __name__ == '__main__':

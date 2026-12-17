@@ -1082,7 +1082,7 @@ State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const Eie
   Require(bool(graph),"runtime control graph unavailable");
   State state;state.graph=graph;state.disabledAppearanceMods=disabledAppearance;
   for (const auto& package:*graph) {
-    auto validateKey=[&](const EiemKeyChord& key){Require(!key.vk||(key.vk!=config.reload.vk&&key.vk!=config.gui.vk),"Mod shortcut overlaps a global shortcut: "+package.id);};
+    auto validateKey=[&](const EiemKeyChord& key){Require(!EiemShortcutOverlapsGlobal(key,config.reload)&&!EiemShortcutOverlapsGlobal(key,config.gui),"Mod shortcut overlaps a global shortcut: "+package.id);};
     for(const auto& key:package.bindings)validateKey(key.key);
     for(const auto& clip:package.shapeAnimations)validateKey(clip.second.key);
     if(package.program)

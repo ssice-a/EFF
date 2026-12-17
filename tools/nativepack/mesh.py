@@ -2,7 +2,7 @@
 from __future__ import annotations
 import copy
 import numpy as np
-from .type_tree import require
+from .type_tree import RawArray, require
 
 
 def vector(values):
@@ -317,11 +317,48 @@ def native_mesh(template, author, name):
     return mesh,precision
 
 
+def _pack_blend_vertices_raw(element_schema, vertices, vertex_count):
+    """Fast vectorized packer for Unity BlendShapeVertex arrays, matching the
+    exact field order declared by `element_schema` (40 bytes/record)."""
+    names = [c.name for c in element_schema.children]
+    if set(names) != {'vertex', 'normal', 'tangent', 'index'} or element_schema.align:
+        return None
+    dtype_fields = []
+    for c in element_schema.children:
+        if c.name == 'index':
+            if c.type not in ('unsigned int', 'UInt32') or c.align:
+                return None
+            dtype_fields.append(('index', '<u4'))
+        else:
+            if ([sc.name for sc in c.children] != ['x', 'y', 'z']
+                    or any(sc.type != 'float' or sc.align for sc in c.children)
+                    or c.align):
+                return None
+            dtype_fields.append((c.name, '<3f4'))
+    n = len(vertices)
+    if n == 0:
+        return RawArray(0, b'')
+    require(0 <= vertex_count <= 0xFFFFFFFF, 'shape vertex count out of u32 range')
+    arr = np.empty(n, dtype=np.dtype(dtype_fields))
+    idx = np.fromiter((v[0] for v in vertices), dtype=np.int64, count=n)
+    require(bool(np.all((idx >= 0) & (idx < vertex_count))), 'shape vertex range/finite')
+    pos = np.asarray([v[1] for v in vertices], dtype='<f4')
+    nrm = np.asarray([v[2] for v in vertices], dtype='<f4')
+    tan = np.asarray([v[3] for v in vertices], dtype='<f4')
+    require(pos.shape == (n, 3) and nrm.shape == (n, 3) and tan.shape == (n, 3)
+            and bool(np.all(np.isfinite(pos)) and np.all(np.isfinite(nrm)) and np.all(np.isfinite(tan))),
+            'shape vertex range/finite')
+    arr['index'] = idx.astype('<u4')
+    arr['vertex'] = pos
+    arr['normal'] = nrm
+    arr['tangent'] = tan
+    return RawArray(n, arr.tobytes())
+
+
 def write_shapes(mesh, author):
     shapes = mesh['m_Shapes']
     require(set(shapes.data)=={'vertices','shapes','channels','fullWeights'}, 'native shape schema')
     vertices = author['blend_vertices']
-    require(all(0 <= v[0] < author['vertex_count'] and np.all(np.isfinite(np.asarray(v[1:]))) for v in vertices), 'shape vertex range/finite')
     require(len(author['blend_frames']) == len(author['blend_weights']), 'shape frame weight count')
     require(all(not frame[5] for frame in author['blend_frames']), 'additional shape normals unsupported')
     frames = []
@@ -336,7 +373,17 @@ def write_shapes(mesh, author):
         channels.append(dict(name=name,nameHash=hash_value,frameIndex=first,frameCount=count))
         covered.extend(range(first,first+count))
     require(sorted(covered)==list(range(len(frames))), 'shape frames are not uniquely covered')
-    shapes['vertices'].set_items([dict(index=index,vertex=vector(position),normal=vector(normal),tangent=vector(tangent)) for index,position,normal,tangent in vertices])
+    raw_verts = None
+    if hasattr(shapes['vertices'], 'array_node'):
+        elem_schema = shapes['vertices'].array_node().schema.children[1]
+        raw_verts = _pack_blend_vertices_raw(elem_schema, vertices, author['vertex_count'])
+    if raw_verts is not None:
+        shapes['vertices'].set_items(raw_verts)
+    else:
+        require(all(0 <= v[0] < author['vertex_count'] and np.all(np.isfinite(np.asarray(v[1:]))) for v in vertices),
+                'shape vertex range/finite')
+        shapes['vertices'].set_items([dict(index=index,vertex=vector(position),normal=vector(normal),tangent=vector(tangent))
+                                      for index,position,normal,tangent in vertices])
     shapes['shapes'].set_items(frames)
     shapes['channels'].set_items(channels)
     shapes['fullWeights'].set_items(author['blend_weights'])
@@ -346,18 +393,42 @@ def shape_envelope(author):
     """Conservative base + channel envelopes for simultaneous weights in [0,100]."""
     base=np.asarray(author['vertices'],dtype=np.float64).reshape(-1,3)
     lower,upper=base.copy(),base.copy()
+    if not author['blend_channels']:
+        return lower,upper
+    all_bv = author['blend_vertices']
+    bv_len = len(all_bv)
+    vert_count = len(base)
     for name,_,first,count in author['blend_channels']:
+        if count == 1:
+            _,start,length,*_=author['blend_frames'][first]
+            weight=author['blend_weights'][first]
+            require(weight>0, 'shape envelope requires positive frame weights')
+            if not length:
+                continue
+            require(start>=0 and length>=0 and start+length<=bv_len, 'shape frame vertex range')
+            records=all_bv[start:start+length]
+            ids=np.fromiter((v[0] for v in records), dtype=np.int64, count=length)
+            require(bool(np.all((ids>=0)&(ids<vert_count))), 'shape frame vertex index range')
+            require(len(np.unique(ids))==length,'duplicate shape frame vertex')
+            deltas=np.asarray([v[1] for v in records], dtype=np.float64)*(100./weight)
+            lower[ids]+=np.minimum(deltas, 0.0)
+            upper[ids]+=np.maximum(deltas, 0.0)
+            continue
         channel_low=np.zeros_like(base);channel_high=np.zeros_like(base)
         for frame_index in range(first,first+count):
             _,start,length,*_=author['blend_frames'][frame_index]
             weight=author['blend_weights'][frame_index]
             require(weight>0, 'shape envelope requires positive frame weights')
-            delta=np.zeros_like(base)
-            records=author['blend_vertices'][start:start+length]
-            ids=[v[0] for v in records]
-            require(len(set(ids))==len(ids),'duplicate shape frame vertex')
-            if records:delta[ids]=np.asarray([v[1] for v in records])*(100./weight)
-            channel_low=np.minimum(channel_low,delta);channel_high=np.maximum(channel_high,delta)
+            if not length:
+                continue
+            require(start>=0 and length>=0 and start+length<=bv_len, 'shape frame vertex range')
+            records=all_bv[start:start+length]
+            ids=np.fromiter((v[0] for v in records), dtype=np.int64, count=length)
+            require(bool(np.all((ids>=0)&(ids<vert_count))), 'shape frame vertex index range')
+            require(len(np.unique(ids))==length,'duplicate shape frame vertex')
+            deltas=np.asarray([v[1] for v in records], dtype=np.float64)*(100./weight)
+            channel_low[ids]=np.minimum(channel_low[ids],deltas)
+            channel_high[ids]=np.maximum(channel_high[ids],deltas)
         lower+=channel_low;upper+=channel_high
     return lower,upper
 

@@ -606,6 +606,81 @@ inline Bytes Lz4(const unsigned char* source, size_t size, size_t expected, bool
   Require(out.size() == expected, "LZ4 output size mismatch");
   return out;
 }
+inline Bytes Lz4Compress(const unsigned char* source, size_t size, bool inverted = false) {
+  Bytes out;
+  if (!size) return out;
+  out.reserve(size + size / 255 + 16);
+  auto emitSeq = [&](const unsigned char* litStart, size_t litLen, size_t distance, size_t matchLen, bool hasMatch) {
+    unsigned litTok = litLen < 15 ? unsigned(litLen) : 15u;
+    unsigned matTok = hasMatch ? (matchLen - 4 < 15 ? unsigned(matchLen - 4) : 15u) : 0u;
+    unsigned char token = inverted
+        ? static_cast<unsigned char>((litTok & 3u) | ((litTok & 12u) << 2) |
+                                     ((matTok & 3u) << 2) | ((matTok & 12u) << 4))
+        : static_cast<unsigned char>((litTok << 4) | matTok);
+    out.push_back(token);
+    if (litLen >= 15) {
+      size_t rem = litLen - 15;
+      while (rem >= 255) { out.push_back(255); rem -= 255; }
+      out.push_back(static_cast<unsigned char>(rem));
+    }
+    if (litLen) out.insert(out.end(), litStart, litStart + litLen);
+    if (hasMatch) {
+      if (inverted) {
+        out.push_back(static_cast<unsigned char>((distance >> 8) & 0xFFu));
+        out.push_back(static_cast<unsigned char>(distance & 0xFFu));
+      } else {
+        out.push_back(static_cast<unsigned char>(distance & 0xFFu));
+        out.push_back(static_cast<unsigned char>((distance >> 8) & 0xFFu));
+      }
+      size_t mExtra = matchLen - 4;
+      if (mExtra >= 15) {
+        size_t rem = mExtra - 15;
+        while (rem >= 255) { out.push_back(255); rem -= 255; }
+        out.push_back(static_cast<unsigned char>(rem));
+      }
+    }
+  };
+  if (size < 13) {
+    emitSeq(source, size, 0, 0, false);
+    return out;
+  }
+  Require(size <= 0x7FFFFFFFu, "LZ4 block exceeds supported size");
+  static constexpr size_t kHashBits = 14;
+  static constexpr size_t kHashSize = size_t(1) << kHashBits;
+  std::vector<uint32_t> table(kHashSize, UINT32_MAX);
+  auto hash4 = [](const unsigned char* p) -> uint32_t {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return (v * 2654435761u) >> (32 - kHashBits);
+  };
+  const size_t matchLimit = size - 5;
+  const size_t mfLimit = size - 12;
+  size_t anchor = 0;
+  size_t pos = 0;
+  while (pos <= mfLimit) {
+    uint32_t h = hash4(source + pos);
+    uint32_t cand = table[h];
+    table[h] = static_cast<uint32_t>(pos);
+    if (cand != UINT32_MAX && pos > cand && (pos - cand) <= 65535u &&
+        std::memcmp(source + cand, source + pos, 4) == 0) {
+      size_t dist = pos - cand;
+      size_t matchLen = 4;
+      while (pos + matchLen < matchLimit && source[cand + matchLen] == source[pos + matchLen]) {
+        ++matchLen;
+      }
+      emitSeq(source + anchor, pos - anchor, dist, matchLen, true);
+      pos += matchLen;
+      anchor = pos;
+      if (pos <= mfLimit) {
+        table[hash4(source + pos - 2)] = static_cast<uint32_t>(pos - 2);
+      }
+    } else {
+      ++pos;
+    }
+  }
+  emitSeq(source + anchor, size - anchor, 0, 0, false);
+  return out;
+}
 inline Bytes Decompress(const Bytes& b, size_t p, size_t size, size_t expected, unsigned flags) {
   Require(p <= b.size() && size <= b.size() - p,
           "bundle compressed block range");

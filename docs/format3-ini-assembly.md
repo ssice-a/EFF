@@ -43,6 +43,21 @@ Blender 对新导出的长网格名生成较短的 Part ID，以便在规则中�
 
 通用变量、算术/if 动作、输入事件、属性绑定和 Ins 布局见 [INI 控制程序](ini-control-program.md)。旧包的装配语义继续生效。F10 比较解析后的装配关系，省略的默认值、等价的 LOD 路径写法和物理绑定写法共用一份比较结果。修改实际贴图绑定或资源文件仍会刷新相应资源。
 
+## 独立骨架跟随角色骨骼
+
+给已导出的独立骨架增加固定挂点时，在现有 `[Skeleton…]` 节里加一行 `mount_bone`。保留原有的节名和资源路径。下面的示例把背部附件挂在 Spine 上。
+
+```ini
+[SkeletonBack]
+type=skeleton
+path=skeletons/Back.effres
+mount_bone=Bip001/Bip001_Pelvis/Spine
+```
+
+- 对应 Mesh 使用 `skeleton=Back`，引用该 Mesh 的 Part 使用 `additive=true`。作者骨架保留自己的动画和蒙皮索引，命名节点均为新增骨。不要同时声明 `retarget.*`。
+- 路径从原独立骨架的装配根开始，逐级写出游戏骨名，大小写须一致。装配根是目标 Renderer 所在节点与原生根骨的最近公共祖先。每个角色单独查找。路径缺失或不唯一时装配会报错。
+- 按原来的角色空间摆放并导出，装配时会抵消挂点的初始变换，之后附件跟随该骨运动。省略 `mount_bone` 仍挂到原装配根。此选项由新版 DLL 读取，Blender 暂未提供对应控件，重新导出后请核对该行。
+
 ## 更换武器目标
 
 更换 `Replace` 的 `target.path`、`target.asset` 和相应 LOD 目标，即可复用作者资源。多级 LOD 共用 FBX 时写一行 `lod.path`，再写每级的 `lod.N.asset`。单级使用独立路径时用 `lod.N.path` 覆盖。仅由依赖包提供的 Mesh 仍可保留 Bundle 定位提示。
@@ -70,6 +85,8 @@ texture._MainTex=TextureFlow
 可以用 Photoshop 导出的受支持标准二维 DDS 覆盖该文件，也可以修改 `dds=` 指向另一张 Mod 内的贴图。无需同步更新旁边的 `.effres`。旧包已有的 Texture scaffold 仍兼容；旧文件缺失或旧 DDS 损坏，不应阻止 Blender 将完整的新导出事务式覆盖到该输出目录。
 
 ### DDS 制作与显存
+
+当实际提交的 DDS 只含一级 mip 且编码数据达到 32 MiB 时，默认日志会出现 `[MOD-DDS-WARNING]`。同一共享键只提示一次，每次运行最多记录 64 个键。`encodedBytes` 表示本次提交的像素数据大小。评估多套配色的显存压力时，可结合详细日志中的 `[GAME-TEXTURE-MEMORY]` 与 `[BOUND-TEXTURE-MIPS]` 检查全局预算及绑定贴图的实际加载级别。
 
 - 按画面中的尺寸与 UV 覆盖率分配像素。遮罩、小饰件和只在远处出现的部件可以先试 1K–2K，常近看的角色细节再按需用 4K。会同时显示的部位可以合图。若多个配色互斥，优先复用法线、遮罩等共用贴图，避免把每套配色的像素都放进同一张 8K 图。
 - 彩色或带 Alpha 的贴图可用 BC7，双通道法线可用线性 BC5。Alpha 裁剪贴图生成 mip 时应检查细枝、发丝等边缘是否保住覆盖率。
@@ -168,6 +185,10 @@ label=技能头环
 variable=$glow
 target.path=assets/example/skill_ring.prefab
 ```
+
+**替换范围**　`[ReplaceEffect…]` 替换 `target.path` 指向的特效 Prefab。如果节点的 `EffectSetting.effectEntityRenderVfxCfg.vfxNames` 引用了名字，游戏还会单独加载 `assets/beyond/dynamicassets/gameplay/effects/vfx/<名字>.asset`。角色残影的渐变、闪避分身的叠加材质、大招遮罩和溶解边缘色可能来自这份配置。当前没有 `[ReplaceRenderVfx…]` 入口。修改 Prefab 内的粒子或材质不会改写这份外部配置。
+
+**静态颜色被覆盖时**　特效的 AnimationClip 能在播放时写入材质属性，恒定轨道也会生效。在 Blender 的特效时间轴中生成「原始资源 / 动画报告」，在文本编辑器搜索 `animatedMaterialProperties`，按片段、节点、材质槽和属性核对颜色通道。报告只列出能唯一定位节点并解析当前材质引用的绑定。导出特效编辑和构建特效资源时也会提示命中的属性，原片段的颜色曲线保持不变。
 
 示例的 `$glow` 可用同一 INI 的 `[Parameter…]` 声明。Blender 可从作者控件生成这些关系和参数。存在作者 Empty 时，挂载关系另引用 `hierarchy` / `node`，路径取作者可读名称，与导出的 AnimationClip 绑定保持一致。独立特效 Mod 可以声明普通 Mesh、Material 和 DDS，粒子组件引用这些公共资源 ID。原生 Prefab 的内部字段位置、CAB/PathID、校验和与重定位偏移保存在资源内部。新导出的资源重名时采用数字后缀。
 

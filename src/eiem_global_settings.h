@@ -22,6 +22,12 @@ struct EiemGlobalConfig {
   double stageAudioMaxDist = 20.0; // meters (5..60)
 };
 
+static bool EiemShortcutOverlapsGlobal(const EiemKeyChord &chord,
+                                       const EiemKeyChord &global) noexcept {
+  if (!chord.vk || !global.vk || chord.vk != global.vk) return false;
+  return global.modifiers == 0 || chord.modifiers == global.modifiers;
+}
+
 static constexpr const char *kEiemGlobalConfigPath = "plugin\\eff.ini";
 static constexpr const char *kEiemDefaultGlobalConfig =
     "; EFF global settings. Mod controls belong in mods/<name>/mod.ini.\n"

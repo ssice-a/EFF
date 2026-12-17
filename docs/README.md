@@ -8,6 +8,9 @@
 
 - [中文教程](../Mod%20Tutorial.md) / [English tutorial](../Mod%20Tutorial_EN.md)。
 - [共享工具与索引](shared-tools-and-indexes.md)：四端职责、选择资源根及共享工具。
+- [表情系统、AnimeStudio 导出与 Blender 面部操控](facial-expression-rig-and-control.md)：终末地 `SkeletalMorph` 原理、`EFFSOURCE/face/` 导出、实时面板/3D 控制板、隔离烘焙与 INI 规则导出。
+- [VMD 舞蹈动作转换实战教程与避坑手册](vmd-dance-conversion-guide.md)：MMD 骨骼/IK/镜头/道具/手指/表情转换为 EFF 动作 Mod 的完整手册。
+- [INI 规则语法完整参考（script_version=2）](ini-rule-syntax.md)：`[Rule]` 触发、目标属性（形态键/材质/表面雨雪/表情/骨骼/动画）与条件表达式规范。
 - [材质与动态特效](../tools/Blender/docs/material-effects.md)、[统一动画](../tools/Blender/docs/shape-animation.md)、[特效作者操作](../tools/Blender/docs/effects-editor.md)。
 - [原生结构特效面板与 lino 模板](effect-native-structure-20261112.md)：真实 GameObject/组件/Module 和引用字段、验证范围。
 - [特效游戏资源依赖](effect-game-dependencies-20261114.md)：逻辑 Prefab 加载、游戏依赖租约与跨版本边界。

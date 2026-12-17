@@ -577,23 +577,26 @@ do=target.shape.Fold = $fold * 1e37
      });
    };
    using AK=EiemControlRenderRules::RendererRule::ActionKind;
-   Require(bodyIt!=materialControlProg->rendererRules.end()&&bodyIt->actions.size()==24&&
+   Require(bodyIt!=materialControlProg->rendererRules.end()&&bodyIt->actions.size()==25&&
            hasAct(*bodyIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
            hasAct(*bodyIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
            hasAct(*bodyIt,AK::MaterialKeyword,"_SHADOW_LUT_TEX")&&
            hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorBrightness")&&
            hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorSaturation")&&
-           hasAct(*bodyIt,AK::MaterialColorComp,"_BaseColor")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_Metallic")&&
+           hasAct(*bodyIt,AK::MaterialVectorComp,"_BaseColor")&&
            hasAct(*bodyIt,AK::MaterialColorComp,"_SilkStockingsColor"),
-           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (LUT path) with 24 actions");
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (LUT path) with 25 actions");
    auto bodyAltIt=std::find_if(materialControlProg->rendererRules.begin(),materialControlProg->rendererRules.end(),
      [](const auto& r){return r.id=="RuleBodyAltRainSilk";});
-   Require(bodyAltIt!=materialControlProg->rendererRules.end()&&bodyAltIt->actions.size()==21&&
+   Require(bodyAltIt!=materialControlProg->rendererRules.end()&&bodyAltIt->actions.size()==23&&
            hasAct(*bodyAltIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
            hasAct(*bodyAltIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
-           hasAct(*bodyAltIt,AK::MaterialColorComp,"_BaseColor")&&
+           hasAct(*bodyAltIt,AK::MaterialFloat,"_ShadowColorBrightness")&&
+           hasAct(*bodyAltIt,AK::MaterialFloat,"_Metallic")&&
+           hasAct(*bodyAltIt,AK::MaterialVectorComp,"_BaseColor")&&
            hasAct(*bodyAltIt,AK::MaterialColorComp,"_SilkStockingsColor"),
-           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (non-LUT path) with 21 actions");
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (non-LUT path) with 23 actions");
    struct KwStub { bool sdf, lut; };
    auto evalBodyRule=[&](const auto& rule,bool hasSdf,bool hasLut,const std::string& src="part",const std::string& code="chr_0003_endminf",const std::string& entType="Character"){
      KwStub st{hasSdf,hasLut};

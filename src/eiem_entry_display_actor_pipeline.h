@@ -488,7 +488,9 @@ void PrepareDisplayClothProjection(
   for (auto& chain : cloth) {
     if (chain.backend != next.backend || !chain.affected) continue;
     hasAffected = true;
-    if (cfg.applyStageClothOverride) {
+    // Magica weights belong to ProjectDisplayCloth's job-completed scope.
+    // A persistent override here loses the original weights before that scope.
+    if (cfg.applyStageClothOverride && chain.backend == Backend::Beyond) {
       ApplyStageOverride(chain, false);
     }
   }

@@ -480,7 +480,8 @@ void Prepare(bool toggle=false,bool readConfig=true) {
     Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),
       "Format 3 Mod files changed while F10 declarations were prepared");
     auto excluded=DemandLoadingProbe::FindGlobalShortcutConflicts(
-        *candidate->generation->packages,candidate->config,"DEMAND-F10-MOD-SKIP");
+        *candidate->generation->packages,candidate->config,"DEMAND-F10-MOD-SKIP",
+        candidate->generation->standalone.get());
     if(!excluded.empty()){
       candidate->generation=ExcludeMods(candidate->generation,excluded);
       Require(DemandLoadingProbe::InstalledGenerationFilesUnchanged(*candidate->generation),

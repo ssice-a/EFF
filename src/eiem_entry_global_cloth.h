@@ -431,7 +431,10 @@ void InvalidateAnimationCloth(void* animator) {
   auto group=RuntimeGameBones::rigs.find(animator);
   if(group==RuntimeGameBones::rigs.end()||group->second.animator.Get()!=animator)return;
   for(auto& [package,rig]:group->second.packages){
-    for(auto& chain:rig.cloth)RuntimeGameBones::RestoreCloth(chain);
+    for(auto& chain:rig.cloth){
+      GameAnimationCloth::RestoreStageOverride(chain);
+      RuntimeGameBones::RestoreCloth(chain);
+    }
     rig.cloth.clear();
     rig.clothBound=false;
     rig.planDirty=true;
@@ -697,12 +700,14 @@ std::array<float,4> QuatFromToY(float dx,float dy,float dz) noexcept {
   return {qx/ql,qy/ql,qz/ql,qw/ql};
 }
 
-std::array<float,3> RotateByInvQuat(const std::array<float,4>& q,const std::array<float,3>& v) noexcept {
-  const float qx=-q[0],qy=-q[1],qz=-q[2],qw=q[3];
-  const float tx=2.f*(qy*v[2]-qz*v[1]);
-  const float ty=2.f*(qz*v[0]-qx*v[2]);
-  const float tz=2.f*(qx*v[1]-qy*v[0]);
-  return {v[0]+qw*tx+(qy*tz-qz*ty),v[1]+qw*ty+(qz*tx-qx*tz),v[2]+qw*tz+(qx*ty-qy*tx)};
+// Transform the world-space segment as a vector. Translation cancels
+// between the endpoints. The inverse basis includes scale and shear.
+std::array<float,3> ColliderLocalSegment(const Matrix4x4& inverse,
+                                         const std::array<float,3>& delta) noexcept {
+  std::array<float,3> local{};
+  for(size_t row=0;row<3;++row)
+    local[row]=inverse.m[row]*delta[0]+inverse.m[row+4]*delta[1]+inverse.m[row+8]*delta[2];
+  return local;
 }
 
 void* MatchColliderBone(const std::vector<std::pair<void*,std::string>>& hierarchy,const std::string& pattern) noexcept {
@@ -761,18 +766,20 @@ size_t AttachNativeColliders(Binding& binding,const Profile& profile,void* data,
     bool alignedOnCenter=def.alignedOnCenter;
     bool reverseDir=def.reverseDirection;
     if(def.twoBone){
-      if(!RuntimeBones::methods.getWorldRotIcall||
+      if((!RuntimeShapes::api.worldToLocalIcall&&!RuntimeShapes::api.worldToLocal)||
          (!RuntimeBones::methods.getWorldPosIcall&&!RuntimeGameBones::api.worldPosition))continue;
       void* trB=MatchColliderBone(hierarchy,def.boneB);
       if(!trB&&!def.fallbackB.empty())trB=MatchColliderBone(hierarchy,def.fallbackB);
       if(!Alive(trB)||trB==trA)continue;
       const auto pA=RuntimeBones::ReadWorldPos(trA,RuntimeGameBones::api.worldPosition);
       const auto pB=RuntimeBones::ReadWorldPos(trB,RuntimeGameBones::api.worldPosition);
-      const auto qA=RuntimeBones::ReadWorldRot(trA,nullptr);
+      Matrix4x4 inverse{};
+      if(RuntimeShapes::api.worldToLocalIcall)RuntimeShapes::api.worldToLocalIcall(trA,&inverse);
+      else inverse=Scalar<Matrix4x4>(RuntimeShapes::api.worldToLocal,trA);
       const std::array<float,3> wDiff{pB[0]-pA[0],pB[1]-pA[1],pB[2]-pA[2]};
-      const auto lDiff=RotateByInvQuat(qA,wDiff);
+      const auto lDiff=ColliderLocalSegment(inverse,wDiff);
       const float segLen=std::sqrt(lDiff[0]*lDiff[0]+lDiff[1]*lDiff[1]+lDiff[2]*lDiff[2]);
-      if(segLen<1e-4f)continue;
+      if(!std::isfinite(segLen)||segLen<1e-4f)continue;
       const float inv=1.f/segLen;
       const float dx=lDiff[0]*inv,dy=lDiff[1]*inv,dz=lDiff[2]*inv;
       const float t0=-def.extendA,t1=segLen+def.extendB;
@@ -1549,7 +1556,10 @@ bool Update(Binding& binding,const Profile* profile,int& buildsRemaining) {
       // cached values in sync with the serialized settings.
       Call(api.initProperties,component);
     }
-    if(blendChanged)GameAnimationCloth::Write(component,{1.f,profile->blend});
+    if(blendChanged){
+      GameAnimationCloth::Write(component,{1.f,profile->blend});
+      PhysicsRuntime::SetGlobalClothBlend(component,profile->blend);
+    }
     if(settingsChanged)Call(api.setParameterChange,component);
     binding.settings=settings;
     binding.blend=profile->blend;

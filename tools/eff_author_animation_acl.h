@@ -51,7 +51,8 @@ inline Bytes Encode(const EiemAnimationSamples::Data& data, float rate) {
    writer.D(*range.second);
    acl::track_desc_scalarf desc;
    desc.output_index = uint32_t(i);
-   desc.precision = 0.00001F;
+   const double span = double(*range.second) - double(*range.first);
+   desc.precision = float(std::clamp(span * 0.0005, 0.00001, 0.002));
    auto track = acl::track_float1f::make_reserve(desc, allocator, uint32_t(frames), rate);
    for (size_t frame = 0; frame < frames; ++frame) track[uint32_t(frame)] = values[frame];
    tracks[uint32_t(i)] = std::move(track);

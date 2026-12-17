@@ -121,8 +121,10 @@ inline Asset Isolate(const Bytes& source,const std::string& sourceCab,int64_t me
          "standalone Mesh changed native metadata/geometry");
  Asset asset;asset.member="CAB-"+token.substr(0,32);asset.bundle=key;asset.path=path;asset.meshId=meshId;
  asset.meshName=Text(Child(mt,mesh,"m_Name").raw.data(),Child(mt,mesh,"m_Name").raw.size());
- asset.bytes=EndfieldInput::Encode(EnvelopeHeader(),{{asset.member,4,std::move(native)}});
- auto roundtrip=EndfieldInput::Decode(asset.bytes);Require(roundtrip.members.size()==1&&roundtrip.members.front().name==asset.member,
+ auto nativeExpected=native;
+ asset.bytes=EndfieldInput::Encode(EnvelopeHeader(),{{asset.member,4,std::move(native)}},true);
+ auto roundtrip=EndfieldInput::Decode(asset.bytes);Require(roundtrip.members.size()==1&&roundtrip.members.front().name==asset.member&&
+         roundtrip.members.front().bytes==nativeExpected,
          "standalone Mesh archive roundtrip differs");return asset;
 }
 inline Asset Build(const Package& package,const Identity& target,const std::string& part,
@@ -160,8 +162,9 @@ inline Asset Build(const std::string& owner,const std::string& part,const std::s
  const Bytes& editableSnapshot,const Identity* templateIdentity=nullptr){
  Require(!owner.empty()&&!part.empty()&&(material.empty()||Identifier(material))&&!resourceFile.empty(),
          "typed author Mesh identity is incomplete");
+ const auto snapshotVer=editableSnapshot.size()>=12?Le(editableSnapshot.data(),editableSnapshot.size(),8,4):0;
  Require(editableSnapshot.size()>=12&&!memcmp(editableSnapshot.data(),"EFFMESH\0",8)&&
-         Le(editableSnapshot.data(),editableSnapshot.size(),8,4)==6,
+         (snapshotVer==6||(snapshotVer==7&&editableSnapshot.size()>16)),
          "typed author Mesh snapshot signature/version differs");
  Require(authored.kind==1&&!mesh.resource.empty()&&mesh.vertices&&mesh.indices&&mesh.indices%3==0,
          "typed author Mesh geometry input differs");

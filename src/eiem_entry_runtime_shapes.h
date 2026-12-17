@@ -2034,6 +2034,7 @@ void ApplyOutputs(int frame) {
         frame,pid,int(focused),keys.size(),bound.size(),elapsed);
 #endif
   EiemLoadPerformance::Scope bindings(EiemLoadPerformance::ControlBindings);
+  RendererCompositor::CheckPendingMaterialRestores(frame);
   const uint64_t curCtrlRev = RuntimeControls::revision;
   const uint64_t curValRev = RuntimeControls::shapeValueRevision;
   const uint64_t curBoundRev = boundRevision.load(std::memory_order_acquire);

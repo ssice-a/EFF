@@ -25,11 +25,13 @@ struct DigestKey {
   }
 };
 struct DigestDiskRecord {
+  static constexpr uint64_t kMagic = 0x3244534444464645ULL; // "EFFDDSD2"
+  uint64_t magic = kMagic;
   uint64_t snap[9]{};
   uint64_t off=0,len=0;
   unsigned char digest[32]{};
 };
-static_assert(sizeof(DigestDiskRecord)==120,"DigestDiskRecord must stay 120 bytes");
+static_assert(sizeof(DigestDiskRecord)==128,"DigestDiskRecord must stay 128 bytes");
 struct DigestStore {
   static constexpr size_t kMaxDigestEntries=16384;
   std::mutex mutex;
@@ -59,7 +61,7 @@ struct DigestStore {
     order.clear();
     diskRecordCount=0;
     std::error_code ec;
-    const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
+    const auto cachePath=R::snapshotDirectory/L"dds_digest_v2.cache";
     if(!std::filesystem::is_regular_file(cachePath,ec))return;
     const auto fileBytes=std::filesystem::file_size(cachePath,ec);
     const size_t totalRecs=(!ec&&fileBytes>=sizeof(DigestDiskRecord))?size_t(fileBytes/sizeof(DigestDiskRecord)):0;
@@ -74,7 +76,7 @@ struct DigestStore {
     }
     DigestDiskRecord rec{};
     while(in.read(reinterpret_cast<char*>(&rec),sizeof(rec))){
-      if(rec.snap[8]==0||rec.len==0||rec.off>rec.snap[7]||rec.len>rec.snap[7]-rec.off)continue;
+      if(rec.magic!=DigestDiskRecord::kMagic||rec.snap[8]==0||rec.len==0||rec.off>rec.snap[7]||rec.len>rec.snap[7]-rec.off)continue;
       DigestKey k{};
       for(size_t i=0;i<9;++i)k.snap[i]=rec.snap[i];
       k.off=rec.off;k.len=rec.len;
@@ -99,9 +101,9 @@ struct DigestStore {
     std::error_code ec;
     std::filesystem::create_directories(R::snapshotDirectory,ec);
     if(ec){writeDisabled=true;return;}
-    const auto cachePath=R::snapshotDirectory/L"dds_digest_v1.cache";
+    const auto cachePath=R::snapshotDirectory/L"dds_digest_v2.cache";
     if(diskRecordCount+recs.size()>=kMaxDigestEntries*2){
-      const auto tmpPath=R::snapshotDirectory/L"dds_digest_v1.cache.tmp";
+      const auto tmpPath=R::snapshotDirectory/(L"dds_digest_v2."+std::to_wstring(GetCurrentProcessId())+L".tmp");
       std::ofstream out(tmpPath,std::ios::binary|std::ios::trunc);
       if(!out){writeDisabled=true;return;}
       size_t written=0;
@@ -122,7 +124,7 @@ struct DigestStore {
         diskRecordCount=written;
       }else{
         std::filesystem::remove(tmpPath,ec);
-        if(!ok)writeDisabled=true;
+        writeDisabled=true;
       }
     }else{
       std::ofstream out(cachePath,std::ios::binary|std::ios::app);
@@ -156,9 +158,17 @@ inline std::array<unsigned char,32> ComputeOrLoadDigest(const A::Texture& author
   const detail::DigestKey dKey{snapKey,uint64_t(author.ddsReadOffset),uint64_t(d.bytes)};
   auto& store=detail::GlobalDigestStore();
   if(hasTrustedKey){
-    std::lock_guard<std::mutex> lock(store.mutex);
-    store.EnsureLoadedLocked();
-    if(auto it=store.cache.find(dKey);it!=store.cache.end())return it->second;
+    std::array<unsigned char,32> cached{};
+    bool hit=false;
+    {
+      std::lock_guard<std::mutex> lock(store.mutex);
+      store.EnsureLoadedLocked();
+      if(auto it=store.cache.find(dKey);it!=store.cache.end()){cached=it->second;hit=true;}
+    }
+    if(hit){
+      dds->VerifyStable();
+      return cached;
+    }
   }
   auto pixelDigest=ShaStream(d.bytes,[&](size_t at,unsigned char* out,size_t n){
     dds->ReadAt(author.ddsReadOffset+at,out,n);

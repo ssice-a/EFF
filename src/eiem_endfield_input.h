@@ -383,7 +383,7 @@ inline uint32_t EncodeCount(uint32_t count, uint32_t mask, uint32_t finalMask) {
 // Offline/native-input writer: retains member identities and native format.
 // Uncompressed block mode is supported by the format reader; acceptance of a
 // rebuilt file by the actual game's loader is a separate required check.
-inline Bytes Encode(const Bytes &source, const std::vector<Member> &members) {
+inline Bytes Encode(const Bytes &source, const std::vector<Member> &members, bool compressBlocks = false) {
   ReadHeader(source);
   Require(!members.empty() && members.size() <= UINT32_MAX,
           "Endfield output member count");
@@ -397,21 +397,50 @@ inline Bytes Encode(const Bytes &source, const std::vector<Member> &members) {
     data.insert(data.end(), member.bytes.begin(), member.bytes.end());
   }
   Require(!data.empty(), "Endfield output data is empty");
+  struct OutBlock {
+    uint32_t decoded = 0;
+    uint32_t encoded = 0;
+    uint16_t flags = 0;
+  };
+  std::vector<OutBlock> outBlocks;
+  Bytes encodedData;
+  if (compressBlocks) {
+    constexpr size_t kChunkBytes = 128 * 1024;
+    encodedData.reserve(data.size());
+    for (size_t offset = 0; offset < data.size(); ) {
+      auto size = uint32_t(std::min(data.size() - offset, kChunkBytes));
+      Bytes compressed = Lz4Compress(data.data() + offset, size, true);
+      if (!compressed.empty() && compressed.size() + (size >> 4) < size) {
+        CryptBlock(compressed);
+        outBlocks.push_back({size, uint32_t(compressed.size()), 5});
+        encodedData.insert(encodedData.end(), compressed.begin(), compressed.end());
+      } else {
+        outBlocks.push_back({size, size, 0});
+        encodedData.insert(encodedData.end(), data.begin() + offset, data.begin() + offset + size);
+      }
+      offset += size;
+    }
+  } else {
+    for (size_t offset = 0; offset < data.size(); ) {
+      auto size = uint32_t(std::min(data.size() - offset, size_t(UINT32_MAX)));
+      outBlocks.push_back({size, size, 0});
+      offset += size;
+    }
+  }
+  const Bytes &payloadData = compressBlocks ? encodedData : data;
   Bytes info;
-  auto blocks=data.size()/UINT32_MAX+(data.size()%UINT32_MAX!=0);
-  Require(blocks<=UINT32_MAX,"Endfield block count field overflow");
-  Append(info, EncodeCount(uint32_t(blocks), 0x23F77B8A, 0x91CE0A4F), 4);
-  for(size_t offset=0;offset<data.size();){
-  auto size=uint32_t(std::min(data.size()-offset,size_t(UINT32_MAX)));
-  auto block = Encode32(size);
-  auto flagsValue = Rol16(uint16_t(block.second ^ 0x523F), 2);
-  auto lo = uint8_t(flagsValue), hi = uint8_t((flagsValue >> 8) ^ lo);
-  Append(info, block.first, 2);
-  Append(info, block.first, 2);
-  Append(info, block.second, 2);
-  Append(info, ((uint16_t(hi) << 8) | lo) ^ 0x9CD6, 2);
-  Append(info, block.second, 2);
-  offset+=size;
+  Require(outBlocks.size() <= UINT32_MAX, "Endfield block count field overflow");
+  Append(info, EncodeCount(uint32_t(outBlocks.size()), 0x23F77B8A, 0x91CE0A4F), 4);
+  for (const auto &blk : outBlocks) {
+    auto dec = Encode32(blk.decoded);
+    auto enc = Encode32(blk.encoded);
+    auto flagsValue = Rol16(uint16_t(dec.second ^ 0x523F ^ blk.flags), 2);
+    auto lo = uint8_t(flagsValue), hi = uint8_t((flagsValue >> 8) ^ lo);
+    Append(info, dec.first, 2);
+    Append(info, enc.first, 2);
+    Append(info, dec.second, 2);
+    Append(info, ((uint16_t(hi) << 8) | lo) ^ 0x9CD6, 2);
+    Append(info, enc.second, 2);
   }
   Append(info, EncodeCount(uint32_t(members.size()), 0x6B0AE55D, 0xE4C1D9F2),
          4);
@@ -434,11 +463,11 @@ inline Bytes Encode(const Bytes &source, const std::vector<Member> &members) {
   }
   Require(info.size()<=UINT32_MAX,"Endfield directory size field overflow");
   size_t paddedInfo = AlignSize(info.size(),16);
-  AddSize(AddSize(48,paddedInfo),data.size());
+  AddSize(AddSize(48,paddedInfo),payloadData.size());
   Bytes output(source.begin(), source.begin() + 48);
   output.insert(output.end(), info.begin(), info.end());
   output.resize(48 + paddedInfo);
-  output.insert(output.end(), data.begin(), data.end());
+  output.insert(output.end(), payloadData.begin(), payloadData.end());
   auto infoSize = Encode32(uint32_t(info.size()));
   auto fileSize = Encode64(output.size());
   Reader reader(source, 10, true);

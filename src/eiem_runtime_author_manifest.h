@@ -31,6 +31,7 @@ struct Resource {
   std::map<std::string, std::string> textureBindings;
   std::vector<std::string> targetRules;
   std::map<Identity,std::pair<std::string,unsigned>> targetBindings;
+  std::string mountBone;
 };
 struct Part {
   std::string mesh;
@@ -255,13 +256,20 @@ inline Manifest Read(const std::filesystem::path& root,
       if(values.count("skeleton"))resource.skeleton=values.at("skeleton");
       isResource = true;
     } else if (Begins(section.id, "Skeleton")) {
-      Keys(section, {"type", "path"});
+      Keys(section, {"type", "path"}, {"mount_bone"});
+      if(auto mount=values.find("mount_bone");mount!=values.end()){
+        Require(EiemAuthorBoneAnimation::ValidPath(mount->second),
+                "invalid Skeleton mount_bone path: "+section.id);
+        resource.mountBone=mount->second;
+      }
       Require(section.id.size()>strlen("Skeleton")&&values.at("type")=="skeleton",
         "format 3 Skeleton declaration identity/type differs");
       resource.kind=8;resource.type="skeleton";resource.path=values.at("path");
       resource.skeleton=section.id.substr(strlen("Skeleton"));
       Require(Identifier(resource.skeleton),"invalid format 3 Skeleton id");
       resource.retargets=ReadRetargets(section);
+      Require(resource.mountBone.empty()||resource.retargets.empty(),
+              "mount_bone requires an independent Skeleton without retargets: "+section.id);
       isResource=true;
     } else if (Begins(section.id, "ShapeAnimation")) {
       Keys(section, {"path"});
@@ -479,6 +487,8 @@ inline Manifest Read(const std::filesystem::path& root,
     auto mesh = result.resources.find(row.second.mesh);
     Require(mesh != result.resources.end() && mesh->second.kind == 1,
             "Part Mesh resource is unresolved: " + row.first);
+    if(!mesh->second.skeleton.empty()&&!result.resources.at("Skeleton"+mesh->second.skeleton).mountBone.empty())
+      Require(row.second.additive,"mount_bone requires an additive Part: "+row.first);
     if(!row.second.gameSkeleton.empty())
       Require(row.second.additive && skeletonIds.count(row.second.gameSkeleton) &&
               row.second.gameSkeleton != mesh->second.skeleton,

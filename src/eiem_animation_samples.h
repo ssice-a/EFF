@@ -72,5 +72,6 @@ public:
     }catch(...){failure_=std::current_exception();throw;}
   }
   bool Loaded()const{std::lock_guard<std::mutex> lock(mutex_);return !cached_.expired();}
+  void ClearFailure()const noexcept{std::lock_guard<std::mutex> lock(mutex_);failure_=nullptr;}
 };
 }

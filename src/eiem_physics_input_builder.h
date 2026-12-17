@@ -348,6 +348,41 @@ class MemberBuilder {
    auto& dependencies=preloads[scope.renderer];dependencies.emplace_back(cab,owner.first);dependencies.emplace_back(cab,owner.second);
   }
  }
+ // Cancel the selected bone's bind transform, keeping authored tracks in
+ // their original space. Build the inverse once, under the live game bone.
+ int64_t MountIndependentRig(int64_t anchor,const std::string& name,const std::string& path){
+  if(path.empty())return NewObject(anchor,anchor,name,name,{0,0,0},{0,0,0,1},{1,1,1}).second;
+  const auto bone=Resolve(anchor,path);
+  Require(bone&&layout.objects.count(bone),"missing or ambiguous native mount_bone: "+path);
+  auto parent=bone;
+  for(auto id=bone;id!=anchor;id=parents.at(id)){
+   Require(id&&layout.objects.count(id),"mount_bone outside native actor: "+path);
+   const auto& type=Schema(id);
+   const auto& value=Tree(id);
+   const auto p=ReadVector(type,Child(type,value,"m_LocalPosition"));
+   const auto s=ReadVector(type,Child(type,value,"m_LocalScale"));
+   const auto& rotation=Child(type,value,"m_LocalRotation");
+   EiemAuthorBoneAnimation::Rotation q{};
+   for(size_t i=0;i<4;++i)q[i]=FloatValue(type,Child(type,rotation,std::string(1,"xyzw"[i])));
+   namespace B=EiemAuthorBoneAnimation;
+   const auto inv=B::Conjugate(B::Normalize(q));
+   const auto offset=B::Multiply(B::Multiply(inv,{-float(p[0]),-float(p[1]),-float(p[2]),0}),B::Conjugate(inv));
+   Vector3 invScale{};
+   for(size_t i=0;i<3;++i){
+    Require(std::isfinite(s[i])&&std::abs(s[i])>1e-8&&std::isfinite(offset[i]),"invalid mount_bone TRS: "+path);
+    invScale[i]=1.0/s[i];
+   }
+   // Inverse order S^-1 R^-1 T^-1. Keep a separate scale node when
+   // needed so non-uniform or mirrored scale never becomes a lossy TRS.
+   const auto stem=name+"_bind_"+std::to_string(id);
+   if(invScale!=Vector3{1,1,1})
+    parent=NewObject(anchor,parent,stem+"_scale",stem+"_scale",{0,0,0},{0,0,0,1},invScale).second;
+   const auto& label=parents.at(id)==anchor?name:stem;
+   parent=NewObject(anchor,parent,label,label,{offset[0],offset[1],offset[2]},
+                    {inv[0],inv[1],inv[2],inv[3]},{1,1,1}).second;
+  }
+  return parent;
+ }
  void PopulateSkeleton(int64_t renderer,const SkeletonUse& use){
   const auto& skeleton=*use.skeleton;
   const auto used=EiemAuthorBoneAnimation::AuthorBoneClosure(skeleton,{use.palette->begin(),use.palette->end()});
@@ -355,6 +390,7 @@ class MemberBuilder {
   const bool independent=use.additive&&std::none_of(skeleton.nodes.begin(),skeleton.nodes.end(),[](const auto& node){
    return node.source&&!node.path.empty();
   });
+  Require(skeleton.mountBone.empty()||independent,"mount_bone requires an independent additive rig: "+use.id);
   auto [entry,inserted]=skeletonDocuments.try_emplace(use.id);
   auto& document=entry->second;
   if(inserted){
@@ -376,22 +412,24 @@ class MemberBuilder {
    if(parent>=0&&skeleton.nodes[size_t(parent)].source)
     required.insert(skeleton.nodes[size_t(parent)].path);
   }
-  // An independent rig uses the matched actor's common ancestor. Its empty
-  // source path belongs to the new mount, with no native bone to resolve.
+  // Resolve the optional bone relative to this actor's common ancestor.
+  // The empty path in an independent rig still denotes the new mount.
   auto anchor=Anchor(renderer,document,required,"Skeleton="+use.id);
   if(independent){
    const auto key=std::make_pair(anchor,use.id);
    auto found=isolatedSkeletons.find(key);
    if(found==isolatedSkeletons.end()){
     const auto name="__EFF_AnimationRig_"+use.id;
-    const auto mount=NewObject(anchor,anchor,name,name,{0,0,0},{0,0,0,1},{1,1,1});
-    found=isolatedSkeletons.emplace(key,mount.second).first;
+    const auto mount=MountIndependentRig(anchor,name,skeleton.mountBone);
+    found=isolatedSkeletons.emplace(key,mount).first;
    }
    anchor=found->second;
    authorRigRoots.emplace(std::make_pair(renderer,use.part),anchor);
    auto& dependencies=preloads[renderer];
-   dependencies.emplace_back(cab,anchor);
-   dependencies.emplace_back(cab,owners.at(anchor));
+   for(auto id=anchor;id&&!layout.objects.count(id);id=parents.at(id)){
+    dependencies.emplace_back(cab,id);
+    dependencies.emplace_back(cab,owners.at(id));
+   }
   }
   for(size_t i=0;i<used.size();++i)if(used[i]){
    auto bone=Bone(anchor,document,skeleton.nodes[i].path);

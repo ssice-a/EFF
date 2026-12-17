@@ -48,6 +48,7 @@ struct Texture {
   size_t ddsReadOffset=0;
   std::string contentHash;
   bool nativeMipStreaming=false;
+  bool borrowedInput=false;
   bool GameOwned()const{return declaration.file.empty()&&declaration.ddsFile.empty();}
 };
 using TextureResolver=std::function<std::shared_ptr<const Texture>(const Texture&)>;
@@ -616,6 +617,27 @@ public:
   }
   void ShareAnimationActivity(const Catalog& previous){animationActivity_=previous.animationActivity_;
     if(!manifest_.functional)for(auto& row:animationSamples_)row.second->activity=animationActivity_;}
+  void PrepareForReuse(){
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Evict textures whose resolved View was borrowed from another Mod's shared
+    // canonical DDS handle so a later F10 edit of that donor Mod cannot leave a
+    // stale cross-Mod View cached in this reused Catalog.
+    for(auto it=materials_.begin();it!=materials_.end();){
+      bool hasBorrowed=false;
+      for(const auto& [slot,tex]:it->second->textureAssets){
+        if(tex&&tex->borrowedInput){hasBorrowed=true;break;}
+      }
+      if(hasBorrowed)it=materials_.erase(it);
+      else ++it;
+    }
+    for(auto it=textures_.begin();it!=textures_.end();){
+      if(it->second&&it->second->borrowedInput)it=textures_.erase(it);
+      else ++it;
+    }
+    for(auto& row:animationSamples_){
+      if(row.second)row.second->ClearFailure();
+    }
+  }
   void ReuseAnimationPayloads(const Catalog& previous){
     if(root_!=previous.root_)return;
     for(auto& row:animationSamples_){
@@ -663,6 +685,7 @@ public:
       result.emplace(relative,std::move(stamp));
     };
     add("mod.ini");
+    add(manifest_.customGui.script);
     for(const auto& row:manifest_.resources){
       add(row.second.path);
       add(row.second.dds);
@@ -671,6 +694,7 @@ public:
   }
   std::set<std::string> ControlOnlyFiles()const{
     std::set<std::string> result;
+    if(!manifest_.customGui.script.empty())result.insert(manifest_.customGui.script);
     for(const auto& [id,resource]:manifest_.resources){
       // Runtime-streamed animation/audio/actor-prefab resources are never baked into game prefabs.
       if((resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12)&&!resource.path.empty())
@@ -828,7 +852,13 @@ public:
     auto digest=Sha(payload.data(),payload.size());Require(Hex(digest.data(),digest.size())==metadata.hash,
       "author Skeleton payload checksum differs");
     auto skeleton=EiemAuthorBoneAnimation::DecodeSkeleton(payload.data(),payload.size());
-    auto retargets=manifest_.resources.at("Skeleton"+id).retargets;
+    const auto& spec=manifest_.resources.at("Skeleton"+id);
+    skeleton.mountBone=spec.mountBone;
+    if(!skeleton.mountBone.empty())
+      Require(std::none_of(skeleton.nodes.begin(),skeleton.nodes.end(),[](const auto& n){return n.source&&!n.path.empty();})&&
+              std::any_of(skeleton.nodes.begin(),skeleton.nodes.end(),[](const auto& n){return !n.source;}),
+              "mount_bone requires an independent authored Skeleton: "+id);
+    auto retargets=spec.retargets;
     std::set<std::string> posePaths;
     if(auto program=directory_.runtime.program)for(const auto& rule:program->bonePoses)if(rule.skeleton==id){
       Require(retargets.emplace(rule.target,rule.source).second,

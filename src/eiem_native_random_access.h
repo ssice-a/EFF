@@ -47,6 +47,7 @@ private:
   BY_HANDLE_FILE_INFORMATION stamp_{};
   std::mutex mutex_;
   bool frozen_ = false;
+  bool directLease_ = false;
   bool hasSnapshotKey_ = false;
   SnapshotKey snapshotKey_{};
   struct SourceHandle {
@@ -176,6 +177,7 @@ public:
     lease->available_ = length;
     lease->stamp_ = stamp_;
     lease->frozen_ = false;
+    lease->directLease_ = true;
     if (hasKey) {
       lease->snapshotKey_ = key;
       lease->hasSnapshotKey_ = true;
@@ -382,6 +384,7 @@ public:
       Require(ReadFile(handle_, output + p, count, &read, nullptr) && read == count,
               "native range source truncated"); p += read;
     }
+    if (directLease_) VerifyStable();
     EiemLoadPerformance::Bytes(EiemLoadPerformance::NativeRead,size);
   }
   void VerifyStable() const {
