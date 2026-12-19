@@ -107,7 +107,6 @@ struct TrackedAuthoredCloth {
   Ref component,animator,root;
   OwnerKind ownerKind=OwnerKind::World;
   bool preview=false;
-  int32_t strippedTeam=0;
   unsigned waitFrames=0;
   unsigned notRunningFrames=0;
   uint8_t rebuildAttempts=0;
@@ -600,10 +599,12 @@ void SyncDownstreamFixedRoots(Binding& binding) noexcept {
 }
 
 void CompleteMasterJob() noexcept {
-  if(!api.getClothManager||!api.completeMasterJob)return;
-  try {
-    if(auto clothMgr=Call(api.getClothManager,nullptr))Call(api.completeMasterJob,clothMgr);
-  }catch(...){}
+  if(api.getClothManager&&api.completeMasterJob){
+    try {
+      if(auto clothMgr=Call(api.getClothManager,nullptr))Call(api.completeMasterJob,clothMgr);
+    }catch(...){}
+  }
+  GameAnimationCloth::CompleteMagicaMasterJob();
 }
 
 void DestroyColliderHosts(Binding& binding) noexcept {
@@ -2032,9 +2033,10 @@ void EnsureAuthoredClothSafety(void* comp) noexcept {
           paramChanged=true;
         }
       }
-      // Older donor templates (e.g. aglina_postmodel) leave inertiaConstraint.teleportMode=0 (None).
-      // Ensure native teleport reset is armed so open-world teleports never stretch authored chains
-      // without relying on game SetClothSimulateWeight(0) sweeps.
+      // Older donor templates (e.g. aglina_postmodel) leave inertiaConstraint.teleportMode=0 (None)
+      // with unused Magica defaults (teleportDistance=0.5m, teleportRotation=90deg).
+      // When upgrading teleportMode=0 -> Reset, enforce conservative thresholds (>= 3.0m, >= 180deg)
+      // so dashes, sprints, and rapid camera/body turns never trigger false teleport resets.
       if(api.inertia.constraint&&api.inertia.teleportMode&&
          api.inertia.teleportDistance&&api.inertia.teleportRotation){
         auto inertiaObj=ReadConfigObject(data.Get(),api.inertia.constraint);
@@ -2046,8 +2048,8 @@ void EnsureAuthoredClothSafety(void* comp) noexcept {
             float dist=0.f,rot=0.f;
             il2cpp_field_get_value(inertiaObj.Get(),api.inertia.teleportDistance,&dist);
             il2cpp_field_get_value(inertiaObj.Get(),api.inertia.teleportRotation,&rot);
-            if(!std::isfinite(dist)||dist<=0.f)Set(inertiaObj.Get(),api.inertia.teleportDistance,2.0f);
-            if(!std::isfinite(rot)||rot<=0.f)Set(inertiaObj.Get(),api.inertia.teleportRotation,180.f);
+            if(!std::isfinite(dist)||dist<3.0f)Set(inertiaObj.Get(),api.inertia.teleportDistance,3.0f);
+            if(!std::isfinite(rot)||rot<180.f)Set(inertiaObj.Get(),api.inertia.teleportRotation,180.f);
             paramChanged=true;
           }
         }
@@ -2138,7 +2140,7 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           if(it==trackedAuthoredCloths.end()||it->second.component.Get()!=comp){
             trackedAuthoredCloths.insert_or_assign(
                 comp,TrackedAuthoredCloth{Ref::Make(comp,true),anim?Ref::Make(anim,true):Ref{},rootRef,
-                                          kind,isPreview,0,0,0,0,-1,false,false});
+                                          kind,isPreview,0,0,0,-1,false,false});
           }else{
             if(anim)it->second.animator=Ref::Make(anim,true);
             it->second.root=rootRef;
@@ -2209,15 +2211,17 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
         void* anim=entry.animator.Get();
         auto proc=Ref::Make(Call(GameAnimationCloth::api.process,comp),false);
         const bool running=proc.Get()&&Scalar<unsigned char>(GameAnimationCloth::api.running,proc.Get())!=0;
-        int32_t curMode=-1;
+        int32_t rawMode=-1,effMode=-1;
         try {
-          if(proc.Get()&&GameAnimationCloth::api.getUpdateMode){
-            curMode=Scalar<int32_t>(GameAnimationCloth::api.getUpdateMode,proc.Get());
-          }
-          if(curMode<0&&GameAnimationCloth::api.data&&GameAnimationCloth::api.updateMode){
+          if(GameAnimationCloth::api.data&&GameAnimationCloth::api.updateMode){
             auto data=Ref::Make(Call(GameAnimationCloth::api.data,comp),false);
-            if(data.Get())il2cpp_field_get_value(data.Get(),GameAnimationCloth::api.updateMode,&curMode);
+            if(data.Get())il2cpp_field_get_value(data.Get(),GameAnimationCloth::api.updateMode,&rawMode);
           }
+          if(proc.Get()&&GameAnimationCloth::api.getUpdateMode){
+            effMode=Scalar<int32_t>(GameAnimationCloth::api.getUpdateMode,proc.Get());
+          }
+          if(effMode<0)effMode=rawMode;
+          if(rawMode<0)rawMode=effMode;
         }catch(...){}
         bool needRebuild=false;
         int32_t targetMode=entry.preview?api.modeUnscaled:0;
@@ -2230,17 +2234,17 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
         }else{
           entry.notRunningFrames=0;
           if(entry.preview){
-            if(curMode!=api.modeUnscaled){
+            if(rawMode!=api.modeUnscaled||effMode!=api.modeUnscaled){
               needRebuild=true;
               reason="preview-to-unscaled";
             }
-          }else if(curMode==10&&
+          }else if(rawMode==10&&
                    (entry.ownerKind==OwnerKind::Timeline||entry.ownerKind==OwnerKind::Performance||
                     (Alive(anim)&&RuntimeStage::IsAnimatorSpawned(anim)))){
             needRebuild=true;
             reason="independent-owner-linkage";
           }
-          if(!needRebuild&&curMode==10&&api.team&&api.teamManager&&api.teamAnimators&&api.tryGetTeamAnimator){
+          if(!needRebuild&&rawMode==10&&api.team&&api.teamManager&&api.teamAnimators&&api.tryGetTeamAnimator){
             try {
               const int32_t team=Scalar<int32_t>(api.team,proc.Get());
               if(team>0){
@@ -2264,7 +2268,6 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           }
         }
         if(needRebuild){
-          entry.strippedTeam=0;
           const bool ok=GameAnimationCloth::RebuildStandInClothComponent(comp,true,nullptr,targetMode);
           EnsureAuthoredClothSafety(comp);
           entry.initialized=true;
@@ -2275,11 +2278,14 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
             ++entry.rebuildAttempts;
             entry.retryAfterFrame=curFrame+30;
           }
-          Log("[AUTHORED-CLOTH-FALLBACK] component=%p kind=%d reason=%s mode=%d->%d ok=%d attempt=%u",
-              comp,int(entry.ownerKind),reason,curMode,targetMode,int(ok),unsigned(entry.rebuildAttempts));
+          Log("[AUTHORED-CLOTH-FALLBACK] component=%p kind=%d reason=%s rawMode=%d effMode=%d->%d ok=%d attempt=%u",
+              comp,int(entry.ownerKind),reason,rawMode,effMode,targetMode,int(ok),unsigned(entry.rebuildAttempts));
         }
       }
-      StripFixedRootWriteFlagsForComponent(comp,"authored",&entry.strippedTeam);
+      // Do NOT call StripFixedRootWriteFlags on standalone type=physics authored chains:
+      // their FIXED root bone is often a weighted custom bone with rootRotation>0 whose
+      // Flag_WorldRotWrite|Flag_Restore bits must stay intact. Downstream authored chains
+      // rooted under a GlobalCloth breast bone are stripped selectively by SyncDownstreamFixedRoots.
       ++it;
     }
   }catch(...){}

@@ -355,6 +355,7 @@ struct ChainRuleInstance {
   uint64_t checkedBoneOwnerRev = ~uint64_t(0);
   bool anyApplied = false;
   bool anyDisplayApplied = false;
+  int lastSolveFrame = -1;
   bool reported = false;
   bool failed = false;
 };
@@ -406,6 +407,7 @@ struct InteractiveBinding {
   int lastDisplaySmoothFrame = -1;
   bool anyApplied = false;
   bool anyDisplayApplied = false;
+  int lastSolveFrame = -1;
   bool reported = false;
   bool failed = false;
 };
@@ -2319,7 +2321,9 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
                      const std::set<void*>* animKeyed,
                      float dt,
                      bool postClothOnly = false,
-                     std::map<void*, TransformSample>* displaySolved = nullptr) noexcept {
+                     std::map<void*, TransformSample>* displaySolved = nullptr,
+                     int frame = -1,
+                     bool skipAutoClamp = false) noexcept {
   if (cache.chainRules.empty() || !api.getPos || !api.getRot) return;
   if (postClothOnly && !display) {
     // Ensure async BeyondBoneCloth double-buffer transform writeback jobs have completed
@@ -2425,7 +2429,32 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
     if (cr.failed || !cr.rule || !cr.rule->chainPose || cr.strands.empty()) continue;
     const auto& rule = *cr.rule;
     const auto& cfg = *rule.chainPose;
-    if (postClothOnly && (!baseEnabled || !cfg.postClothClamp)) continue;
+    using Phase = EiemControlProgram::BonePosePhase;
+    const Phase phase = rule.phase;
+    if (display) {
+      if (!postClothOnly) {
+        if (phase == Phase::PostCloth) continue;
+      } else {
+        if (phase == Phase::PreCloth) continue;
+        if (phase == Phase::Auto && (!baseEnabled || !cfg.postClothClamp)) continue;
+        if ((phase == Phase::PostCloth || phase == Phase::Both) && !baseEnabled) continue;
+      }
+    } else {
+      if (!postPose) {
+        if (baseEnabled && phase == Phase::PostCloth) continue;
+        if (frame >= 0 && cr.lastSolveFrame == frame) continue;
+      } else if (!postClothOnly) {
+        if (baseEnabled && phase == Phase::PreCloth) continue;
+        if (frame >= 0 && cr.lastSolveFrame == frame) continue;
+      } else {
+        if (phase == Phase::PreCloth || phase == Phase::PostCloth) continue;
+        if (!baseEnabled) continue;
+        if (phase == Phase::Auto && (!cfg.postClothClamp || skipAutoClamp)) continue;
+      }
+    }
+    const bool runGeometricClampOnly =
+        postClothOnly && (phase == Phase::Auto || (phase == Phase::Both && cfg.postClothClamp));
+    const bool allowPostClothOverride = (phase == Phase::PostCloth || phase == Phase::Both);
     bool& crDirty = display ? cr.anyDisplayApplied : cr.anyApplied;
     // Ultra-fast O(1) skip for custom-anim-only rules when this character is NOT custom-animated!
     if (rule.requiresCustomAnimation && !(stageActive || customAnimActive) && !crDirty) continue;
@@ -2849,7 +2878,7 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
         hasPrevPos = true;
 
         const auto& stParams = cr.cachedParams[st.anyAuthoredPhysics ? 1 : 0][st.anyInClothChain ? 1 : 0];
-        if (postClothOnly) {
+        if (runGeometricClampOnly) {
           // Pure geometric post-cloth collision projection: runs AFTER BeyondBoneCloth writes
           // simulated poses and pushes out BOTH Verlet-dragged joint positions AND link directions
           // that cloth gravity dragged inside thighs/calves/ground! Leaves non-penetrating cloth
@@ -3030,9 +3059,10 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
           }
           continue;
         }
+        const float solveDt = (display && postClothOnly && phase == Phase::Both) ? 0.f : dt;
         SolveChain(st.rootSpec, st.linkSpecs, pPosW, pRotW, pScaleW,
                    cr.scratchDrvLift[si], drvCfgs, nDrv, caps, stParams,
-                   &smVec, st.scratchSolved, dt, runtimeWorldScale,
+                   &smVec, st.scratchSolved, solveDt, runtimeWorldScale,
                    interactAttractorCount > 0 ? interactAttractors.data() : nullptr,
                    interactAttractorCount, globalFlexRad);
         if (!smVec.empty()) anyStrandAppliedThisPass = true;
@@ -3050,7 +3080,7 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
             (display ? lk.displayApplied : lk.applied).reset();
             continue;
           }
-          if (!display && postPose && preRanThisFrame && lk.clothMoving) {
+          if (!display && postPose && preRanThisFrame && lk.clothMoving && !allowPostClothOverride) {
             if (lk.applied || lk.markedActive) anyStrandAppliedThisPass = true;
             continue;
           }
@@ -3071,6 +3101,11 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
           if (display) {
             if (solved.moved || prevSlot || lk.inClothChain) {
               RuntimeBones::WriteLocalPosRot(dstBone, next);
+              if (postClothOnly && displaySolved) {
+                if (auto dsIt = displaySolved->find(srcBone); dsIt != displaySolved->end()) {
+                  for (size_t k = 0; k < 7; ++k) dsIt->second[k] = next[k];
+                }
+              }
               if (solved.moved || lk.inClothChain) {
                 prevSlot = next;
                 anyStrandAppliedThisPass = true;
@@ -3088,9 +3123,11 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
           } else {
             // During custom animations or on custom mod physics bones, force-write B_0..B_k every
             // PreCloth frame so unkeyed child links never accumulate BeyondBoneCloth feedback drift.
-            // During vanilla gameplay on vanilla bones, intervene only when actually deflected.
+            // During PostCloth with explicit phase=post_cloth/both, force-write cloth links over solved output.
             const bool needsDriftReset = (customAnimActive || lk.authoredPhysics);
-            const bool forceWrite = (!postPose && lk.inClothChain && (solved.moved || prevSlot.has_value() || needsDriftReset));
+            const bool forceWrite =
+                (postPose && allowPostClothOverride && (solved.moved || prevSlot.has_value())) ||
+                (lk.inClothChain && !postPose && (solved.moved || prevSlot.has_value() || needsDriftReset));
             const auto prev = prevSlot.value_or(lk.restPose);
             if (!forceWrite && !solved.moved && !prevSlot) {
               if (lk.markedActive) {
@@ -3127,7 +3164,10 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
           }
         }
       }
-      if (!postClothOnly) crDirty = anyStrandAppliedThisPass;
+      if (!runGeometricClampOnly) {
+        crDirty = anyStrandAppliedThisPass;
+        if (!display && frame >= 0) cr.lastSolveFrame = frame;
+      }
     } catch (const std::exception& error) {
       if (!display) cr.failed = true;
       Log("[GLOBAL-BONE-POSE-GAP] mode=chain package=%s rule=%s reason=%s",
@@ -3143,7 +3183,9 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
                               const std::set<void*>* animKeyed,
                               float dt,
                               bool postPose = false,
-                              bool preRanThisFrame = false) noexcept {
+                              bool preRanThisFrame = false,
+                              bool displayPostCloth = false,
+                              std::map<void*, TransformSample>* displaySolved = nullptr) noexcept {
   if (cache.interactiveBindings.empty() || !api.getPos || !api.getRot) return;
   using namespace EiemMath3D;
   auto resolveTr = [&](void* srcTr) -> void* {
@@ -3280,16 +3322,27 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
   for (auto& ib : cache.interactiveBindings) {
     if (ib.failed || !ib.rule || ib.chain.empty()) continue;
     const auto& rule = *ib.rule;
+    using Phase = EiemControlProgram::BonePosePhase;
+    const Phase phase = rule.phase;
+    if (display) {
+      if (!displayPostCloth && phase == Phase::PostCloth) continue;
+      if (displayPostCloth && phase != Phase::PostCloth && phase != Phase::Both) continue;
+    } else {
+      if (baseEnabled && !postPose && phase == Phase::PostCloth) continue;
+      if (baseEnabled && postPose && phase == Phase::PreCloth) continue;
+    }
     bool& ibDirty = display ? ib.anyDisplayApplied : ib.anyApplied;
     if (rule.requiresCustomAnimation && !(stageActive || customAnimActive) && !ibDirty) continue;
 
     const bool tipClothDriven = isClothDrivenNode(ib.chain.back());
-    // PostPose arbitration after PreCloth already ran in this Unity frame:
-    //  1) cloth-driven bones (BeyondBoneCloth or [ClothProfile] GlobalCloth): NEVER re-apply
-    //     post-cloth so simulated jiggle around the PreCloth pulled pose is preserved!
-    //  2) non-cloth bones: skip duplicate IK/slerp work if native IK didn't overwrite our PreCloth write,
-    //     while still claiming FrameBoneState so lower-priority rules or finalizeBone cannot clobber it.
-    if (!display && postPose && preRanThisFrame) {
+    const bool explicitPost = (phase == Phase::PostCloth || phase == Phase::Both);
+    const bool ibRanPreThisFrame = preRanThisFrame && (phase != Phase::PostCloth) && (ib.lastSolveFrame == frame);
+    // PostPose arbitration after PreCloth already ran this binding in this Unity frame:
+    //  1) cloth-driven bones under phase=auto: NEVER re-apply post-cloth so simulated jiggle is preserved!
+    //     Under explicit phase=post_cloth/both, allow overriding the post-cloth pose.
+    //  2) non-cloth bones: skip duplicate IK/slerp work ONLY when this binding already solved in PreCloth
+    //     this frame (ib.lastSolveFrame == frame) and native IK didn't overwrite it; never skip phase=post_cloth!
+    if (!display && postPose && ibRanPreThisFrame && !(explicitPost && tipClothDriven)) {
       if (tipClothDriven) continue;
       if (ibDirty && baseEnabled) {
         bool unchanged = true;
@@ -3387,6 +3440,7 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
       condOk = false;
     }
 
+    if (!display && frame >= 0) ib.lastSolveFrame = frame;
     try {
       if (rule.lookAtPose) {
         const auto& cfg = *rule.lookAtPose;
@@ -3675,6 +3729,17 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
           (display ? nd.lastDispWrittenPos : nd.lastWrittenPos) = fb->curPos;
           (display ? nd.lastDispBaseRot : nd.lastBaseRot) = fb->animBaseRot;
           (display ? nd.lastDispWrittenRot : nd.lastWrittenRot) = fb->curRot;
+          if (display && displayPostCloth && displaySolved) {
+            if (auto dsIt = displaySolved->find(nd.bone.Get()); dsIt != displaySolved->end()) {
+              dsIt->second[0] = fb->curPos[0];
+              dsIt->second[1] = fb->curPos[1];
+              dsIt->second[2] = fb->curPos[2];
+              dsIt->second[3] = fb->curRot[0];
+              dsIt->second[4] = fb->curRot[1];
+              dsIt->second[5] = fb->curRot[2];
+              dsIt->second[6] = fb->curRot[3];
+            }
+          }
         }
       }
     }
@@ -3736,14 +3801,16 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       if (!Alive(rootGo) || !RuntimeShapes::ActiveInHierarchy(rootGo)) continue;
       if (RuntimeStage::IsRootDisplayActive(rootPtr) || RuntimeGameBones::IsRootDisplayActive(rootPtr)) continue;
       for (auto& b : cache.bindings) {
-        if (b.failed || !(b.clothBackends & ClothBackendBit(isMagica)) || !b.applied || b.ownedByAuthorMod) continue;
+        if (b.failed || !b.rule || b.rule->phase == EiemControlProgram::BonePosePhase::PostCloth ||
+            !(b.clothBackends & ClothBackendBit(isMagica)) || !b.applied || b.ownedByAuthorMod) continue;
         auto targetTr = b.target.Get();
         if (Alive(targetTr) && !RuntimeBones::OwnsTransformFast(targetTr)) {
           try { RuntimeBones::Write(targetTr, *b.applied); } catch (...) {}
         }
       }
       for (auto& cr : cache.chainRules) {
-        if (cr.failed || !cr.anyApplied) continue;
+        if (cr.failed || !cr.anyApplied || !cr.rule ||
+            cr.rule->phase == EiemControlProgram::BonePosePhase::PostCloth) continue;
         for (auto& st : cr.strands) {
           if (st.ownedByAuthorMod) continue;
           for (auto& lk : st.links) {
@@ -3756,7 +3823,8 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
         }
       }
       for (auto& ib : cache.interactiveBindings) {
-        if (ib.failed || !ib.anyApplied || ib.ownedByAuthorMod) continue;
+        if (ib.failed || !ib.anyApplied || ib.ownedByAuthorMod || !ib.rule ||
+            ib.rule->phase == EiemControlProgram::BonePosePhase::PostCloth) continue;
         for (auto& nd : ib.chain) {
           if (!nd.hasApplied) continue;
           auto tr = nd.bone.Get();
@@ -3843,21 +3911,56 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       continue;
     }
     if (!postPose) cache.lastPreSolveFrame = frame;
-    // In PostPose after PreCloth already ran this frame, NEVER re-run SolveChain (which
-    // double-stepped smoothing/slew). Only run pure geometric PostCloth collision clamping
-    // on clothMoving links for rules opting into chain.post_cloth_clamp=true, plus any
+    using Phase = EiemControlProgram::BonePosePhase;
+    bool hasExplicitPostRuleOnRoot = false;
+    if (postPose) {
+      for (const auto& b : cache.bindings) {
+        if (!b.failed && b.rule && (b.rule->phase == Phase::PostCloth || b.rule->phase == Phase::Both)) {
+          hasExplicitPostRuleOnRoot = true;
+          break;
+        }
+      }
+      if (!hasExplicitPostRuleOnRoot) {
+        for (const auto& cr : cache.chainRules) {
+          if (!cr.failed && cr.rule && (cr.rule->phase == Phase::PostCloth || cr.rule->phase == Phase::Both)) {
+            hasExplicitPostRuleOnRoot = true;
+            break;
+          }
+        }
+      }
+      if (!hasExplicitPostRuleOnRoot) {
+        for (const auto& ib : cache.interactiveBindings) {
+          if (!ib.failed && ib.rule && (ib.rule->phase == Phase::PostCloth || ib.rule->phase == Phase::Both)) {
+            hasExplicitPostRuleOnRoot = true;
+            break;
+          }
+        }
+      }
+      if (hasExplicitPostRuleOnRoot && baseEnabled) {
+        RuntimeGlobalCloth::CompleteMasterJob();
+      }
+    }
+
+    // In PostPose after PreCloth already ran this frame, NEVER re-run auto SolveChain (which
+    // double-stepped smoothing/slew). Run explicit phase=post_cloth/both rules (after CompleteMasterJob),
+    // pure geometric PostCloth collision clamping for chain.post_cloth_clamp=true, plus any
     // non-clothMoving regular bindings!
     bool skipPostClothClampForDist = false;
     if (postPose && preRanThisFrame) {
       void* clampRootTr = nullptr;
       bool anyPostClamp = false;
-      bool anyNonClothBinding = false;
-      for (const auto& b : cache.bindings) {
-        if (!b.failed && b.rule && !b.clothMoving) { anyNonClothBinding = true; break; }
+      bool anyNonClothBinding = hasExplicitPostRuleOnRoot;
+      if (!anyNonClothBinding) {
+        for (const auto& b : cache.bindings) {
+          if (!b.failed && b.rule && b.rule->phase != Phase::PreCloth && !b.clothMoving) {
+            anyNonClothBinding = true;
+            break;
+          }
+        }
       }
       if (!anyNonClothBinding) {
         for (const auto& ib : cache.interactiveBindings) {
-          if (!ib.failed && ib.rule && !ib.clothMoving &&
+          if (!ib.failed && ib.rule && ib.rule->phase != Phase::PreCloth && !ib.clothMoving &&
               (ib.chain.empty() || !RuntimeGlobalCloth::IsDrivenBone(ib.chain.back().bone.Get()))) {
             anyNonClothBinding = true;
             break;
@@ -3865,7 +3968,8 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
         }
       }
       for (const auto& cr : cache.chainRules) {
-        if (!cr.failed && cr.rule && cr.rule->chainPose && cr.rule->chainPose->postClothClamp) {
+        if (!cr.failed && cr.rule && cr.rule->chainPose &&
+            cr.rule->phase != Phase::PreCloth && cr.rule->chainPose->postClothClamp) {
           anyPostClamp = true;
           if (!clampRootTr) clampRootTr = cr.rootTr.Get();
           break;
@@ -3896,8 +4000,15 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     SourceRotCache rotCache;
     for (auto& b : cache.bindings) {
       if (b.failed || !b.rule) continue;
+      const Phase bPhase = b.rule->phase;
+      if (baseEnabled && !postPose && bPhase == Phase::PostCloth) continue;
+      if (baseEnabled && postPose && bPhase == Phase::PreCloth) {
+        if (b.applied) rootAppliedNow = true;
+        continue;
+      }
+      const bool explicitPost = (bPhase == Phase::PostCloth || bPhase == Phase::Both);
       if (b.rule->requiresCustomAnimation && !customAnimActive && !b.applied) continue;
-      if (postPose && preRanThisFrame && b.clothMoving) {
+      if (postPose && preRanThisFrame && b.clothMoving && !explicitPost) {
         if (b.applied) rootAppliedNow = true;
         continue;
       }
@@ -3945,8 +4056,9 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
           continue;
         }
         // For bones inside a cloth chain (which PrepareClothFrame / BeyondBoneCloth resets or
-        // writes every frame), force write every PreCloth frame so cloth never feeds back drift.
-        const bool forceWrite = (!postPose && b.inClothChain);
+        // writes every frame), force write every PreCloth frame; and for explicit PostCloth/Both
+        // passes, always force write so cloth/late-update mutations cannot mask the override.
+        const bool forceWrite = (b.inClothChain && !postPose) || (postPose && explicitPost);
         const auto prev = b.applied.value_or(b.targetRest);
         if (!forceWrite && next == prev) {
           if (b.applied) rootAppliedNow = true;
@@ -3970,38 +4082,62 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
             b.package.c_str(), b.rule->id.c_str(), error.what());
       }
     }
-    // Solve chain rules at most ONCE per Unity frame per character (preventing double-stepping
-    // smoothedRots). In PostPose after PreCloth already ran, run ONLY pure geometric PostCloth
-    // collision clamping on clothMoving links (for rules with chain.post_cloth_clamp=true)!
-    if (cache.lastChainSolveFrame != frame) {
+    // Per-rule phase scheduling for chain rules (supports mixed pre_cloth / post_cloth / both / auto
+    // chain rules on the same character without double-stepping smoothedRots).
+    if (!cache.chainRules.empty()) {
       const auto* animKeyed = stageActive ? RuntimeStage::AnimatedBonesForRoot(rootPtr) : nullptr;
-      ApplyChainRules(cache, baseEnabled, stageActive, customAnimActive, storyActive,
-                      postPose, preRanThisFrame, nullptr, nullptr, animKeyed, dt, false);
-      cache.lastChainSolveFrame = frame;
-      cache.lastChainSolveWasPostPose = postPose;
-    } else if (postPose && preRanThisFrame && baseEnabled && !skipPostClothClampForDist) {
-      const auto* animKeyed = stageActive ? RuntimeStage::AnimatedBonesForRoot(rootPtr) : nullptr;
-      ApplyChainRules(cache, baseEnabled, stageActive, customAnimActive, storyActive,
-                      true, true, nullptr, nullptr, animKeyed, 0.f, true);
-    } else if (!postPose && baseEnabled) {
-      auto isInteractiveActiveOnBone = [&](void* boneTr) noexcept -> bool {
-        for (const auto& ib : cache.interactiveBindings) {
-          if (!ib.anyApplied) continue;
-          for (const auto& nd : ib.chain) {
-            if (nd.hasApplied && nd.bone.Get() == boneTr) return true;
+      bool anyUnsolvedForPass = false;
+      bool anyExplicitBothSecondPass = false;
+      bool anyAutoClampSecondPass = false;
+      bool anyPreReplay = false;
+      for (const auto& cr : cache.chainRules) {
+        if (cr.failed || !cr.rule || !cr.rule->chainPose) continue;
+        const Phase ph = cr.rule->phase;
+        if (!postPose) {
+          if (baseEnabled && ph == Phase::PostCloth) continue;
+          if (cr.lastSolveFrame != frame) anyUnsolvedForPass = true;
+          else if (baseEnabled && cr.anyApplied) anyPreReplay = true;
+        } else {
+          if (baseEnabled && ph == Phase::PreCloth) continue;
+          if (cr.lastSolveFrame != frame) anyUnsolvedForPass = true;
+          else if (preRanThisFrame && baseEnabled) {
+            if (ph == Phase::Both) anyExplicitBothSecondPass = true;
+            else if (ph == Phase::Auto && cr.rule->chainPose->postClothClamp) anyAutoClampSecondPass = true;
           }
         }
-        return false;
-      };
-      for (auto& cr : cache.chainRules) {
-        if (cr.failed || !cr.anyApplied) continue;
-        for (auto& st : cr.strands) {
-          if (st.ownedByAuthorMod) continue;
-          for (auto& lk : st.links) {
-            if (lk.failed || !lk.inClothChain || !lk.applied) continue;
-            auto tr = lk.bone.Get();
-            if (Alive(tr) && !RuntimeBones::OwnsTransformFast(tr) && !isInteractiveActiveOnBone(tr)) {
-              try { RuntimeBones::WriteLocalPosRot(tr, *lk.applied); } catch (...) {}
+      }
+      if (anyUnsolvedForPass) {
+        ApplyChainRules(cache, baseEnabled, stageActive, customAnimActive, storyActive,
+                        postPose, preRanThisFrame, nullptr, nullptr, animKeyed, dt, false, nullptr, frame);
+        cache.lastChainSolveFrame = frame;
+        cache.lastChainSolveWasPostPose = postPose;
+      }
+      if (anyExplicitBothSecondPass || (anyAutoClampSecondPass && !skipPostClothClampForDist)) {
+        ApplyChainRules(cache, baseEnabled, stageActive, customAnimActive, storyActive,
+                        true, true, nullptr, nullptr, animKeyed, 0.f, true, nullptr, frame,
+                        skipPostClothClampForDist);
+      }
+      if (anyPreReplay) {
+        auto isInteractiveActiveOnBone = [&](void* boneTr) noexcept -> bool {
+          for (const auto& ib : cache.interactiveBindings) {
+            if (!ib.anyApplied) continue;
+            for (const auto& nd : ib.chain) {
+              if (nd.hasApplied && nd.bone.Get() == boneTr) return true;
+            }
+          }
+          return false;
+        };
+        for (auto& cr : cache.chainRules) {
+          if (cr.failed || !cr.anyApplied || !cr.rule || cr.rule->phase == Phase::PostCloth ||
+              cr.lastSolveFrame != frame) continue;
+          for (auto& st : cr.strands) {
+            if (st.ownedByAuthorMod) continue;
+            for (auto& lk : st.links) {
+              if (lk.failed || !lk.inClothChain || !lk.applied) continue;
+              auto tr = lk.bone.Get();
+              if (Alive(tr) && !RuntimeBones::OwnsTransformFast(tr) && !isInteractiveActiveOnBone(tr)) {
+                try { RuntimeBones::WriteLocalPosRot(tr, *lk.applied); } catch (...) {}
+              }
             }
           }
         }
@@ -4095,7 +4231,7 @@ void ApplyToDisplay(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& 
   const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
   const bool hasAnyAuthorLocalBones = !RuntimeBones::ownedTransforms.empty();
   for (auto& b : it->second.bindings) {
-    if (b.failed || !b.rule) continue;
+    if (b.failed || !b.rule || b.rule->phase == EiemControlProgram::BonePosePhase::PostCloth) continue;
     auto sourceTarget = b.target.Get();
     if (!Alive(sourceTarget)) { b.displayApplied.reset(); continue; }
     if (b.checkedBoneOwnerRev != curBoneOwnerRev) {
@@ -4174,6 +4310,23 @@ bool IsDisplayDrivenChainRoot(void* rootGo, void* srcBone) noexcept {
   return false;
 }
 
+bool HasExplicitPostClothRules() noexcept {
+  static uint64_t cachedRev = ~uint64_t(0);
+  static bool cachedHas = false;
+  if (cachedRev != RuntimeControls::revision) {
+    cachedRev = RuntimeControls::revision;
+    cachedHas = false;
+    for (const auto& rt : RuntimeControls::globalBonePoses) {
+      if (rt.rule && (rt.rule->phase == EiemControlProgram::BonePosePhase::PostCloth ||
+                      rt.rule->phase == EiemControlProgram::BonePosePhase::Both)) {
+        cachedHas = true;
+        break;
+      }
+    }
+  }
+  return cachedHas;
+}
+
 void ClampDisplayPostCloth(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
                            bool stageActive,
                            std::map<void*, TransformSample>* displaySolved) noexcept {
@@ -4183,12 +4336,87 @@ void ClampDisplayPostCloth(void* rootGo, const RuntimeGameBones::DisplayPose::Bi
                            !RuntimeControls::panel.stopping;
   if (!baseEnabled) return;
   auto it = roots.find(rootGo);
-  if (it == roots.end() || it->second.chainRules.empty()) return;
+  if (it == roots.end() || !it->second.HasAny()) return;
+  using Phase = EiemControlProgram::BonePosePhase;
+  bool anyPostBinding = false;
+  for (const auto& b : it->second.bindings) {
+    if (!b.failed && b.rule && (b.rule->phase == Phase::PostCloth || b.rule->phase == Phase::Both)) {
+      anyPostBinding = true;
+      break;
+    }
+  }
+  bool anyPostInteractive = false;
+  for (const auto& ib : it->second.interactiveBindings) {
+    if (!ib.failed && ib.rule && (ib.rule->phase == Phase::PostCloth || ib.rule->phase == Phase::Both)) {
+      anyPostInteractive = true;
+      break;
+    }
+  }
+  if (it->second.chainRules.empty() && !anyPostBinding && !anyPostInteractive) return;
   EnsureBoneReadMethods();
   const bool storyActive = RuntimeControls::ProtectNativeAnimation();
   const auto* animKeyed = it->second.lastDisplayAnimKeyed.empty() ? nullptr : &it->second.lastDisplayAnimKeyed;
-  ApplyChainRules(it->second, true, stageActive, true, storyActive,
-                  true, true, &display, nullptr, animKeyed, 0.f, true, displaySolved);
+
+  if (anyPostBinding) {
+    SourceRotCache rotCache;
+    const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
+    const bool hasAnyAuthorLocalBones = !RuntimeBones::ownedTransforms.empty();
+    for (auto& b : it->second.bindings) {
+      if (b.failed || !b.rule || (b.rule->phase != Phase::PostCloth && b.rule->phase != Phase::Both)) continue;
+      auto sourceTarget = b.target.Get();
+      if (!Alive(sourceTarget)) continue;
+      if (b.checkedBoneOwnerRev != curBoneOwnerRev) {
+        bool owned = hasAnyAuthorLocalBones && RuntimeBones::OwnsTransformFast(sourceTarget);
+        if (!owned && hasAnyAuthorLocalBones) {
+          for (size_t ai : b.ancestorIndices) {
+            if (ai < it->second.sharedAncestors.size() &&
+                RuntimeBones::OwnsTransformFast(it->second.sharedAncestors[ai].Get())) {
+              owned = true;
+              break;
+            }
+          }
+        }
+        b.ownedByAuthorMod = owned;
+        b.checkedBoneOwnerRev = curBoneOwnerRev;
+      }
+      if (b.ownedByAuthorMod || (animKeyed && animKeyed->count(sourceTarget))) continue;
+      auto dispTarget = display.Target(sourceTarget);
+      if (!Alive(dispTarget)) continue;
+      auto srcSource = b.source.Get();
+      auto dispSource = Alive(srcSource) ? display.Target(srcSource) : nullptr;
+      if (!Alive(dispSource)) continue;
+      void* dispSource2 = nullptr;
+      if (b.rule->ReadsSource2()) {
+        auto s2 = b.source2.Get();
+        dispSource2 = Alive(s2) ? display.Target(s2) : nullptr;
+        if (!Alive(dispSource2)) continue;
+      }
+      try {
+        TransformSample next{};
+        bool condTrue = false;
+        if (!ComputePose(b, dispSource, dispSource2, stageActive, true, storyActive, rotCache, next, condTrue) || !condTrue) {
+          continue;
+        }
+        RuntimeBones::Write(dispTarget, next);
+        b.displayApplied = next;
+        if (displaySolved) {
+          if (auto dsIt = displaySolved->find(sourceTarget); dsIt != displaySolved->end()) {
+            for (size_t k = 0; k < 7; ++k) dsIt->second[k] = next[k];
+          }
+        }
+      } catch (...) {}
+    }
+  }
+  if (!it->second.chainRules.empty()) {
+    const float dt = UpdateFrameDt(RuntimeShapes::lastFrame);
+    ApplyChainRules(it->second, true, stageActive, true, storyActive,
+                    true, true, &display, nullptr, animKeyed, dt, true, displaySolved);
+  }
+  if (anyPostInteractive) {
+    const float dt = UpdateFrameDt(RuntimeShapes::lastFrame);
+    ApplyInteractiveBindings(it->second, RuntimeShapes::lastFrame, true, stageActive, true, storyActive,
+                             &display, nullptr, animKeyed, dt, true, true, true, displaySolved);
+  }
 }
 }  // namespace RuntimeGlobalBonePoses
 } // namespace Entry

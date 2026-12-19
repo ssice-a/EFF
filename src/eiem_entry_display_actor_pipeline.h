@@ -16,6 +16,7 @@ void CollectRootBindLocalPoses(void* rootGo, std::map<void*, EiemAuthorBoneAnima
 void ApplyToDisplay(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
                     std::set<void*>& keyedSources, bool stageActive) noexcept;
 bool IsDisplayDrivenChainRoot(void* rootGo, void* srcBone) noexcept;
+bool HasExplicitPostClothRules() noexcept;
 void ClampDisplayPostCloth(void* rootGo, const RuntimeGameBones::DisplayPose::Binding& display,
                            bool stageActive,
                            std::map<void*, EiemAuthorBoneAnimation::TransformSample>* displaySolved) noexcept;
@@ -443,19 +444,23 @@ bool FinishDisplayPoseFrame(
         RuntimeBones::WriteLocalPosRot(target, pose);
       }
     }
-    if (!RuntimeControls::globalBonePoses.empty() && Alive(rootGo)) {
-      RuntimeGlobalBonePoses::ClampDisplayPostCloth(rootGo, display, cfg.stageActive, &displaySolved);
-    }
-    if (!RuntimeBones::drivenByTransform.empty()) {
-      RuntimeBones::ApplyLiveToDisplay(
-          [&](void* src) { return display.Target(src); },
-          keyedSources,
-          &display.liveDrivenSources,
-          &display.liveDrivenRev,
-          [&](const auto& emit) {
-            for (const auto& [src, _node] : display.nodes) emit(src);
-          });
-    }
+  }
+  if (!RuntimeControls::globalBonePoses.empty() && Alive(rootGo) &&
+      (!displaySolved.empty() || RuntimeGlobalBonePoses::HasExplicitPostClothRules())) {
+    RuntimeGlobalBonePoses::ClampDisplayPostCloth(
+        rootGo, display, cfg.stageActive, displaySolved.empty() ? nullptr : &displaySolved);
+  }
+  if (!RuntimeBones::drivenByTransform.empty() &&
+      (!displaySolved.empty() || RuntimeBones::HasExplicitPostClothPoseBones())) {
+    RuntimeBones::ApplyLiveToDisplay(
+        [&](void* src) { return display.Target(src); },
+        keyedSources,
+        &display.liveDrivenSources,
+        &display.liveDrivenRev,
+        [&](const auto& emit) {
+          for (const auto& [src, _node] : display.nodes) emit(src);
+        },
+        true);
   }
 
   // Deferred Publish(): guarantees DisplayPose palettes are never published before first pose write!
@@ -541,7 +546,8 @@ size_t PublishDisplayClothOutputs(
         &display->liveDrivenRev,
         [&](const auto& emit) {
           for (const auto& [src, _node] : display->nodes) emit(src);
-        });
+        },
+        true);
   }
   return copied;
 }

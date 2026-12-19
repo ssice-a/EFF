@@ -321,6 +321,22 @@ inline constexpr std::array<const char*,7> BoneInputs{
 inline constexpr std::array<const char*,7> BoneOutputs{
   "target.rotation_offset","target.position_offset.x","target.position_offset.y","target.position_offset.z",
   "target.scale_multiplier.x","target.scale_multiplier.y","target.scale_multiplier.z"};
+enum class BonePosePhase : uint8_t {
+  Auto = 0,       // default backward-compatible policy (pre-cloth for cloth bones, both/auto for non-cloth)
+  PreCloth = 1,   // strictly before game physics solving (feeds physics input, never overwrites post-cloth)
+  PostCloth = 2,  // strictly after game physics solving (waits for CompleteMasterJob, overrides solved pose)
+  Both = 3,       // runs both before physics (feeds input) and after physics (re-enforces solved pose)
+};
+inline BonePosePhase ParseBonePosePhase(const std::string& raw) {
+  std::string s = Trim(raw);
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  if (s.empty() || s == "auto") return BonePosePhase::Auto;
+  if (s == "pre_cloth" || s == "pre") return BonePosePhase::PreCloth;
+  if (s == "post_cloth" || s == "post") return BonePosePhase::PostCloth;
+  if (s == "both") return BonePosePhase::Both;
+  Check(false, "invalid bone pose phase (expected auto, pre_cloth, post_cloth, or both): " + raw);
+  return BonePosePhase::Auto;
+}
 struct BonePoseRule {
   using Values=std::array<double,BoneOutputs.size()>;
   using Limits=std::pair<double,double>;
@@ -330,6 +346,7 @@ struct BonePoseRule {
   std::array<Limits,3> limits{};
   unsigned reads=0,writes=0;
   bool conditionUsesSource=false;
+  BonePosePhase phase=BonePosePhase::Auto;
   std::optional<EiemAuthorBoneAnimation::PlaneTrack> planeTrack;
   Expr influence;
   bool ReadsRotation() const {return planeTrack.has_value()||(reads&1);}
@@ -444,6 +461,7 @@ struct GlobalBonePoseRule {
   bool requiresCustomAnimation=false;
   bool exactTarget=false;
   bool global=true;
+  BonePosePhase phase=BonePosePhase::Auto;
   std::optional<EiemAuthorBoneAnimation::PlaneTrack> planeTrack;
   std::optional<ChainPoseConfig> chainPose;
   std::optional<PullPoseConfig> pullPose;
@@ -1418,6 +1436,7 @@ inline void AddBonePose(Program& p,const std::string& id,const RuleFields& field
   if(fields.count("plane.influence"))InjectPointerSymbols(inputs,fields.at("plane.influence"),p.scriptVersion,p);
   BonePoseRule rule;
   rule.id=id;rule.skeleton=source.skeleton;rule.source=source.path;rule.target=target.path;
+  if(fields.count("phase"))rule.phase=ParseBonePosePhase(fields.at("phase"));
   rule.sourceAxis=source.axis.value_or(EiemAuthorBoneAnimation::Axis{});
   rule.targetAxis=target.axis.value_or(EiemAuthorBoneAnimation::Axis{});
   rule.condition=Expression(condition,inputs,id,p.scriptVersion>=2);
@@ -1532,7 +1551,7 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
   Check(p.scriptVersion>=3,"global bone pose requires script_version=3");
   Check(p.globalBonePoses.size()<256,"too many global bone pose rules");
   for(const auto& [name,value]:fields)
-    Check(name=="scope"||name=="target"||name=="priority"||name=="match.source"||name=="match.source2"||
+    Check(name=="scope"||name=="target"||name=="priority"||name=="phase"||name=="match.source"||name=="match.source2"||
           name=="match.target"||name=="exclude.target"||name=="match.character"||
           name=="source.axis"||name=="source2.axis"||
           name=="target.axis"||name=="when"||name=="limits"||name=="limits.position"||name=="limits.scale"||
@@ -1574,6 +1593,7 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
   rule.id=id;
   rule.global=isGlobal;
   rule.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
+  if(fields.count("phase"))rule.phase=ParseBonePosePhase(fields.at("phase"));
   if(fields.count("match.source")&&!Trim(fields.at("match.source")).empty())
     rule.sourcePattern=normBonePat(fields.at("match.source"));
   if(fields.count("match.source2")&&!Trim(fields.at("match.source2")).empty())
@@ -1774,6 +1794,8 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
       cfg.colliderDepth=int(cd);
     }
     if(fields.count("chain.post_cloth_clamp"))cfg.postClothClamp=Boolean(fields.at("chain.post_cloth_clamp"));
+    Check(!(rule.phase==BonePosePhase::PreCloth&&cfg.postClothClamp),
+          "phase=pre_cloth conflicts with chain.post_cloth_clamp=true (use phase=auto or phase=both)");
     if(fields.count("chain.interact")&&!Trim(fields.at("chain.interact")).empty()){
       std::set<std::string> uniqH;
       for(const auto& raw:EiemControlRenderRules::List(fields.at("chain.interact"))){
@@ -2332,7 +2354,7 @@ EIEM_CP_LINKAGE void AddRule(Program& p,const std::string& id,const RuleFields& 
   }
   if(fields.count("source")||fields.count("limits")||Starts(Field(fields,"target"),"Bone")){
     for(const auto& [name,value]:fields)
-      Check(name=="scope"||name=="source"||name=="target"||name=="when"||name=="limits"||
+      Check(name=="scope"||name=="source"||name=="target"||name=="when"||name=="phase"||name=="limits"||
             name=="limits.position"||name=="limits.scale"||name=="do"||name=="plane.direction"||
             name=="plane.point"||name=="plane.offset"||name=="plane.influence"||name=="plane.rotation_limits",
             "unknown bone pose Rule field: "+name);

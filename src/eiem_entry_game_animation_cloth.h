@@ -38,7 +38,28 @@ struct MagicaApi {
   void *clothData=nullptr,*selection=nullptr,*vertices=nullptr,*listArray=nullptr,*listSize=nullptr;
   void *indexArray=nullptr,*indexSize=nullptr;
   void *teamActive=nullptr,*blend=nullptr,*simulate=nullptr,*apply=nullptr,*compute=nullptr,*complete=nullptr;
+  bool managerIsUnityObject=false;
 } magicaApi;
+Ref lastMagicaManager;
+
+void RecordMagicaManager(void* mgr) noexcept {
+  if(!mgr)return;
+  if(lastMagicaManager.Get()==mgr)return;
+  lastMagicaManager=Ref::Make(mgr,true);
+}
+
+void CompleteMagicaMasterJob() noexcept {
+  if(!RuntimeShapes::managedAlive||!magicaApi.compute||!magicaApi.complete)return;
+  void* mgr=lastMagicaManager.Get();
+  if(!mgr)return;
+  if(magicaApi.managerIsUnityObject&&!RuntimeShapes::Alive(mgr)){
+    lastMagicaManager={};
+    return;
+  }
+  try {
+    if(auto compute=Call(magicaApi.compute,mgr))Call(magicaApi.complete,compute);
+  }catch(...){}
+}
 
 void BindMagica(void** assemblies,size_t count) {
   try {
@@ -59,6 +80,7 @@ void BindMagica(void** assemblies,size_t count) {
     next.apply=method(base,"UpdateBlend","System.Void");
     next.compute=method(manager,"get_Compute","MagicaCloth.PhysicsManagerCompute");
     next.complete=method(compute,"CompleteJob","System.Void");
+    next.managerIsUnityObject=FullResourceReload::InheritsClass(manager,"UnityEngine","Object");
     next.selection=FullResourceReload::Field(data,"selectionData",nullptr);
     next.vertices=FullResourceReload::Field(data,"useVertexList",nullptr);
     auto indexType=il2cpp_field_get_type(next.selection);
@@ -800,29 +822,40 @@ struct StandInConfigResult {
 };
 #endif
 
-// Rebuilds a spawned stand-in BeyondBoneCloth component so ClothProcess bakes
-// updateMode=Normal (0) instead of AnimatorLinkage (10), which otherwise stalls at dt=0
-// when there is no RuntimeAnimatorController. Works identically for both vanilla AND
-// authored extra-skeleton (__EFF_*) chains!
+// Configures or rebuilds a stand-in / preview BeyondBoneCloth component with targetUpdateMode.
+// When the ClothProcess is already running (Flag_Build 0x20 set), BeyondBoneCloth.BuildAndRun()
+// always returns false; patching SerializeData and calling SetParameterChange() natively instructs
+// TeamManager.AlwaysTeamUpdate to commit TeamData.originalUpdateMode and TeamData.updateMode
+// in-place without disabling or tearing down the running team.
 inline bool RebuildStandInClothComponent(void* component,bool authored,StandInConfigResult* stats=nullptr,
                                          int32_t targetUpdateMode=0) noexcept {
   if(!RuntimeShapes::Alive(component))return false;
   constexpr int32_t kStandInLodThreshold=999;
   try {
-    // 1. Disable component first so OnDisable() tears down any half-built AnimatorLinkage ClothProcess.
-    if(api.setBehaviourEnabled){
-      unsigned char off=0;
-      void* offArgs[]={&off};
-      try{Call(api.setBehaviourEnabled,component,offArgs);}catch(...){}
-    }
-    if(api.endUse){
-      try{
+    bool alreadyRunning=false;
+    if(api.process&&api.running){
+      try {
         auto proc=Ref::Make(Call(api.process,component),false);
-        if(proc.Get())Call(api.endUse,proc.Get());
+        alreadyRunning=proc.Get()&&Scalar<unsigned char>(api.running,proc.Get())!=0;
       }catch(...){}
     }
 
-    // 2. Patch SerializeData BEFORE BuildAndRun so ClothProcess initializes with Normal (0) updateMode.
+    // 1. Only disable/EndUse when the ClothProcess is not running yet (initial build path).
+    if(!alreadyRunning){
+      if(api.setBehaviourEnabled){
+        unsigned char off=0;
+        void* offArgs[]={&off};
+        try{Call(api.setBehaviourEnabled,component,offArgs);}catch(...){}
+      }
+      if(api.endUse){
+        try{
+          auto proc=Ref::Make(Call(api.process,component),false);
+          if(proc.Get())Call(api.endUse,proc.Get());
+        }catch(...){}
+      }
+    }
+
+    // 2. Patch SerializeData with targetUpdateMode, culling=Off, LOD=999, and safe weights.
     float targetBlend=1.f;
     auto data=Ref::Make(Call(api.data,component),false);
     if(data.Get()){
@@ -907,32 +940,52 @@ inline bool RebuildStandInClothComponent(void* component,bool authored,StandInCo
       int32_t hi=kStandInLodThreshold;
       il2cpp_field_set_value(component,api.abilityLodProp,&hi);
     }
-    if(api.disableAutoBuild)try{Call(api.disableAutoBuild,component);}catch(...){}
-    if(api.initProperties)try{Call(api.initProperties,component);}catch(...){}
-    if(api.lodProp){
-      int32_t hi=kStandInLodThreshold;
-      il2cpp_field_set_value(component,api.lodProp,&hi);
-    }
-    if(api.abilityLodProp){
-      int32_t hi=kStandInLodThreshold;
-      il2cpp_field_set_value(component,api.abilityLodProp,&hi);
-    }
-
-    // 3. Re-enable and explicitly BuildAndRun with target updateMode!
-    if(api.setBehaviourEnabled){
-      unsigned char on=1;
-      void* onArgs[]={&on};
-      try{Call(api.setBehaviourEnabled,component,onArgs);}catch(...){}
-    }
     bool built=false;
-    if(api.buildAndRun){
-      try{built=Scalar<unsigned char>(api.buildAndRun,component)!=0;}catch(...){}
+    if(!alreadyRunning){
+      if(api.disableAutoBuild)try{Call(api.disableAutoBuild,component);}catch(...){}
+      if(api.initProperties)try{Call(api.initProperties,component);}catch(...){}
+      if(api.lodProp){
+        int32_t hi=kStandInLodThreshold;
+        il2cpp_field_set_value(component,api.lodProp,&hi);
+      }
+      if(api.abilityLodProp){
+        int32_t hi=kStandInLodThreshold;
+        il2cpp_field_set_value(component,api.abilityLodProp,&hi);
+      }
+
+      // 3. Re-enable and explicitly BuildAndRun with targetUpdateMode!
+      if(api.setBehaviourEnabled){
+        unsigned char on=1;
+        void* onArgs[]={&on};
+        try{Call(api.setBehaviourEnabled,component,onArgs);}catch(...){}
+      }
+      if(api.buildAndRun){
+        try{built=Scalar<unsigned char>(api.buildAndRun,component)!=0;}catch(...){}
+      }
+    }else{
+      // Already running: keep Behaviour enabled and commit updated mode/culling/LOD in-place via SetParameterChange.
+      if(api.behaviourActive&&api.setBehaviourEnabled&&!Scalar<unsigned char>(api.behaviourActive,component)){
+        unsigned char on=1;
+        void* onArgs[]={&on};
+        try{Call(api.setBehaviourEnabled,component,onArgs);}catch(...){}
+      }
     }
     const float postSim=authored?PhysicsRuntime::AuthoredSerializedWeight(component):1.f;
     PhysicsRuntime::ForceSetWeightIgnorePlaying(component,postSim);
     try{Write(component,{postSim,targetBlend},Backend::Beyond);}catch(...){}
     SetSkipWriting(component,false);
-    if(api.setParameterChange)try{Call(api.setParameterChange,component);}catch(...){}
+    bool paramApplied=false;
+    if(api.setParameterChange)try{Call(api.setParameterChange,component);paramApplied=true;}catch(...){}
+    if(!built&&paramApplied){
+      if(alreadyRunning){
+        built=true;
+      }else if(api.process&&api.running){
+        try{
+          auto proc=Ref::Make(Call(api.process,component),false);
+          built=proc.Get()&&Scalar<unsigned char>(api.running,proc.Get())!=0;
+        }catch(...){}
+      }
+    }
     if(api.teamDataReady)try{
       QueueTeamDataSync(Ref::Make(component,true),targetBlend,nullptr,postSim);
     }catch(...){}
@@ -1082,20 +1135,27 @@ void ApplyStageOverride(Chain& chain,bool isSpawned,int32_t targetUpdateMode) {
     return;
   }
 
-  // If a spawned stand-in ClothProcess baked AnimatorLinkage (10) (or Normal (0) while UI Showcase requires Unscaled),
-  // rebuild it ONCE with targetUpdateMode so BeyondDynamicBone steps with real dt instead of 0!
-  if(isSpawned&&!ov.rebuiltForNormal&&api.getUpdateMode){
+  // If a spawned stand-in ClothProcess uses AnimatorLinkage (10) (or Normal (0) while UI Showcase requires Unscaled),
+  // switch it ONCE in-place to targetUpdateMode so BeyondDynamicBone steps with real dt instead of 0!
+  // Note: GetClothUpdateMode() maps AnimatorLinkage(10) to {0,1,2}, so inspect SerializeData.updateMode too.
+  if(isSpawned&&!ov.rebuiltForNormal&&(api.updateMode||api.getUpdateMode)){
     try{
+      int32_t rawMode=-1,effMode=-1;
+      auto data=Ref::Make(Call(api.data,comp),false);
+      if(data.Get()&&api.updateMode)il2cpp_field_get_value(data.Get(),api.updateMode,&rawMode);
       auto proc=Ref::Make(Call(api.process,comp),false);
-      if(proc.Get()){
-        const int32_t curMode=Scalar<int32_t>(api.getUpdateMode,proc.Get());
+      if(proc.Get()&&api.getUpdateMode)effMode=Scalar<int32_t>(api.getUpdateMode,proc.Get());
+      if(rawMode>=0||effMode>=0){
         ov.rebuiltForNormal=true;
-        if(curMode==10||(targetUpdateMode!=0&&curMode!=targetUpdateMode)){
+        const bool isLinkage=(rawMode==10);
+        const bool modeMismatch=(targetUpdateMode!=0)&&
+            ((rawMode>=0&&rawMode!=targetUpdateMode)||(effMode>=0&&effMode!=targetUpdateMode));
+        if(isLinkage||modeMismatch){
           const bool ok=RebuildStandInClothComponent(comp,chain.authored,nullptr,targetUpdateMode);
           ov.runningSynced=false;
           ov.verifyCountdown=0;
-          Log("[STAGE-CLOTH-REBUILD] component=%p authored=%d prevMode=%d targetMode=%d ok=%d",
-              comp,int(chain.authored),int(curMode),int(targetUpdateMode),int(ok));
+          Log("[STAGE-CLOTH-REBUILD] component=%p authored=%d prevRaw=%d prevEff=%d targetMode=%d ok=%d",
+              comp,int(chain.authored),int(rawMode),int(effMode),int(targetUpdateMode),int(ok));
           return;
         }
       }

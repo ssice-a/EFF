@@ -3395,6 +3395,7 @@ void ReportMagicaProjection(const GameAnimationCloth::Projection& next,int frame
 
 void UpdateMagicaCloth(void* self,void* info) {
   using namespace GameAnimationCloth;
+  RecordMagicaManager(self);
   if(magicaProjection)return originalMagicaCloth(self,info);
   ReportNativeUiCloth();
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&

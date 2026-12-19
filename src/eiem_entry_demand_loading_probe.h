@@ -312,6 +312,8 @@ struct Manifest {Ref object;uint64_t serial=0;std::vector<Binding> bindings;std:
   std::map<void*,ProvenNativeMesh> provenMeshes;
   std::map<Identity,std::pair<uint64_t,uint64_t>> observedMeshBindings;
   std::set<uint64_t> observedMeshBundles;bool unresolvedObservedMeshes=false;
+  std::mutex npcHashCacheMutex;
+  std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> npcHashPackCache;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   std::shared_ptr<const InstalledGeneration> catalog;
   std::shared_ptr<NativeMeshRoutes> meshRoutes=std::make_shared<NativeMeshRoutes>();
@@ -1753,6 +1755,104 @@ std::shared_ptr<const std::vector<Package>> ReadInstalledPackages(const EiemGlob
   auto packages=next->packages;PublishInstalledGeneration(std::move(next));return packages;
 }
 #endif
+bool ResolveTargetsForLogicalPathHashes(const std::vector<uint64_t>& pathHashes,
+                                        std::set<EiemDirectory::Identity>& outTargets) noexcept {
+  outTargets.clear();
+#if !defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  (void)pathHashes;
+  return false;
+#else
+  if(pathHashes.empty()||!enabled||!api.lookup||!api.packSize)return false;
+  try{
+    std::vector<Ref> liveManifests;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      for(const auto& row:manifests){
+        if(row.second&&row.second->object.Get())liveManifests.push_back(row.second->object);
+      }
+    }
+    if(liveManifests.empty()){
+      void* last=StartupDependencies::lastSeenManifest.load(std::memory_order_acquire);
+      if(last)liveManifests.push_back(Ref::Make(last,false));
+    }
+    if(liveManifests.empty())return false;
+
+    std::unordered_set<uint64_t> hashSet;
+    hashSet.reserve(pathHashes.size());
+    for(uint64_t h:pathHashes)if(h)hashSet.insert(h);
+    if(hashSet.empty())return false;
+
+    bool anyResolved=false;
+    for(const auto& manifestRef:liveManifests){
+      void* manifestObj=manifestRef.Get();
+      if(!manifestObj)continue;
+      auto state=Current(manifestObj);
+      if(!state||!state->catalog)continue;
+      anyResolved=true;
+      if(state->bindings.empty())continue;
+
+      const auto& activeTargets=state->catalog->targets;
+      bool hasBundleOnlyBinding=false;
+      // Pass 1: O(1) exact logical-path hash match against RuntimeManifestBinary AssetData.pathHashHead.
+      // SubMeshInfo.meshPathHash uses the exact same 64-bit StringPathHash as TryGetAssetInfoFromPath
+      // and binding.asset, handling standalone .asset and .fbx sub-assets with zero IL2CPP calls.
+      for(const auto& binding:state->bindings){
+        if(binding.target>=activeTargets.size())continue;
+        if(binding.asset==0){
+          if(binding.bundle!=0)hasBundleOnlyBinding=true;
+          continue;
+        }
+        if(hashSet.count(binding.asset)){
+          outTargets.insert(activeTargets[binding.target].source);
+        }
+      }
+      // Pass 2: For bundle-hinted targets (binding.asset == 0, e.g. dependency-only meshes lacking a
+      // public manifest entry), resolve each SubMeshInfo.meshPathHash -> bundle via cached manifest lookup.
+      if(hasBundleOnlyBinding){
+        std::unordered_set<uint64_t> npcBundles;
+        Bytes info(api.packSize,0);
+        for(uint64_t h:hashSet){
+          uint64_t infoBundle=0,infoAsset=0;
+          bool cached=false;
+          {
+            std::lock_guard<std::mutex> lock(state->npcHashCacheMutex);
+            if(auto it=state->npcHashPackCache.find(h);it!=state->npcHashPackCache.end()){
+              infoBundle=it->second.first;
+              infoAsset=it->second.second;
+              cached=true;
+            }
+          }
+          if(!cached){
+            std::fill(info.begin(),info.end(),static_cast<unsigned char>(0));
+            void* args[]={&h,info.data()};
+            if(RuntimeShapes::Scalar<unsigned char>(api.lookup,manifestObj,args)!=0){
+              std::memcpy(&infoBundle,info.data()+api.bundleOffset,sizeof(infoBundle));
+              std::memcpy(&infoAsset,info.data()+api.assetOffset,sizeof(infoAsset));
+            }
+            std::lock_guard<std::mutex> lock(state->npcHashCacheMutex);
+            if(state->npcHashPackCache.size()<2048){
+              state->npcHashPackCache.emplace(h,std::make_pair(infoBundle,infoAsset));
+            }
+          }
+          if(infoBundle)npcBundles.insert(infoBundle);
+        }
+        if(!npcBundles.empty()){
+          for(const auto& binding:state->bindings){
+            if(binding.target>=activeTargets.size())continue;
+            if(binding.asset==0&&binding.bundle!=0&&npcBundles.count(binding.bundle)){
+              outTargets.insert(activeTargets[binding.target].source);
+            }
+          }
+        }
+      }
+    }
+    return anyResolved;
+  }catch(...){
+    outTargets.clear();
+    return false;
+  }
+#endif
+}
 void ReadInstalledTargets(){auto begin=std::chrono::steady_clock::now();size_t mods=0;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   auto current=std::atomic_load(&installedGeneration);if(!current){ReadInstalledPackages(settings.Get());current=std::atomic_load(&installedGeneration);}Require(bool(current),"format 3 runtime generation is absent");mods=current->packages->size();

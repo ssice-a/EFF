@@ -14,6 +14,10 @@ bool HasModFaceRenderer(void*) noexcept;
 void Forget(void*) noexcept;
 }
 
+namespace RuntimeGlobalCloth {
+void CompleteMasterJob() noexcept;
+}
+
 namespace RuntimeBones {
 using RuntimeShapes::Call;
 using RuntimeShapes::Ref;
@@ -312,7 +316,7 @@ inline void* ReadParent(void* transform,void* fallbackMethod=nullptr) {
   return Call(fallbackMethod?fallbackMethod:methods.parent,transform);
 }
 void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule::Values& values,
-               const Rotation* tracked=nullptr);
+               const Rotation* tracked=nullptr,bool forceWrite=false);
 
 Rotation RestRotation(const Bone& bone) {
   return {bone.rest[3], bone.rest[4], bone.rest[5], bone.rest[6]};
@@ -635,7 +639,7 @@ void RefreshControls(const std::set<std::string>& packages) {
 }
 
 void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule::Values& values,
-               const Rotation* tracked) {
+               const Rotation* tracked,bool forceWrite) {
   auto& live=*bone.live;
   const auto& rule=*live.pose;
   auto next=bone.rest;
@@ -655,11 +659,14 @@ void WritePose(Bone& bone,void* transform,const EiemControlProgram::BonePoseRule
     Require(next[i+7]!=0,"bone pose produces zero scale");
   }
   const auto previous=live.poseApplied.value_or(bone.rest);
-  if(previous==next)return;
+  if(!forceWrite&&previous==next)return;
   live.poseApplied=next;
-  const bool posChanged=!std::equal(next.begin(),next.begin()+3,previous.begin());
-  const bool rotChanged=!std::equal(next.begin()+3,next.begin()+7,previous.begin()+3);
-  const bool scaleChanged=!std::equal(next.begin()+7,next.end(),previous.begin()+7);
+  const bool posChanged=forceWrite?(bool(rule.writes&0x0e)||!std::equal(next.begin(),next.begin()+3,previous.begin()))
+                                  :!std::equal(next.begin(),next.begin()+3,previous.begin());
+  const bool rotChanged=forceWrite?(bool(rule.planeTrack)||bool(rule.writes&1)||!std::equal(next.begin()+3,next.begin()+7,previous.begin()+3))
+                                  :!std::equal(next.begin()+3,next.begin()+7,previous.begin()+3);
+  const bool scaleChanged=forceWrite?(bool(rule.writes&0x70)||!std::equal(next.begin()+7,next.end(),previous.begin()+7))
+                                    :!std::equal(next.begin()+7,next.end(),previous.begin()+7);
   if(posChanged&&rotChanged)WriteLocalPosRot(transform,next.data(),next.data()+3);
   else if(posChanged)WriteLocalPosition(transform,next.data());
   else if(rotChanged)WriteRotation(transform,{next[3],next[4],next[5],next[6]});
@@ -678,6 +685,7 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
   lastPosePassMask|=passBit;
   const int sampleKey=(frame<<1)|int(postPass);
   const bool enabled=!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping;
+  bool completedClothJob=false;
   // Per-frame small package revision cache avoids repeated std::map<std::string> lookups when
   // dozens of author mods each drive 10-30 custom bones.
   struct PkgRevSlot { const std::string* pkg=nullptr; uint64_t rev=0; const EiemVariables* vals=nullptr; };
@@ -726,6 +734,16 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
           if(live.poseApplied)WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest);
           continue;
         }
+        const auto& rule=*live.pose;
+        using Phase=EiemControlProgram::BonePosePhase;
+        if(enabled){
+          if(rule.phase==Phase::PreCloth&&postPass)continue;
+          if(rule.phase==Phase::PostCloth&&!postPass)continue;
+          if(postPass&&(rule.phase==Phase::PostCloth||rule.phase==Phase::Both)&&!completedClothJob){
+            RuntimeGlobalCloth::CompleteMasterJob();
+            completedClothJob=true;
+          }
+        }
         auto& sample=*live.sample;
         if(sample.frame!=sampleKey){
           sample.frame=sampleKey;
@@ -737,7 +755,7 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
           WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest);
           continue;
         }
-        const auto& rule=*live.pose;
+        const bool forceWrite=postPass&&(rule.phase==Phase::PostCloth||rule.phase==Phase::Both);
         if(!rule.parameters.empty()){
           const EiemVariables* cachedVals=nullptr;
           const uint64_t pkgRev=lookupPkgRev(bone->package,cachedVals);
@@ -777,13 +795,18 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
         };
         if(rule.ReadsPosition())read(1,true,sample.position);
         if(rule.reads&0x70)read(4,false,sample.scale);
+        const bool condTrue=rule.condition->EvaluateSlots(live.inputs);
         if(rule.planeTrack){
           const auto rest=RestRotation(*bone);
-          const auto rotation=rule.condition->EvaluateSlots(live.inputs)?rule.planeTrack->Apply(
+          const auto rotation=condTrue?rule.planeTrack->Apply(
             sample.rotation,sample.position,rest,{bone->rest[0],bone->rest[1],bone->rest[2]},
             rule.influence->EvaluateSlots(live.inputs)):rest;
-          WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest,&rotation);
-        }else WritePose(*bone,target,rule.Evaluate(live.inputs));
+          WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest,&rotation,condTrue&&forceWrite);
+        }else if(!condTrue){
+          WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest,nullptr,false);
+        }else{
+          WritePose(*bone,target,rule.Evaluate(live.inputs),nullptr,forceWrite);
+        }
       }catch(const std::exception& error){
         try { if(RuntimeShapes::Alive(target))WritePose(*bone,target,EiemControlProgram::BonePoseRule::Rest); }catch(...){}
         bone->failed=true;
@@ -794,11 +817,23 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
   }
 }
 
+bool HasExplicitPostClothPoseBones() noexcept {
+  for (const auto& [id, bone] : poseBones) {
+    if (!bone || bone->failed || !bone->live || !bone->live->pose) continue;
+    const auto ph = bone->live->pose->phase;
+    if (ph == EiemControlProgram::BonePosePhase::PostCloth || ph == EiemControlProgram::BonePosePhase::Both) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
                         std::set<void*>& keyedSources,
                         std::vector<void*>* displayBoneCache = nullptr,
                         uint64_t* displayCacheRev = nullptr,
-                        const std::function<void(const std::function<void(void*)>&)>& forEachDisplaySource = nullptr) noexcept {
+                        const std::function<void(const std::function<void(void*)>&)>& forEachDisplaySource = nullptr,
+                        bool postClothPass = false) noexcept {
   if (drivenByTransform.empty() || !RuntimeShapes::managedAlive) return;
   try { BindMethods(); } catch (...) { return; }
 
@@ -871,6 +906,9 @@ void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
     try {
       auto& live = *bonePtr->live;
       const auto& rule = *live.pose;
+      using Phase = EiemControlProgram::BonePosePhase;
+      if (!postClothPass && rule.phase == Phase::PostCloth) continue;
+      if (postClothPass && rule.phase == Phase::PreCloth) continue;
       auto& inputs = live.inputs;
       if (!rule.parameters.empty()) {
         const uint64_t pkgRev = RuntimeControls::StateRevision(bonePtr->package);

@@ -97,7 +97,12 @@ do=
 - `skeleton` 填本 Mod 中的 Skeleton 节名，`path` 填导出的完整骨骼路径。源必须是同实例原生蒙皮引用的游戏骨骼，目标必须是该 Mod 新增且被网格骨骼层级引用的骨骼。每根目标骨由一条规则独占。动画、骨骼重定向与原生物理活动节点也不能同时写这根目标骨。
 - 读取 `source.angle` 或写入 `target.rotation_offset` 时，在对应的 Bone 节指定 `axis`。它是该骨骼**父骨局部坐标系**中的旋转轴，使用导出的 Unity 坐标，符号决定方向，轴会自动归一化。`source.angle` 是相对 Skeleton 绑定姿势的有符号扭转角，单位为度，范围约为 ±180°。
 - `do` 支持单行赋值和嵌套 `if / elseif / else / endif`。`script_version=2` 可用 `let` 复用中间结果，例如 `let lift = max(0, source.angle)`。表达式可以读取源骨与本 Mod 的参数，包括当前动画输出到参数的数值。`when` 为假时恢复绑定姿势。同一个输出以最后实际执行的赋值为准。每帧都以绑定姿势为基准计算。
-- 播放动画和修改参数使用事件动作。骨骼规则在原生 BeyondDynamicBone 更新前执行，普通帧出口为未进入该求解入口的实例补算。同一帧只执行一次。输入来自原生动画骨架。F10 可更新参数、轴或公式，路径变更会重新装配骨骼路由。F11 隐藏或实例解绑时恢复辅助骨。
+- 播放动画和修改参数使用事件动作。默认（`phase=auto`）在原生 BeyondDynamicBone / MagicaCloth 更新前执行，普通帧出口为未进入布料求解的实例补算。需要显式控制相对物理解算的写入时机时，可在规则节指定 `phase=`：
+  - `phase=auto`（默认）：由运行时按骨骼类型自动决定（普通骨骼物理前写入，不与布料结果竞争）。
+  - `phase=pre_cloth`（别名 `pre`）：仅在原生物理解算前写入，作为布料/物理求解器的输入姿态，解算后不回写。
+  - `phase=post_cloth`（别名 `post`）：仅在原生物理解算完成后写入（运行时自动先等待布料异步任务完成再强制写入 Transform，避免写回竞争），用于显式覆写物理最终姿态。
+  - `phase=both`：物理解算前写入一次，物理解算完成后再同步强制写入一次。
+- 输入来自原生动画骨架（`post_cloth` / `both` 在解算后读取并覆盖最终 Transform）。F10 可更新参数、轴、相位或公式，路径变更会重新装配骨骼路由。F11 隐藏或实例解绑时恢复辅助骨。
 
 | 输入或输出 | 含义 |
 | --- | --- |
@@ -189,6 +194,7 @@ do=solve chain_pose
 - **`[Collider*]`（INI 声明的通用锥形胶囊碰撞体）**：`bone_a` / `bone_b`（可选 `fallback_a` / `fallback_b`）指定任意两根骨骼，`extend_a/b` 沿轴向延伸，`radius_a/b` 指定两端半径，`scale_bias` 控制相对 `chain.scale_ref` 的缩放权重（`0` 为等比，`0.55` 为 `0.55+0.45*s`），`lever_slope` 限制链根进入胶囊时的杠杆推角，`outward_guard` 控制前向半球防反穿偏置，`group` 可自定义任意分组名供 `chain.colliders` 批量引用。
 - **`[ChainDriver*]`（INI 声明的通用双侧肢体驱动器）**：由 `frame_root`/`frame_left`/`frame_right`（及 `frame_down_left/right` 或 `frame_up_ref`、`frame_fwd_a/b`）构建参考系，`limb_left/right_a/b`（及可选 `secondary_*`）驱动骨骼链；支持 `gain_scale`、`max_angle_ratio`、`root_share`、`seam_height_range`、`seam_bridge_range`、`seam_child_split`、`directional_lift`、`ring_coupled`、`side_bias/slope`、`eligible_root_range`、`eligible_tip_max`、`eligible_span` 全部在 INI 调参。
 - **拓扑筛选与求解参数**：`chain.anchor_bones` / `chain.stop_ancestors` / `chain.allow_unanchored` 按骨架父子层级精确圈定生效子树；`chain.scale_ref` / `chain.scale_ref_fallback` 按两骨距离自动归一化体型缩放；`chain.cloth_only=true` 仅绑定原生布料链；`chain.split_radial_hubs` 自动拆分 360° 放射容器枢纽骨；所有全局规则自动避让皮肤 Mod 局部 `[Rule…]` 与自定义动画已 K 帧的骨骼。
+- **物理解算相位（`phase=`）**：所有 `target=game.character.bone_pose` 规则（单骨姿势、`solve chain_pose`、`pull`、`look_at`，含普通骨架与舞台 `DisplayPose` 双骨架）均支持可选字段 `phase=auto | pre_cloth (pre) | post_cloth (post) | both`（默认 `auto`）。`pre_cloth` 仅在布料求解前写入（与 `chain.post_cloth_clamp=true` 互斥）；`post_cloth` 在布料求解完成后先同步 `BeyondDynamicBone` / `MagicaCloth` 任务再强制覆写；`both` 前后各执行一次。
 
 ## 换装消融
 
@@ -592,7 +598,7 @@ label=害羞度（弹簧）
 
 ### 4. 3D 骨骼拉动、视线追踪与物理链吸引子
 
-三者均声明在 `target=game.character.bone_pose` 规则中（既可在 `type=logic` 包中用 `scope=global` 跨角色生效，也可在普通角色/服装 Mod 中直接用默认 `scope=mod` 自动限定到本 Mod 所属角色），采用无反馈累加姿态合成，支持**同一骨骼同时叠加 `do=pull` 与 `do=look_at`**（以及多条不同 `when=` 优先级的回退仲裁），并与原生动画、舞台动画、`[ClothProfile]` 附加物理及双后端布料（`BeyondBoneCloth` / `MagicaCloth`）无缝串联、松手平滑复原：
+三者均声明在 `target=game.character.bone_pose` 规则中（既可在 `type=logic` 包中用 `scope=global` 跨角色生效，也可在普通角色/服装 Mod 中直接用默认 `scope=mod` 自动限定到本 Mod 所属角色；均支持可选 `phase=auto | pre_cloth | post_cloth | both` 控制在物理解算前/后覆写），采用无反馈累加姿态合成，支持**同一骨骼同时叠加 `do=pull` 与 `do=look_at`**（以及多条不同 `when=` 优先级的回退仲裁），并与原生动画、舞台动画、`[ClothProfile]` 附加物理及双后端布料（`BeyondBoneCloth` / `MagicaCloth`）无缝串联、松手平滑复原：
 
 ```ini
 ; 1) 拖拽头部/肢体联动（可选 pull.chain_root 启用多骨骼链分布拉动，行内选项支持带空格的复合表达式）

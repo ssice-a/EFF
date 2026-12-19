@@ -133,6 +133,7 @@ struct Api {
   size_t npcGoRefAnimatorOff = SIZE_MAX;
   size_t npcGoRefGoOff = SIZE_MAX;
   void* npcAvatarGetModelGo = nullptr;
+  void* npcAvatarMeshConfigField = nullptr;
   void* npcAvatarForceSetLod = nullptr;
   void* npcAvatarGetRenderVisible = nullptr;
   void* npcAvatarStartNpc = nullptr;
@@ -141,6 +142,12 @@ struct Api {
   void* npcGetTempletPath = nullptr;
   void* npcGetMeshPath = nullptr;
   void* npcGetCpuAnimPath = nullptr;
+  void* npcShouldCreateByPostModel = nullptr;
+  void* npcMeshGetAllSlots = nullptr;
+  void* npcSlotListItemsField = nullptr;
+  void* npcSlotListSizeField = nullptr;
+  std::array<void*, 4> npcLodSubMeshes{};
+  void* npcSubMeshPathHashField = nullptr;
   Ref npcTempletSoType;
   Ref npcMeshSoType;
   Ref npcCpuAnimSoType;
@@ -280,7 +287,8 @@ void SafeDestroySpawnedObject(Ref& instance, bool retireRenderers, const char* t
 }
 
 void AdvanceAuthorBundles() noexcept;
-void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isStage) noexcept;
+void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isStage,
+                             const std::vector<uint64_t>& meshPathHashes = {}) noexcept;
 void ReleaseNpcModOverlay(void* rootGo, bool hadInstance) noexcept;
 void RestoreAndReleaseNpcModOverlay(void* rootGo) noexcept;
 void PumpNpcModOverlays() noexcept;
@@ -296,6 +304,7 @@ struct LiveWorldNpc {
   std::string shortCode;
   std::string templateId;
   std::string bodyType;
+  std::vector<uint64_t> npcMeshPathHashes;
 };
 std::map<void*, LiveWorldNpc> liveWorldNpcRoots;
 uint64_t worldNpcRevision = 0;
@@ -680,6 +689,7 @@ struct SpawnedGamePrefab {
   bool isNpcAvatar = false;
   std::string npcTemplateId;
   std::string npcTempletPath, npcMeshPath, npcCpuAnimPath;
+  std::vector<uint64_t> npcMeshPathHashes;
   FullResourceReload::Lease npcTempletLease, npcMeshLease, npcCpuAnimLease;
   Ref npcAssetLoader;
   bool loading = false;
@@ -748,6 +758,7 @@ struct SpawnedGamePrefab {
     npcTempletPath.clear();
     npcMeshPath.clear();
     npcCpuAnimPath.clear();
+    npcMeshPathHashes.clear();
     error.clear();
   }
   ~SpawnedGamePrefab() { Reset(); }
@@ -2080,6 +2091,43 @@ bool CheckGameResourceExists(const std::string& path) noexcept {
 } } // namespace Entry::RuntimeStage
 #include "eiem_entry_stage_catalog.h"
 namespace Entry { namespace RuntimeStage {
+std::vector<uint64_t> CollectNpcSubMeshPathHashes(void* meshSo) noexcept {
+  std::vector<uint64_t> out;
+  if (!Alive(meshSo) || !api.npcMeshGetAllSlots || !api.npcSlotListItemsField ||
+      !api.npcSlotListSizeField || !api.npcSubMeshPathHashField) {
+    return out;
+  }
+  try {
+    auto slotList = Ref::Make(Call(api.npcMeshGetAllSlots, meshSo), false);
+    if (!slotList.Get()) return out;
+    int32_t slotCount = 0;
+    il2cpp_field_get_value(slotList.Get(), api.npcSlotListSizeField, &slotCount);
+    if (slotCount <= 0) return out;
+    void* itemsArr = ReadFieldPtr(slotList.Get(), api.npcSlotListItemsField);
+    auto slotsVec = FullResourceReload::ReferenceArray(itemsArr);
+    const size_t nSlots = (std::min)(size_t(slotCount), slotsVec.size());
+    for (size_t si = 0; si < nSlots; ++si) {
+      void* lodAsset = slotsVec[si];
+      if (!lodAsset) continue;
+      for (void* subField : api.npcLodSubMeshes) {
+        if (!subField) continue;
+        void* subArr = ReadFieldPtr(lodAsset, subField);
+        if (!subArr) continue;
+        for (void* subInfo : FullResourceReload::ReferenceArray(subArr)) {
+          if (!subInfo) continue;
+          uint64_t h = 0;
+          il2cpp_field_get_value(subInfo, api.npcSubMeshPathHashField, &h);
+          if (h != 0) out.push_back(h);
+        }
+      }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+  } catch (...) {
+    out.clear();
+  }
+  return out;
+}
 bool BaseBlocked() noexcept {
   return !active.load(std::memory_order_relaxed) ||
          RuntimeControls::panel.modsHidden.load(std::memory_order_relaxed) ||
@@ -4042,9 +4090,26 @@ bool InspectAndRecordNpcAvatar(void* avatarObj, void* crowdComp, bool runModOver
     }
   }
 
+  // Match NPCAvatarManager.ShouldCreateByPostModel(templateType) when bound (falls back to
+  // ENPCTemplateType::Character == 2). PostModel NPCs instantiate a Prefab natively handled at
+  // load time by DemandNativeAssembly and never need runtime overlay.
+  bool isPostModelNpc = (tplType == 2);
+  if (api.npcShouldCreateByPostModel) {
+    try {
+      int32_t tv = int32_t(tplType);
+      void* pmArgs[] = {&tv};
+      isPostModelNpc = (Scalar<unsigned char>(api.npcShouldCreateByPostModel, nullptr, pmArgs) != 0);
+    } catch (...) {}
+  }
+  if (!stem.empty() && shortCode.empty()) shortCode = StripNpcPrefix(stem);
+  std::vector<uint64_t> npcMeshPathHashes;
+  if (!isPostModelNpc && api.npcAvatarMeshConfigField) {
+    void* meshSo = ReadFieldPtr(avatarObj, api.npcAvatarMeshConfigField);
+    if (Alive(meshSo)) npcMeshPathHashes = CollectNpcSubMeshPathHashes(meshSo);
+  }
+
   bool recorded = false;
   if (!stem.empty()) {
-    if (shortCode.empty()) shortCode = StripNpcPrefix(stem);
     const std::string bt = EiemCharacterMods::BodyType(cpuAnim);
     if (!bt.empty()) {
       RuntimeGameBones::RecordBodyType(stem, bt);
@@ -4062,6 +4127,7 @@ bool InspectAndRecordNpcAvatar(void* avatarObj, void* crowdComp, bool runModOver
                           curIt->second.stem != stem ||
                           curIt->second.shortCode != shortCode ||
                           curIt->second.templateId != templateId ||
+                          curIt->second.npcMeshPathHashes != npcMeshPathHashes ||
                           curIt->second.animator.Get() != bodyAnim ||
                           curIt->second.npcAvatar.Get() != avatarObj ||
                           curIt->second.npcCrowd.Get() != crowdComp);
@@ -4074,15 +4140,17 @@ bool InspectAndRecordNpcAvatar(void* avatarObj, void* crowdComp, bool runModOver
     rec.shortCode = shortCode;
     rec.templateId = templateId;
     rec.bodyType = bt;
+    rec.npcMeshPathHashes = npcMeshPathHashes;
     liveWorldNpcRoots[rootGo] = std::move(rec);
     if (changed) ++worldNpcRevision;
     recorded = true;
   }
 
-  // Strictly hit-only: scans SMR mesh names against active Format-3 target set (O(1) hash lookup),
-  // immediately skipping 99%+ of unmodded NPCs/pedestrians with zero allocations!
-  if (runModOverlay) {
-    ObserveNpcForModOverlay(rootGo, stem, false);
+  // Strictly logical-path-matched overlay for CreateNpcComponent NPCs (Common/VIP).
+  // Hits ONLY when a Format-3 Mod target's exact logical resource path matches one of the
+  // SubMeshInfo.meshPathHash entries directly loaded by this NPC's NPCAvatarMeshAssetsSO.
+  if (runModOverlay && !isPostModelNpc && !npcMeshPathHashes.empty()) {
+    ObserveNpcForModOverlay(rootGo, stem, false, npcMeshPathHashes);
   }
   return recorded;
 }
@@ -4335,6 +4403,8 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
           } else if (std::strcmp(fn, "avatarGoRef") == 0) {
             next.npcAvatarGoRefOff = il2cpp_field_get_offset(f);
             next.npcAvatarGoRefIsVal = fc && FullResourceReload::InheritsClass(fc, "System", "ValueType");
+          } else if (std::strcmp(fn, "avatarMeshConfig") == 0) {
+            next.npcAvatarMeshConfigField = f;
           }
         }
       }
@@ -4350,8 +4420,63 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
       }
       if (auto tSo = FindClass("Beyond.NPC.Avatar", "NPCAvatarTempletAssetsSO", assemblies, count))
         next.npcTempletSoType = makeType(tSo);
-      if (auto mSo = FindClass("Beyond.NPC.Avatar", "NPCAvatarMeshAssetsSO", assemblies, count))
+      if (auto mSo = FindClass("Beyond.NPC.Avatar", "NPCAvatarMeshAssetsSO", assemblies, count)) {
         next.npcMeshSoType = makeType(mSo);
+        void* mit = nullptr;
+        while (auto m = il2cpp_class_get_methods(mSo, &mit)) {
+          const char* mname = il2cpp_method_get_name(m);
+          uint32_t impl = 0;
+          if (!mname || std::strcmp(mname, "GetAllAvatarSlotMeshAssets") != 0 ||
+              il2cpp_method_get_param_count(m) != 0 ||
+              (il2cpp_method_get_flags(m, &impl) & 0x10) || !((MInfo*)m)->mp)
+            continue;
+          next.npcMeshGetAllSlots = m;
+          auto rt = il2cpp_method_get_return_type ? il2cpp_method_get_return_type(m) : nullptr;
+          auto rc = (rt && il2cpp_type_get_type(rt) == 0x15) ? il2cpp_class_from_type(rt) : nullptr;
+          if (rc) {
+            void* fit = nullptr;
+            while (auto f = il2cpp_class_get_fields(rc, &fit)) {
+              if (il2cpp_field_get_flags(f) & 0x10) continue;
+              const char* fn = il2cpp_field_get_name(f);
+              if (!fn) continue;
+              if (std::strcmp(fn, "_items") == 0) next.npcSlotListItemsField = f;
+              else if (std::strcmp(fn, "_size") == 0) next.npcSlotListSizeField = f;
+            }
+          }
+          break;
+        }
+      }
+      if (auto lodCls = FindClass("Beyond.NPC.Avatar", "NPCAvatarLodMeshAssets", assemblies, count)) {
+        if (!FullResourceReload::InheritsClass(lodCls, "System", "ValueType")) {
+          void* fit = nullptr;
+          while (auto f = il2cpp_class_get_fields(lodCls, &fit)) {
+            if (il2cpp_field_get_flags(f) & 0x10) continue;
+            const char* fn = il2cpp_field_get_name(f);
+            if (!fn) continue;
+            if (std::strcmp(fn, "partSubMeshsLOD0") == 0) next.npcLodSubMeshes[0] = f;
+            else if (std::strcmp(fn, "partSubMeshsLOD1") == 0) next.npcLodSubMeshes[1] = f;
+            else if (std::strcmp(fn, "partSubMeshsLOD2") == 0) next.npcLodSubMeshes[2] = f;
+            else if (std::strcmp(fn, "partSubMeshsLOD3") == 0) next.npcLodSubMeshes[3] = f;
+          }
+        }
+      }
+      if (auto subCls = FindClass("Beyond.NPC.Avatar", "SubMeshInfo", assemblies, count)) {
+        if (!FullResourceReload::InheritsClass(subCls, "System", "ValueType")) {
+          void* fit = nullptr;
+          while (auto f = il2cpp_class_get_fields(subCls, &fit)) {
+            if (il2cpp_field_get_flags(f) & 0x10) continue;
+            const char* fn = il2cpp_field_get_name(f);
+            if (!fn || std::strcmp(fn, "meshPathHash") != 0) continue;
+            auto ft = il2cpp_field_get_type(f);
+            auto fc = ft ? il2cpp_class_from_type(ft) : nullptr;
+            uint32_t align = 0;
+            if (fc && il2cpp_class_value_size(fc, &align) == sizeof(uint64_t)) {
+              next.npcSubMeshPathHashField = f;
+            }
+            break;
+          }
+        }
+      }
       if (auto aSo = FindClass("Beyond.NPC.Animation", "NPCCPUAnimationAssetsSO", assemblies, count))
         next.npcCpuAnimSoType = makeType(aSo);
       if (auto ldrCls = FindClass("Beyond.Resource", "SimpleAssetLoader", assemblies, count)) {
@@ -4400,12 +4525,21 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
         while (auto m = il2cpp_class_get_methods(npcMgr, &mit)) {
           const char* mname = il2cpp_method_get_name(m);
           uint32_t impl = 0;
-          if (!mname || std::strcmp(mname, "CreateNpcComponent") != 0 ||
-              il2cpp_method_get_param_count(m) != 11 ||
-              !(il2cpp_method_get_flags(m, &impl) & 0x10) || !((MInfo*)m)->mp)
+          if (!mname || !(il2cpp_method_get_flags(m, &impl) & 0x10) || !((MInfo*)m)->mp)
             continue;
-          next.npcCreateComponent = m;
-          break;
+          if (!next.npcCreateComponent && std::strcmp(mname, "CreateNpcComponent") == 0 &&
+              il2cpp_method_get_param_count(m) == 11) {
+            next.npcCreateComponent = m;
+          } else if (!next.npcShouldCreateByPostModel &&
+                     std::strcmp(mname, "ShouldCreateByPostModel") == 0 &&
+                     il2cpp_method_get_param_count(m) == 1) {
+            auto p0 = il2cpp_method_get_param(m, 0);
+            auto p0Cls = p0 ? il2cpp_class_from_type(p0) : nullptr;
+            uint32_t align = 0;
+            if (p0Cls && il2cpp_class_value_size(p0Cls, &align) == sizeof(int32_t)) {
+              next.npcShouldCreateByPostModel = m;
+            }
+          }
         }
       }
     } catch (...) {}

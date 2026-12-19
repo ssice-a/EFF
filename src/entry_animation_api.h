@@ -161,6 +161,8 @@ void RestoreStageOverride(Chain& chain) noexcept;
 StandInConfigResult ConfigureStandInCloth(void* owner, bool enableCloth = true, int32_t targetUpdateMode = 0) noexcept;
 int32_t UnscaledUpdateMode() noexcept;
 bool CanProject();
+void RecordMagicaManager(void* mgr) noexcept;
+void CompleteMagicaMasterJob() noexcept;
 }  // namespace GameAnimationCloth
 
 namespace GameFaceAnimation {

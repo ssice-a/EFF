@@ -838,6 +838,7 @@ struct SavedVanillaSmr {
 struct NpcModOverlayEntry {
   Ref root;
   std::string charId;
+  std::vector<uint64_t> npcMeshPathHashes;
   bool isStage = false;
   uint64_t generation = 0;
   bool modsHidden = false;
@@ -853,8 +854,6 @@ struct NpcModOverlayEntry {
 };
 
 std::map<void*, NpcModOverlayEntry> npcModOverlays;
-uint64_t npcTargetIndexGenSerial = ~uint64_t(0);
-std::unordered_set<std::string> npcAllDeclaredTargetMeshes;
 uint64_t lastNpcWorldRecheckGenSerial = ~uint64_t(0);
 bool npcHasUnappliedOverlays = false;
 uint64_t lastNpcPumpGenSerial = ~uint64_t(0);
@@ -862,24 +861,6 @@ uint64_t lastNpcPumpCtrlRev = ~uint64_t(0);
 uint64_t lastNpcPumpSceneRev = ~uint64_t(0);
 uint64_t lastNpcPumpWorldRev = ~uint64_t(0);
 bool lastNpcPumpModsHidden = false;
-
-void RefreshNpcDeclaredTargetIndex(
-    const std::shared_ptr<const DemandLoadingProbe::InstalledGeneration>& generation) noexcept {
-  const uint64_t serial = generation ? generation->serial : 0;
-  if (npcTargetIndexGenSerial == serial) return;
-  npcTargetIndexGenSerial = serial;
-  npcAllDeclaredTargetMeshes.clear();
-  if (!generation) return;
-  for (const auto& [modId, author] : generation->authors) {
-    if (!author) continue;
-    for (const auto& [ruleId, rule] : author->package.rules) {
-      for (const auto& [lodIdx, targetId] : rule.targets) {
-        const auto norm = EiemRigProfile::NormalizeKey(targetId.asset);
-        if (!norm.empty()) npcAllDeclaredTargetMeshes.insert(norm);
-      }
-    }
-  }
-}
 
 struct NpcModRuleMatch {
   std::string modId;
@@ -893,10 +874,20 @@ struct NpcModRuleMatch {
 
 std::vector<NpcModRuleMatch> BuildNpcModMatches(
     const std::set<std::string>& origMeshNames,
+    const std::set<EiemDirectory::Identity>& allowedLogicalTargets,
     const std::shared_ptr<const DemandLoadingProbe::InstalledGeneration>& generation,
     bool modsHidden) noexcept {
   std::vector<NpcModRuleMatch> out;
-  if (modsHidden || !generation || origMeshNames.empty()) return out;
+  if (modsHidden || !generation || origMeshNames.empty() || allowedLogicalTargets.empty()) return out;
+  std::set<std::pair<std::string, std::string>> allowedNorm;
+  for (const auto& id : allowedLogicalTargets) {
+    const std::string normPath = FullResourceReload::NormalizeAssetPath(id.path);
+    const std::string normAsset = EiemRigProfile::NormalizeKey(id.asset);
+    if (!normPath.empty() && !normAsset.empty()) {
+      allowedNorm.emplace(normPath, normAsset);
+    }
+  }
+  if (allowedNorm.empty()) return out;
   std::set<std::string> baseClaimed;
   for (const auto& [modId, author] : generation->authors) {
     if (!author || !author->catalog) continue;
@@ -905,8 +896,11 @@ std::vector<NpcModRuleMatch> BuildNpcModMatches(
       continue;
     for (const auto& [ruleId, rule] : author->package.rules) {
       for (const auto& [lodIdx, targetId] : rule.targets) {
+        const std::string normPath = FullResourceReload::NormalizeAssetPath(targetId.path);
         const std::string normAsset = EiemRigProfile::NormalizeKey(targetId.asset);
-        if (normAsset.empty() || !origMeshNames.count(normAsset)) continue;
+        if (normPath.empty() || normAsset.empty() || !origMeshNames.count(normAsset) ||
+            !allowedNorm.count({normPath, normAsset}))
+          continue;
         if (!EiemCharacterMods::AllowsTarget(generation->appearance, targetId, author->package, rule)) continue;
         if (rule.skip) {
           if (!EiemCharacterMods::AllowsBase(generation->appearance, targetId, modId) ||
@@ -943,7 +937,11 @@ bool DidNpcModOverlayChange(
     const std::shared_ptr<const DemandLoadingProbe::InstalledGeneration>& generation,
     bool curModsHidden) noexcept {
   if (!entry.prepared) return false;
-  auto matches = BuildNpcModMatches(entry.origMeshNames, generation, curModsHidden);
+  std::set<EiemDirectory::Identity> allowedTargets;
+  if (!entry.npcMeshPathHashes.empty()) {
+    DemandLoadingProbe::ResolveTargetsForLogicalPathHashes(entry.npcMeshPathHashes, allowedTargets);
+  }
+  auto matches = BuildNpcModMatches(entry.origMeshNames, allowedTargets, generation, curModsHidden);
   if (entry.hadActiveMods != !matches.empty()) return true;
   if (!entry.hadActiveMods && matches.empty()) return false;
   if (matches.size() != entry.plans.size()) return true;
@@ -951,6 +949,7 @@ bool DidNpcModOverlayChange(
     const auto& m = matches[i];
     const auto& p = entry.plans[i];
     if (m.modId != p.modId || m.ruleId != p.ruleId ||
+        FullResourceReload::NormalizeAssetPath(m.target.path) != FullResourceReload::NormalizeAssetPath(p.target.path) ||
         EiemRigProfile::NormalizeKey(m.target.asset) != EiemRigProfile::NormalizeKey(p.target.asset) ||
         m.skip != p.skip || m.partIds.size() != p.parts.size()) {
       return true;
@@ -1012,11 +1011,241 @@ bool HasNpcModOverlay(void* rootGo) noexcept {
   return false;
 }
 
+// Recognizes EFF DemandNativeAssembly provenance markers on Mesh names,
+// Renderer GameObject names, and AddPartAnchor direct child GameObjects.
+// Supports static (uncontrolled) parts, dynamic/shape parts, MaterialSwitch
+// (__EFF_SWITCH[_<scope>] / __EFF_OUTGOING), LazyMaterial (__EFF_LAZY[_<scope>]),
+// and distinguishes animation-only anchors (which do not replace meshes).
+struct ParsedEffMarker {
+  bool isNativeMarker = false;
+  bool isAnimationAnchor = false;
+  std::string normTargetAsset;
+};
+
+ParsedEffMarker ParseEffNativeMarker(const std::string& rawMarker) noexcept {
+  ParsedEffMarker res;
+  if (rawMarker.empty()) return res;
+
+  std::string marker = rawMarker;
+  for (;;) {
+    constexpr std::string_view kInst = " (Instance)";
+    constexpr std::string_view kClone = " (Clone)";
+    if (marker.size() > kInst.size() &&
+        marker.compare(marker.size() - kInst.size(), kInst.size(), kInst) == 0) {
+      marker.resize(marker.size() - kInst.size());
+    } else if (marker.size() > kClone.size() &&
+               marker.compare(marker.size() - kClone.size(), kClone.size(), kClone) == 0) {
+      marker.resize(marker.size() - kClone.size());
+    } else {
+      break;
+    }
+  }
+  if (marker.empty()) return res;
+
+  bool hadOutgoing = false;
+  if (EiemMaterialSwitch::OutgoingMarker(marker)) {
+    hadOutgoing = true;
+    res.isNativeMarker = true;
+    marker.resize(marker.size() - EiemMaterialSwitch::outgoingSuffix.size());
+  }
+
+  if (const auto* spec = RuntimeControls::FindPartSpec(marker)) {
+    res.isNativeMarker = true;
+    res.isAnimationAnchor = !hadOutgoing && spec->animationAnchor;
+    res.normTargetAsset = EiemRigProfile::NormalizeKey(spec->target.asset);
+    return res;
+  }
+
+  std::string base = marker;
+  bool hadSwitchOrLazy = false;
+  size_t baseSize = base.size();
+  uint64_t lazyScope = 0;
+  if (EiemMaterialSwitch::HasLazyMarker(base, baseSize, lazyScope)) {
+    hadSwitchOrLazy = true;
+    base.resize(baseSize);
+  } else {
+    baseSize = base.size();
+    if (EiemMaterialSwitch::MarkerScope(base, baseSize) != 0) {
+      hadSwitchOrLazy = true;
+      base.resize(baseSize);
+    }
+    constexpr std::string_view kSwitch = "__EFF_SWITCH";
+    if (base.size() >= kSwitch.size() &&
+        base.compare(base.size() - kSwitch.size(), kSwitch.size(), kSwitch) == 0) {
+      hadSwitchOrLazy = true;
+      base.resize(base.size() - kSwitch.size());
+    }
+  }
+
+  if (hadSwitchOrLazy) {
+    if (const auto* spec = RuntimeControls::FindPartSpec(base)) {
+      res.isNativeMarker = true;
+      res.isAnimationAnchor = !hadOutgoing && spec->animationAnchor;
+      res.normTargetAsset = EiemRigProfile::NormalizeKey(spec->target.asset);
+      return res;
+    }
+    res.isNativeMarker = true;
+  }
+
+  for (std::string_view tag : {std::string_view{"__EFF_PART_"}, std::string_view{"__EFF_SHAPE_"}}) {
+    const size_t pos = base.rfind(tag);
+    if (pos != std::string::npos && pos + tag.size() < base.size()) {
+      res.isNativeMarker = true;
+      res.normTargetAsset = EiemRigProfile::NormalizeKey(base.substr(0, pos));
+      return res;
+    }
+  }
+  return res;
+}
+
+struct NpcSmrCandidate {
+  void* smr = nullptr;
+  void* mesh = nullptr;
+  void* smrTr = nullptr;
+  void* parentTr = nullptr;
+  std::string normMeshName;
+};
+
+struct NpcNativeCoverage {
+  std::vector<NpcSmrCandidate> vanillaCandidates;
+  std::unordered_set<void*> nativeSmrs;
+  std::set<std::string> nativeTargets;
+};
+
+// Classifies every SkinnedMeshRenderer under rootGo as either already covered by
+// native DemandNativeAssembly (primary in-place SMR via AddPartAnchor child, appended
+// sibling SMR via Mesh.name/GameObject.name, outgoing MaterialSwitch SMR, or detached
+// sibling fallback) OR an uncovered vanilla SMR eligible for runtime NPC Mod Overlay.
+NpcNativeCoverage ClassifyNpcNativeCoverage(void* rootGo) noexcept {
+  NpcNativeCoverage out;
+  if (!Alive(rootGo) || !FullResourceReload::api.components ||
+      !RuntimeGameBones::api.skinType.Get() || !RuntimeShapes::api.name) {
+    return out;
+  }
+
+  std::vector<NpcSmrCandidate> pending;
+  std::set<std::pair<std::string, void*>> nativeTargetParents;
+
+  auto recordNative = [&](void* smr, void* parentTr, const std::string& normTarget) {
+    out.nativeSmrs.insert(smr);
+    if (!normTarget.empty()) {
+      out.nativeTargets.insert(normTarget);
+      if (parentTr) nativeTargetParents.emplace(normTarget, parentTr);
+    }
+  };
+
+  try {
+    unsigned char inactive = 1;
+    void* compArgs[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
+    auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, compArgs), false);
+    for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
+      if (!Alive(smr)) continue;
+      void* mesh = RuntimeShapes::SourceMesh(smr);
+      const std::string rawMeshName = Alive(mesh) ? String(Call(RuntimeShapes::api.name, mesh)) : std::string{};
+      const std::string normRawMeshName = EiemRigProfile::NormalizeKey(rawMeshName);
+      void* smrTr = RuntimeGameBones::api.componentTransform ? Call(RuntimeGameBones::api.componentTransform, smr) : nullptr;
+      void* parentTr = (Alive(smrTr) && FullResourceReload::api.parent) ? Call(FullResourceReload::api.parent, smrTr) : nullptr;
+
+      // 1) Mesh.name check (appended/split/additive sibling SMRs whose Mesh carries __EFF_PART_/__EFF_SHAPE_).
+      if (!rawMeshName.empty()) {
+        const auto parsed = ParseEffNativeMarker(rawMeshName);
+        if (parsed.isNativeMarker && !parsed.isAnimationAnchor) {
+          recordNative(smr, parentTr, parsed.normTargetAsset);
+          continue;
+        }
+      }
+
+      // 2) GameObject.name check (appended/outgoing sibling SMRs tagged with __EFF_RENDERER_PART__<marker>).
+      void* go = FullResourceReload::api.componentGo ? Call(FullResourceReload::api.componentGo, smr) : nullptr;
+      if (Alive(go)) {
+        const std::string goMarker = EiemDirectory::RendererPartMarker(String(Call(RuntimeShapes::api.name, go)));
+        if (!goMarker.empty()) {
+          const auto parsed = ParseEffNativeMarker(goMarker);
+          if (parsed.isNativeMarker && !parsed.isAnimationAnchor) {
+            recordNative(smr, parentTr, parsed.normTargetAsset);
+            continue;
+          }
+        }
+      }
+
+      // 3) Direct child AddPartAnchor / appended-child check (primary in-place native replacements
+      //    preserve original Mesh.name and GameObject.name and carry identity on a direct child).
+      //    Require target match when known so an unrelated nested SMR cannot falsely claim a parent SMR.
+      bool matchedByAnchorChild = false;
+      if (Alive(smrTr) && FullResourceReload::api.childCount && FullResourceReload::api.getChild) {
+        const int childCount = Scalar<int>(FullResourceReload::api.childCount, smrTr);
+        for (int ci = 0; ci < childCount; ++ci) {
+          void* cArgs[] = {&ci};
+          void* childTr = Call(FullResourceReload::api.getChild, smrTr, cArgs);
+          if (!Alive(childTr)) continue;
+          const std::string childMarker = EiemDirectory::RendererPartMarker(String(Call(RuntimeShapes::api.name, childTr)));
+          if (childMarker.empty()) continue;
+          const auto parsed = ParseEffNativeMarker(childMarker);
+          if (!parsed.isNativeMarker || parsed.isAnimationAnchor) continue;
+          if (!parsed.normTargetAsset.empty() && !normRawMeshName.empty() &&
+              parsed.normTargetAsset != normRawMeshName) {
+            continue;
+          }
+          const std::string target = !parsed.normTargetAsset.empty() ? parsed.normTargetAsset : normRawMeshName;
+          recordNative(smr, parentTr, target);
+          matchedByAnchorChild = true;
+          break;
+        }
+      }
+      if (matchedByAnchorChild) continue;
+
+      if (!Alive(mesh) || normRawMeshName.empty()) continue;
+      pending.push_back({smr, mesh, smrTr, parentTr, normRawMeshName});
+    }
+  } catch (...) {}
+
+  // Pass 2: Fallback for reparented primary native SMRs whose AddPartAnchor child was stripped
+  // while sibling SMRs for the same target still exist on this rootGo.
+  if (out.nativeTargets.empty()) {
+    out.vanillaCandidates = std::move(pending);
+    return out;
+  }
+
+  for (auto& cand : pending) {
+    bool isDetachedNative = false;
+    if (out.nativeTargets.count(cand.normMeshName)) {
+      if ((cand.smrTr && nativeTargetParents.count({cand.normMeshName, cand.smrTr})) ||
+          (cand.parentTr && nativeTargetParents.count({cand.normMeshName, cand.parentTr}))) {
+        isDetachedNative = true;
+      } else if (RuntimeShapes::api.vertexCount && Alive(cand.mesh)) {
+        try {
+          const int vc = Scalar<int>(RuntimeShapes::api.vertexCount, cand.mesh);
+          if (vc > 0) {
+            for (const auto& [mKey, spec] : RuntimeControls::specs) {
+              if (spec.additive || spec.animationAnchor || spec.vertices == 0) continue;
+              if (int(spec.vertices) == vc &&
+                  EiemRigProfile::NormalizeKey(spec.target.asset) == cand.normMeshName) {
+                isDetachedNative = true;
+                break;
+              }
+            }
+          }
+        } catch (...) {}
+      }
+    }
+    if (isDetachedNative) {
+      out.nativeSmrs.insert(cand.smr);
+    } else {
+      out.vanillaCandidates.push_back(std::move(cand));
+    }
+  }
+  return out;
+}
+
 // Safely releases any active Stage Replace DisplayPose AND retires RuntimeShapes /
 // RendererCompositor / RuntimeCharacterSurface bindings on rootGo BEFORE NpcModOverlay
 // mutates origSmr meshes/bones/materials or destroys createdSiblings!
 // Fixes P0-6 (DisplayPose skinning explosion/crash on F10/F11) and P1-5 (externalMaterialOverride lockout).
-void ReleaseStageDisplayAndSurfaceForOverlay(void* rootGo) noexcept {
+// Optional onlySmrs/skipSmrs filters keep natively-assembled SMRs untouched on mixed NPCs.
+void ReleaseStageDisplayAndSurfaceForOverlay(
+    void* rootGo,
+    const std::unordered_set<void*>* onlySmrs = nullptr,
+    const std::unordered_set<void*>* skipSmrs = nullptr) noexcept {
   if (!rootGo) return;
   for (auto& [k, primary] : slots) {
     ForEachSlotInstance(primary, [&](SlotInstance& inst) {
@@ -1027,6 +1256,15 @@ void ReleaseStageDisplayAndSurfaceForOverlay(void* rootGo) noexcept {
   }
   if (!RuntimeShapes::managedAlive || !Alive(rootGo)) return;
   try { RuntimeCharacterSurface::OwnerReleasing(rootGo); } catch (...) {}
+  if (onlySmrs) {
+    for (void* smr : *onlySmrs) {
+      if (!Alive(smr)) continue;
+      if (skipSmrs && skipSmrs->count(smr)) continue;
+      try { RuntimeShapes::RetireRenderer(smr, false); } catch (...) {}
+      try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
+    }
+    return;
+  }
   if (FullResourceReload::api.components && RuntimeGameBones::api.skinType.Get()) {
     try {
       unsigned char inactive = 1;
@@ -1034,6 +1272,7 @@ void ReleaseStageDisplayAndSurfaceForOverlay(void* rootGo) noexcept {
       auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, compArgs), false);
       for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
         if (!Alive(smr)) continue;
+        if (skipSmrs && skipSmrs->count(smr)) continue;
         try { RuntimeShapes::RetireRenderer(smr, false); } catch (...) {}
         try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
       }
@@ -1045,7 +1284,27 @@ void RestoreNpcModOverlayEntry(NpcModOverlayEntry& entry) noexcept {
   void* rootGo = entry.root.Get();
   const bool rootAlive = RuntimeShapes::managedAlive && Alive(rootGo);
   if (rootAlive) {
-    ReleaseStageDisplayAndSurfaceForOverlay(rootGo);
+    std::unordered_set<void*> overlaySmrs;
+    for (const auto& [smrPtr, sv] : entry.savedSmrs) {
+      if (void* s = sv.smr.Get(); Alive(s)) overlaySmrs.insert(s);
+    }
+    if (FullResourceReload::api.components && RuntimeGameBones::api.skinType.Get()) {
+      unsigned char inactive = 1;
+      void* compArgs[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
+      for (auto& sibRef : entry.createdSiblings) {
+        if (void* sibGo = sibRef.Get(); Alive(sibGo)) {
+          try {
+            auto arr = Ref::Make(Call(FullResourceReload::api.components, sibGo, compArgs), false);
+            for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
+              if (Alive(smr)) overlaySmrs.insert(smr);
+            }
+          } catch (...) {}
+        }
+      }
+    }
+    if (!overlaySmrs.empty()) {
+      ReleaseStageDisplayAndSurfaceForOverlay(rootGo, &overlaySmrs, nullptr);
+    }
     for (auto& sibRef : entry.createdSiblings) {
       if (void* sibGo = sibRef.Get(); Alive(sibGo)) {
         // Detach before deferred end-of-frame Destroy so RuntimeShapes::RegisterModel(rootGo)
@@ -1131,7 +1390,11 @@ void PrepareNpcModOverlayEntry(
   entry.hadActiveMods = false;
   RetireNpcOverlayPlans(entry, Alive(rootGo));
 
-  auto matches = BuildNpcModMatches(entry.origMeshNames, generation, entry.modsHidden);
+  std::set<EiemDirectory::Identity> allowedTargets;
+  if (!entry.npcMeshPathHashes.empty()) {
+    DemandLoadingProbe::ResolveTargetsForLogicalPathHashes(entry.npcMeshPathHashes, allowedTargets);
+  }
+  auto matches = BuildNpcModMatches(entry.origMeshNames, allowedTargets, generation, entry.modsHidden);
   if (matches.empty()) {
     entry.applied = true;
     if (Alive(rootGo)) {
@@ -1307,23 +1570,40 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
   }
 
   try {
-    // Release any live Stage Replace DisplayPose & retire surface/compositor layers BEFORE
-    // reading vanilla materials or mutating origSmr meshes/bones/materials!
-    ReleaseStageDisplayAndSurfaceForOverlay(rootGo);
-    void* rootTr = FullResourceReload::api.goTransform ? Call(FullResourceReload::api.goTransform, rootGo) : nullptr;
+    // Classify native vs uncovered vanilla SMRs BEFORE retiring renderers or mutating anything,
+    // so natively-assembled cutscene/NPC meshes (including single-part AddPartAnchor replacements
+    // and MaterialSwitch/LazyMaterial renderers) are never overlaid or retired.
+    const auto coverage = ClassifyNpcNativeCoverage(rootGo);
     std::map<std::string, std::vector<void*>> smrsByMesh;
-    {
-      unsigned char inactive = 1;
-      void* compArgs[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
-      auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, compArgs), false);
-      for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
-        if (!Alive(smr)) continue;
-        void* mesh = RuntimeShapes::SourceMesh(smr);
-        if (!Alive(mesh) || !RuntimeShapes::api.name) continue;
-        const auto norm = EiemRigProfile::NormalizeKey(String(Call(RuntimeShapes::api.name, mesh)));
-        if (!norm.empty()) smrsByMesh[norm].push_back(smr);
+    for (const auto& cand : coverage.vanillaCandidates) {
+      if (Alive(cand.smr) && !cand.normMeshName.empty()) {
+        smrsByMesh[cand.normMeshName].push_back(cand.smr);
       }
     }
+    bool anyMatchingTarget = false;
+    for (const auto& plan : entry.plans) {
+      const auto normTarget = EiemRigProfile::NormalizeKey(plan.target.asset);
+      auto tIt = smrsByMesh.find(normTarget);
+      if (tIt != smrsByMesh.end() && !tIt->second.empty()) {
+        anyMatchingTarget = true;
+        break;
+      }
+    }
+    if (!anyMatchingTarget) {
+      entry.applied = true;
+      if (!coverage.nativeSmrs.empty()) {
+        try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
+      }
+      Log("[NPC-MOD-OVERLAY-SKIP-NATIVE] scope=%s char=%s nativeSmrs=%zu",
+          entry.isStage ? "stage" : "world", entry.charId.empty() ? "-" : entry.charId.c_str(),
+          coverage.nativeSmrs.size());
+      return;
+    }
+
+    // Release any live Stage Replace DisplayPose & retire surface/compositor layers ONLY on
+    // non-native renderers BEFORE reading vanilla materials or mutating origSmr meshes/bones!
+    ReleaseStageDisplayAndSurfaceForOverlay(rootGo, nullptr, &coverage.nativeSmrs);
+    void* rootTr = FullResourceReload::api.goTransform ? Call(FullResourceReload::api.goTransform, rootGo) : nullptr;
 
     // Ensure open-world NPCs hit by a Format-3 NPC Mod have deoptimized bone transforms
     // before CollectBoneIndex maps custom mesh bone palettes!
@@ -1674,38 +1954,85 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
   }
 }
 
-void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isStage) noexcept {
+void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isStage,
+                             const std::vector<uint64_t>& meshPathHashes) noexcept {
   if (!Alive(rootGo) || !FullResourceReload::api.components || !RuntimeGameBones::api.skinType.Get() ||
       !RuntimeShapes::api.name) {
     return;
   }
-  auto generation = DemandLoadingProbe::CurrentInstalledGeneration();
-  RefreshNpcDeclaredTargetIndex(generation);
-  if (npcAllDeclaredTargetMeshes.empty()) {
+  if (auto existing = npcModOverlays.find(rootGo);
+      existing != npcModOverlays.end() && existing->second.root.Get() == rootGo && !existing->second.origMeshNames.empty()) {
+    return;
+  }
+  if (meshPathHashes.empty()) {
     if (isStage) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
     }
     return;
   }
+  auto generation = DemandLoadingProbe::CurrentInstalledGeneration();
+  if (!generation || generation->authors.empty()) {
+    if (isStage) {
+      try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
+    }
+    return;
+  }
+  // Strict logical-path matching: match Format-3 Mod targets whose exact RuntimeManifest
+  // AssetData.pathHashHead (or bundle-hinted bundle) matches one of this NPC's SubMeshInfo.meshPathHash
+  // entries directly loaded by CreateSMSGO. Non-overlapping logical paths never match by mesh name alone.
+  std::set<EiemDirectory::Identity> allowedTargets;
+  const bool depResolved =
+      DemandLoadingProbe::ResolveTargetsForLogicalPathHashes(meshPathHashes, allowedTargets);
+  if (!depResolved || allowedTargets.empty()) {
+    if (isStage) {
+      try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
+    }
+    return;
+  }
+  std::unordered_set<std::string> allowedAssets;
+  for (const auto& id : allowedTargets) {
+    const std::string norm = EiemRigProfile::NormalizeKey(id.asset);
+    if (!norm.empty()) allowedAssets.insert(norm);
+  }
+  if (allowedAssets.empty()) {
+    if (isStage) {
+      try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
+    }
+    return;
+  }
+
+  const auto coverage = ClassifyNpcNativeCoverage(rootGo);
   std::set<std::string> origMeshNames;
   bool anyHit = false;
-  try {
-    unsigned char inactive = 1;
-    void* compArgs[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
-    auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, compArgs), false);
-    for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
-      if (!Alive(smr)) continue;
-      void* mesh = RuntimeShapes::SourceMesh(smr);
-      if (!Alive(mesh)) continue;
-      const auto norm = EiemRigProfile::NormalizeKey(String(Call(RuntimeShapes::api.name, mesh)));
-      if (norm.empty()) continue;
-      if (npcAllDeclaredTargetMeshes.count(norm)) anyHit = true;
-      origMeshNames.insert(norm);
+  size_t uncoveredMatches = 0;
+  size_t nativeSkipped = 0;
+  for (const auto& cand : coverage.vanillaCandidates) {
+    if (allowedAssets.count(cand.normMeshName)) {
+      if (!coverage.nativeSmrs.empty() && !RuntimeShapes::ActualEnabled(cand.smr)) {
+        // DemandNativeAssembly implements pure rule.skip via m_Enabled=0 with no AddPartAnchor.
+        // If this root already carries native EFF SMRs and every rule for this disabled SMR is
+        // a pure skip, do not spawn a redundant overlay entry.
+        const auto skipCheck = BuildNpcModMatches({cand.normMeshName}, allowedTargets, generation, false);
+        if (!skipCheck.empty() &&
+            std::all_of(skipCheck.begin(), skipCheck.end(), [](const NpcModRuleMatch& m) { return m.skip; })) {
+          ++nativeSkipped;
+          continue;
+        }
+      }
+      anyHit = true;
+      ++uncoveredMatches;
     }
-  } catch (...) {}
+    origMeshNames.insert(cand.normMeshName);
+  }
+
+  if (!coverage.nativeSmrs.empty()) {
+    Log("[NPC-MOD-OVERLAY-NATIVE] scope=%s char=%s nativeSmrs=%zu nativeSkipped=%zu uncoveredMatches=%zu",
+        isStage ? "stage" : "world", charId.empty() ? "-" : charId.c_str(),
+        coverage.nativeSmrs.size(), nativeSkipped, uncoveredMatches);
+  }
 
   if (!anyHit) {
-    if (isStage) {
+    if (isStage || !coverage.nativeSmrs.empty()) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
     }
     return;
@@ -1717,6 +2044,7 @@ void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isSta
   entry = NpcModOverlayEntry{};
   entry.root = Ref::Make(rootGo, true);
   entry.charId = charId;
+  entry.npcMeshPathHashes = meshPathHashes;
   entry.isStage = isStage;
   entry.origMeshNames = std::move(origMeshNames);
   PrepareNpcModOverlayEntry(entry, generation);
@@ -1753,6 +2081,7 @@ void PumpNpcModOverlays() noexcept {
   const bool genChanged = (lastNpcWorldRecheckGenSerial != curSerial);
   const bool sceneChanged = (lastNpcPumpSceneRev != curSceneRev);
   const bool worldRevChanged = (lastNpcPumpWorldRev != curWorldRev);
+  const bool modsUnhidden = (lastNpcPumpModsHidden && !curModsHidden);
   const bool overlayEvent = genChanged || sceneChanged || worldRevChanged ||
                             (lastNpcPumpGenSerial != curSerial) ||
                             (lastNpcPumpCtrlRev != curCtrlRev) ||
@@ -1775,7 +2104,7 @@ void PumpNpcModOverlays() noexcept {
 
   // On F10 hot-add of a new NPC Mod, new open-world NPC discovery (liveHelperModels), or scene
   // transition cleanup, re-check live open-world & Stage NPCs once.
-  if (genChanged || sceneChanged || worldRevChanged) {
+  if (genChanged || sceneChanged || worldRevChanged || modsUnhidden) {
     lastNpcWorldRecheckGenSerial = curSerial;
     if (!liveWorldNpcRoots.empty()) {
       for (auto it = liveWorldNpcRoots.begin(); it != liveWorldNpcRoots.end();) {
@@ -1783,19 +2112,20 @@ void PumpNpcModOverlays() noexcept {
         if (!Alive(r)) {
           it = liveWorldNpcRoots.erase(it);
         } else {
-          if ((genChanged || worldRevChanged) && !npcModOverlays.count(r))
-            ObserveNpcForModOverlay(r, it->second.stem, false);
+          if ((genChanged || worldRevChanged || modsUnhidden) && !npcModOverlays.count(r) &&
+              !it->second.npcMeshPathHashes.empty())
+            ObserveNpcForModOverlay(r, it->second.stem, false, it->second.npcMeshPathHashes);
           ++it;
         }
       }
     }
-    if (genChanged) {
+    if (genChanged || modsUnhidden) {
       for (auto& [k, primary] : slots) {
         ForEachSlotInstance(primary, [&](SlotInstance& inst) {
           if (!inst.isSpawned || !inst.gameSpawn || !inst.gameSpawn->isNpcAvatar) return;
           void* r = inst.root.Get();
-          if (Alive(r) && !npcModOverlays.count(r)) {
-            ObserveNpcForModOverlay(r, inst.gameSpawn->charId, true);
+          if (Alive(r) && !npcModOverlays.count(r) && !inst.gameSpawn->npcMeshPathHashes.empty()) {
+            ObserveNpcForModOverlay(r, inst.gameSpawn->charId, true, inst.gameSpawn->npcMeshPathHashes);
           }
         });
       }
@@ -1892,7 +2222,7 @@ void EnsureGameStandInSpawned(const Package& pkg,
     RuntimeGlobalBonePoses::NotifySpawnedRoot(rootGo, charId, &preScanned, &inst.restPosesByTransform);
     if (isNpcAvatar) {
       sp.generation = curSerial;
-      ObserveNpcForModOverlay(rootGo, charId, true);
+      ObserveNpcForModOverlay(rootGo, charId, true, sp.npcMeshPathHashes);
     }
     ++spawnRevision;
     Log("[%s] mod=%s slot=%s char=%s bodyType=%s path=%s bones=%zu height=%.3f animEnabled=%d hadCtrl=%d collidersOff=%zu solversOff=%zu clothTotal=%zu clothVanilla=%zu modeFixed=%zu cullFixed=%zu lodFixed=%zu rebuilt=%zu running=%zu",
@@ -1996,6 +2326,7 @@ void EnsureGameStandInSpawned(const Package& pkg,
           };
           Call(api.npcCreateComponent, nullptr, createArgs);
         }
+        sp.npcMeshPathHashes = CollectNpcSubMeshPathHashes(meshSO.Get());
         finalizeStandIn(sp, rootPair.first.Get(), "STAGE-NPC-SPAWN", sp.npcTemplateId, true);
       } catch (const std::exception& error) {
         const std::string errText = error.what();

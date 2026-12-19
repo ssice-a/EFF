@@ -1,3 +1,18 @@
+# EFF v2.0.36
+
+- **Custom `BeyondBoneCloth` (`type=physics`) World & `UIModels` Follow-Up Fix ([#29](https://github.com/ssice-a/EFF/issues/29))**:
+  - Stops stripping `FIXED` root bone writeback flags (`Flag_WorldRotWrite | Flag_Restore`) on standalone `type=physics` authored `BeyondBoneCloth` chains inside `MaintainAuthoredPhysics`, fixing world-space stuttering, stiffness, and twitching on weighted custom chains with `rootRotation > 0` while preserving selective `SyncDownstreamFixedRoots` strictly for chains rooted under EFF `GlobalCloth`.
+  - Switches already-running `BeyondBoneCloth` teams (`UIModels` `preview-to-unscaled`, Stage stand-ins) in-place via `SetParameterChange()` without calling `Disable`/`EndUse`/`BuildAndRun()` (which always returns `false` once `State_Build` is set), and inspects both raw `SerializeData.updateMode` and effective `ClothProcess.GetClothUpdateMode()` so `AnimatorLinkage (10)` is never masked as `Normal (0)`.
+  - Raises conservative teleport reset floor thresholds (`teleportDistance >= 3.0m`, `teleportRotation >= 180°`) when upgrading `teleportMode=0` donor templates so sprints, dashes, and fast turns never trigger false cloth resets.
+- **NPC Overlay Per-SMR Native Coverage & Exact Logical-Path Matching ([#30](https://github.com/ssice-a/EFF/issues/30))**:
+  - Adds `ParseEffNativeMarker` and `ClassifyNpcNativeCoverage` so `NpcModOverlay` recognizes and skips all `DemandNativeAssembly`-assembled SMRs (static `__EFF_PART_`, dynamic `__EFF_SHAPE_`, `MaterialSwitch` `__EFF_SWITCH`/`__EFF_OUTGOING`, `LazyMaterial` `__EFF_LAZY`, primary in-place SMRs via direct `AddPartAnchor` child, and detached sibling fallback) and scopes retire/restore strictly to overlay-owned SMRs (`onlySmrs` / `skipSmrs`), fixing duplicate mesh replacement and opaque hair/clothing alpha masks in story scenes.
+  - Matches `CreateNpcComponent` (`Common`/`VIP`) NPCs strictly by exact logical asset path: extracts `SubMeshInfo.meshPathHash` directly from `NPCAvatarMeshAssetsSO.GetAllAvatarSlotMeshAssets()` (`partSubMeshsLOD0..3`) and matches against `RuntimeManifestBinary` `AssetData.pathHashHead` (`ResolveTargetsForLogicalPathHashes`, with cached lookup fallback for bundle-hinted targets) while calling `NPCAvatarManager.ShouldCreateByPostModel(templateType)` to keep PostModel prefab NPCs on load-time native assembly.
+- **Configurable Bone-Pose Execution Phase (`phase=`) & Dual-Backend Cloth Synchronization**:
+  - Exposes `phase=auto | pre_cloth (pre) | post_cloth (post) | both` on `[Rule*]` bone-pose, `chain_pose`, and interactive `pull`/`look_at` rules across `RuntimeBones`, `RuntimeGlobalBonePoses`, and `DisplayPose` ([INI rule syntax](https://github.com/ssice-a/EFF/blob/v2.0.36/docs/ini-rule-syntax.md)).
+  - Extends `RuntimeGlobalCloth::CompleteMasterJob()` to synchronize both `BeyondDynamicBone.ClothManager.CompleteMasterJob()` and `MagicaCloth.PhysicsManagerCompute.CompleteJob()`, ensuring explicit `post_cloth`/`both` rules cleanly override solved cloth on both solver backends without worker races, dual-backend PreCloth replay leaks, non-cloth interactive skips, distant-cull drops, or `DisplayPose` `dt` double-stepping.
+
+Download `EFF_v2.0.36_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.35
 
 - **UIModels & Custom `BeyondBoneCloth` Physics Fix ([#29](https://github.com/ssice-a/EFF/issues/29))**:

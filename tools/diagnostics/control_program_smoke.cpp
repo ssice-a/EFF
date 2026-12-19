@@ -1563,6 +1563,79 @@ do=target.shape.Fold = $fold * 1e37
            }
            Require(okPullExpr && okLookExpr,
                    "whitespace-safe do=pull / do=look_at inline options or look.max_angle failed");
+
+           // Verify phase= API (auto / pre_cloth / pre / post_cloth / post / both) on BOTH local
+           // BonePoseRule and GlobalBonePoseRule (single-bone, pull, look_at, solve chain_pose),
+           // and reject invalid values or contradictory phase=pre_cloth + chain.post_cloth_clamp=true.
+           {
+             const std::string localPhaseIni =
+               "[Mod]\nformat=3\nid=LocalPhaseTest\ncontrols=ini\nscript_version=3\n"
+               "[SkeletonRig]\ntype=skeleton\npath=rig.effres\n"
+               "[BoneSrc]\nskeleton=SkeletonRig\npath=Root/Thigh\naxis=0,1,0\n"
+               "[BoneDstAuto]\nskeleton=SkeletonRig\npath=Root/GuideAuto\naxis=0,1,0\n"
+               "[BoneDstPre]\nskeleton=SkeletonRig\npath=Root/GuidePre\naxis=0,1,0\n"
+               "[BoneDstPost]\nskeleton=SkeletonRig\npath=Root/GuidePost\naxis=0,1,0\n"
+               "[BoneDstBoth]\nskeleton=SkeletonRig\npath=Root/GuideBoth\naxis=0,1,0\n"
+               "[RuleAuto]\nsource=BoneSrc\ntarget=BoneDstAuto\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n"
+               "[RulePre]\nsource=BoneSrc\ntarget=BoneDstPre\nphase=pre\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n"
+               "[RulePost]\nsource=BoneSrc\ntarget=BoneDstPost\nphase=POST_CLOTH\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n"
+               "[RuleBoth]\nsource=BoneSrc\ntarget=BoneDstBoth\nphase=both\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n";
+             auto lpIni = Ini(localPhaseIni);
+             EiemVariables lpVars;
+             std::set<std::string> lpSaved;
+             auto lpProg = P::Declare(lpIni, lpVars, lpSaved);
+             P::Compile(*lpProg, lpIni, lpVars, {});
+             Require(lpProg->bonePoses.size() == 4, "LocalPhaseTest bonePoses count mismatch");
+             for (const auto& bp : lpProg->bonePoses) {
+               if (bp.id == "RuleAuto") Require(bp.phase == P::BonePosePhase::Auto, "RuleAuto phase mismatch");
+               else if (bp.id == "RulePre") Require(bp.phase == P::BonePosePhase::PreCloth, "RulePre phase mismatch");
+               else if (bp.id == "RulePost") Require(bp.phase == P::BonePosePhase::PostCloth, "RulePost phase mismatch");
+               else if (bp.id == "RuleBoth") Require(bp.phase == P::BonePosePhase::Both, "RuleBoth phase mismatch");
+             }
+
+             const std::string globalPhaseIni =
+               "[Mod]\nformat=3\nid=GlobalPhaseTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+               "[InteractHead]\nscope=global\nbone=Bip001_Head\nradius=0.14\n"
+               "[RuleGPre]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=Bip001_L_Thigh\nmatch.target=skirt_a\nphase=pre_cloth\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n"
+               "[RuleGPost]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\nphase=post\ndo=look_at mouse weight=0.5\n"
+               "[RuleGPullBoth]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\nphase=both\ndo=pull interact.Head weight=0.8\n"
+               "[RuleGChainPost]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\nphase=post_cloth\ndo=solve chain_pose\n"
+               "[RuleGChainBothClamp]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*coat*\nphase=both\nchain.post_cloth_clamp=true\ndo=solve chain_pose\n";
+             EiemVariables gpVars;
+             const auto gpProg = Build(globalPhaseIni, gpVars);
+             Require(gpProg->globalBonePoses.size() == 5, "GlobalPhaseTest rule count mismatch");
+             for (const auto& r : gpProg->globalBonePoses) {
+               if (r.id == "RuleGPre") Require(r.phase == P::BonePosePhase::PreCloth, "RuleGPre phase mismatch");
+               else if (r.id == "RuleGPost") Require(r.phase == P::BonePosePhase::PostCloth, "RuleGPost phase mismatch");
+               else if (r.id == "RuleGPullBoth") Require(r.phase == P::BonePosePhase::Both, "RuleGPullBoth phase mismatch");
+               else if (r.id == "RuleGChainPost") Require(r.phase == P::BonePosePhase::PostCloth, "RuleGChainPost phase mismatch");
+               else if (r.id == "RuleGChainBothClamp") Require(r.phase == P::BonePosePhase::Both && r.chainPose->postClothClamp, "RuleGChainBothClamp phase mismatch");
+             }
+
+             Reject(globalPhaseIni +
+                    "\n[RuleBadPhase]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\n"
+                    "phase=mid_cloth\ndo=look_at mouse\n");
+             Reject(globalPhaseIni +
+                    "\n[RulePreClampConflict]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\n"
+                    "phase=pre_cloth\nchain.post_cloth_clamp=true\ndo=solve chain_pose\n");
+             Reject(globalPhaseIni +
+                    "\n[RulePreAliasClampConflict]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*skirt*\n"
+                    "phase=pre\nchain.post_cloth_clamp=true\ndo=solve chain_pose\n");
+             bool badLocalPhaseRejected = false;
+             try {
+               const std::string badLpText = localPhaseIni +
+                   "\n[BoneDstBad]\nskeleton=SkeletonRig\npath=Root/GuideBad\naxis=0,1,0\n"
+                   "[RuleBadLocalPhase]\nsource=BoneSrc\ntarget=BoneDstBad\nphase=invalid\nlimits=-30,30\ndo=target.rotation_offset = source.angle\n";
+               auto badLpIni = Ini(badLpText);
+               EiemVariables badVars;
+               std::set<std::string> badSaved;
+               auto badProg = P::Declare(badLpIni, badVars, badSaved);
+               P::Compile(*badProg, badLpIni, badVars, {});
+             } catch (const std::exception&) {
+               badLocalPhaseRejected = true;
+             }
+             Require(badLocalPhaseRejected, "Local BonePoseRule accepted invalid phase=");
+           }
          }
        }
      }
