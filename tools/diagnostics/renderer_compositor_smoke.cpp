@@ -349,6 +349,10 @@ void TestScenarioF_GameMeshMaterialControllerCoexistence() {
         "Scenario F.1 HasVfxMaterialSuffix detects stacked _VFXInstance (Instance)");
   Check(!HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02 (Instance)"),
         "Scenario F.1 HasVfxMaterialSuffix ignores plain Unity (Instance)");
+  Check(!HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02_RHClone"),
+        "Scenario F.1 HasVfxMaterialSuffix ignores persistent _RHClone");
+  Check(!HasVfxMaterialSuffix("M_actor_zhuangfy_cloth_02_RHClone (Instance)"),
+        "Scenario F.1 HasVfxMaterialSuffix ignores persistent _RHClone (Instance)");
 
   // 2. During dash dissolve (gameReplacingSlot0 == true), MeshMaterialController owns slot 0
   //    (M_sheer_VFXInstance). Compositor MUST preserve slot 0 (no EFF clone overwriting it)

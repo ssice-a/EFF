@@ -43,6 +43,9 @@ class Reader:
     def numbers(self, count): return struct.unpack('<' + str(count) + 'd', self.take(count * 8))
 
 
+ROLE_CODE = {'FIXED': 0, 'MOVE': 1, 'IGNORE': 2}
+
+
 def read_resource_layout(data):
     """Read stable target/topology metadata from a previously exported resource."""
     reader = Reader(data)
@@ -75,8 +78,8 @@ def read_resource_layout(data):
         nodes = []
         for _ in range(reader.count()):
             path, role = reader.text(), reader.n()
-            require(role in (0, 1), 'invalid Physics group node')
-            nodes.append((path, bool(role)))
+            require(role in (0, 1, 2), 'invalid Physics group node')
+            nodes.append((path, False if role == 0 else True if role == 1 else 'IGNORE'))
         colliders = [reader.text() for _ in range(reader.count())]
         if structure == MESH_STRUCTURE:
             parts = reader.count()
@@ -87,7 +90,9 @@ def read_resource_layout(data):
             if parts:
                 continue
         require(group_id and targets and group_id not in groups and
-                len(targets) == len(set(targets)) and len(nodes) == len(set(nodes)) and
+                len(targets) == len(set(targets)) and
+                len(nodes) == len({p for p, _ in nodes}) and
+                any(role is True for _, role in nodes) and
                 len(colliders) == len(set(colliders)) and set(colliders) <= collider_ids,
                 'invalid Physics group identity/targets/topology')
         groups[group_id] = dict(name=name, targets=targets, nodes=nodes,
@@ -236,7 +241,13 @@ def build_resource(source, evidence, document, skeleton, targets):
     for collider in document['colliders']:
         require(collider['shape'] in ('SPHERE', 'CAPSULE'), 'Unsupported new collider shape')
         kind = 'BeyondBone' + ('Sphere' if collider['shape'] == 'SPHERE' else 'Capsule') + 'Collider'
-        cab, pid = add(kind, collider['id'], lambda tree: collider_template(tree, collider, copy_tree=False))
+        effective = collider
+        if kind == 'BeyondBoneSphereCollider' and kind not in templates and 'BeyondBoneCapsuleCollider' in templates:
+            kind = 'BeyondBoneCapsuleCollider'
+            effective = {**collider, 'shape': 'CAPSULE', 'endRadius': collider['radius'],
+                         'span': 0.0, 'alignedOnCenter': True}
+        cab, pid = add(kind, collider['id'],
+                       lambda tree, c=effective: collider_template(tree, c, copy_tree=False))
         colliders.append((collider, cab, pid))
     w = Writer(); w.text(STRUCTURE); w.text(document['id'])
     w.n(len(skeleton))
@@ -259,8 +270,17 @@ def build_resource(source, evidence, document, skeleton, targets):
         w.n(pid & 0xffffffffffffffff)
         w.n(len(targets[group['id']]))
         for path, asset in targets[group['id']]: w.text(path); w.text(asset)
+        seen_bones = set()
+        has_move = False
         w.n(len(group['nodes']))
-        for node in group['nodes']: w.text(node['bone']); w.n(int(node['role'] == 'MOVE'))
+        for node in group['nodes']:
+            require(node['role'] in ROLE_CODE, 'invalid Physics group node role: ' + str(node['role']))
+            require(node['bone'] not in seen_bones, 'duplicate Physics group bone: ' + str(node['bone']))
+            seen_bones.add(node['bone'])
+            if node['role'] == 'MOVE':
+                has_move = True
+            w.text(node['bone']); w.n(ROLE_CODE[node['role']])
+        require(has_move, 'Physics group has no MOVE bone: ' + group['name'])
         w.n(len(group['colliders']))
         for identity in group['colliders']: w.text(identity)
     return bytes(w.data)

@@ -42,7 +42,7 @@ def program():
 struct MInfo { void* mp=nullptr; };
 struct Mock {
     std::string name="MC_Native";
-    float sim=1.f, blend=1.f, shadowSim=1.f, shadowBlend=1.f;
+    float sim=1.f, blend=1.f, shadowSim=1.f, shadowBlend=1.f, serializedSim=.65f;
     int lod=9,ability=9,commit=0;
 };
 namespace RuntimeShapes {
@@ -71,6 +71,10 @@ void Write(void* dst,const TransformSample& pose){*(TransformSample*)dst=pose;}
 void WriteLocalPosRot(void* dst,const TransformSample& pose){
     std::copy_n(pose.begin(),7,((TransformSample*)dst)->begin());
 }
+void WriteLocalPosRot(void* dst,const float* pos,const float* rot){
+    std::copy_n(pos,3,((TransformSample*)dst)->begin());
+    std::copy_n(rot,4,((TransformSample*)dst)->begin()+3);
+}
 std::set<void*> bones;
 }
 namespace G {
@@ -80,7 +84,8 @@ struct Api{
     void *compute=nullptr,*complete=nullptr;
     void *teamActive=nullptr,*running=nullptr,*getUpdateMode=nullptr,*updateMode=nullptr,*cullingSettings=nullptr,
          *cameraCullingMode=nullptr,*cameraCullingMethod=nullptr,*useDistanceCulling=nullptr,
-         *distanceCullingLength=nullptr,*behaviourActive=nullptr,*setBehaviourEnabled=nullptr,
+         *distanceCullingLength=nullptr,*distanceCullingUse=nullptr,*distanceCullingValue=nullptr,
+         *behaviourActive=nullptr,*setBehaviourEnabled=nullptr,
          *isProcessEnable=nullptr,*startUse=nullptr,*teamManager=nullptr,*teamSetEnable=nullptr;
     void *simulate=nullptr,*blend=nullptr,*lodProp=nullptr,*abilityLodProp=nullptr,
          *data=nullptr,*dataLod=nullptr,*dataAbilityLod=nullptr,*resetWhenWeightLow=nullptr,
@@ -110,9 +115,10 @@ void* GetTeamDataPtrById(int id){return (id==1||id==2)?teams[id]:nullptr;}
 ''' + span(game,'#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED\nvoid Restore(const Ref& reference','bool Running(const Chain&') + r'''
 ''' + span(game,'bool Running(const Chain&','#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED') + span(game,'inline bool SyncTeamDataPtr(','inline bool SyncTeamDataDirect(') + r'''
 std::unordered_set<void*> globalClothComponents;
-bool RebuildStandInClothComponent(void*,bool){return false;}
+bool RebuildStandInClothComponent(void*,bool,void* = nullptr,int32_t = 0){return false;}
 void SetSkipWriting(void*,bool){}
-''' + span(game,'void ApplyStageOverride(Chain&','// Spawned stand-in character') + r'''
+inline bool DisableDistanceCulling(void* culling) noexcept;
+''' + span(game,'#ifndef EIEM_GAME_ANIMATION_CLOTH_TYPES_DEFINED\nvoid ApplyStageOverride(Chain&','// Spawned stand-in character') + r'''
 bool IsGlobalClothComponent(void*){return false;}
 bool CanProject(){return false;}
 void* mockParent=nullptr;
@@ -135,7 +141,10 @@ std::map<void*,Group> rigs;
 }
 ''' + span(glob,'void InvalidateAnimationCloth(void* animator) {','void Active(void* object,') + r'''
 
-namespace RuntimeGlobalCloth {bool PreservesProjectedTwist(void*,void*,void*){return false;}}
+namespace RuntimeGlobalCloth {
+bool PreservesProjectedTwist(void*,void*,void*){return false;}
+bool IsDrivenBone(void*){return false;}
+}
 namespace RuntimeGlobalBonePoses {bool IsDisplayDrivenChainRoot(void*,void*){return false;}}
 namespace RuntimeGameBones {
 using RuntimeShapes::Ref;
@@ -293,8 +302,11 @@ using RuntimeShapes::Call;
 struct Target {
     Ref target,bone;
     bool authoredPhysics=false,inClothChain=false,clothMoving=false,failed=false,ownedByAuthorMod=false;
+    bool anyApplied=false,hasApplied=false;
     uint8_t clothBackends=0;
     std::optional<TransformSample> applied;
+    std::array<float,3> lastWrittenPos{};
+    std::array<float,4> lastWrittenRot{0.f,0.f,0.f,1.f};
     std::vector<Target> chain;
 };
 struct Strand {bool anyAuthoredPhysics=false,anyInClothChain=false,ownedByAuthorMod=false;std::vector<Target> links;};
@@ -316,7 +328,7 @@ namespace NativeTest {
 ''' + span(poses, 'constexpr uint8_t ClothBackendBit(', 'void BindRoot(') + r'''
 void replay(RootCache& cache,bool isMagica){
     ''' + span(poses[poses.index('  if (!postPose && preRanThisFrame) {'):],
-               '      for (auto& b : cache.bindings) {', '\n    }\n    return;') + r'''
+               '      for (auto& b : cache.bindings) {', '\n    }\n    if (allSolvedThisFrame) return;') + r'''
 }
 void run(){
     TransformSample ui{},world{},fixed{},input{};input[0]=1;
@@ -340,6 +352,20 @@ void run(){
         replay(cache,true);
         check(ui[0]==1&&world[0]==3&&fixed[0]==5,links?"chain keeps Beyond output before Magica":"binding keeps Beyond output before Magica");
     }
+    TransformSample uiRoot{};
+    chains[1].roots.push_back({&uiRoot});
+    Target uiRootTarget;uiRootTarget.target=uiRootTarget.bone={&uiRoot};uiRootTarget.applied=input;
+    cache.bindings.push_back(uiRootTarget);
+    Target ibUi;ibUi.anyApplied=true;
+    Target ibNode;ibNode.bone={&ui};ibNode.hasApplied=true;ibNode.lastWrittenPos={2.f,0.f,0.f};
+    ibUi.chain.push_back(ibNode);
+    cache.interactiveBindings.push_back(ibUi);
+    ClassifyRootCloth(&cache,cache,&chains);
+    check(cache.bindings.back().inClothChain&&(cache.bindings.back().clothBackends&2u)!=0,
+          "Magica fixed root classified inClothChain with Magica backend bit");
+    ui[0]=9;
+    replay(cache,true);
+    check(ui[0]==2.f,"interactiveBindings replay for second solver backend");
     G::mockParent=G::mockChild=nullptr;
 }
 }
@@ -389,14 +415,17 @@ struct Record {
     uint32_t dirty=0;
     bool helperInitDetached=false,retiring=false;
 } record;
-int src,selected,overlay,unrelated,flushes=0,syncs=0;
+int src,selected,overlay,unrelated,deadMat,flushes=0,syncs=0,rawAssigns=0;
 void* current=&overlay;
 namespace UnityApi {
 bool rendererSharedMaterial=true;
 void* GetSharedMaterial(void*){return current;}
-bool Alive(void* p){return p!=nullptr;}
+bool Alive(void* p){return p!=nullptr&&p!=&deadMat;}
 std::string Name(void*){return {};}
 }
+void AssignSlot0MaterialRaw(void*,void* m){current=m;++rawAssigns;}
+std::atomic<bool> watchMaterialChanges{false};
+namespace RuntimeCharacterSurface {int notified=0;void OnMaterialsChanged(void*){++notified;}}
 Record* FindRecord(void*){return &record;}
 bool MatchesMaterialFamily(void* p,void* ref,void*,const std::string&){return p==ref;}
 bool IsGameReplacingMaterial(void*,void* p){return p==&overlay;}
@@ -469,39 +498,52 @@ int main(){
  ClearStageLocks();
  auth.name="__EFF_PKG_12345678123456781234567812345678";
  auth.sim=.65f;SetWeight(&auth,0,nullptr);OnDidApplyAnimationPropertiesHook(&auth,nullptr);
- check(auth.sim==0&&authoredZeroed.count(&auth),"authored reset retained");
- auth.sim=1;OnDidApplyAnimationPropertiesHook(&auth,nullptr);
- check(!authoredZeroed.count(&auth)&&auth.sim==.65f,"author weight restored from Animator");
+ check(auth.sim==.65f,"authored group ignores game zero weight (UI overview -1 / skill / cutscene)");
+ SetWeightIgnorePlaying(&auth,0,nullptr);
+ check(auth.sim==.65f,"authored group ignores SetClothSimulateWeightIgnorePlaying(0)");
  auth.sim=0;OnDidApplyAnimationPropertiesHook(&auth,nullptr);
- check(auth.sim==.65f,"next zero protected");
- SetWeight(&auth,0,nullptr);SetWeight(&auth,.8f,nullptr);
- check(auth.sim==.65f&&!authoredZeroed.count(&auth),"setter restores authored weight");
+ check(auth.sim==.65f,"Animator property zero restored to authored serialized weight");
+ SetWeight(&auth,.8f,nullptr);
+ check(auth.sim==.65f,"authored group ignores positive game setter");
  SetWeight(&native,.01f,nullptr);
- check(native.sim==.01f,"vanilla attack curve passes through");
+ check(native.sim==.01f,"vanilla attack curve passes through untouched");
+ SetWeight(&native,0.f,nullptr);
+ check(native.sim==0.f,"vanilla zero weight passes through untouched");
  for(int i=0;i<90;++i)SetWeight(&auth,.01f,nullptr);
- check(auth.sim==.65f&&!authoredZeroed.count(&auth),"sustained attack curve is not a reset");
- SetWeight(&auth,0,nullptr);SetWeightIgnorePlaying(&auth,.01f,nullptr);
- check(auth.sim==.65f&&!authoredZeroed.count(&auth),"UI intro resumes from zero on small positive setter");
- SetWeight(&auth,0,nullptr);auth.sim=.01f;OnDidApplyAnimationPropertiesHook(&auth,nullptr);
- check(auth.sim==.65f&&!authoredZeroed.count(&auth),"UI loop resumes from zero on small Animator curve");
- SetWeight(&auth,1,nullptr);
+ check(auth.sim==.65f,"sustained attack curve ignored on authored group");
  G::Chain modChain{};modChain.component={&auth};modChain.eligible=true;modChain.authored=true;
  G::ApplyStageOverride(modChain,false);SetWeight(&auth,.01f,nullptr);G::RestoreStageOverride(modChain);
  check(auth.sim==.65f,"stage exit during attack restores authored weight");
  G::ApplyStageOverride(modChain,false);SetWeight(&auth,0,nullptr);G::RestoreStageOverride(modChain);
- check(auth.sim==0&&authoredZeroed.count(&auth),"stage exit during actual reset stays muted");
- SetWeightIgnorePlaying(&auth,.01f,nullptr);
- check(auth.sim==.65f&&!authoredZeroed.count(&auth),"reset begun during stage resumes at UI weight");
- SetWeight(&auth,0,nullptr);SetWeight(&auth,.2f,nullptr);
+ check(auth.sim==.65f,"stage exit during game zero curve restores authored serialized weight");
  bool attackOk=true;
  for(int cycle=0;cycle<200;++cycle){
    SetWeight(&auth,0,nullptr);
    if(cycle%2){auth.sim=.01f;OnDidApplyAnimationPropertiesHook(&auth,nullptr);}
    else SetWeightIgnorePlaying(&auth,.01f,nullptr);
    for(int frame=0;frame<30;++frame)SetWeight(&auth,.01f,nullptr);
-   attackOk=attackOk&&auth.sim==.65f&&!authoredZeroed.count(&auth);
+   attackOk=attackOk&&auth.sim==.65f;
  }
- check(attackOk,"200 dash resets followed by attack samples restore authored weight");
+ check(attackOk,"200 zero/low game weight cycles never zero authored weight");
+ {
+   Mock serAuth;
+   serAuth.name="__EFF_PKG_87654321876543218765432187654321";
+   serAuth.sim=.01f;serAuth.serializedSim=.72f;serAuth.blend=.02f;
+   int dummyGetter=1;
+   dataGetter=&dummyGetter;
+   dataSimField=(void*)offsetof(Mock,serializedSim);
+   OnDidApplyAnimationPropertiesHook(&serAuth,nullptr);
+   check(std::fabs(serAuth.sim-.72f)<1e-5f,"serializedData weight wins over transient 0.01f Animator property on first classification");
+   G::Chain lowBlendChain{};lowBlendChain.component={&serAuth};lowBlendChain.eligible=true;lowBlendChain.authored=true;
+   G::ApplyStageOverride(lowBlendChain,false);
+   OnDidApplyAnimationPropertiesHook(&serAuth,nullptr);
+   check(std::fabs(serAuth.blend-.02f)<1e-5f,"authored low blendWeight (0.02) preserved during Stage override");
+   G::RestoreStageOverride(lowBlendChain);
+   SetWeight(&serAuth,0.f,nullptr);
+   OnDidApplyAnimationPropertiesHook(&serAuth,nullptr);
+   check(std::fabs(serAuth.sim-.72f)<1e-5f,"interrupted skill or UI overview zero-weight never freezes authored group");
+   dataGetter=nullptr;dataSimField=nullptr;
+ }
  RegisterGlobalClothComponent(&global);
  global.blend=0;OnDidApplyAnimationPropertiesHook(&global,nullptr);
  check(global.blend==0,"global pending team stays muted");
@@ -607,6 +649,23 @@ int main(){
     record.native.slot0Material={};
     SetSurfaceLayer(&record,block);
     check(!record.native.slot0Material.Get(),"never capture live dash material as native base");
+    // Verify dash vanish (cur == nullptr) yields while destroyed material pointer self-heals.
+    record.layer0={};
+    record.layer0.originalMaterial={&src};record.layer0.switchMaterial={&selected};
+    record.native.slot0Material={&src};
+    record.native.externalMaterialOverride=true;
+    record.native.gameReplacingSlot0=false;
+    watchMaterialChanges=true;
+    RuntimeCharacterSurface::notified=0;
+    const int beforeVanishFlushes=flushes, beforeVanishAssigns=rawAssigns;
+    current=nullptr;
+    check(!SyncExternalOverrideIfRestored(&record)&&flushes==beforeVanishFlushes&&rawAssigns==beforeVanishAssigns&&
+          RuntimeCharacterSurface::notified==0,"empty sharedMaterials=[] vanish stays yielded");
+    current=&deadMat;
+    check(SyncExternalOverrideIfRestored(&record)&&current==&selected&&rawAssigns==beforeVanishAssigns+1&&
+          !record.native.externalMaterialOverride&&RuntimeCharacterSurface::notified==1,
+          "destroyed material pointer self-heals to switch material and notifies surface");
+    watchMaterialChanges=false;
  }
  return failures?1:0;
 }

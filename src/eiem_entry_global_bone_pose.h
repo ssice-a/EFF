@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 namespace Entry {
 namespace RuntimeCharacterSurface {
 bool IsAllowedCharacterOrNpcHelper(void* hlp) noexcept;
@@ -6,6 +7,7 @@ bool IsAllowedCharacterOrNpcHelper(void* hlp) noexcept;
 #ifndef EIEM_GLOBAL_CLOTH_TYPES_DEFINED
 namespace RuntimeGlobalCloth {
 void CompleteMasterJob() noexcept;
+bool IsDrivenBone(void* tr) noexcept;
 }
 #endif
 
@@ -75,7 +77,11 @@ inline bool DecomposeMat4(const Mat4& mat, TransformSample& out) noexcept {
   return true;
 }
 
-using BindPoseTables = std::vector<std::map<void*, Mat4>>;
+struct SmrBindTable {
+  std::map<void*, Mat4> bones;
+  std::optional<Mat4> smrInRoot;
+};
+using BindPoseTables = std::vector<SmrBindTable>;
 
 inline BindPoseTables CollectRootBindMatrices(void* rootGo) noexcept {
   BindPoseTables result;
@@ -83,6 +89,7 @@ inline BindPoseTables CollectRootBindMatrices(void* rootGo) noexcept {
       !RuntimeGameBones::api.skinType.Get() || !RuntimeShapes::api.bones)
     return result;
   try {
+    void* rootTr = FullResourceReload::api.goTransform ? Call(FullResourceReload::api.goTransform, rootGo) : nullptr;
     unsigned char inactive = 1;
     void* args[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
     auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, args), false);
@@ -115,28 +122,74 @@ inline BindPoseTables CollectRootBindMatrices(void* rootGo) noexcept {
       if (!bpArr.Get() || !ArrayLength(bpArr.Get(), &bpCount) || bpCount != bones.size()) continue;
       std::vector<Mat4> mats(bpCount);
       if (!CopyRaw(reinterpret_cast<char*>(bpArr.Get()) + 32, mats.data(), bpCount * sizeof(Mat4))) continue;
-      std::map<void*, Mat4> smrMap;
+      SmrBindTable tbl;
       for (size_t i = 0; i < bones.size(); ++i) {
         if (bones[i]) {
-          smrMap.try_emplace(bones[i], mats[i]);
+          tbl.bones.try_emplace(bones[i], mats[i]);
           coveredBones.insert(bones[i]);
         }
       }
-      if (!smrMap.empty()) result.push_back(std::move(smrMap));
+      if (!tbl.bones.empty()) {
+        if (Alive(rootTr) && UnityApi::componentTransform && FullResourceReload::api.parent) {
+          void* skinTr = Call(UnityApi::componentTransform, skin);
+          if (Alive(skinTr)) {
+            std::vector<void*> chainToRoot;
+            std::unordered_set<void*> seenAnc;
+            void* cur = skinTr;
+            bool staticContainer = true;
+            for (int hop = 0; hop < 16 && Alive(cur) && cur != rootTr; ++hop) {
+              if (!seenAnc.insert(cur).second || tbl.bones.count(cur) || coveredBones.count(cur)) {
+                staticContainer = false;
+                break;
+              }
+              if (RuntimeShapes::api.name) {
+                const auto leaf = EiemRigProfile::NormalizeKey(String(Call(RuntimeShapes::api.name, cur)));
+                if (leaf.rfind("bip", 0) == 0) {
+                  staticContainer = false;
+                  break;
+                }
+              }
+              chainToRoot.push_back(cur);
+              cur = Call(FullResourceReload::api.parent, cur);
+            }
+            if (staticContainer && cur == rootTr) {
+              Mat4 acc = IdentityMat4();
+              for (auto it = chainToRoot.rbegin(); it != chainToRoot.rend(); ++it) {
+                acc = MulMat4(acc, TrsToMat4(RuntimeGameBones::ReadPose(*it)));
+              }
+              Mat4 checkInv;
+              if (InvertAffineMat4(acc, checkInv)) tbl.smrInRoot = acc;
+            }
+          }
+        }
+        result.push_back(std::move(tbl));
+      }
     }
   } catch (...) {}
   return result;
 }
 
-
+inline bool TryBindRootMat4(void* boneTr, const BindPoseTables& smrBinds, Mat4& out) noexcept {
+  if (smrBinds.empty() || !Alive(boneTr)) return false;
+  for (const auto& tbl : smrBinds) {
+    if (!tbl.smrInRoot) continue;
+    auto bIt = tbl.bones.find(boneTr);
+    if (bIt == tbl.bones.end()) continue;
+    Mat4 invBone;
+    if (!InvertAffineMat4(bIt->second, invBone)) continue;
+    out = MulMat4(*tbl.smrInRoot, invBone);
+    return true;
+  }
+  return false;
+}
 
 inline bool TryBindRelativeMat4(void* refTr, void* boneTr, const BindPoseTables& smrBinds, Mat4& out) noexcept {
   if (smrBinds.empty() || !Alive(refTr) || !Alive(boneTr)) return false;
-  for (const auto& smrMap : smrBinds) {
-    auto rIt = smrMap.find(refTr);
-    if (rIt == smrMap.end()) continue;
-    auto bIt = smrMap.find(boneTr);
-    if (bIt == smrMap.end()) continue;
+  for (const auto& tbl : smrBinds) {
+    auto rIt = tbl.bones.find(refTr);
+    if (rIt == tbl.bones.end()) continue;
+    auto bIt = tbl.bones.find(boneTr);
+    if (bIt == tbl.bones.end()) continue;
     Mat4 invBone;
     if (!InvertAffineMat4(bIt->second, invBone)) continue;
     out = MulMat4(rIt->second, invBone);
@@ -167,7 +220,7 @@ void CollectRootBindLocalPoses(void* rootGo,
   const auto smrBinds = CollectRootBindMatrices(rootGo);
   if (smrBinds.empty()) return;
   for (const auto& smrMap : smrBinds) {
-    for (const auto& [boneTr, mat] : smrMap) {
+    for (const auto& [boneTr, mat] : smrMap.bones) {
       if (!Alive(boneTr) || out.count(boneTr)) continue;
       TransformSample rest{};
       if (TryBindLocalPose(boneTr, smrBinds, rest)) {
@@ -309,8 +362,11 @@ struct ChainRuleInstance {
 struct InteractiveBoneNode {
   Ref bone;
   Ref parent;
+  TransformSample restPose{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f};
   EiemMath3D::Vec3 aimLocal{0.f, 1.f, 0.f};
   float effLen = 0.15f;
+  bool clothMoving = false;
+  uint8_t clothBackends = 0;
   bool hasApplied = false;
   bool hasDisplayApplied = false;
   Rotation lastBaseRot{0.f, 0.f, 0.f, 1.f};
@@ -366,6 +422,7 @@ struct RootCache {
   bool isUiModel = false;
   bool anyAppliedState = false;
   size_t lastClothBoneCount = 0;
+  int lastPreSolveFrame = -1;
   int lastChainSolveFrame = -1;
   bool lastChainSolveWasPostPose = false;
   std::set<void*> lastDisplayAnimKeyed;
@@ -503,7 +560,11 @@ void RestoreCache(RootCache& cache, bool saveRest = true) noexcept {
     if (saveRest && !RuntimeControls::globalBonePoses.empty()) {
       if (auto rootGo = cache.root.Get(); Alive(rootGo)) {
         auto& saved = savedSpawnedRestPoses[rootGo];
-        if (saved.root.Get() != rootGo) saved.root = Ref::Make(rootGo, true);
+        if (saved.root.Get() != rootGo) {
+          saved.poses.clear();
+          saved.completeTPose = false;
+          saved.root = Ref::Make(rootGo, true);
+        }
         for (const auto& b : cache.bindings) {
           if (auto tr = b.target.Get(); Alive(tr)) saved.poses.try_emplace(tr, b.targetRest);
         }
@@ -512,6 +573,11 @@ void RestoreCache(RootCache& cache, bool saveRest = true) noexcept {
             for (const auto& lk : st.links) {
               if (auto tr = lk.bone.Get(); Alive(tr)) saved.poses.try_emplace(tr, lk.restPose);
             }
+          }
+        }
+        for (const auto& ib : cache.interactiveBindings) {
+          for (const auto& nd : ib.chain) {
+            if (auto tr = nd.bone.Get(); Alive(tr)) saved.poses.try_emplace(tr, nd.restPose);
           }
         }
       }
@@ -566,7 +632,11 @@ void RestoreCacheNative(RootCache& cache) noexcept {
     // mid-dance stand-in or live character never captures a mid-dance pose as T-pose rest!
     if (auto rootGo = cache.root.Get(); Alive(rootGo)) {
       auto& saved = savedSpawnedRestPoses[rootGo];
-      if (saved.root.Get() != rootGo) saved.root = Ref::Make(rootGo, true);
+      if (saved.root.Get() != rootGo) {
+        saved.poses.clear();
+        saved.completeTPose = false;
+        saved.root = Ref::Make(rootGo, true);
+      }
       for (const auto& b : cache.bindings) {
         if (auto tr = b.target.Get(); Alive(tr)) saved.poses.try_emplace(tr, b.targetRest);
       }
@@ -575,6 +645,11 @@ void RestoreCacheNative(RootCache& cache) noexcept {
           for (const auto& lk : st.links) {
             if (auto tr = lk.bone.Get(); Alive(tr)) saved.poses.try_emplace(tr, lk.restPose);
           }
+        }
+      }
+      for (const auto& ib : cache.interactiveBindings) {
+        for (const auto& nd : ib.chain) {
+          if (auto tr = nd.bone.Get(); Alive(tr)) saved.poses.try_emplace(tr, nd.restPose);
         }
       }
     }
@@ -780,7 +855,7 @@ void ClassifyRootCloth(void* rootGo, RootCache& cache,
         if (isGlobalCloth[ci]) continue;
         const auto& chain = allChains[ci];
         const bool m = GameAnimationCloth::MayMove(chain, boneTr);
-        const bool r = GameAnimationCloth::IsClothRoot(chain, boneTr);
+        const bool r = GameAnimationCloth::IsClothRoot(chain, boneTr, true);
         if (m) { outMoving = true; outInChain = true; }
         if (r) outInChain = true;
         if (m || r) backends |= ClothBackendBit(chain.backend == GameAnimationCloth::Backend::Magica);
@@ -792,8 +867,21 @@ void ClassifyRootCloth(void* rootGo, RootCache& cache,
       classifyBone(b.target.Get(), b.authoredPhysics, b.inClothChain, b.clothMoving, b.clothBackends);
     }
     for (auto& ib : cache.interactiveBindings) {
-      if (!ib.chain.empty()) {
-        classifyBone(ib.chain.back().bone.Get(), ib.authoredPhysics, ib.inClothChain, ib.clothMoving, ib.clothBackends);
+      ib.authoredPhysics = false;
+      ib.inClothChain = false;
+      ib.clothMoving = false;
+      ib.clothBackends = 0;
+      for (size_t ni = 0; ni < ib.chain.size(); ++ni) {
+        auto& nd = ib.chain[ni];
+        bool na = false, niChain = false, nm = false;
+        uint8_t nb = 0;
+        classifyBone(nd.bone.Get(), na, niChain, nm, nb);
+        nd.clothMoving = nm;
+        nd.clothBackends = nb;
+        if (na) ib.authoredPhysics = true;
+        if (niChain) ib.inClothChain = true;
+        ib.clothBackends |= nb;
+        if (ni + 1 == ib.chain.size()) ib.clothMoving = nm;
       }
     }
     for (auto& cr : cache.chainRules) {
@@ -846,6 +934,11 @@ void RefreshRootCloth(void* rootGo) noexcept {
         for (const auto& lk : st.links) {
           if (auto tr = lk.bone.Get(); Alive(tr)) savedRest[tr] = lk.restPose;
         }
+      }
+    }
+    for (const auto& ib : it->second.interactiveBindings) {
+      for (const auto& nd : ib.chain) {
+        if (auto tr = nd.bone.Get(); Alive(tr)) savedRest[tr] = nd.restPose;
       }
     }
     RestoreCache(it->second);
@@ -975,9 +1068,9 @@ void BindRoot(void* rootGo, const std::string& character,
     if (!bindMats.empty()) {
       std::unordered_map<void*, size_t> smrFreq;
       size_t bestScore = 0;
-      for (const auto& smrMap : bindMats) {
-        const size_t w = smrMap.size();
-        for (const auto& [bTr, _mat] : smrMap) {
+      for (const auto& tbl : bindMats) {
+        const size_t w = tbl.bones.size();
+        for (const auto& [bTr, _mat] : tbl.bones) {
           if (!Alive(bTr) || !nodeIndex.count(bTr)) continue;
           const size_t sc = (smrFreq[bTr] += w + 1000);
           if (sc > bestScore) {
@@ -990,22 +1083,27 @@ void BindRoot(void* rootGo, const std::string& character,
     std::unordered_map<void*, Mat4> restRootMats;
     restRootMats.reserve(nodes.size() / 2 + 16);
     restRootMats[rootTr] = IdentityMat4();
-    // Pre-seed smrBindAnchor iteratively along pure parent chain BEFORE any TryBindRelativeMat4
-    // lookup so getRestRootMat(ancestor) -> getRestRootMat(smrBindAnchor) can NEVER cycle!
+    // Pre-seed smrBindAnchor via static SMR-in-root * invBindPose (immune to live Bip001 idle
+    // animation!), falling back to parent-chain composition only if SMR container path is animated.
     if (smrBindAnchor && !restRootMats.count(smrBindAnchor)) {
-      std::vector<void*> chain;
-      std::unordered_set<void*> seen;
-      void* cur = smrBindAnchor;
-      for (int hop = 0; hop < 64 && cur && !restRootMats.count(cur) && seen.insert(cur).second; ++hop) {
-        auto nIt = nodeIndex.find(cur);
-        if (nIt == nodeIndex.end()) break;
-        chain.push_back(cur);
-        cur = nodes[nIt->second].parentTr;
-      }
-      Mat4 acc = (cur && restRootMats.count(cur)) ? restRootMats[cur] : IdentityMat4();
-      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        acc = MulMat4(acc, TrsToMat4(readRest(*it)));
-        restRootMats[*it] = acc;
+      Mat4 directAnchor;
+      if (TryBindRootMat4(smrBindAnchor, bindMats, directAnchor)) {
+        restRootMats[smrBindAnchor] = directAnchor;
+      } else {
+        std::vector<void*> chain;
+        std::unordered_set<void*> seen;
+        void* cur = smrBindAnchor;
+        for (int hop = 0; hop < 64 && cur && !restRootMats.count(cur) && seen.insert(cur).second; ++hop) {
+          auto nIt = nodeIndex.find(cur);
+          if (nIt == nodeIndex.end()) break;
+          chain.push_back(cur);
+          cur = nodes[nIt->second].parentTr;
+        }
+        Mat4 acc = (cur && restRootMats.count(cur)) ? restRootMats[cur] : IdentityMat4();
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+          acc = MulMat4(acc, TrsToMat4(readRest(*it)));
+          restRootMats[*it] = acc;
+        }
       }
     }
     std::unordered_set<void*> restRootActive;
@@ -1017,7 +1115,10 @@ void BindRoot(void* rootGo, const std::string& character,
       if (!restRootActive.insert(tr).second) return IdentityMat4();
       Mat4 result = IdentityMat4();
       bool resolved = false;
-      if (smrBindAnchor && tr != smrBindAnchor && !bindMats.empty()) {
+      if (!bindMats.empty() && TryBindRootMat4(tr, bindMats, result)) {
+        resolved = true;
+      }
+      if (!resolved && smrBindAnchor && tr != smrBindAnchor && !bindMats.empty()) {
         if (auto aIt = restRootMats.find(smrBindAnchor); aIt != restRootMats.end()) {
           Mat4 relMat;
           if (TryBindRelativeMat4(smrBindAnchor, tr, bindMats, relMat)) {
@@ -1058,6 +1159,9 @@ void BindRoot(void* rootGo, const std::string& character,
         for (const auto& chain : cachedAllChains) {
           if (chain.isGlobalCloth || IsRuntimeGlobalClothComponent(chain.component.Get())) continue;
           if (chain.backend == GameAnimationCloth::Backend::Magica) {
+            for (const auto& r : chain.roots) {
+              if (void* tr = r.Get(); Alive(tr)) bindClothSet.insert(tr);
+            }
             for (const auto& m : chain.moving) {
               if (void* tr = m.Get(); Alive(tr)) {
                 bindClothSet.insert(tr);
@@ -1097,6 +1201,7 @@ void BindRoot(void* rootGo, const std::string& character,
     };
 
     std::set<void*> claimedTargets;
+    std::set<void*> interactiveClaimed;
     auto hasClaimedAncestor = [&](void* boneTr) -> bool {
       if (claimedTargets.empty()) return false;
       auto itIdx = nodeIndex.find(boneTr);
@@ -1113,7 +1218,7 @@ void BindRoot(void* rootGo, const std::string& character,
     for (const auto& route : matchedRoutes) {
       if (!route.owner || !route.rule) continue;
       const auto& rule = *route.rule;
-      if (!rule.MatchesCharacter(character)) continue;
+      if (!route.MatchesCharacter(character)) continue;
 
       if (rule.chainPose) {
         using namespace EiemChainPose;
@@ -1363,7 +1468,7 @@ void BindRoot(void* rootGo, const std::string& character,
         std::unordered_set<void*> skinnedBones;
         if (!cfg.clothOnly && cfg.skinnedOnly && !bindMats.empty()) {
           for (const auto& tbl : bindMats) {
-            for (const auto& [bTr, _mat] : tbl) skinnedBones.insert(bTr);
+            for (const auto& [bTr, _mat] : tbl.bones) skinnedBones.insert(bTr);
           }
         }
         auto isSkinnedOrHasSkinnedChild = [&](void* tr) -> bool {
@@ -1767,6 +1872,7 @@ void BindRoot(void* rootGo, const std::string& character,
             InteractiveBoneNode node;
             node.bone = Ref::Make(bTr, true);
             node.parent = Ref::Make(pTr, true);
+            node.restPose = readRest(bTr);
             const auto invRotR = EiemMath3D::QuatConj(rootSpaceRot(bTr));
             if (rule.lookAtPose) {
               if (rule.lookAtPose->hasForwardAxis) {
@@ -1822,8 +1928,8 @@ void BindRoot(void* rootGo, const std::string& character,
             ++slotCursor;
           }
           if (!rule.requiresCustomAnimation) cache.hasAnyNonCustomRule = true;
+          for (void* cTr : chainTrs) interactiveClaimed.insert(cTr);
           cache.interactiveBindings.push_back(std::move(ib));
-          claimedTargets.insert(n.tr);
         }
         continue;
       }
@@ -1846,7 +1952,8 @@ void BindRoot(void* rootGo, const std::string& character,
                             ? Call(FullResourceReload::api.parent, srcTr)
                             : nullptr;
       for (const auto& n : nodes) {
-        if (n.tr == srcTr || n.tr == src2Tr || claimedTargets.count(n.tr) || hasClaimedAncestor(n.tr)) continue;
+        if (n.tr == srcTr || n.tr == src2Tr || claimedTargets.count(n.tr) ||
+            interactiveClaimed.count(n.tr) || hasClaimedAncestor(n.tr)) continue;
         if (!rule.MatchesTarget(n.fullLower, n.leafLower)) continue;
         if (rule.planeTrack && FullResourceReload::api.parent) {
           if (Call(FullResourceReload::api.parent, n.tr) != srcParent) continue;
@@ -1974,12 +2081,12 @@ void Reconcile(int frame, bool anyCustomAnimActive, void* activeInteractRoot = n
   if (RuntimeControls::globalBonePoses.empty()) {
     if (!roots.empty()) RestoreAll();
     seenControlsRev = RuntimeControls::revision;
-    seenGlobalBonePoseRev = RuntimeControls::globalBonePoseRevision;
+    seenGlobalBonePoseRev = RuntimeControls::globalBonePoseNonCustomRevision;
     return;
   }
   if (RuntimeControls::nativeSceneLoading) return;
   const bool revChanged = seenControlsRev != RuntimeControls::revision;
-  const bool bonePoseRevChanged = seenGlobalBonePoseRev != RuntimeControls::globalBonePoseRevision;
+  const bool bonePoseRevChanged = seenGlobalBonePoseRev != RuntimeControls::globalBonePoseNonCustomRevision;
   const bool ownerChanged = seenOwnerRev != FullResourceReload::ownerRevision;
   const bool matCloneChanged = seenMaterialCloneRev != FullResourceReload::materialCloneRevision;
   const bool spawnChanged = seenStageSpawnRev != RuntimeStage::spawnRevision;
@@ -2002,7 +2109,7 @@ void Reconcile(int frame, bool anyCustomAnimActive, void* activeInteractRoot = n
     RestoreAll();
     seenControlsRev = RuntimeControls::revision;
   }
-  seenGlobalBonePoseRev = RuntimeControls::globalBonePoseRevision;
+  seenGlobalBonePoseRev = RuntimeControls::globalBonePoseNonCustomRevision;
   seenOwnerRev = FullResourceReload::ownerRevision;
   seenMaterialCloneRev = FullResourceReload::materialCloneRevision;
   seenStageSpawnRev = RuntimeStage::spawnRevision;
@@ -2303,6 +2410,16 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
 
   const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
   const bool hasAnyAuthorLocalBones = !RuntimeBones::ownedTransforms.empty();
+  auto isInteractiveClaimed = [&](void* srcTr) noexcept -> bool {
+    if (!srcTr) return false;
+    for (const auto& ib : cache.interactiveBindings) {
+      if (!(display ? ib.anyDisplayApplied : ib.anyApplied)) continue;
+      for (const auto& nd : ib.chain) {
+        if ((display ? nd.hasDisplayApplied : nd.hasApplied) && nd.bone.Get() == srcTr) return true;
+      }
+    }
+    return false;
+  };
 
   for (auto& cr : cache.chainRules) {
     if (cr.failed || !cr.rule || !cr.rule->chainPose || cr.strands.empty()) continue;
@@ -2358,7 +2475,7 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
         }
         if (prev) {
           auto tr = resolveTr(srcTr);
-          if (Alive(tr) && !RuntimeBones::OwnsTransformFast(srcTr)) {
+          if (Alive(tr) && !RuntimeBones::OwnsTransformFast(srcTr) && !isInteractiveClaimed(srcTr)) {
             if (!(!display && lk.inClothChain && (stageActive || customAnimActive))) {
               try { RuntimeBones::WriteLocalPosRot(tr, lk.restPose); } catch (...) {}
             }
@@ -2536,22 +2653,33 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
         }
       }
       if (p.groundEnabled) {
+        bool hasRootY = false;
+        float rootY = 0.f;
         if (Alive(rootDst)) {
-          caps.groundY = readLmPos(rootDst)[1];
-          caps.hasGround = true;
-        } else if (!cr.groundFallbackIdx.empty()) {
+          rootY = readLmPos(rootDst)[1];
+          hasRootY = true;
+        }
+        float fallbackY = 0.f;
+        bool hasFallbackY = false;
+        if (!cr.groundFallbackIdx.empty()) {
           float fy = 1e6f;
-          bool anyF = false;
           for (int fi : cr.groundFallbackIdx) {
             if (fi >= 0 && size_t(fi) < nLm && lmOk[size_t(fi)]) {
               fy = (std::min)(fy, lmPos[size_t(fi)][1]);
-              anyF = true;
+              hasFallbackY = true;
             }
           }
-          if (anyF) {
-            caps.groundY = fy - cr.groundFallbackDrop * effCapScale;
-            caps.hasGround = true;
-          }
+          if (hasFallbackY) fallbackY = fy - cr.groundFallbackDrop * effCapScale;
+        }
+        if (hasRootY && hasFallbackY) {
+          caps.groundY = (std::min)(rootY, fallbackY);
+          caps.hasGround = true;
+        } else if (hasRootY) {
+          caps.groundY = rootY;
+          caps.hasGround = true;
+        } else if (hasFallbackY) {
+          caps.groundY = fallbackY;
+          caps.hasGround = true;
         }
       }
 
@@ -2752,6 +2880,7 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
             void* srcBone = lk.bone.Get();
             if (!Alive(srcBone)) continue;
             if (animKeyed && animKeyed->count(srcBone)) continue;
+            if (isInteractiveClaimed(srcBone)) continue;
             void* dstBone = resolveTr(srcBone);
             if (!Alive(dstBone)) continue;
             const auto& lspec = st.linkSpecs[li];
@@ -3011,7 +3140,7 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
                               bool customAnimActive, bool storyActive,
                               const RuntimeGameBones::DisplayPose::Binding* display,
                               std::set<void*>* keyedSources,
-                              const std::set<void*>* /*animKeyed*/,
+                              const std::set<void*>* animKeyed,
                               float dt,
                               bool postPose = false,
                               bool preRanThisFrame = false) noexcept {
@@ -3030,25 +3159,114 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
     if (!(ang > maxRad) || !(ang > 1e-6f)) return q;
     return QuatSlerp({0.f, 0.f, 0.f, 1.f}, q, maxRad / ang);
   };
-  auto restoreNode = [&](InteractiveBoneNode& nd) {
-    bool& appliedFlag = display ? nd.hasDisplayApplied : nd.hasApplied;
-    if (!appliedFlag) return;
+  auto isClothDrivenNode = [&](const InteractiveBoneNode& nd) noexcept -> bool {
+    return nd.clothMoving || RuntimeGlobalCloth::IsDrivenBone(nd.bone.Get());
+  };
+
+  struct FrameBoneState {
+    void* srcTr = nullptr;
+    void* dstTr = nullptr;
+    std::array<float, 3> animBasePos{0.f, 0.f, 0.f};
+    Rotation animBaseRot{0.f, 0.f, 0.f, 1.f};
+    std::array<float, 3> curPos{0.f, 0.f, 0.f};
+    Rotation curRot{0.f, 0.f, 0.f, 1.f};
+    bool pullClaimed = false;
+    bool lookClaimed = false;
+    bool modified = false;
+    bool hadPrevApplied = false;
+  };
+  std::array<FrameBoneState, 24> inlineBones{};
+  size_t inlineBoneCount = 0;
+  std::deque<FrameBoneState> overflowBones;
+
+  auto findBoneState = [&](void* dstTr) noexcept -> FrameBoneState* {
+    for (size_t i = 0; i < inlineBoneCount; ++i) {
+      if (inlineBones[i].dstTr == dstTr) return &inlineBones[i];
+    }
+    for (auto& b : overflowBones) {
+      if (b.dstTr == dstTr) return &b;
+    }
+    return nullptr;
+  };
+
+  auto acquireBoneState = [&](InteractiveBoneNode& nd, bool clothDriven) -> FrameBoneState* {
     void* srcTr = nd.bone.Get();
     void* dstTr = resolveTr(srcTr);
-    auto& baseRot = display ? nd.lastDispBaseRot : nd.lastBaseRot;
-    auto& writRot = display ? nd.lastDispWrittenRot : nd.lastWrittenRot;
-    auto& basePos = display ? nd.lastDispBasePos : nd.lastBasePos;
-    auto& writPos = display ? nd.lastDispWrittenPos : nd.lastWrittenPos;
-    if (Alive(dstTr) && !RuntimeBones::OwnsTransformFast(srcTr)) {
-      try {
-        const auto curRot = RuntimeBones::ReadLocalRot(dstTr);
-        const auto curPos = RuntimeBones::ReadLocalPos(dstTr);
-        if (RuntimeBones::SameRotation(curRot, writRot) && samePos(curPos, writPos)) {
-          RuntimeBones::WriteLocalPosRot(dstTr, basePos.data(), baseRot.data());
-        }
-      } catch (...) {}
+    if (!Alive(dstTr)) return nullptr;
+    if (auto* existing = findBoneState(dstTr)) {
+      if (display ? nd.hasDisplayApplied : nd.hasApplied) existing->hadPrevApplied = true;
+      return existing;
     }
-    appliedFlag = false;
+    FrameBoneState fb;
+    fb.srcTr = srcTr;
+    fb.dstTr = dstTr;
+    const auto liveRot = RuntimeBones::ReadLocalRot(dstTr);
+    const auto livePos = RuntimeBones::ReadLocalPos(dstTr);
+
+    const InteractiveBoneNode* prevAppliedNode = nullptr;
+    for (const auto& otherIb : cache.interactiveBindings) {
+      for (const auto& otherNd : otherIb.chain) {
+        if (otherNd.bone.Get() != srcTr) continue;
+        if (display ? otherNd.hasDisplayApplied : otherNd.hasApplied) {
+          fb.hadPrevApplied = true;
+          if (!prevAppliedNode) prevAppliedNode = &otherNd;
+        }
+      }
+    }
+
+    const bool unkeyedClothSim = clothDriven && !(animKeyed && animKeyed->count(srcTr));
+    if (unkeyedClothSim) {
+      fb.animBasePos = {nd.restPose[0], nd.restPose[1], nd.restPose[2]};
+      fb.animBaseRot = EiemAuthorBoneAnimation::Normalize(
+          {nd.restPose[3], nd.restPose[4], nd.restPose[5], nd.restPose[6]});
+    } else if (prevAppliedNode) {
+      const auto& prevWritRot = display ? prevAppliedNode->lastDispWrittenRot : prevAppliedNode->lastWrittenRot;
+      const auto& prevWritPos = display ? prevAppliedNode->lastDispWrittenPos : prevAppliedNode->lastWrittenPos;
+      const auto& prevBaseRot = display ? prevAppliedNode->lastDispBaseRot : prevAppliedNode->lastBaseRot;
+      const auto& prevBasePos = display ? prevAppliedNode->lastDispBasePos : prevAppliedNode->lastBasePos;
+      if (RuntimeBones::SameRotation(liveRot, prevWritRot) && samePos(livePos, prevWritPos)) {
+        fb.animBasePos = prevBasePos;
+        fb.animBaseRot = prevBaseRot;
+      } else {
+        fb.animBasePos = livePos;
+        fb.animBaseRot = liveRot;
+      }
+    } else {
+      fb.animBasePos = livePos;
+      fb.animBaseRot = liveRot;
+    }
+    fb.curPos = fb.animBasePos;
+    fb.curRot = fb.animBaseRot;
+
+    if (inlineBoneCount < inlineBones.size()) {
+      inlineBones[inlineBoneCount] = fb;
+      return &inlineBones[inlineBoneCount++];
+    }
+    overflowBones.push_back(fb);
+    return &overflowBones.back();
+  };
+
+  auto releaseBinding = [&](InteractiveBinding& ib) {
+    bool& ibDirty = display ? ib.anyDisplayApplied : ib.anyApplied;
+    for (auto& nd : ib.chain) {
+      bool& appliedFlag = display ? nd.hasDisplayApplied : nd.hasApplied;
+      if (!appliedFlag) continue;
+      (void)acquireBoneState(nd, isClothDrivenNode(nd));
+      appliedFlag = false;
+    }
+    ibDirty = false;
+  };
+
+  auto readLossyScale = [&](void* tr) noexcept -> Vec3 {
+    Vec3 sc{1.f, 1.f, 1.f};
+    if (api.getLossyScaleIcall && Alive(tr)) {
+      float s[3]{1.f, 1.f, 1.f};
+      api.getLossyScaleIcall(tr, s);
+      for (int a = 0; a < 3; ++a) {
+        if (std::isfinite(s[a]) && std::fabs(s[a]) > 1e-4f) sc[a] = s[a];
+      }
+    }
+    return sc;
   };
 
   const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
@@ -3065,12 +3283,14 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
     bool& ibDirty = display ? ib.anyDisplayApplied : ib.anyApplied;
     if (rule.requiresCustomAnimation && !(stageActive || customAnimActive) && !ibDirty) continue;
 
+    const bool tipClothDriven = isClothDrivenNode(ib.chain.back());
     // PostPose arbitration after PreCloth already ran in this Unity frame:
-    //  1) clothMoving bones: NEVER re-apply post-cloth (BeyondBoneCloth owns the simulated result;
-    //     re-applying would treat simulated output as base pose and explode!).
-    //  2) non-cloth bones: skip duplicate IK/slerp work if native IK didn't overwrite our PreCloth write.
+    //  1) cloth-driven bones (BeyondBoneCloth or [ClothProfile] GlobalCloth): NEVER re-apply
+    //     post-cloth so simulated jiggle around the PreCloth pulled pose is preserved!
+    //  2) non-cloth bones: skip duplicate IK/slerp work if native IK didn't overwrite our PreCloth write,
+    //     while still claiming FrameBoneState so lower-priority rules or finalizeBone cannot clobber it.
     if (!display && postPose && preRanThisFrame) {
-      if (ib.clothMoving) continue;
+      if (tipClothDriven) continue;
       if (ibDirty && baseEnabled) {
         bool unchanged = true;
         for (const auto& nd : ib.chain) {
@@ -3082,7 +3302,18 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
             break;
           }
         }
-        if (unchanged) continue;
+        if (unchanged) {
+          for (auto& nd : ib.chain) {
+            if (auto* fb = acquireBoneState(nd, isClothDrivenNode(nd))) {
+              fb->curPos = nd.lastWrittenPos;
+              fb->curRot = nd.lastWrittenRot;
+              fb->modified = true;
+              if (rule.lookAtPose) fb->lookClaimed = true;
+              if (rule.pullPose) fb->pullClaimed = true;
+            }
+          }
+          continue;
+        }
       }
     }
 
@@ -3114,18 +3345,12 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
       ib.checkedBoneOwnerRev = curBoneOwnerRev;
     }
     if (ib.ownedByAuthorMod) {
-      if (ibDirty) {
-        for (auto& nd : ib.chain) restoreNode(nd);
-        ibDirty = false;
-      }
+      if (ibDirty) releaseBinding(ib);
       continue;
     }
 
     if (!baseEnabled) {
-      if (ibDirty) {
-        for (auto& nd : ib.chain) restoreNode(nd);
-        ibDirty = false;
-      }
+      if (ibDirty) releaseBinding(ib);
       (display ? ib.displaySmoothedLookDelta : ib.smoothedLookDelta) = {0.f, 0.f, 0.f, 1.f};
       continue;
     }
@@ -3162,45 +3387,27 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
       condOk = false;
     }
 
-    auto readRecoverBase = [&](InteractiveBoneNode& nd, void* dstTr,
-                               std::array<float, 3>& outBasePos, Rotation& outBaseRot) {
-      const auto curRot = RuntimeBones::ReadLocalRot(dstTr);
-      const auto curPos = RuntimeBones::ReadLocalPos(dstTr);
-      bool& appliedFlag = display ? nd.hasDisplayApplied : nd.hasApplied;
-      auto& baseRot = display ? nd.lastDispBaseRot : nd.lastBaseRot;
-      auto& writRot = display ? nd.lastDispWrittenRot : nd.lastWrittenRot;
-      auto& basePos = display ? nd.lastDispBasePos : nd.lastBasePos;
-      auto& writPos = display ? nd.lastDispWrittenPos : nd.lastWrittenPos;
-      if (appliedFlag && RuntimeBones::SameRotation(curRot, writRot) && samePos(curPos, writPos)) {
-        outBasePos = basePos;
-        outBaseRot = baseRot;
-      } else {
-        outBasePos = curPos;
-        outBaseRot = curRot;
-      }
-    };
-
     try {
       if (rule.lookAtPose) {
         const auto& cfg = *rule.lookAtPose;
         auto& nd = ib.chain.back();
         void* srcTr = nd.bone.Get();
-        void* dstTr = resolveTr(srcTr);
         void* parDst = resolveTr(nd.parent.Get());
-        if (!Alive(dstTr) || !Alive(parDst)) {
-          if (ibDirty) { restoreNode(nd); ibDirty = false; }
+        FrameBoneState* fb = acquireBoneState(nd, tipClothDriven);
+        if (!fb || !Alive(parDst)) {
+          if (ibDirty) releaseBinding(ib);
           continue;
         }
-        std::array<float, 3> basePos{};
-        Rotation baseRot{};
-        readRecoverBase(nd, dstTr, basePos, baseRot);
+        void* dstTr = fb->dstTr;
+        const auto basePos = fb->curPos;
+        const Rotation baseRot = fb->curRot;
         const Quat parRotW = QuatNormalize(RuntimeBones::ReadWorldRot(parDst, api.getRot));
         const Quat baseRotW = QuatNormalize(QuatMul(parRotW, baseRot));
         const Vec3 bonePosW = RuntimeBones::ReadWorldPos(dstTr, api.getPos);
         const Vec3 baseFwdW = NormalizeVec(QuatRotate(baseRotW, nd.aimLocal), {0.f, 0.f, 1.f});
 
         Quat targetDeltaLocal{0.f, 0.f, 0.f, 1.f};
-        if (condOk) {
+        if (condOk && !fb->lookClaimed) {
           float weight = 1.f;
           if (cfg.weight) {
             const double wv = cfg.weight->EvaluateSlots(inputs);
@@ -3252,7 +3459,7 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
         int& smFrame = display ? ib.lastDisplaySmoothFrame : ib.lastSmoothFrame;
         if (smFrame != frame) {
           smFrame = frame;
-          if (cfg.smoothing > 1e-4f && dt > 0.f) {
+          if (cfg.smoothing > 1e-4f && dt > 0.f && !fb->lookClaimed) {
             const float alpha = 1.f - std::pow(std::clamp(cfg.smoothing, 0.f, 0.95f), dt * 60.f);
             smDelta = QuatSlerp(smDelta, targetDeltaLocal, std::clamp(alpha, 0.02f, 1.f));
           } else {
@@ -3260,21 +3467,17 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
           }
         }
 
-        const float ang = EiemChainPose::QuatAngleRad(smDelta, {0.f, 0.f, 0.f, 1.f});
+        const float ang = fb->lookClaimed ? 0.f : EiemChainPose::QuatAngleRad(smDelta, {0.f, 0.f, 0.f, 1.f});
         if (ang <= 3e-4f) {
           smDelta = {0.f, 0.f, 0.f, 1.f};
-          if (ibDirty) {
-            restoreNode(nd);
-            ibDirty = false;
-          }
+          if (ibDirty) releaseBinding(ib);
           continue;
         }
         const Rotation finalRot = QuatNormalize(QuatMul(smDelta, baseRot));
-        RuntimeBones::WriteRotation(dstTr, finalRot);
-        (display ? nd.lastDispBasePos : nd.lastBasePos) = basePos;
-        (display ? nd.lastDispWrittenPos : nd.lastWrittenPos) = basePos;
-        (display ? nd.lastDispBaseRot : nd.lastBaseRot) = baseRot;
-        (display ? nd.lastDispWrittenRot : nd.lastWrittenRot) = finalRot;
+        RuntimeBones::WriteLocalPosRot(dstTr, basePos.data(), finalRot.data());
+        fb->curRot = finalRot;
+        fb->lookClaimed = true;
+        fb->modified = true;
         (display ? nd.hasDisplayApplied : nd.hasApplied) = true;
         ibDirty = true;
         if (keyedSources) keyedSources->insert(srcTr);
@@ -3301,10 +3504,7 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
         }
         const Vec3 pullW = hasState ? Scale(ist.worldOffset, weight * scale) : Vec3{0.f, 0.f, 0.f};
         if (LengthSq(pullW) <= 1e-10f) {
-          if (ibDirty) {
-            for (auto& nd : ib.chain) restoreNode(nd);
-            ibDirty = false;
-          }
+          if (ibDirty) releaseBinding(ib);
           continue;
         }
 
@@ -3315,34 +3515,42 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
                               cfg.mode == EiemControlProgram::GlobalBonePoseRule::PullPoseConfig::Mode::Both);
 
         if (ib.chain.size() >= 2 && doRot) {
-          const size_t nC = ib.chain.size();
+          const size_t nC = (std::min)(ib.chain.size(), size_t(8));
+          std::array<FrameBoneState*, 8> fbs{};
           std::array<void*, 8> dstTrs{};
           std::array<std::array<float, 3>, 8> basePoss{};
           std::array<Rotation, 8> baseRots{};
+          std::array<std::array<float, 3>, 8> curPoss{};
           std::array<Rotation, 8> curRots{};
           bool chainOk = true;
-          for (size_t i = 0; i < nC && i < 8; ++i) {
-            void* sTr = ib.chain[i].bone.Get();
-            dstTrs[i] = resolveTr(sTr);
-            if (!Alive(dstTrs[i])) { chainOk = false; break; }
-            readRecoverBase(ib.chain[i], dstTrs[i], basePoss[i], baseRots[i]);
+          bool anyClaimed = false;
+          for (size_t i = 0; i < nC; ++i) {
+            fbs[i] = acquireBoneState(ib.chain[i], isClothDrivenNode(ib.chain[i]));
+            if (!fbs[i] || !Alive(fbs[i]->dstTr)) { chainOk = false; break; }
+            if (fbs[i]->pullClaimed) anyClaimed = true;
+            dstTrs[i] = fbs[i]->dstTr;
+            basePoss[i] = fbs[i]->curPos;
+            baseRots[i] = fbs[i]->curRot;
+            curPoss[i] = basePoss[i];
             curRots[i] = baseRots[i];
           }
           void* chainParDst = resolveTr(ib.chain[0].parent.Get());
           if (!chainOk || !Alive(chainParDst)) {
-            if (ibDirty) { for (auto& nd : ib.chain) restoreNode(nd); ibDirty = false; }
+            if (ibDirty) releaseBinding(ib);
             continue;
           }
-          for (size_t i = 0; i < nC && i < 8; ++i) {
-            if (display ? ib.chain[i].hasDisplayApplied : ib.chain[i].hasApplied) {
-              RuntimeBones::WriteRotation(dstTrs[i], baseRots[i]);
-            }
+          if (anyClaimed) {
+            if (ibDirty) releaseBinding(ib);
+            continue;
+          }
+          for (size_t i = 0; i < nC; ++i) {
+            RuntimeBones::WriteLocalPosRot(dstTrs[i], basePoss[i].data(), baseRots[i].data());
           }
           const Vec3 endBaseW = RuntimeBones::ReadWorldPos(dstTrs[nC - 1], api.getPos);
           const Vec3 goalW = Add(endBaseW, pullW);
           const float perJointFrac = 1.f / float((std::max)(size_t(1), nC - 1));
           for (int iter = 0; iter < 2; ++iter) {
-            for (size_t i = 0; i + 1 < nC && i < 8; ++i) {
+            for (size_t i = 0; i + 1 < nC; ++i) {
               const Vec3 jPosW = RuntimeBones::ReadWorldPos(dstTrs[i], api.getPos);
               const Vec3 ePosW = RuntimeBones::ReadWorldPos(dstTrs[nC - 1], api.getPos);
               const Vec3 toEnd = Sub(ePosW, jPosW);
@@ -3358,66 +3566,77 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
               RuntimeBones::WriteRotation(dstTrs[i], curRots[i]);
             }
           }
-          for (size_t i = 0; i < nC && i < 8; ++i) {
-            auto& nd = ib.chain[i];
-            (display ? nd.lastDispBasePos : nd.lastBasePos) = basePoss[i];
-            (display ? nd.lastDispWrittenPos : nd.lastWrittenPos) = basePoss[i];
-            (display ? nd.lastDispBaseRot : nd.lastBaseRot) = baseRots[i];
-            (display ? nd.lastDispWrittenRot : nd.lastWrittenRot) = curRots[i];
-            (display ? nd.hasDisplayApplied : nd.hasApplied) = true;
-            if (keyedSources) keyedSources->insert(nd.bone.Get());
+          if (doTrans && cfg.maxTranslate > 1e-5f) {
+            void* tipParDst = dstTrs[nC - 2];
+            const Vec3 parScale = readLossyScale(tipParDst);
+            const float scaleMag = (std::fabs(parScale[0]) + std::fabs(parScale[1]) + std::fabs(parScale[2])) / 3.f;
+            const float effMaxTrans = cfg.maxTranslate * scaleMag;
+            Vec3 remW = Sub(goalW, RuntimeBones::ReadWorldPos(dstTrs[nC - 1], api.getPos));
+            const float remLen = Length(remW);
+            if (remLen > 1e-6f) {
+              if (remLen > effMaxTrans) remW = Scale(remW, effMaxTrans / remLen);
+              const Quat tipParRotW = QuatNormalize(RuntimeBones::ReadWorldRot(tipParDst, api.getRot));
+              const Vec3 localOff = QuatRotate(QuatConj(tipParRotW), remW);
+              curPoss[nC - 1][0] = basePoss[nC - 1][0] + localOff[0] / parScale[0];
+              curPoss[nC - 1][1] = basePoss[nC - 1][1] + localOff[1] / parScale[1];
+              curPoss[nC - 1][2] = basePoss[nC - 1][2] + localOff[2] / parScale[2];
+              RuntimeBones::WriteLocalPosRot(dstTrs[nC - 1], curPoss[nC - 1].data(), curRots[nC - 1].data());
+            }
+          }
+          for (size_t i = 0; i < nC; ++i) {
+            fbs[i]->curPos = curPoss[i];
+            fbs[i]->curRot = curRots[i];
+            fbs[i]->pullClaimed = true;
+            fbs[i]->modified = true;
+            (display ? ib.chain[i].hasDisplayApplied : ib.chain[i].hasApplied) = true;
+            if (keyedSources) keyedSources->insert(ib.chain[i].bone.Get());
           }
           ibDirty = true;
         } else {
           auto& nd = ib.chain.back();
           void* srcTr = nd.bone.Get();
-          void* dstTr = resolveTr(srcTr);
           void* parDst = resolveTr(nd.parent.Get());
-          if (!Alive(dstTr) || !Alive(parDst)) {
-            if (ibDirty) { restoreNode(nd); ibDirty = false; }
+          FrameBoneState* fb = acquireBoneState(nd, tipClothDriven);
+          if (!fb || !Alive(parDst) || fb->pullClaimed) {
+            if (ibDirty) releaseBinding(ib);
             continue;
           }
-          std::array<float, 3> basePos{};
-          Rotation baseRot{};
-          readRecoverBase(nd, dstTr, basePos, baseRot);
+          void* dstTr = fb->dstTr;
+          const auto basePos = fb->curPos;
+          const Rotation baseRot = fb->curRot;
           const Quat parRotW = QuatNormalize(RuntimeBones::ReadWorldRot(parDst, api.getRot));
           const Quat baseRotW = QuatNormalize(QuatMul(parRotW, baseRot));
 
           Rotation finalRot = baseRot;
           std::array<float, 3> finalPos = basePos;
 
+          const Vec3 parScale = readLossyScale(parDst);
+          const float scaleMag = (std::fabs(parScale[0]) + std::fabs(parScale[1]) + std::fabs(parScale[2])) / 3.f;
           if (doRot) {
+            const float effWorldLen = (std::max)(1e-3f, nd.effLen * scaleMag);
             const Vec3 curAimW = NormalizeVec(QuatRotate(baseRotW, nd.aimLocal), {0.f, 1.f, 0.f});
-            const Vec3 desiredTipW = Add(Scale(curAimW, nd.effLen), pullW);
+            const Vec3 desiredTipW = Add(Scale(curAimW, effWorldLen), pullW);
             if (LengthSq(desiredTipW) > 1e-6f) {
               const Quat deltaW = clampQuatAngle(QuatFromTo(curAimW, desiredTipW), maxRad);
               finalRot = QuatNormalize(QuatMul(QuatConj(parRotW), QuatMul(deltaW, baseRotW)));
             }
           }
           if (doTrans && cfg.maxTranslate > 1e-5f) {
+            const float effMaxTrans = cfg.maxTranslate * scaleMag;
             Vec3 clampedW = pullW;
             const float len = Length(clampedW);
-            if (len > cfg.maxTranslate) clampedW = Scale(clampedW, cfg.maxTranslate / len);
-            Vec3 parScale{1.f, 1.f, 1.f};
-            if (api.getLossyScaleIcall) {
-              float s[3]{1.f, 1.f, 1.f};
-              api.getLossyScaleIcall(parDst, s);
-              for (int a = 0; a < 3; ++a) {
-                if (std::isfinite(s[a]) && std::fabs(s[a]) > 1e-4f) parScale[a] = s[a];
-              }
-            }
+            if (len > effMaxTrans) clampedW = Scale(clampedW, effMaxTrans / len);
             const Vec3 localOff = QuatRotate(QuatConj(parRotW), clampedW);
             finalPos[0] = basePos[0] + localOff[0] / parScale[0];
             finalPos[1] = basePos[1] + localOff[1] / parScale[1];
             finalPos[2] = basePos[2] + localOff[2] / parScale[2];
           }
 
-          if (doTrans) RuntimeBones::WriteLocalPosRot(dstTr, finalPos.data(), finalRot.data());
-          else RuntimeBones::WriteRotation(dstTr, finalRot);
-          (display ? nd.lastDispBasePos : nd.lastBasePos) = basePos;
-          (display ? nd.lastDispWrittenPos : nd.lastWrittenPos) = finalPos;
-          (display ? nd.lastDispBaseRot : nd.lastBaseRot) = baseRot;
-          (display ? nd.lastDispWrittenRot : nd.lastWrittenRot) = finalRot;
+          RuntimeBones::WriteLocalPosRot(dstTr, finalPos.data(), finalRot.data());
+          fb->curPos = finalPos;
+          fb->curRot = finalRot;
+          fb->pullClaimed = true;
+          fb->modified = true;
           (display ? nd.hasDisplayApplied : nd.hasApplied) = true;
           ibDirty = true;
           if (keyedSources) keyedSources->insert(srcTr);
@@ -3432,6 +3651,32 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
       if (!display) ib.failed = true;
       Log("[GLOBAL-BONE-POSE-GAP] mode=interactive package=%s rule=%s reason=%s",
           ib.package.c_str(), rule.id.c_str(), error.what());
+    }
+  }
+
+  // Finalize per-bone composite snapshots & restore any bone whose active interactive bindings all released.
+  auto finalizeBone = [&](const FrameBoneState& fb) {
+    if (!fb.modified && fb.hadPrevApplied && Alive(fb.dstTr) && !RuntimeBones::OwnsTransformFast(fb.srcTr)) {
+      try {
+        RuntimeBones::WriteLocalPosRot(fb.dstTr, fb.animBasePos.data(), fb.animBaseRot.data());
+      } catch (...) {}
+    }
+  };
+  for (size_t i = 0; i < inlineBoneCount; ++i) finalizeBone(inlineBones[i]);
+  for (const auto& fb : overflowBones) finalizeBone(fb);
+
+  if (inlineBoneCount > 0 || !overflowBones.empty()) {
+    for (auto& ib : cache.interactiveBindings) {
+      if (!(display ? ib.anyDisplayApplied : ib.anyApplied)) continue;
+      for (auto& nd : ib.chain) {
+        if (!(display ? nd.hasDisplayApplied : nd.hasApplied)) continue;
+        if (const auto* fb = findBoneState(resolveTr(nd.bone.Get())); fb && fb->modified) {
+          (display ? nd.lastDispBasePos : nd.lastBasePos) = fb->animBasePos;
+          (display ? nd.lastDispWrittenPos : nd.lastWrittenPos) = fb->curPos;
+          (display ? nd.lastDispBaseRot : nd.lastBaseRot) = fb->animBaseRot;
+          (display ? nd.lastDispWrittenRot : nd.lastWrittenRot) = fb->curRot;
+        }
+      }
     }
   }
 }
@@ -3454,7 +3699,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       RuntimeControls::anyPointerConsumer && RuntimePointer::AnyInteractActive();
   if (!anyCustomGlobal && !anyInteractActive && !RuntimeControls::anyGlobalBonePoseRunsOutsideCustomAnim &&
       !anyRootHasAppliedState && seenControlsRev == RuntimeControls::revision &&
-      seenGlobalBonePoseRev == RuntimeControls::globalBonePoseRevision) {
+      seenGlobalBonePoseRev == RuntimeControls::globalBonePoseNonCustomRevision) {
     return;
   }
 
@@ -3475,9 +3720,18 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     const bool baseEnabledNow = active.load(std::memory_order_relaxed) &&
                                 !RuntimeControls::panel.modsHidden &&
                                 !RuntimeControls::panel.stopping;
-    if (!baseEnabledNow || totalBindings == 0 || !anyRootHasAppliedState) return;
+    if (!baseEnabledNow || totalBindings == 0) return;
+    bool allSolvedThisFrame = true;
     for (auto& [rootPtr, cache] : roots) {
-      if (!cache.anyAppliedState || !cache.HasAny()) continue;
+      if (!cache.HasAny()) continue;
+      if (cache.lastPreSolveFrame != frame) {
+        if (cache.anyAppliedState || anyCustomGlobal || anyInteractActive ||
+            (cache.hasAnyNonCustomRule && RuntimeControls::CharacterHasNonCustomGlobalBonePose(cache.character))) {
+          allSolvedThisFrame = false;
+        }
+        continue;
+      }
+      if (!cache.anyAppliedState) continue;
       auto rootGo = cache.root.Get();
       if (!Alive(rootGo) || !RuntimeShapes::ActiveInHierarchy(rootGo)) continue;
       if (RuntimeStage::IsRootDisplayActive(rootPtr) || RuntimeGameBones::IsRootDisplayActive(rootPtr)) continue;
@@ -3501,8 +3755,20 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
           }
         }
       }
+      for (auto& ib : cache.interactiveBindings) {
+        if (ib.failed || !ib.anyApplied || ib.ownedByAuthorMod) continue;
+        for (auto& nd : ib.chain) {
+          if (!nd.hasApplied) continue;
+          auto tr = nd.bone.Get();
+          if (!Alive(tr) || RuntimeBones::OwnsTransformFast(tr)) continue;
+          const bool matchBackend = (nd.clothBackends & ClothBackendBit(isMagica)) != 0 ||
+                                    (!isMagica && RuntimeGlobalCloth::IsDrivenBone(tr));
+          if (!matchBackend) continue;
+          try { RuntimeBones::WriteLocalPosRot(tr, nd.lastWrittenPos.data(), nd.lastWrittenRot.data()); } catch (...) {}
+        }
+      }
     }
-    return;
+    if (allSolvedThisFrame) return;
   }
   void* activeInteractRoot = anyInteractActive ? RuntimePointer::ActiveInteractRoot() : nullptr;
   Reconcile(frame, anyCustomGlobal, activeInteractRoot);
@@ -3559,6 +3825,10 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
           st.hasPrevParentPosW = false;
         }
       }
+      for (auto& ib : cache.interactiveBindings) {
+        ib.smoothedLookDelta = {0.f, 0.f, 0.f, 1.f};
+        ib.lastSmoothFrame = -1;
+      }
       if (cache.anyAppliedState) nextAnyRootApplied = true;
       continue;
     }
@@ -3568,6 +3838,11 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       if (cache.anyAppliedState) RestoreCacheNative(cache);
       continue;
     }
+    if (!postPose && cache.lastPreSolveFrame == frame) {
+      if (cache.anyAppliedState) nextAnyRootApplied = true;
+      continue;
+    }
+    if (!postPose) cache.lastPreSolveFrame = frame;
     // In PostPose after PreCloth already ran this frame, NEVER re-run SolveChain (which
     // double-stepped smoothing/slew). Only run pure geometric PostCloth collision clamping
     // on clothMoving links for rules opting into chain.post_cloth_clamp=true, plus any
@@ -3582,7 +3857,11 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       }
       if (!anyNonClothBinding) {
         for (const auto& ib : cache.interactiveBindings) {
-          if (!ib.failed && ib.rule && !ib.clothMoving) { anyNonClothBinding = true; break; }
+          if (!ib.failed && ib.rule && !ib.clothMoving &&
+              (ib.chain.empty() || !RuntimeGlobalCloth::IsDrivenBone(ib.chain.back().bone.Get()))) {
+            anyNonClothBinding = true;
+            break;
+          }
         }
       }
       for (const auto& cr : cache.chainRules) {
@@ -3705,6 +3984,15 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       ApplyChainRules(cache, baseEnabled, stageActive, customAnimActive, storyActive,
                       true, true, nullptr, nullptr, animKeyed, 0.f, true);
     } else if (!postPose && baseEnabled) {
+      auto isInteractiveActiveOnBone = [&](void* boneTr) noexcept -> bool {
+        for (const auto& ib : cache.interactiveBindings) {
+          if (!ib.anyApplied) continue;
+          for (const auto& nd : ib.chain) {
+            if (nd.hasApplied && nd.bone.Get() == boneTr) return true;
+          }
+        }
+        return false;
+      };
       for (auto& cr : cache.chainRules) {
         if (cr.failed || !cr.anyApplied) continue;
         for (auto& st : cr.strands) {
@@ -3712,7 +4000,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
           for (auto& lk : st.links) {
             if (lk.failed || !lk.inClothChain || !lk.applied) continue;
             auto tr = lk.bone.Get();
-            if (Alive(tr) && !RuntimeBones::OwnsTransformFast(tr)) {
+            if (Alive(tr) && !RuntimeBones::OwnsTransformFast(tr) && !isInteractiveActiveOnBone(tr)) {
               try { RuntimeBones::WriteLocalPosRot(tr, *lk.applied); } catch (...) {}
             }
           }

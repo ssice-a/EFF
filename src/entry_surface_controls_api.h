@@ -59,7 +59,25 @@ struct RendererRuleRoute { const Package* owner; const EiemControlRenderRules::R
 struct DissolveRoute { const Package* owner; const EiemControlRenderRules::DissolveRule* rule; };
 struct ClothRoute { const Package* owner; const EiemControlProgram::GlobalCloth* rule; };
 struct FaceRuleRoute { const Package* owner; const EiemControlProgram::FaceRule* rule; };
-struct GlobalBonePoseRoute { const Package* owner; const EiemControlProgram::GlobalBonePoseRule* rule; };
+struct GlobalBonePoseRoute {
+  const Package* owner = nullptr;
+  const EiemControlProgram::GlobalBonePoseRule* rule = nullptr;
+  std::vector<std::string> scopedShortChars;
+  bool MatchesCharacter(const std::string& character) const noexcept {
+    if (!rule) return false;
+    if (!rule->global) {
+      if (scopedShortChars.empty()) return false;
+      const auto norm = EiemControlProgram::FaceRule::ShortCharacter(
+          EiemControlProgram::FaceRule::NormalizeCharacter(character));
+      if (norm.empty() ||
+          std::find(scopedShortChars.begin(), scopedShortChars.end(), norm) == scopedShortChars.end()) {
+        return false;
+      }
+    }
+    if (!rule->characters.empty()) return rule->MatchesCharacter(character);
+    return true;
+  }
+};
 struct FaceDirective { const EiemControlProgram::FaceRule* rule = nullptr; double weight = 0; };
 struct RenderRules {
   std::vector<SurfaceRoute> surfaces;
@@ -142,6 +160,7 @@ extern std::vector<ClothRoute> globalCloths;
 extern uint64_t globalClothRevision;
 extern std::vector<GlobalBonePoseRoute> globalBonePoses;
 extern uint64_t globalBonePoseRevision;
+extern uint64_t globalBonePoseNonCustomRevision;
 extern bool anyGlobalBonePoseRunsOutsideCustomAnim;
 extern std::map<std::string, Spec> specs;
 extern std::vector<FaceRuleRoute> globalFaceRules;

@@ -51,7 +51,7 @@ struct ClothFixture {
   EiemAuthorBoneAnimation::TransformSample bonePose{};
   bool nativeActive=false,destroyed=false,disabledAutoBuild=false,configured=false,started=false;
   bool animatorActive=true;
-  int teamId=12;
+  int teamId=12,updateMode=-1;
   void* teamAnimator=(void*)0x444;
   unsigned teamReads=0,previewReads=0,worldReads=0,performReads=0;
   bool restorationEnabled=false;
@@ -63,6 +63,8 @@ struct ClothFixture {
   float worldInertia=1,localInertia=1,worldInertiaSmoothing=.4f;
   float animatedWorldInertia=1,animatedLocalInertia=1,animatedDamping=0;
   std::vector<void*> anchors,excluded;
+  bool customHierarchy=false;
+  std::map<void*,std::vector<void*>> customChildren;
 } clothFixture;
 constexpr auto motionPath="ReorganizedRig/Spine/Accessory";
 std::string motionLookup;
@@ -167,9 +169,13 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
       fixture.animatedDamping=fixture.damping;
       return nullptr;
     case ClothFixture::Build:
-      Require(fixture.nativeActive&&fixture.anchors==std::vector<void*>{(void*)0x441}&&
-              fixture.excluded==std::vector<void*>{(void*)0x453,(void*)0x454}&&
-              fixture.restorationEnabled,"native solve got unrelated bone branches or missing restoration");
+      if(!fixture.customHierarchy){
+        Require(fixture.nativeActive&&fixture.anchors==std::vector<void*>{(void*)0x441}&&
+                fixture.excluded==std::vector<void*>{(void*)0x453,(void*)0x454}&&
+                fixture.restorationEnabled,"native solve got unrelated bone branches or missing restoration");
+      }else{
+        Require(fixture.nativeActive&&!fixture.anchors.empty(),"custom multi-link cloth build lacked active host or anchors");
+      }
       ++fixture.builds;
       return &mainThread;
     case ClothFixture::Process: return fixture.team;
@@ -193,10 +199,21 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
       ++fixture.parameterChanges;
       return nullptr;
     case ClothFixture::ChildCount: {
-      static int count;count=self==(void*)0x441?2:self==(void*)0x440?1:0;
+      static int count;
+      if(fixture.customHierarchy){
+        auto it=fixture.customChildren.find(self);
+        count=it!=fixture.customChildren.end()?int(it->second.size()):0;
+      }else{
+        count=self==(void*)0x441?2:self==(void*)0x440?1:0;
+      }
       return &count;
     }
     case ClothFixture::GetChild:
+      if(fixture.customHierarchy){
+        auto it=fixture.customChildren.find(self);
+        const int idx=*static_cast<int*>(args[0]);
+        return (it!=fixture.customChildren.end()&&idx>=0&&idx<int(it->second.size()))?it->second[size_t(idx)]:nullptr;
+      }
       return self==(void*)0x441?(*static_cast<int*>(args[0])==0?(void*)0x440:(void*)0x453):(void*)0x454;
     case ClothFixture::AnimatorActive: {
       static unsigned char active;active=fixture.animatorActive;
@@ -212,6 +229,9 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
       return &found;
     }
     case ClothFixture::GetComponent:
+      if(fixture.customHierarchy&&self!=(void*)0x442){
+        return (self==(void*)0x477&&args[0]==(void*)0x445)?(void*)0x477:nullptr;
+      }
       Require(self==(void*)0x442,"Animator lookup left its game instance");
       return args[0]==(void*)0x455?(void*)0x456:(void*)0x444;
     case ClothFixture::InstanceId: {
@@ -246,7 +266,7 @@ void* Invoke(void* method,void* self,void** args,void** exception) {
   if (method==(void*)0x415) return motionParents.count(self)?motionParents.at(self):
     self==(void*)0x440?(void*)0x441:(void*)0x443;
   if (method==(void*)0x416) Require(false,"global cloth guessed an Animator by walking bone ancestors");
-  if (method==(void*)0x417) return (void*)0x442;
+  if (method==(void*)0x417) return (clothFixture.customHierarchy&&self!=(void*)0x444&&self!=(void*)0x443)?self:(void*)0x442;
   if (method==(void*)0x418) return args[0]==(void*)0x445?&motionSkins:&motionCloth;
   if (method==(void*)0x419) return motionNames.at(self).data();
   if (method==(void*)0x41A) {
@@ -800,7 +820,12 @@ void GlobalClothRegression() {
     switch(uintptr_t(field)){
       case F::ClothType: Require(*static_cast<int*>(value)==1,"expected native BoneCloth");break;
       case F::Connection: Require(*static_cast<int*>(value)==0,"expected native Line connection");break;
-      case F::Mode: Require(*static_cast<int*>(value)==10,"expected native AnimatorLinkage");break;
+      case F::Mode: {
+        const int mode=*static_cast<int*>(value);
+        Require(mode==0||mode==2||mode==10,"unexpected native ClothUpdateMode");
+        clothFixture.updateMode=mode;
+        break;
+      }
       case F::RootRotation: Require(*static_cast<float*>(value)==0,"cloth may rotate its fixed parent");break;
       case F::CurveValue:
         if(object==(void*)0x4C6)clothFixture.damping=*static_cast<float*>(value);
@@ -941,7 +966,7 @@ void GlobalClothRegression() {
   frame();
   Frame();
   Require(roots.size()==1&&bindings.size()==1&&clothFixture.builds==1&&!bindings.begin()->second.ready&&clothFixture.previewReads==1&&
-          clothFixture.damping==.04f&&clothFixture.stiffness==.22f&&bindings.begin()->second.targets.front().profiles.size()==2,
+          clothFixture.updateMode==2&&clothFixture.damping==.04f&&clothFixture.stiffness==.22f&&bindings.begin()->second.targets.front().profiles.size()==2,
           "cloth failed to match native palette, deduplicate owners, or honor priority");
   Require(clothFixture.angleLimitEnabled&&!clothFixture.angleUsesCurve&&
           clothFixture.angleLimit==12&&clothFixture.angleLimitStiffness==.5f,
@@ -1070,8 +1095,8 @@ void GlobalClothRegression() {
   boneArray.header.count=2;
   boneArray.values[1]=(void*)0x451;
   frame();
-  Require(bindings.size()==1&&bindings.begin()->second.targets.front().profiles.size()==1&&clothFixture.damping==.4f&&
-          clothFixture.worldInertia==.12f&&clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.06f,
+  Require(bindings.size()==1&&bindings.begin()->second.targets.front().profiles.size()==1&&clothFixture.updateMode==10&&
+          clothFixture.damping==.4f&&clothFixture.worldInertia==.12f&&clothFixture.motionLimitEnabled&&clothFixture.maxDistance==.06f,
           "scene rules did not retain their own settings and unique exact selector");
 
   exactRule.settings.angleLimit={};
@@ -1119,6 +1144,136 @@ void GlobalClothRegression() {
   Require(binding.forceNormalMode&&!binding.ready&&clothFixture.destroys==5,
           "mismatched team did not retire and fall back to Normal mode");
   TimelineClothRegression(logical);
+
+  // Multi-link GlobalCloth behavior regression:
+  // (1) Explicit parent+child match (Yvonne 2-segment breast + excluded downstream ribbon & collider)
+  // (2) chain=true / chain_depth=2 BFS expansion stopping at depth cap, native cloth root, and collider
+  {
+    roots.clear();
+    bindings.clear();
+    matchedBones.clear();
+    boneToBinding.clear();
+    previewRotationBones.clear();
+    FullResourceReload::liveParts.clear();
+    FullResourceReload::liveUIModels.clear();
+    FullResourceReload::liveControlledClones.clear();
+    FullResourceReload::liveMaterialClones.clear();
+    clothFixture.customHierarchy=true;
+    clothFixture.customChildren.clear();
+    clothFixture.nativeActive=false;
+    clothFixture.destroyed=false;
+    clothFixture.started=true;
+    clothFixture.animatorActive=true;
+    clothFixture.teamAnimator=(void*)0x444;
+    clothFixture.teamId=21;
+    // Restore original GlobalCloth Invoke/field callbacks (TimelineClothRegression replaced them)
+    il2cpp_runtime_invoke=Invoke;
+    il2cpp_field_get_value=[](void* self,void* field,void* out){
+      switch(uintptr_t(field)){
+        case F::Roots: *static_cast<void**>(out)=(void*)0x4C4;return;
+        case F::Excluded: *static_cast<void**>(out)=(void*)0x4C5;return;
+        case F::DampingData: *static_cast<void**>(out)=(void*)0x4C6;return;
+        case F::RestorationData: *static_cast<void**>(out)=(void*)0x4C7;return;
+        case F::StiffnessData: *static_cast<void**>(out)=(void*)0x4C8;return;
+        case F::AngleLimitData: *static_cast<void**>(out)=(void*)0x4C9;return;
+        case F::LimitAngleData: *static_cast<void**>(out)=(void*)0x4CA;return;
+        case F::InertiaData: *static_cast<void**>(out)=(void*)0x4CB;return;
+        case F::MotionLimitData: *static_cast<void**>(out)=(void*)0x4CC;return;
+        case F::MaxDistanceData: *static_cast<void**>(out)=(void*)0x4CD;return;
+        case F::ComponentSimulate: *static_cast<float*>(out)=1;return;
+        case F::ComponentBlend: *static_cast<float*>(out)=clothFixture.blend;return;
+        case F::TeamAnimators: *static_cast<void**>(out)=(void*)0x4C1;return;
+        case F::PreviewAnimator: *static_cast<void**>(out)=(void*)0x444;return;
+      }
+      Require(false,"unexpected native cloth field read in multi-link regression");
+    };
+    const auto addNode=[&](void* node,void* parent,const std::wstring& name){
+      MotionNode(node,parent,name);
+      clothFixture.customChildren[parent].push_back(node);
+    };
+    // Case 1: Yvonne 2-segment breast under Spine2 + downstream ribbon + collider
+    addNode((void*)0x460,(void*)0x443,L"Bip001_Spine2");
+    addNode((void*)0x461,(void*)0x460,L"breast_L_01_jnt");
+    addNode((void*)0x462,(void*)0x461,L"breast_L_02_jnt");
+    addNode((void*)0x463,(void*)0x461,L"clotch_piaodai_L_a_01_jnt");
+    addNode((void*)0x464,(void*)0x461,L"Magica Capsule Collider (breast_L_01_jnt)");
+    addNode((void*)0x465,(void*)0x460,L"unrelated_spine_child");
+    motionSkins.header.count=1;
+    motionSkins.values[0]=(void*)0x448;
+    boneArray.header.count=2;
+    boneArray.values[0]=(void*)0x461;
+    boneArray.values[1]=(void*)0x462;
+    motionCloth.header.count=0;
+    const auto yvProfile=ReadClothProfile({{"damping","0.18"},{"angle_restoration","0.24"}},state,"yvonne");
+    GlobalCloth yvRule{yvProfile,Expression("true",state,"yvonne"),Expression("1",state,"yvonne"),
+                       {"**/Bip001_Spine2/breast_L_01_jnt","**/Bip001_Spine2/breast_L_01_jnt/breast_L_02_jnt"},
+                       1,"RuleYvonneBreast"};
+    RuntimeControls::globalCloths={{&package,&yvRule}};
+    FullResourceReload::liveUIModels[owner.Get()]={Ref::Make((void*)0x44B,true),owner,{},{},preview,{}};
+    ++FullResourceReload::ownerRevision;
+    ++RuntimeControls::revision;
+    frame();
+    Require(bindings.size()==1,"Yvonne 2-segment breast must merge into one GlobalCloth team");
+    const auto& yvBind=bindings.begin()->second;
+    Require(yvBind.hasMultiLink&&yvBind.boneKeys.size()==2&&clothFixture.updateMode==2&&
+            boneToBinding.count((void*)0x461)&&boneToBinding.count((void*)0x462),
+            "Yvonne 2-segment breast did not register both segments as multi-link");
+    Require(clothFixture.anchors==std::vector<void*>{(void*)0x460},
+            "2-segment breast must only put external parent Spine2 in rootBones (never breast_L_01_jnt)");
+    const auto hasExcl=[&](void* p){return std::find(clothFixture.excluded.begin(),clothFixture.excluded.end(),p)!=clothFixture.excluded.end();};
+    Require(hasExcl((void*)0x463)&&hasExcl((void*)0x464)&&hasExcl((void*)0x465)&&
+            !hasExcl((void*)0x461)&&!hasExcl((void*)0x462),
+            "2-segment breast ignoreFromRootBones must keep breast_L_02 and exclude ribbon/collider/unrelated siblings");
+    Require(!clothFixture.motionLimitEnabled,
+            "multi-link GlobalCloth without explicit max_distance must not force 0.06m single-bone clamp");
+    Require(!PreservesProjectedTwist((void*)0x461,(void*)0x444,yvBind.component.Get())&&
+            !PreservesProjectedTwist((void*)0x462,(void*)0x444,yvBind.component.Get()),
+            "multi-link GlobalCloth must preserve native chain rotations instead of single-segment twist");
+
+    // Case 2: chain=true, chain_depth=2 BFS expansion stopping at depth cap, collider, and other cloth root
+    roots.clear();
+    bindings.clear();
+    matchedBones.clear();
+    boneToBinding.clear();
+    previewRotationBones.clear();
+    clothFixture.customChildren.clear();
+    clothFixture.nativeActive=false;
+    clothFixture.destroyed=false;
+    addNode((void*)0x470,(void*)0x443,L"Bip001_L_Forearm");
+    addNode((void*)0x471,(void*)0x470,L"sleeve_L_01_jnt");
+    addNode((void*)0x472,(void*)0x471,L"sleeve_L_02_jnt");
+    addNode((void*)0x473,(void*)0x472,L"sleeve_L_03_jnt");
+    addNode((void*)0x474,(void*)0x473,L"sleeve_L_04_jnt");
+    addNode((void*)0x475,(void*)0x471,L"native_ribbon_01_jnt");
+    addNode((void*)0x476,(void*)0x471,L"sleeve_Capsule_Collider");
+    addNode((void*)0x477,(void*)0x471,L"attached_prop_mesh");
+    boneArray.header.count=1;
+    boneArray.values[0]=(void*)0x471;
+    // Register native_ribbon_01_jnt (0x475) in RuntimeBones so expansion must stop before it as well
+    RuntimeBones::bones[(void*)0x475]={};
+    const auto slProfile=ReadClothProfile({{"damping","0.12"},{"chain","true"},{"chain_depth","2"}},state,"sleeve");
+    GlobalCloth slRule{slProfile,Expression("true",state,"sleeve"),Expression("1",state,"sleeve"),
+                       {"**/Bip001_L_Forearm/sleeve_L_01_jnt"},1,"RuleCustomSleeve",
+                       false,false,{},1,slProfile.chain,slProfile.chainDepth};
+    RuntimeControls::globalCloths={{&package,&slRule}};
+    ++FullResourceReload::ownerRevision;
+    ++RuntimeControls::revision;
+    frame();
+    RuntimeBones::bones.erase((void*)0x475);
+    Require(bindings.size()==1,"chain=true sleeve must build one GlobalCloth team");
+    const auto& slBind=bindings.begin()->second;
+    Require(slBind.hasMultiLink&&slBind.boneKeys.size()==3&&
+            boneToBinding.count((void*)0x471)&&boneToBinding.count((void*)0x472)&&boneToBinding.count((void*)0x473)&&
+            !boneToBinding.count((void*)0x474)&&!boneToBinding.count((void*)0x475)&&!boneToBinding.count((void*)0x476)&&!boneToBinding.count((void*)0x477),
+            "chain_depth=2 BFS expansion did not stop cleanly at depth cap, RuntimeBones, child SMR, or collider helper");
+    Require(clothFixture.anchors==std::vector<void*>{(void*)0x470},
+            "chain=true sleeve must anchor only on external parent Forearm");
+    Require(hasExcl((void*)0x474)&&hasExcl((void*)0x475)&&hasExcl((void*)0x476)&&hasExcl((void*)0x477)&&
+            !hasExcl((void*)0x471)&&!hasExcl((void*)0x472)&&!hasExcl((void*)0x473),
+            "chain=true sleeve ignoreFromRootBones did not isolate excluded tail/ribbon/collider/prop");
+    clothFixture.customHierarchy=false;
+    clothFixture.customChildren.clear();
+  }
 }
 
 void FaceOverrideRegression() {

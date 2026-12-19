@@ -317,8 +317,7 @@ void PrepareClothFrame(GameAnimationCloth::Projection& next, std::optional<bool>
       if (!clothAllowed) {
         if (!inst.standInClothDisabled[bi]) {
           for (auto& chain : inst.cloth) {
-            if (chain.backend != next.backend) continue;
-            if (chain.isGlobalCloth) continue;
+            if (chain.backend != next.backend || chain.isGlobalCloth) continue;
             try { RestoreStageOverride(chain); } catch (...) {}
             if (api.setBehaviourEnabled && Alive(chain.component.Get())) {
               try {
@@ -374,8 +373,7 @@ void PrepareClothFrame(GameAnimationCloth::Projection& next, std::optional<bool>
           unsigned char on = 1;
           void* args[] = {&on};
           for (auto& chain : inst.cloth) {
-            if (chain.backend != next.backend) continue;
-            if (chain.isGlobalCloth) continue;
+            if (chain.backend != next.backend || chain.isGlobalCloth) continue;
             if (Alive(chain.component.Get())) {
               try { Call(api.setBehaviourEnabled, chain.component.Get(), args); } catch (...) {}
             }
@@ -388,10 +386,12 @@ void PrepareClothFrame(GameAnimationCloth::Projection& next, std::optional<bool>
           !inst.clothDiagLogged && ++inst.clothDiagFrames >= 60) {
         spawnDiagPending = true;
       }
+      const int32_t targetUpdateMode =
+          (inst.isUiActor || inst.followIsUi || inUiShowcase) ? UnscaledUpdateMode() : 0;
       for (auto& chain : inst.cloth) {
         if (chain.backend != next.backend) continue;
         try {
-          if (fresh) ApplyStageOverride(chain, true);
+          if (fresh) ApplyStageOverride(chain, true, targetUpdateMode);
           else RestoreStageOverride(chain);
         } catch (const std::exception& error) {
           chain.eligible = false;

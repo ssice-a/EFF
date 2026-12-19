@@ -437,6 +437,7 @@ struct Material {
   std::string resource;
   Identity source;
   std::map<std::string, std::string> textures;
+  bool hasTextureOverrides = false;
 };
 struct Texture {
   std::string resource;

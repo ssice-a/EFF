@@ -131,6 +131,7 @@ struct RuntimeState {
   std::vector<std::vector<ResolvedTarget>> handleTargets;
   std::unordered_map<std::string, InteractState> states;
   std::unordered_map<std::string, const HandleEntry*> handleByName;
+  std::unordered_map<std::string, std::pair<std::string, std::string>> activeHandleKeys;
 
   std::string hoveredPackageId;
   std::string hoveredHandleId;
@@ -249,25 +250,24 @@ struct BoneScanEntry {
 
 inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out) noexcept {
   if (!Alive(rootTr) || !UnityApi::trChildCount || !UnityApi::trGetChild) return;
-  constexpr size_t kMaxBones = 512;
-  struct StackItem {
+  constexpr size_t kMaxBones = 2048;
+  struct QueueItem {
     void* tr;
     std::string prefix;
   };
-  std::vector<StackItem> stack;
-  stack.reserve(128);
-  stack.push_back({rootTr, {}});
-  while (!stack.empty() && out.size() < kMaxBones) {
-    auto item = std::move(stack.back());
-    stack.pop_back();
-    void* cur = item.tr;
+  std::vector<QueueItem> queue;
+  queue.reserve(256);
+  queue.push_back({rootTr, {}});
+  for (size_t qi = 0; qi < queue.size() && out.size() < kMaxBones; ++qi) {
+    void* cur = queue[qi].tr;
     if (!Alive(cur)) continue;
-    std::string nextPrefix = item.prefix;
+    std::string nextPrefix = queue[qi].prefix;
     if (cur != rootTr) {
       std::string nm = UnityApi::Name(cur);
       if (!nm.empty()) {
         std::string leafLower = EiemStringUtil::LowerAscii(nm);
-        std::string fullLower = item.prefix.empty() ? leafLower : (item.prefix + "/" + leafLower);
+        if (leafLower.rfind("__eff_animationrig_", 0) == 0) continue;
+        std::string fullLower = queue[qi].prefix.empty() ? leafLower : (queue[qi].prefix + "/" + leafLower);
         nextPrefix = fullLower;
         out.push_back({std::move(fullLower), std::move(leafLower), cur});
       }
@@ -275,11 +275,11 @@ inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out)
     try {
       const int cc = UnityApi::Scalar<int>(UnityApi::trChildCount, cur);
       const int lim = (std::min)(cc, 128);
-      for (int i = lim - 1; i >= 0; --i) {
+      for (int i = 0; i < lim; ++i) {
         int idx = i;
         void* args[] = {&idx};
         void* ch = UnityApi::Call(UnityApi::trGetChild, cur, args);
-        if (Alive(ch)) stack.push_back({ch, nextPrefix});
+        if (Alive(ch)) queue.push_back({ch, nextPrefix});
       }
     } catch (...) {}
   }
@@ -291,31 +291,80 @@ inline void* ResolveLiveTransform(void* srcTr) noexcept {
   return Alive(disp) ? disp : srcTr;
 }
 
+inline void ReadLossyScaleVec(void* tr, Vec3& outVec, float& outMag) noexcept {
+  outVec = {1.f, 1.f, 1.f};
+  outMag = 1.f;
+  if (!Alive(tr)) return;
+  static bool resolved = false;
+  static void (*lossyIcall)(void*, float*) = nullptr;
+  if (!resolved) {
+    resolved = true;
+    if (il2cpp_resolve_icall) {
+      lossyIcall = reinterpret_cast<void (*)(void*, float*)>(
+          il2cpp_resolve_icall("UnityEngine.Transform::get_lossyScale_Injected(UnityEngine.Vector3&)"));
+    }
+  }
+  if (!lossyIcall) return;
+  try {
+    float s[3]{1.f, 1.f, 1.f};
+    lossyIcall(tr, s);
+    if (std::isfinite(s[0]) && std::isfinite(s[1]) && std::isfinite(s[2])) {
+      const float mag = (std::fabs(s[0]) + std::fabs(s[1]) + std::fabs(s[2])) / 3.f;
+      if (mag > 1e-4f && mag < 100.f) {
+        outVec = {s[0], s[1], s[2]};
+        outMag = mag;
+      }
+    }
+  } catch (...) {}
+}
+
 inline bool ComputeCapsuleWorld(const InteractDef& def, void* boneATr, void* boneBTr,
-                                Vec3& outA, Vec3& outB, float& outRb) noexcept {
+                                Vec3& outA, Vec3& outB, float& outRa, float& outRb,
+                                float* outScaleA = nullptr) noexcept {
   void* liveA = ResolveLiveTransform(boneATr);
   Vec3 posA{};
   if (!ReadWorldPos(liveA, posA)) return false;
+  Vec3 sVecA{1.f, 1.f, 1.f};
+  float scaleA = 1.f;
+  ReadLossyScaleVec(liveA, sVecA, scaleA);
+  if (outScaleA) *outScaleA = scaleA;
   std::array<float, 4> rotA{0.f, 0.f, 0.f, 1.f};
   if (LengthSq(def.offsetA) > 1e-10f && ReadWorldRot(liveA, rotA)) {
-    posA = Add(posA, EiemMath3D::QuatRotate(rotA, def.offsetA));
+    const Vec3 scaledOffA{def.offsetA[0] * sVecA[0], def.offsetA[1] * sVecA[1], def.offsetA[2] * sVecA[2]};
+    posA = Add(posA, EiemMath3D::QuatRotate(rotA, scaledOffA));
   }
   outA = posA;
+  outRa = def.radius * scaleA;
   if (void* liveB = ResolveLiveTransform(boneBTr); Alive(liveB)) {
     Vec3 posB{};
     if (ReadWorldPos(liveB, posB)) {
+      Vec3 sVecB{1.f, 1.f, 1.f};
+      float scaleB = 1.f;
+      ReadLossyScaleVec(liveB, sVecB, scaleB);
       std::array<float, 4> rotB{0.f, 0.f, 0.f, 1.f};
       if (LengthSq(def.offsetB) > 1e-10f && ReadWorldRot(liveB, rotB)) {
-        posB = Add(posB, EiemMath3D::QuatRotate(rotB, def.offsetB));
+        const Vec3 scaledOffB{def.offsetB[0] * sVecB[0], def.offsetB[1] * sVecB[1], def.offsetB[2] * sVecB[2]};
+        posB = Add(posB, EiemMath3D::QuatRotate(rotB, scaledOffB));
       }
       outB = posB;
-      outRb = def.radiusB;
+      outRb = def.radiusB * scaleB;
       return true;
     }
   }
   outB = posA;
-  outRb = def.radius;
+  outRb = outRa;
   return true;
+}
+
+inline bool CameraRendersToScreen(void* cam) noexcept {
+  if (!Alive(cam)) return false;
+  if (!RuntimeStageGizmo::api.getTargetTexture) return true;
+  try {
+    void* rt = UnityApi::Call(RuntimeStageGizmo::api.getTargetTexture, cam);
+    return !Alive(rt);
+  } catch (...) {
+    return true;
+  }
 }
 
 inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCamIsUi) noexcept {
@@ -324,12 +373,36 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
   if (RuntimeStageGizmo::api.getMainCamera) {
     try { mainCam = UnityApi::Call(RuntimeStageGizmo::api.getMainCamera, nullptr); } catch (...) {}
   }
-  if (!Alive(mainCam) || !IsBehaviourActiveAndEnabled(mainCam)) mainCam = nullptr;
+  if (!Alive(mainCam) || !IsBehaviourActiveAndEnabled(mainCam) || !CameraRendersToScreen(mainCam)) mainCam = nullptr;
 
-  if (uiRoots.empty()) return mainCam;
+  if (uiRoots.empty()) {
+    if (mainCam || !RuntimeStageGizmo::api.getAllCameras) return mainCam;
+    const int curFrame = RuntimeShapes::lastFrame;
+    const uint64_t curOwnerRev = FullResourceReload::ownerRevision;
+    const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
+    const bool missValid =
+        state.allCamerasMissOwnerRev == curOwnerRev &&
+        state.allCamerasMissSceneRev == curSceneRev &&
+        state.allCamerasMissUiCount == 0 &&
+        curFrame >= state.allCamerasMissFrame &&
+        (curFrame - state.allCamerasMissFrame) < 30;
+    if (!missValid) {
+      try {
+        auto arrRef = Ref::Make(UnityApi::Call(RuntimeStageGizmo::api.getAllCameras, nullptr), false);
+        for (void* cam : UnityApi::ReferenceArray(arrRef.Get())) {
+          if (Alive(cam) && IsBehaviourActiveAndEnabled(cam) && CameraRendersToScreen(cam)) return cam;
+        }
+      } catch (...) {}
+      state.allCamerasMissFrame = curFrame;
+      state.allCamerasMissOwnerRev = curOwnerRev;
+      state.allCamerasMissSceneRev = curSceneRev;
+      state.allCamerasMissUiCount = 0;
+    }
+    return nullptr;
+  }
 
   auto camFramesAnyUi = [&](void* cam) noexcept -> bool {
-    if (!Alive(cam) || !RuntimeStageGizmo::api.worldToScreenPoint) return false;
+    if (!Alive(cam) || !CameraRendersToScreen(cam) || !RuntimeStageGizmo::api.worldToScreenPoint) return false;
     int pw = 1920, ph = 1080;
     try {
       if (RuntimeStageGizmo::api.getPixelWidth && RuntimeStageGizmo::api.getPixelHeight) {
@@ -409,6 +482,7 @@ inline void RebuildHandlesIfNeeded() noexcept {
   state.handles.clear();
   state.handleByName.clear();
   state.handleTargets.clear();
+  state.activeHandleKeys.clear();
   state.anyHandleAllowsHiddenCursor = false;
   state.cachedOwnerRev = ~uint64_t(0);  // force target re-resolution
   // If grab pointed into an old Package's InteractDef, release cleanly to avoid dangling pointers.
@@ -657,40 +731,53 @@ inline bool CheckHandleEnabled(const HandleEntry& h) noexcept {
   }
 }
 
+inline const HandleEntry* FindHandleEntry(const std::string& packageId,
+                                          const std::string& handleId,
+                                          const std::string& handleName) noexcept {
+  if (!packageId.empty() && !handleId.empty()) {
+    for (const auto& h : state.handles) {
+      if (h.def && h.packageId == packageId && h.def->id == handleId) return &h;
+    }
+  }
+  if (auto it = state.handleByName.find(handleName); it != state.handleByName.end()) return it->second;
+  return nullptr;
+}
+
 inline Vec3 TransformWorldToDragSpace(const Vec3& worldDelta, DragSpace space,
                                       void* rootTr, void* boneATr,
                                       const MouseState& m, double grabSx, double grabSy,
-                                      float maxDist) noexcept {
+                                      float unscaledMaxDist, float scaleA) noexcept {
+  const float invScale = (scaleA > 1e-4f) ? (1.f / scaleA) : 1.f;
   switch (space) {
     case DragSpace::Actor: {
       std::array<float, 4> rootRot{0.f, 0.f, 0.f, 1.f};
       if (ReadWorldRot(ResolveLiveTransform(rootTr), rootRot)) {
-        return EiemMath3D::QuatRotate(EiemMath3D::QuatConj(rootRot), worldDelta);
+        return Scale(EiemMath3D::QuatRotate(EiemMath3D::QuatConj(rootRot), worldDelta), invScale);
       }
-      return worldDelta;
+      return Scale(worldDelta, invScale);
     }
     case DragSpace::Bone: {
       std::array<float, 4> boneRot{0.f, 0.f, 0.f, 1.f};
       if (ReadWorldRot(ResolveLiveTransform(boneATr), boneRot)) {
-        return EiemMath3D::QuatRotate(EiemMath3D::QuatConj(boneRot), worldDelta);
+        return Scale(EiemMath3D::QuatRotate(EiemMath3D::QuatConj(boneRot), worldDelta), invScale);
       }
-      return worldDelta;
+      return Scale(worldDelta, invScale);
     }
     case DragSpace::Camera: {
-      return {Dot(worldDelta, m.camRight), Dot(worldDelta, m.camUp), Dot(worldDelta, m.camForward)};
+      return Scale({Dot(worldDelta, m.camRight), Dot(worldDelta, m.camUp), Dot(worldDelta, m.camForward)}, invScale);
     }
     case DragSpace::Screen: {
       const float invW = m.viewportW > 0 ? (1.f / float(m.viewportW)) : 0.f;
       const float invH = m.viewportH > 0 ? (1.f / float(m.viewportH)) : 0.f;
       Vec3 d{float(m.x - grabSx) * invW, float(m.y - grabSy) * invH, 0.f};
-      if (maxDist > 1e-4f) {
+      if (unscaledMaxDist > 1e-4f) {
         const float len = Length(d);
-        if (len > maxDist) d = Scale(d, maxDist / len);
+        if (len > unscaledMaxDist) d = Scale(d, unscaledMaxDist / len);
       }
       return d;
     }
   }
-  return worldDelta;
+  return Scale(worldDelta, invScale);
 }
 
 void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>& outEvents) noexcept {
@@ -699,17 +786,35 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
   if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return;
 
   RebuildHandlesIfNeeded();
-  // Release active grab cleanly on hard scene transitions (map load / teleport).
+  // Release active grab, hover, and stale spring/camera state cleanly on hard scene transitions.
   const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
-  if (state.cachedSceneRev != ~uint64_t(0) && state.cachedSceneRev != curSceneRev && state.grab.active) {
-    if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
-      it->second.dragging = false;
-      it->second.raw = {0.f, 0.f, 0.f};
-      it->second.worldRawOffset = {0.f, 0.f, 0.f};
-      EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
-                state.grab.def ? state.grab.def->global : false, InteractEventKind::Release, it->second);
+  if (state.cachedSceneRev != ~uint64_t(0) && state.cachedSceneRev != curSceneRev) {
+    if (state.grab.active) {
+      if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
+        it->second.dragging = false;
+        it->second.raw = {0.f, 0.f, 0.f};
+        it->second.worldRawOffset = {0.f, 0.f, 0.f};
+        EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
+                  state.grab.def ? state.grab.def->global : false, InteractEventKind::Release, it->second);
+      }
+      state.grab.Clear();
     }
-    state.grab.Clear();
+    if (!state.hoveredHandleName.empty()) {
+      if (auto it = state.states.find(state.hoveredHandleName); it != state.states.end()) {
+        it->second.hovered = false;
+        const auto* h = FindHandleEntry(state.hoveredPackageId, state.hoveredHandleId, state.hoveredHandleName);
+        EmitEvent(outEvents, state.hoveredPackageId, state.hoveredHandleId, state.hoveredHandleName,
+                  h && h->def ? h->def->global : false, InteractEventKind::HoverExit, it->second);
+      }
+      state.hoveredHandleName.clear();
+      state.hoveredHandleId.clear();
+      state.hoveredPackageId.clear();
+    }
+    for (auto& [k, s] : state.states) s.Reset();
+    state.hoveredRootKey = nullptr;
+    state.activeInteractRoot = nullptr;
+    state.cachedUiCamera = {};
+    state.anyInteractActive = false;
   }
   RebuildTargetsIfNeeded();
 
@@ -749,9 +854,15 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
 
       bool blockedByOverlay = false;
       HWND panelHwnd = RuntimeControls::panel.window.load(std::memory_order_relaxed);
-      if (panelHwnd && IsWindowVisible(panelHwnd)) {
-        RECT pr{};
-        if (GetWindowRect(panelHwnd, &pr) && PtInRect(&pr, screenPt)) blockedByOverlay = true;
+      if (panelHwnd) {
+        if (GetCapture() == panelHwnd) blockedByOverlay = true;
+        else if (IsWindowVisible(panelHwnd)) {
+          if (GetForegroundWindow() == panelHwnd) blockedByOverlay = true;
+          else {
+            RECT pr{};
+            if (GetWindowRect(panelHwnd, &pr) && PtInRect(&pr, screenPt)) blockedByOverlay = true;
+          }
+        }
       }
       if (!blockedByOverlay && clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
         HWND hitWin = WindowFromPoint(screenPt);
@@ -796,6 +907,7 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
   const bool inLiveStory = RuntimeControls::storyOwnsAnimation;
   const bool hardBlocked = !focused ||
                            RuntimeControls::panel.modsHidden ||
+                           RuntimeControls::panel.stopping ||
                            RuntimeControls::SuspendForVideoCg() ||
                            inLiveStory ||
                            RuntimeStage::IsInLoadingOrTransition() ||
@@ -859,11 +971,9 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
   const uint32_t curMods = focused ? SampleModifiers() : 0u;
   bool anyInteractChanged = false;
 
-  auto isHandleGlobal = [&](const std::string& name) noexcept -> bool {
-    if (auto it = state.handleByName.find(name); it != state.handleByName.end() && it->second && it->second->def) {
-      return it->second->def->global;
-    }
-    return false;
+  auto isHandleGlobal = [&](const std::string& pkgId, const std::string& hId, const std::string& name) noexcept -> bool {
+    const auto* h = FindHandleEntry(pkgId, hId, name);
+    return h && h->def ? h->def->global : false;
   };
 
   auto releaseActiveGrab = [&]() {
@@ -888,7 +998,8 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
         it->second.activeBoneA = nullptr;
       }
       EmitEvent(outEvents, state.hoveredPackageId, state.hoveredHandleId, state.hoveredHandleName,
-                isHandleGlobal(state.hoveredHandleName), InteractEventKind::HoverExit, it->second);
+                isHandleGlobal(state.hoveredPackageId, state.hoveredHandleId, state.hoveredHandleName),
+                InteractEventKind::HoverExit, it->second);
     }
     state.hoveredHandleName.clear();
     state.hoveredHandleId.clear();
@@ -912,10 +1023,8 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
       void* rootTr = state.grab.rootTr.Get();
       void* boneATr = state.grab.boneATr.Get();
       void* boneBTr = state.grab.boneBTr.Get();
-      const auto* hEntry = state.handleByName.count(state.grab.handleName)
-                               ? state.handleByName[state.grab.handleName]
-                               : nullptr;
-      const bool stillValid = def && hEntry && Alive(rootGo) && Alive(boneATr) &&
+      const auto* hEntry = FindHandleEntry(state.grab.packageId, state.grab.handleId, state.grab.handleName);
+      const bool stillValid = def && hEntry && hEntry->def == def && Alive(rootGo) && Alive(boneATr) &&
                               UnityApi::ActiveInHierarchy(rootGo) &&
                               IsButtonDown(cur, def->button) &&
                               CheckHandleEnabled(*hEntry);
@@ -924,19 +1033,21 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
       } else {
         auto& st = state.states[state.grab.handleName];
         Vec3 posA{}, posB{};
-        float rB = def->radius;
-        if (ComputeCapsuleWorld(*def, boneATr, boneBTr, posA, posB, rB)) {
+        float rA = def->radius, rB = def->radius, scaleA = 1.f;
+        if (ComputeCapsuleWorld(*def, boneATr, boneBTr, posA, posB, rA, rB, &scaleA)) {
           st.worldAnchor = Add(posA, Scale(Sub(posB, posA), state.grab.hitT));
         }
+        st.activeScale = scaleA;
+        const float effMaxDist = def->maxDistance * scaleA;
         if (cur.hasRay) {
           Vec3 curHitWorld{};
           if (EiemPointerInteract::IntersectRayPlane(cur.rayOrigin, cur.rayDir,
                                                      state.grab.grabPlaneOrigin,
                                                      state.grab.grabPlaneNormal, curHitWorld)) {
             Vec3 worldRaw = Sub(curHitWorld, state.grab.grabHitWorld);
-            if (def->maxDistance > 1e-4f) {
+            if (effMaxDist > 1e-4f) {
               const float len = Length(worldRaw);
-              if (len > def->maxDistance) worldRaw = Scale(worldRaw, def->maxDistance / len);
+              if (len > effMaxDist) worldRaw = Scale(worldRaw, effMaxDist / len);
             }
             const float stepWorld = Length(Sub(curHitWorld, state.grab.lastDragWorld));
             if (stepWorld > 1e-5f) {
@@ -946,7 +1057,7 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
             st.worldRawOffset = worldRaw;
             st.raw = TransformWorldToDragSpace(worldRaw, def->dragSpace, rootTr, boneATr, cur,
                                                state.grab.grabScreenX, state.grab.grabScreenY,
-                                               def->maxDistance);
+                                               def->maxDistance, scaleA);
             if (stepWorld > 5e-4f || std::hypot(cur.dx, cur.dy) > 0.5) {
               EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
                         def->global, InteractEventKind::Drag, st);
@@ -988,12 +1099,12 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
             void* boneATr = rt.boneATr.Get();
             if (!Alive(rootGo) || !Alive(boneATr) || !UnityApi::ActiveInHierarchy(rootGo)) continue;
             Vec3 posA{}, posB{};
-            float rB = def.radius;
-            if (!ComputeCapsuleWorld(def, boneATr, rt.boneBTr.Get(), posA, posB, rB)) continue;
+            float rA = def.radius, rB = def.radius;
+            if (!ComputeCapsuleWorld(def, boneATr, rt.boneBTr.Get(), posA, posB, rA, rB)) continue;
             float rayT = 0.f, segT = 0.5f;
             Vec3 hitW{};
             if (!EiemPointerInteract::RayCapsuleIntersect(cur.rayOrigin, cur.rayDir,
-                                                          posA, posB, def.radius, rB,
+                                                          posA, posB, rA, rB,
                                                           rayT, segT, hitW)) {
               continue;
             }
@@ -1015,10 +1126,17 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
         const auto& def = *h.def;
         const auto& rt = state.handleTargets[size_t(bestHandleIdx)][size_t(bestTargetIdx)];
         auto& st = state.states[def.name];
-        st.worldAnchor = bestAnchorWorld;
-        st.hitT = bestSegT;
-        st.activeRoot = rt.rootKey;
-        st.activeBoneA = rt.boneAKey;
+        const bool isPress = IsButtonDown(cur, def.button) && !WasButtonDown(def.button);
+        const bool otherRootSpringActive =
+            st.activeRoot && st.activeRoot != rt.rootKey &&
+            (LengthSq(st.worldOffset) > 1e-7f || LengthSq(st.worldVel) > 1e-6f ||
+             LengthSq(st.value) > 1e-7f || LengthSq(st.vel) > 1e-6f);
+        if (!isPress && !otherRootSpringActive) {
+          st.worldAnchor = bestAnchorWorld;
+          st.hitT = bestSegT;
+          st.activeRoot = rt.rootKey;
+          st.activeBoneA = rt.boneAKey;
+        }
         state.hoveredRootKey = rt.rootKey;
 
         if (state.hoveredHandleName != def.name) {
@@ -1038,7 +1156,19 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
           wantCaptureMask |= ButtonBit(def.button);
         }
 
-        if (IsButtonDown(cur, def.button) && !WasButtonDown(def.button)) {
+        if (isPress) {
+          if (st.activeRoot && st.activeRoot != rt.rootKey) {
+            st.value = {0.f, 0.f, 0.f};
+            st.vel = {0.f, 0.f, 0.f};
+            st.worldOffset = {0.f, 0.f, 0.f};
+            st.worldVel = {0.f, 0.f, 0.f};
+            st.distance = 0.f;
+            st.ratio = 0.f;
+            st.speed = 0.f;
+            st.stroke = 0.f;
+            st.activeScale = 1.f;
+          }
+          state.activeHandleKeys[def.name] = {h.packageId, def.id};
           state.grab.active = true;
           state.grab.packageId = h.packageId;
           state.grab.handleId = def.id;
@@ -1060,6 +1190,8 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
           state.grab.hitT = bestSegT;
 
           st.dragging = true;
+          st.worldAnchor = bestAnchorWorld;
+          st.hitT = bestSegT;
           st.activeRoot = rt.rootKey;
           st.activeBoneA = rt.boneAKey;
           st.raw = {0.f, 0.f, 0.f};
@@ -1078,18 +1210,24 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
 
   // ---- 4. 2nd-Order 3D Spring-Damper & Stroke Decay (runs even during release/hardBlocked!) ----
   bool anyNonSettled = false;
-  void* foundActiveRoot = state.grab.active ? state.grab.rootKey : state.hoveredRootKey;
+  void* foundActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
   for (auto& [name, st] : state.states) {
-    const auto hIt = state.handleByName.find(name);
-    if (hIt == state.handleByName.end() || !hIt->second || !hIt->second->def) continue;
-    const auto& def = *hIt->second->def;
+    const HandleEntry* hEntry = nullptr;
+    if (auto akIt = state.activeHandleKeys.find(name); akIt != state.activeHandleKeys.end()) {
+      hEntry = FindHandleEntry(akIt->second.first, akIt->second.second, name);
+    } else if (auto hIt = state.handleByName.find(name); hIt != state.handleByName.end()) {
+      hEntry = hIt->second;
+    }
+    if (!hEntry || !hEntry->def) continue;
+    const auto& def = *hEntry->def;
     if (!st.dragging && st.IsSettled()) continue;
 
     const Vec3 targetSpace = st.dragging ? st.raw : Vec3{0.f, 0.f, 0.f};
     const Vec3 targetWorld = st.dragging ? st.worldRawOffset : Vec3{0.f, 0.f, 0.f};
+    const float worldMaxDist = def.maxDistance * (st.activeScale > 1e-4f ? st.activeScale : 1.f);
     if (dt > 0.f) {
       EiemPointerInteract::StepSpring3D(st.value, st.vel, targetSpace, def.springStiffness, def.springDamping, dt, def.maxDistance);
-      EiemPointerInteract::StepSpring3D(st.worldOffset, st.worldVel, targetWorld, def.springStiffness, def.springDamping, dt, def.maxDistance);
+      EiemPointerInteract::StepSpring3D(st.worldOffset, st.worldVel, targetWorld, def.springStiffness, def.springDamping, dt, worldMaxDist);
       if (!st.dragging && st.stroke > 0.f) {
         st.stroke = (std::max)(0.f, st.stroke - def.strokeDecay * dt);
       }
@@ -1106,14 +1244,17 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
       st.ratio = 0.f;
       st.speed = 0.f;
       st.stroke = 0.f;
+      st.activeScale = 1.f;
       st.activeRoot = nullptr;
       st.activeBoneA = nullptr;
+      state.activeHandleKeys.erase(name);
     } else {
       anyNonSettled = true;
       if (!foundActiveRoot && st.activeRoot) foundActiveRoot = st.activeRoot;
     }
     anyInteractChanged = true;
   }
+  if (!foundActiveRoot) foundActiveRoot = state.hoveredRootKey;
   state.anyInteractActive = state.grab.active || !state.hoveredHandleName.empty() || anyNonSettled;
   state.activeInteractRoot = foundActiveRoot;
 
@@ -1149,34 +1290,61 @@ void OwnerReleasing(void* rootGo) noexcept {
     if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
       it->second.Reset();
     }
+    state.activeHandleKeys.erase(state.grab.handleName);
     state.grab.Clear();
     HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
     RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
     changed = true;
   }
+  if (state.hoveredRootKey == rootGo) {
+    if (!state.hoveredHandleName.empty()) {
+      if (auto it = state.states.find(state.hoveredHandleName); it != state.states.end()) {
+        it->second.hovered = false;
+      }
+      state.hoveredHandleName.clear();
+      state.hoveredHandleId.clear();
+      state.hoveredPackageId.clear();
+    }
+    state.hoveredRootKey = nullptr;
+    changed = true;
+  }
+  bool anyOtherNonSettled = false;
+  void* nextActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
   for (auto& [k, s] : state.states) {
     if (s.activeRoot == rootGo) {
       s.Reset();
+      state.activeHandleKeys.erase(k);
       changed = true;
+    } else if (!s.IsSettled()) {
+      anyOtherNonSettled = true;
+      if (!nextActiveRoot && s.activeRoot) nextActiveRoot = s.activeRoot;
     }
   }
-  if (state.activeInteractRoot == rootGo) state.activeInteractRoot = nullptr;
-  if (state.hoveredRootKey == rootGo) state.hoveredRootKey = nullptr;
+  if (!nextActiveRoot) nextActiveRoot = state.hoveredRootKey;
+  if (state.activeInteractRoot == rootGo) state.activeInteractRoot = nextActiveRoot;
   state.cachedOwnerRev = ~uint64_t(0);
   if (changed) {
-    state.anyInteractActive = state.grab.active || !state.hoveredHandleName.empty();
+    state.anyInteractActive = state.grab.active || !state.hoveredHandleName.empty() || anyOtherNonSettled;
     ++state.interactRevision;
     ++state.revision;
   }
 }
 
 void ClearForHide() noexcept {
-  const bool hadAnything = state.activeThisFrame || state.grab.active || !state.hoveredHandleName.empty() || state.anyInteractActive;
+  const bool hadAnything = state.activeThisFrame || state.grab.active || !state.hoveredHandleName.empty() ||
+                           state.anyInteractActive || !state.handles.empty() || !state.handleTargets.empty() ||
+                           state.cachedUiCamera.handle != 0;
   state.grab.Clear();
   state.hoveredHandleName.clear();
   state.hoveredHandleId.clear();
   state.hoveredPackageId.clear();
   for (auto& [k, s] : state.states) s.Reset();
+  state.cachedUiCamera = {};
+  state.handles.clear();
+  state.handleByName.clear();
+  state.handleTargets.clear();
+  state.activeHandleKeys.clear();
+  state.cachedControlRev = ~uint64_t(0);
   state.mouse = {};
   state.hasPrevMouse = false;
   state.prevLmb = state.prevRmb = state.prevMmb = false;
@@ -1196,12 +1364,7 @@ void ClearForHide() noexcept {
 
 void Release() noexcept {
   ClearForHide();
-  state.cachedUiCamera = {};
-  state.handles.clear();
-  state.handleByName.clear();
-  state.handleTargets.clear();
   state.states.clear();
-  state.cachedControlRev = ~uint64_t(0);
   RuntimeStageGizmo::GameInputInterceptor::Instance().UninstallAll();
 }
 

@@ -300,6 +300,7 @@ TickFn originalTick = nullptr, originalReset = nullptr, originalFrameTick = null
 InitFn originalInit = nullptr;
 TickFn originalHelperInit = nullptr;
 void* helperRenderersField=nullptr;
+void* helperMatCtrlField=nullptr;
 MeshGetterFn originalMeshGetter = nullptr;
 using ShapeCountFn = int (*)(void*);
 using FilterSetterFn = void (*)(void*,void*);
@@ -1235,7 +1236,9 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   const bool changing=state.selectedPart.empty()?bool(state.displayed):
     target&&(target!=state.displayed||state.selectedPart!=state.displayedPart);
   if(!changing){
-    if(slotChanged&&target&&target==state.displayed&&!RendererCompositor::IsGameReplacingSlot0(renderer)){
+    if(slotChanged&&target&&target==state.displayed&&
+       !RendererCompositor::HasExternalMaterialOverride(renderer)&&
+       !RendererCompositor::IsGameReplacingSlot0(renderer)){
       const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
       if(current!=target->object.Get()&&Alive(target->object.Get())){
         RendererCompositor::SetSwitchMaterial(renderer,state.original,target->object);
@@ -1280,7 +1283,11 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   }
   if(!target)RestoreSwitchSlot(renderer,binding);
   else {
-    if(!state.displayed&&!state.original.Get()&&Alive(current))state.original=Ref::Make(current,false);
+    if(!state.displayed&&!state.original.Get()&&Alive(current)&&
+       !RendererCompositor::IsGameReplacingMaterial(renderer,current)&&
+       !RendererCompositor::HasExternalMaterialOverride(renderer)){
+      state.original=Ref::Make(current,false);
+    }
     if(target!=state.displayed||current!=material){
       if(!RendererCompositor::materialHooksEnabled){
         if(state.outgoingMaterial)StopSwitchOutgoing(outgoing,binding);
@@ -1408,10 +1415,15 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
       void* mat=lm.requested->object.Get();
       if(Alive(mat)){
         const bool needApply=(lm.displayed!=lm.requested)||
-          (slotChanged&&!RendererCompositor::IsGameReplacingSlot0(renderer));
+          (slotChanged&&!RendererCompositor::HasExternalMaterialOverride(renderer)&&
+           !RendererCompositor::IsGameReplacingSlot0(renderer));
         if(needApply){
           const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
-          if(!lm.displayed&&!lm.original.Get()&&Alive(current))lm.original=Ref::Make(current,false);
+          if(!lm.displayed&&!lm.original.Get()&&Alive(current)&&
+             !RendererCompositor::IsGameReplacingMaterial(renderer,current)&&
+             !RendererCompositor::HasExternalMaterialOverride(renderer)){
+            lm.original=Ref::Make(current,false);
+          }
           if(current!=mat){
             RendererCompositor::SetSwitchMaterial(renderer,lm.original,lm.requested->object);
           }
@@ -1850,6 +1862,15 @@ void HelperInitialized(void* self,void* info) {
     if(!list)return;
     auto renderers=Ref::Make(list,false);auto ready=RegisterRendererList(renderers.Get(),true);
     FullResourceReload::HelperReady(self);
+    if(helperMatCtrlField&&(!bound.empty()||!RendererCompositor::Empty())){
+      void* matCtrl=nullptr;
+      il2cpp_field_get_value(self,helperMatCtrlField,&matCtrl);
+      if(matCtrl){
+        RendererCompositor::BindMaterialController(matCtrl,[](void* r) noexcept {
+          return bound.count(r)!=0;
+        });
+      }
+    }
     if(ready)Log("[CONTROL-RUNTIME-HELPER] helper=%p ready=%zu cachedRendererList=1 sceneDiscovery=0",self,ready);
   }catch(const std::exception& e){Log("[CONTROL-RUNTIME-GAP] helperCompletion=%s",e.what());}
 }
@@ -1991,11 +2012,11 @@ void Update() {
   auto window = GetForegroundWindow(); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
   bool focused = active.load() && pid == GetCurrentProcessId();
   {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();EiemShortcutInput::wheelFrame.Capture(focused);EiemShortcutInput::vkFrame.Capture(focused,RuntimeControls::panel.editingText.load());PanelCommands(focused);
-    if(RuntimeControls::anyPointerConsumer&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::SuspendForVideoCg()){
+    if(RuntimeControls::anyPointerConsumer&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping&&!RuntimeControls::SuspendForVideoCg()){
       static std::vector<RuntimePointer::FiredEvent> firedInteractEvents;
       RuntimePointer::Frame(focused,elapsed,frame,firedInteractEvents);
       if(!firedInteractEvents.empty())RuntimeControls::DispatchInteractEvents(firedInteractEvents,elapsed);
-    }else if(RuntimePointer::ActiveThisFrame()){
+    }else if(RuntimePointer::ActiveThisFrame()||RuntimePointer::AnyInteractActive()){
       RuntimePointer::ClearForHide();
     }
     if(RuntimeControls::anyPointerConsumer||RuntimeControls::anySpringConsumer){
@@ -2387,7 +2408,7 @@ void Init(void* self, void* renderers, void* configs, void* custom, bool skip, v
       originalInit(self,renderers,configs,custom,skip,info);
   }
   try {
-    if (!enabled || registrationPaused || !renderers || !Main()) return;
+    if (!enabled || registrationPaused || !renderers || !Main() || !CurrentGeneration()) return;
     // Material controllers can initialize before BaseModelViewPart saves
     // Renderer enabled state. Complete-model callbacks activate filtering.
     RegisterRendererList(renderers,false);
@@ -2532,12 +2553,19 @@ void InstallOptional(void** assemblies,size_t count) {
     void* helperFields=nullptr;
     while(auto f=il2cpp_class_get_fields(renderHelper,&helperFields)) {
       auto name=il2cpp_field_get_name(f);
-      if(!name||strcmp(name,"m_allChildrenRenderers"))continue;
-      Require(!(il2cpp_field_get_flags(f)&0x10),"runtime helper Renderer list unexpectedly static");
+      if(!name)continue;
+      if(il2cpp_field_get_flags(f)&0x10)continue;
       auto type=il2cpp_type_get_name(il2cpp_field_get_type(f));
-      bool matches=type&&!strcmp(type,"System.Collections.Generic.List<UnityEngine.Renderer>");
+      if(!strcmp(name,"m_allChildrenRenderers")){
+        bool matches=type&&!strcmp(type,"System.Collections.Generic.List<UnityEngine.Renderer>");
+        if(type)il2cpp_free((void*)type);
+        Require(matches,"runtime helper Renderer list type differs");helperRenderersField=f;
+        continue;
+      }
+      if(!helperMatCtrlField&&type&&!strcmp(type,"Beyond.Rendering.EntityRenderHelperMaterialController")){
+        helperMatCtrlField=f;
+      }
       if(type)il2cpp_free((void*)type);
-      Require(matches,"runtime helper Renderer list type differs");helperRenderersField=f;break;
     }
     Require(helperRenderersField&&Install(renderHelper,"InitAll",{},"System.Void",false,(void*)HelperInitialized,(void**)&originalHelperInit),"runtime helper completion hook absent");
     Log("[CONTROL-RUNTIME-HELPER-API] completion=EntityRenderHelper.InitAll cachedRendererList=1 nativeSnapshotGetter=1 sceneDiscovery=0");

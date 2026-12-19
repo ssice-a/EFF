@@ -109,6 +109,7 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
       auto copy=m.second;copy.resource=resourceName(copy.resource);
       std::string fingerprint=reuseCopies?ResourceDigest(*p.resources.at(m.second.resource)):prefix+m.first;
       for(auto& slot:copy.textures) {slot.second=textures.at(slot.second);fingerprint+='\n'+slot.first+":"+slot.second;}
+      if(copy.hasTextureOverrides)fingerprint+="\n#texov=1";
       // A source Material is a clone template. Only identical authored
       // copies may share an object; different part bindings stay independent.
       auto candidate=prefix+m.first;auto alias=materialCopies.emplace(std::make_pair(copy.source,fingerprint),candidate);

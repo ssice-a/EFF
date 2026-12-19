@@ -930,7 +930,8 @@ public:
   }
   size_t OpenMaterials(){std::lock_guard<std::mutex> lock(mutex_);return materials_.size();}
   bool HasPhysicsResources()const{
-    for(const auto& row:manifest_.resources)if(row.second.type=="physics")return true;
+    for(const auto& row:manifest_.resources)
+      if(row.second.type=="physics"||row.second.type=="actor-prefab")return true;
     return false;
   }
   std::vector<std::shared_ptr<const Physics>> GetPhysics(const std::set<Identity>& targets) {

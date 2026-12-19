@@ -1407,6 +1407,43 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
            et == "Interactive" || et == "FactoryRegion" || et == "SocialBuilding";
   };
 
+  // Register UI preview models and Story/Cutscene actors BEFORE liveParts so a dual-registered
+  // UI or timeline actor always keeps its authoritative "ui" / "timeline" source identity.
+  for (const auto& entry : FullResourceReload::liveUIModels) {
+    const auto& model = entry.second;
+    if (auto root = model.root.Get(); root && model.loader.Get() && RuntimeShapes::Alive(root)) {
+      PendingOwner po;
+      po.ref = model.root;
+      po.source = "ui";
+      if (const auto* prev = findPrevRoot(root); prev && prev->source == "ui" && !prev->path.empty()) {
+        po.path = prev->path;
+        po.entityCode = prev->entityCode;
+      } else {
+        po.path = FullResourceReload::NormalizeAssetPath(model.path);
+        po.entityCode = EiemCharacterMods::Character(po.path);
+      }
+      if (isExcludedSurfacePath(po.path)) continue;
+      fillHelperInfo(root, po);
+      recordOwner(root, std::move(po));
+    }
+  }
+  {
+    std::vector<void*> storyAnimators;
+    RuntimeStory::CollectLiveStoryAnimators(storyAnimators);
+    for (void* anim : storyAnimators) {
+      if (!RuntimeShapes::Alive(anim) || !FullResourceReload::api.componentGo) continue;
+      void* root = nullptr;
+      try { root = FullResourceReload::Call(FullResourceReload::api.componentGo, anim); } catch (...) {}
+      if (!root || nextOwners.count(root) || !RuntimeShapes::Alive(root)) continue;
+      PendingOwner po;
+      const auto* prev = findPrevRoot(root);
+      po.ref = prev ? prev->ref : Ref::Make(root, true);
+      po.source = "timeline";
+      po.entityCode = (prev && !prev->entityCode.empty()) ? prev->entityCode : ObjectName(root);
+      fillHelperInfo(root, po);
+      recordOwner(root, std::move(po));
+    }
+  }
   for (const auto& entry : FullResourceReload::liveParts) {
     const auto& part = entry.second;
     if (auto root = part.root.Get(); root && part.part.Get() && RuntimeShapes::Alive(root)) {
@@ -1423,24 +1460,6 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       if (isExcludedSurfacePath(po.path)) continue;
       fillHelperInfo(root, po);
       if (isExcludedEntityType(po.entityType)) continue;
-      recordOwner(root, std::move(po));
-    }
-  }
-  for (const auto& entry : FullResourceReload::liveUIModels) {
-    const auto& model = entry.second;
-    if (auto root = model.root.Get(); root && model.loader.Get() && RuntimeShapes::Alive(root)) {
-      PendingOwner po;
-      po.ref = model.root;
-      po.source = "ui";
-      if (const auto* prev = findPrevRoot(root); prev && prev->source == "ui" && !prev->path.empty()) {
-        po.path = prev->path;
-        po.entityCode = prev->entityCode;
-      } else {
-        po.path = FullResourceReload::NormalizeAssetPath(model.path);
-        po.entityCode = EiemCharacterMods::Character(po.path);
-      }
-      if (isExcludedSurfacePath(po.path)) continue;
-      fillHelperInfo(root, po);
       recordOwner(root, std::move(po));
     }
   }
@@ -1516,24 +1535,6 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
     if (isExcludedEntityType(po.entityType) || isExcludedSurfacePath(po.entityCode)) continue;
     recordOwner(root, std::move(po));
   }
-  // Live Story / Cutscene timeline actors (unmodded NPCs, story operators, dialog cutscene actors)
-  {
-    std::vector<void*> storyAnimators;
-    RuntimeStory::CollectLiveStoryAnimators(storyAnimators);
-    for (void* anim : storyAnimators) {
-      if (!RuntimeShapes::Alive(anim) || !FullResourceReload::api.componentGo) continue;
-      void* root = nullptr;
-      try { root = FullResourceReload::Call(FullResourceReload::api.componentGo, anim); } catch (...) {}
-      if (!root || nextOwners.count(root) || !RuntimeShapes::Alive(root)) continue;
-      PendingOwner po;
-      const auto* prev = findPrevRoot(root);
-      po.ref = prev ? prev->ref : Ref::Make(root, true);
-      po.source = "timeline";
-      po.entityCode = (prev && !prev->entityCode.empty()) ? prev->entityCode : ObjectName(root);
-      fillHelperInfo(root, po);
-      recordOwner(root, std::move(po));
-    }
-  }
   // Live CharInteractPerform temporary actors (interactive NPC / operator performances)
   for (const auto& entry : RuntimeGlobalCloth::performance) {
     const auto& src = entry.second;
@@ -1605,7 +1606,22 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
         if (mIt == rendererMetas.end()) continue;
         mIt->second.root = root;
         bool touched = rootMetaChanged;
-        if (materialsDirty.count(r)) {
+        if (UnityApi::goGetLayer && UnityApi::componentGo) {
+          try {
+            void* go = UnityApi::Call(UnityApi::componentGo, r);
+            if (UnityApi::Alive(go)) {
+              const int curLayer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
+                                                             : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
+              if (mIt->second.layer != curLayer) {
+                mIt->second.layer = curLayer;
+                touched = true;
+              }
+            }
+          } catch (...) {}
+        }
+        if (materialsDirty.count(r) &&
+            !RendererCompositor::HasExternalMaterialOverride(r) &&
+            !RendererCompositor::IsGameReplacingSlot0(r)) {
           RefreshRendererMaterials(r, mIt->second);
           touched = true;
         }
@@ -1645,7 +1661,22 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       } else {
         mIt->second.root = root;
         bool touched = rootMetaChanged;
-        if (materialsDirty.count(r)) {
+        if (UnityApi::goGetLayer && UnityApi::componentGo) {
+          try {
+            void* go = UnityApi::Call(UnityApi::componentGo, r);
+            if (UnityApi::Alive(go)) {
+              const int curLayer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
+                                                             : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
+              if (mIt->second.layer != curLayer) {
+                mIt->second.layer = curLayer;
+                touched = true;
+              }
+            }
+          } catch (...) {}
+        }
+        if (materialsDirty.count(r) &&
+            !RendererCompositor::HasExternalMaterialOverride(r) &&
+            !RendererCompositor::IsGameReplacingSlot0(r)) {
           RefreshRendererMaterials(r, mIt->second);
           touched = true;
         }
@@ -1690,7 +1721,9 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
           if (!needFullEval) changedRenderers.insert(r);
         }
         if (PopulateRendererModIdentity(r, mIt->second) && !needFullEval) changedRenderers.insert(r);
-        if (materialsDirty.count(r)) {
+        if (materialsDirty.count(r) &&
+            !RendererCompositor::HasExternalMaterialOverride(r) &&
+            !RendererCompositor::IsGameReplacingSlot0(r)) {
           RefreshRendererMaterials(r, mIt->second);
           if (!needFullEval) changedRenderers.insert(r);
         }
@@ -1988,6 +2021,9 @@ void Frame(int frame, double dt) noexcept {
       for (void* r : dirty) {
         auto mIt = rendererMetas.find(r);
         if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r || !UnityApi::Alive(r)) continue;
+        // Skip surface metadata re-inspection while the game holds a transient dash/VFX override
+        // on slot 0 so temporary VFX/vanish materials never clear Layer 1 or misclassify Face/Body.
+        if (RendererCompositor::HasExternalMaterialOverride(r) || RendererCompositor::IsGameReplacingSlot0(r)) continue;
         auto rIt = rootMetas.find(mIt->second.root);
         if (rIt == rootMetas.end()) continue;
         try {

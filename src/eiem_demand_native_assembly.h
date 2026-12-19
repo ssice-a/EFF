@@ -74,7 +74,7 @@ struct Author {
       binding.gameSkeleton=part.gameSkeleton;
       binding.sourceShapes=part.sourceShapes;
     }
-    for(const auto& material:directory.materials){auto& value=package.materials[material.id];value.source=material.source;value.resource=material.file;
+    for(const auto& material:directory.materials){auto& value=package.materials[material.id];value.source=material.source;value.resource=material.file;value.hasTextureOverrides=!material.textures.empty();
       package.resources.emplace(value.resource,std::make_shared<const Resource>());materialSources.emplace(material.id,std::make_pair(catalog,material.id));}
     for(const auto& rule:directory.rules){package.rules[rule.id]={rule.parts,rule.targets,rule.skip};
       for(const auto& target:rule.targets)Require(package.targetIndex.emplace(target.second,rule.id).second,"native target belongs to multiple rules");}
@@ -194,8 +194,17 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
     const auto hasMesh=[&](const auto& part){return !author.package.parts.at(part).mesh.empty();};
     if(std::none_of(rule.parts.begin(),rule.parts.end(),hasMesh))continue;
     std::vector<uint32_t> sourceHashes;
-    if(std::any_of(type.nodes[0].children.begin(),type.nodes[0].children.end(),[&](size_t n){return type.nodes[n].name=="m_BoneNameHashes";})){
-      auto fields=reader.Fields(member,layout,asset.pathId,{"m_BoneNameHashes"});sourceHashes=BoneHashes(type,fields.at("m_BoneNameHashes"));}
+    unsigned sourceSubMeshes = 0;
+    std::set<std::string> carrierFields;
+    for (size_t n : type.nodes[0].children) {
+      const auto& fname = type.nodes[n].name;
+      if (fname == "m_BoneNameHashes" || fname == "m_SubMeshes") carrierFields.insert(fname);
+    }
+    if (!carrierFields.empty()) {
+      auto fields = reader.Fields(member, layout, asset.pathId, carrierFields);
+      if (auto it = fields.find("m_BoneNameHashes"); it != fields.end()) sourceHashes = BoneHashes(type, it->second);
+      if (auto it = fields.find("m_SubMeshes"); it != fields.end()) sourceSubMeshes = unsigned(ConstArray(type, it->second).count);
+    }
     const auto replacement=std::find_if(rule.parts.begin(),rule.parts.end(),
       [&](const auto& part){return hasMesh(part)&&!author.package.parts.at(part).additive;});
     auto resourceOf=[&](const auto& part){return author.package.meshes.at(author.package.parts.at(part).mesh).resource;};
@@ -231,7 +240,7 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
           expansion[{member.name,asset.pathId}].push_back({member.name,id});
         }
       }
-      result.parts.push_back({target.first,selected->second,part,member.name,asset.pathId,id,mesh->declaration.vertices,mesh->declaration.indices,sourceHashes});
+      result.parts.push_back({target.first,selected->second,part,member.name,asset.pathId,id,mesh->declaration.vertices,mesh->declaration.indices,sourceHashes,sourceSubMeshes});
     }
   }
   if(changed.empty()&&added.empty())return result;

@@ -859,6 +859,7 @@ public:
         Require(sourceMesh != assets.end() && (authorMetadata || sourceMesh->second.type == package.resources.at(mesh.resource)->type),
                 "Renderer author Mesh schema differs from current target");
         NativeReference materialSource,materialReference;std::vector<NativeReference> retainedMaterials;
+        const auto sourceSlots = RendererMaterialSlots(type, original, layout, cab);
         const auto variant=materialReferences?materialReferences->find({rid,pid}):RendererMaterialReferences::const_iterator{};
         const bool usesVariant=materialReferences&&variant!=materialReferences->end();
         if(retainSourceMaterials){
@@ -866,10 +867,9 @@ public:
         }else if(usesVariant){
           materialReference=variant->second;
         }else if(merged||isLazyPart||part.material.empty()||(materialReferences&&part.materialScope!=MaterialScope::Legacy&&part.materialScope!=MaterialScope::All)){
-          const auto slots=RendererMaterialSlots(type,original,layout,cab);
-          materialReference=SourceRendererMaterial(slots,part.materialSlot);
+          materialReference=SourceRendererMaterial(sourceSlots,part.materialSlot);
           if(!materialReference.second&&materialReferences&&!part.material.empty()&&
-             std::none_of(slots.begin(),slots.end(),[](const auto& slot){return slot.second!=0;}))
+             std::none_of(sourceSlots.begin(),sourceSlots.end(),[](const auto& slot){return slot.second!=0;}))
             materialReference={cab,0};
           else Require(materialReference.second,
             "Renderer source Material slot is absent or ambiguous: "+pid+" slot="+std::to_string(part.materialSlot));
@@ -880,6 +880,27 @@ public:
           Require(material!=assets.end()&&material->second.classId==21,"Renderer Material dependency absent from current graph");
           materialSource={material->second.cab,material->second.pathId};
           materialReference={material->second.cab,AllocateMaterialId(material->second.cab,package,part.material)};}
+        // Preserve multi-pass material slots (m_Materials[1..N-1]) on single-submesh
+        // native Renderers (e.g. hair_01_lod0 [hair_01, hairt_01] stencil-over-eyebrow pass,
+        // eyeshadow_01_lod0 [eyeshadow, eyewhiteshadow]) when slot 0 keeps the original
+        // textures (either unmodified material or parameter-only override). When an author
+        // replaces hair textures (_BaseMap/etc.), drop unedited hairt_01 so vanilla textures
+        // never ghost over custom hair UVs in the eyebrow stencil region.
+        bool keepExtraPasses = false;
+        if (!retainSourceMaterials && !appended && !merged && !isLazyPart && !outgoing && !part.additive &&
+            nativeMesh->sourceSubMeshes == 1 && sourceSlots.size() > 1 && part.materialSlot == 0) {
+          if (part.material.empty()) {
+            keepExtraPasses = true;
+          } else {
+            const auto& matDecl = package.materials.at(part.material);
+            auto matAsset = assets.find(matDecl.source);
+            if (!matDecl.hasTextureOverrides && matDecl.textures.empty() && matAsset != assets.end() &&
+                CanonicalSerializedAssetReference({matAsset->second.cab, matAsset->second.pathId}) ==
+                    CanonicalSerializedAssetReference(sourceSlots.front())) {
+              keepExtraPasses = true;
+            }
+          }
+        }
         Require(skinned||(mesh.bones.empty()&&mesh.shapes.empty()&&part.shapes.empty()),
                 "static MeshRenderer parts require unskinned geometry without runtime shape channels");
         auto bones = skinned?ResolveBones(tid, rootBone, mesh,nativeMesh->sourceBoneHashes,nativeBones,rid,pid):std::vector<int64_t>{};
@@ -957,8 +978,18 @@ public:
         }
         auto& materials = ArrayValue(type, Child(type, renderer, "m_Materials"));
         auto materialId=materialReference.second;
-        if(!retainSourceMaterials){auto materialPointer=ArrayElement(type,materials);SetReference(type,materialPointer,materialReference,layout,cab);
-          materials.children={std::move(materialPointer)};materials.count=1;}
+        if(!retainSourceMaterials){
+          auto materialPointer=ArrayElement(type,materials);SetReference(type,materialPointer,materialReference,layout,cab);
+          materials.children={std::move(materialPointer)};
+          if(keepExtraPasses){
+            for(size_t si=1;si<sourceSlots.size();++si){
+              auto extraPointer=ArrayElement(type,materials);
+              SetReference(type,extraPointer,sourceSlots[si],layout,cab);
+              materials.children.push_back(std::move(extraPointer));
+            }
+          }
+          materials.count=materials.children.size();
+        }
         if(skinned){auto& palette = ArrayValue(type, Child(type, renderer, "m_Bones"));
         palette.children.clear();
         for (auto id : bones) {
@@ -1014,6 +1045,16 @@ public:
         dependencies.insert({nativeMesh->cab, nativeMesh->id});
         if(retainSourceMaterials)dependencies.insert(retainedMaterials.begin(),retainedMaterials.end());
         else if(materialReference.second)dependencies.insert(materialReference);
+        if(keepExtraPasses){
+          for(size_t si=1;si<sourceSlots.size();++si){
+            if(!sourceSlots[si].second)continue;
+            dependencies.insert(sourceSlots[si]);
+            if(materialPreloads){
+              if(auto closure=materialPreloads->find(sourceSlots[si]);closure!=materialPreloads->end())
+                dependencies.insert(closure->second.begin(),closure->second.end());
+            }
+          }
+        }
         if(materialClosures&&usesVariant) {
           auto closure=materialClosures->find(materialReference);
           Require(closure!=materialClosures->end(),"Renderer author Material preload closure absent");

@@ -363,11 +363,15 @@ preview_max_distance=0.012
 - `world_inertia` 控制角色整体平移和转动对模拟的影响。可用 `preview_world_inertia` 单独设置角色预览模型的整体惯性，省略时预览沿用 `world_inertia`。`local_inertia` 控制角色局部动画带来的惯性。`world_inertia_smoothing` 平滑整体运动输入。各项范围均为 0～1，省略的原生字段沿用游戏原生配置。示例在场景中关闭整体惯性，在预览中设为 0.40。
 - `animation_pose_ratio` 的范围是 0～1。设为 1 时，原生约束使用当前动画姿态作为恢复参考。可选的 `angle_restoration` 启用原生角度恢复并指定其强度，范围 0～1。省略时沿用原生角度恢复配置。
 - `angle_limit` 启用游戏的角度约束，单位为度，范围 0～180。超出设定角度时，求解器按 `angle_limit_stiffness` 拉回骨段。刚度范围为 0～1，默认 0.5。省略 `angle_limit` 时沿用原生角度限制配置。
-- `max_distance` 启用原生运动约束，限制骨骼相对当帧动画位置的位移，范围 0～5 米。`preview_max_distance` 可以为角色详情页单独指定上限。示例把详情页上限设为 0.012 米。
+- `max_distance` 启用原生运动约束，限制骨骼相对当帧动画位置的位移，范围 0～5 米（单节骨骼未显式指定时默认上限为 0.06 米；多级骨链未显式指定时不强加 0.06 米截断）。`preview_max_distance` 可以为角色详情页单独指定上限。示例把详情页上限设为 0.012 米。
+- `chain` / `chain_depth`（可选，面向用户自定义多级骨链）：`chain=true` 开启自动多级骨链展开，`chain_depth=0..32` 指定在命中骨骼之下最多向下吸收的连续子骨层级（`0` 表示不限，设为 `>0` 时隐式开启 `chain=true`）。此外，即使不设 `chain=true`，只要在同一条 `[Rule*]` 的 `match=` 中显式列出父子连续骨骼（例如伊冯的两段胸骨 `breast_L_01_jnt` 与 `breast_L_02_jnt`），运行时也会自动合并为连续多级骨链——仅把外部父骨设为固定根骨，并把未包含的旁支子骨写入 `ignoreFromRootBones`。自动展开遇到已被其他原生/作者布料链驱动、被骨骼约束占用或属于碰撞体/辅助节点的子骨时会自动截断，绝不抢占原版飘带。
+- `radius` 设置质点碰撞球半径，范围 0～1 米（省略时沿用原生模板值 0.015 米）。在 `script_version=3` 下，还可配合 `[Collider*]`（支持单骨骼球体 `bone=...` 或双骨骼胶囊 `bone_a=...` + `bone_b=...`）指定 `colliders=<节名或分组>` 与 `collider_mode=point|edge`（默认 `point`），为手掌、手臂等提供原生 `BeyondDynamicBone` 实体碰撞推挤；修改碰撞体定义后按 F10 即可热重载生效。
+- UI 详情页预览模型（`uimodel`）的原版头发/飘带继续完全交由游戏原生 `MagicaCloth` / 动画曲线控制，EFF 不插手未纳管的原版物理组件；而 EFF 注入的自定义 `type=physics` 与 `[ClothProfile]`（如乳摇、自定义多级骨链）统一走大世界的 `BeyondDynamicBone`，并在预览或未绑定独立时钟的场景下自动切换到 `Unscaled` / 独立步进模式，避免受游戏 `MagicaClothWeight = -1` 归零曲线或时钟暂停影响。
+- 若目标骨骼下挂载了原生下游布料链的**固定锚点根骨**（例如部分角色胸部骨骼下挂有衣襟/飘带布料链的 `Fixed` 根骨），运行时仍允许对父骨骼附加 `[ClothProfile]`，并自动剥离下游链对固定锚点根骨的姿态回写标志，使父级乳摇（含两段胸骨）与下游飘带自然串联。
 - Profile 字段可写常量或参数表达式。将所引用的参数标记为 `public=true` 即可在 Ins 中调整。示例公开混合权重、场景与预览整体惯性、局部惯性、整体惯性平滑、阻尼、回弹强度和最大摆角。首次修改 INI 后按 F10 读取控件定义。此后滑块的数值通过游戏的参数更新接口即时应用，无需按 F10。
 - `simulate` 的最后一个参数是可选的原生混合权重表达式，默认 1。权重为 0 或条件为假时撤下物理组件。
 
-每条链以目标骨骼的父级为固定点，仅模拟目标骨骼。相同实例的多个 Renderer 共用一条链。歧义选择器会跳过，多条规则命中同一骨骼时取已启用且混合权重大于零的最高优先级。由游戏或作者的布料链驱动的骨骼保留原组。全局规则应用于当前已加载的逻辑角色 PFB。停用及模型释放时由 Unity 注销对应原生组。复杂曲线、分支、碰撞和作者骨骼继续使用 Blender 导出的 Physics 资源。[Physics 作者资源](physics-authoring-v5.md)
+每条链仅把不在模拟集合内的外部父级作为固定点，同一条规则命中的连续父子骨或启用 `chain=true` 展开的子骨自动组成多级骨链，未纳入集合的旁支继续保留各自原生模拟。相同实例的多个 Renderer 共用一条链。歧义选择器会跳过，多条规则命中同一骨骼时取已启用且混合权重大于零的最高优先级。由游戏或作者的布料链驱动的骨骼保留原组。全局规则应用于当前已加载的逻辑角色 PFB。停用及模型释放时由 Unity 注销对应原生组。复杂曲线、布面拓扑和逐节点权重继续使用 Blender 导出的 Physics 资源。[Physics 作者资源](physics-authoring-v5.md)
 
 ## 角色原生表情控制
 
@@ -549,7 +553,7 @@ priority=10                      ; 多个手柄重叠时高值优先
 enabled=$pat_enabled             ; 可选启用条件表达式
 ```
 
-声明 `[InteractHeadPat]` 后，自动暴露只读字段 `interact.HeadPat.<field>`（去掉 `Interact` 前缀的短名）：
+声明 `[InteractHeadPat]`（短名 `<Name>` 仅允许字母、数字与下划线 `[A-Za-z0-9_]+`）后，自动暴露只读字段 `interact.HeadPat.<field>`（去掉 `Interact` 前缀的短名），命中胶囊与最大拖拽距离会自动按角色当前世界缩放比例自适应：
 
 - 状态：`hovered`、`dragging`、`hit_t`（胶囊轴向命中比例 `0..1`）
 - 弹簧平滑位移：`x`、`y`、`z`、`distance`、`ratio`（`distance / max_distance`、`0..1`）、`speed`
@@ -571,7 +575,7 @@ do=$happy = 1
 
 ### 3. 声明式 1D 弹簧变量（`[Spring*]`）
 
-将任意离散开关、鼠标输入或 `interact.*` 指标平滑为带惯性与弹性回弹的只读 `$var`（可驱动表情、材质、形态键、骨骼规则）：
+将任意离散开关、鼠标输入或 `interact.*` 指标平滑为带惯性与弹性回弹的只读 `$var`（可驱动表情、材质、形态键、骨骼规则；初始值字段支持 `default=` 或等价别名 `initial=`，底层采用无条件 L-稳定隐式耦合积分，高刚度/高阻尼或帧率波动下绝不发散）：
 
 ```ini
 [SpringBlush]
@@ -588,27 +592,31 @@ label=害羞度（弹簧）
 
 ### 4. 3D 骨骼拉动、视线追踪与物理链吸引子
 
-三者均声明在 `target=game.character.bone_pose` 规则中，采用无反馈累加姿态合成，自动与原生动画/舞台动画/布料物理叠加并在松手或隐藏时平滑复原：
+三者均声明在 `target=game.character.bone_pose` 规则中（既可在 `type=logic` 包中用 `scope=global` 跨角色生效，也可在普通角色/服装 Mod 中直接用默认 `scope=mod` 自动限定到本 Mod 所属角色），采用无反馈累加姿态合成，支持**同一骨骼同时叠加 `do=pull` 与 `do=look_at`**（以及多条不同 `when=` 优先级的回退仲裁），并与原生动画、舞台动画、`[ClothProfile]` 附加物理及双后端布料（`BeyondBoneCloth` / `MagicaCloth`）无缝串联、松手平滑复原：
 
 ```ini
-; 1) 拖拽头部/肢体联动（可选 pull.chain_root 启用多骨骼链分布拉动）
+; 1) 拖拽头部/肢体联动（可选 pull.chain_root 启用多骨骼链分布拉动，行内选项支持带空格的复合表达式）
 [RulePullHead]
-scope=global
+scope=global                     ; 普通服装 Mod 内可省略（默认 scope=mod）
 target=game.character.bone_pose
 match.target=Bip001_Head
-pull.chain_root=Bip001_Neck      ; 可选：多骨链分布跟随
+pull.chain_root=Bip001_Neck      ; 可选：多骨链分布跟随（both/translate 模式下末端同步支持位移上限）
 pull.mode=rotate                 ; rotate | translate | both
 pull.max_angle=28                ; 最大偏转角（度）
 pull.max_translate=0.15          ; translate/both 模式最大位移（米）
-do=pull interact.HeadPat weight=0.85 scale=1.1
+; pull.weight=1.0                ; 也可写为节字段，行内选项优先级高于节字段
+; pull.scale=1.0
+do=pull interact.HeadPat weight=clamp($pull_w, 0, 1) scale=1.1
 
-; 2) 头部/视线追踪鼠标光标或交互手柄（自动识别骨骼绑定朝向 + 背面自动淡出）
+; 2) 头部/视线追踪鼠标光标或交互手柄（自动识别骨骼绑定朝向 + 背面自动淡出，可与同骨骼 do=pull 同帧叠加）
 [RuleLookAtMouse]
 scope=global
 target=game.character.bone_pose
 match.target=Bip001_Head
 look.smoothing=0.18              ; 0..0.95 帧率无关球面平滑
 look.distance=1.8                ; 光标在角色前方的参考焦距（米）
+look.max_angle=25                ; 最大转角（1..120 度）
+; look.weight=0.65               ; 可写为节字段或行内 weight=...
 ; look.forward=0, 0, 1           ; 可选，省略时自动从 T-Pose 推导骨骼前向轴
 do=look_at mouse weight=0.65 max_angle=25
 

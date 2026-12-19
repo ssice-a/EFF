@@ -20,6 +20,7 @@ struct Api {
   // Camera ray & projection
   void* getMainCamera = nullptr;
   void* getAllCameras = nullptr;
+  void* getTargetTexture = nullptr;
   void* getPixelWidth = nullptr;
   void* getPixelHeight = nullptr;
   void* screenPointToRay = nullptr;
@@ -2057,6 +2058,7 @@ void Install(void** assemblies, size_t count) noexcept {
     if (auto cam = FindClass("UnityEngine", "Camera", assemblies, count)) {
       next.getMainCamera = Exact(cam, "get_main", {}, "UnityEngine.Camera", true);
       next.getAllCameras = Exact(cam, "get_allCameras", {}, "UnityEngine.Camera[]", true);
+      next.getTargetTexture = Exact(cam, "get_targetTexture", {}, "UnityEngine.RenderTexture", false);
       next.getPixelWidth = Exact(cam, "get_pixelWidth", {}, "System.Int32", false);
       next.getPixelHeight = Exact(cam, "get_pixelHeight", {}, "System.Int32", false);
       next.screenPointToRay = Exact(cam, "ScreenPointToRay", {"UnityEngine.Vector3"}, "UnityEngine.Ray", false);

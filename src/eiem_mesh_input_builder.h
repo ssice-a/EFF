@@ -10,6 +10,7 @@ struct BuiltMeshPart {
   int64_t sourceId = 0, id = 0;
   unsigned vertices = 0, indices = 0;
   std::vector<uint32_t> sourceBoneHashes;
+  unsigned sourceSubMeshes = 0;
 };
 struct MeshInputBuild {
   Bytes bytes;
@@ -184,6 +185,10 @@ inline MeshInputBuild BuildMeshMember(const Bytes& source, const std::string& ca
     const auto& object = layout.objects.at(asset.pathId);
     const auto& type = layout.types.at(object.type);
     auto templateValue = ObjectValue(source, layout, asset.pathId, sourceOrigins);
+    unsigned sourceSubMeshes = 0;
+    if (std::any_of(type.nodes[0].children.begin(), type.nodes[0].children.end(), [&](size_t n) { return type.nodes[n].name == "m_SubMeshes"; })) {
+      sourceSubMeshes = unsigned(ConstArray(type, Child(type, templateValue, "m_SubMeshes")).count);
+    }
     std::map<std::string,int64_t> sharedMeshes;
     for (size_t i = 0; i < rule.parts.size(); ++i) {
       const auto& partId = rule.parts[i];
@@ -192,7 +197,7 @@ inline MeshInputBuild BuildMeshMember(const Bytes& source, const std::string& ca
       auto shared=sharedMeshes.find(mesh.resource);
       if(shared!=sharedMeshes.end()){
         result.parts.push_back({identity,selected->second,partId,cab,asset.pathId,
-                                shared->second,mesh.vertices,mesh.indices});
+                                shared->second,mesh.vertices,mesh.indices,{},sourceSubMeshes});
         continue;
       }
       const auto& resource = *package.resources.at(mesh.resource);
@@ -214,7 +219,7 @@ inline MeshInputBuild BuildMeshMember(const Bytes& source, const std::string& ca
       }
       sharedMeshes.emplace(mesh.resource,id);
       result.parts.push_back({identity, selected->second, partId, cab, asset.pathId,
-                              id, mesh.vertices, mesh.indices});
+                              id, mesh.vertices, mesh.indices, {}, sourceSubMeshes});
     }
   }
   if (!expansion.empty()) {

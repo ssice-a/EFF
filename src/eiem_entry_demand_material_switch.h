@@ -43,7 +43,12 @@ RuntimeShapes::SwitchMaterialLease RequestMaterialSwitch(const RuntimeShapes::Ma
 bool IsSwitchMaterialWarm(const RuntimeShapes::MaterialSwitchOwner& manifest,const std::string& mod,
                           const std::string& material,bool scoped,bool clampShadowQueue) noexcept {
   if(!manifest)return false;
-  const SwitchKey key{manifest->serial,mod,material,scoped,clampShadowQueue};
+  std::shared_ptr<Manifest> resolved;
+  if(void* obj=manifest->object.Get()){
+    try { resolved=Current(obj); } catch(...){}
+  }
+  const uint64_t serial=(resolved&&resolved->object.Get())?resolved->serial:manifest->serial;
+  const SwitchKey key{serial,mod,material,scoped,clampShadowQueue};
   const auto it=switchLoads.find(key);
   if(it==switchLoads.end()||!it->second||!it->second->value)return false;
   return it->second->value->status==RuntimeShapes::SwitchMaterial::Ready&&

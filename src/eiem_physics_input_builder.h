@@ -26,7 +26,17 @@ struct Node {std::string path,parent;bool source=false,hasParent=false;std::arra
 struct Template {std::string cab;Bytes bytes;SerializedLayout layout;AuthorByteSpans origins;};
 struct Collider {std::string id,name,bone,cab;int64_t object=0;Vector3 position;std::array<double,4> rotation;};
 struct MeshPoint {Vector3 position;uint8_t role=0;};
-struct Group {std::string id,name,cab;int64_t object=0;std::set<Identity> targets;std::vector<std::pair<std::string,bool>> nodes;std::vector<std::string> colliders;
+struct GroupNode {
+ std::string path;
+ uint8_t role=0; // 0=FIXED, 1=MOVE, 2=IGNORE
+ GroupNode()=default;
+ GroupNode(std::string p,uint8_t r=0):path(std::move(p)),role(r){}
+ bool Moves()const noexcept{return role==1;}
+ bool Ignored()const noexcept{return role==2;}
+ bool operator==(const GroupNode& o)const noexcept{return path==o.path&&role==o.role;}
+ bool operator!=(const GroupNode& o)const noexcept{return !(*this==o);}
+};
+struct Group {std::string id,name,cab;int64_t object=0;std::set<Identity> targets;std::vector<GroupNode> nodes;std::vector<std::string> colliders;
  std::map<std::string,std::vector<MeshPoint>> meshParts;
 #if defined(EIEM_EXPERIMENTAL_MESH_CLOTH)
  bool MeshCloth()const{return !meshParts.empty();}
@@ -54,7 +64,7 @@ inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& sour
  n=r.Count();for(size_t i=0;i<n;++i){Template v;v.cab=r.S();auto blobOffset=AddSize(r.p,8);v.bytes=r.Blob();v.layout=ParseSerialized(v.bytes);if(!resourceName.empty())v.origins=EiemAuthorBytes::MakeRange(resourceName,source,blobOffset,v.bytes.size());auto cab=v.cab;Require(d.templates.emplace(cab,std::move(v)).second,"duplicate Physics template CAB");}
  n=r.Count();for(size_t i=0;i<n;++i){Collider v;v.id=r.S();v.name=r.S();v.bone=r.S();v.cab=r.S();v.object=int64_t(r.N());for(auto& x:v.position)x=r.D();for(auto& x:v.rotation)x=r.D();Require(d.nodes.count(v.bone)&&d.templates.count(v.cab)&&d.templates.at(v.cab).layout.objects.count(v.object),"Physics collider dependency absent");Require(d.colliders.emplace(v.id,v).second,"duplicate Physics collider");}
  n=r.Count();for(size_t i=0;i<n;++i){Group g;g.id=r.S();g.name=r.S();g.cab=r.S();g.object=int64_t(r.N());auto count=r.Count();for(size_t j=0;j<count;++j){auto path=r.S(),asset=r.S();Require(g.targets.insert({path,asset}).second,"duplicate Physics Mesh target");}
-  count=r.Count();for(size_t j=0;j<count;++j){auto path=r.S();auto move=r.B();Require(d.nodes.count(path),"Physics group bone absent");g.nodes.emplace_back(path,move);}
+  count=r.Count();std::set<std::string> groupNodePaths;size_t moveNodeCount=0;for(size_t j=0;j<count;++j){auto path=r.S();auto role=r.N();Require(role<=2,"Physics node role differs");Require(d.nodes.count(path),"Physics group bone absent");Require(groupNodePaths.insert(path).second,"duplicate Physics group bone");if(role==1)++moveNodeCount;g.nodes.push_back({path,uint8_t(role)});}
   count=r.Count();for(size_t j=0;j<count;++j){auto id=r.S();Require(d.colliders.count(id),"Physics collider binding absent");g.colliders.push_back(id);}
   if(experimental){
    const auto parts=r.Count();
@@ -89,7 +99,7 @@ inline Document DecodeDocument(Reader r,const std::shared_ptr<const Bytes>& sour
    }
 #endif
   }
-  Require(!g.targets.empty()&&(g.MeshCloth()||g.nodes.size()>1)&&d.templates.count(g.cab)&&d.templates.at(g.cab).layout.objects.count(g.object),"incomplete new Physics group");d.groups.push_back(std::move(g));
+  Require(!g.targets.empty()&&(g.MeshCloth()||(g.nodes.size()>1&&moveNodeCount>0))&&d.templates.count(g.cab)&&d.templates.at(g.cab).layout.objects.count(g.object),"incomplete new Physics group");d.groups.push_back(std::move(g));
  }
  Require(r.p==r.end,"Physics input trailing bytes");
  for(const auto& [path,node]:d.nodes){
@@ -187,7 +197,7 @@ class MemberBuilder {
    if(node.source&&node.hasParent&&d.nodes.at(node.parent).source)mounts.emplace(node.path,node.parent);
   }
   for(const auto& row:d.nodes)if(row.second.hasParent)mounts.erase(row.second.parent);
-  for(const auto& group:d.groups)for(const auto& node:group.nodes)mounts.erase(node.first);
+  for(const auto& group:d.groups)for(const auto& node:group.nodes)if(!node.Ignored())mounts.erase(node.path);
   return mounts;
  }
  int64_t Anchor(int64_t renderer,const Document& d,const std::set<std::string>& required,const std::string& context,
@@ -226,7 +236,7 @@ class MemberBuilder {
  int64_t Anchor(int64_t renderer,const Document& d,const Group& group,const ColliderMounts& mounts){
   std::set<std::string> required;
   auto requirePath=[&](std::string path){for(;;){const auto& node=d.nodes.at(path);if(node.source){required.insert(path);break;}path=node.parent;}};
-  for(const auto& node:group.nodes)requirePath(node.first);for(const auto& id:group.colliders)requirePath(d.colliders.at(id).bone);
+  for(const auto& node:group.nodes)if(!node.Ignored())requirePath(node.path);for(const auto& id:group.colliders)requirePath(d.colliders.at(id).bone);
   return Anchor(renderer,d,required,"Physics group="+group.name,mounts);
  }
  void Rotation(int64_t transform,const std::array<double,4>& rotation){auto& v=Child(Schema(transform),Tree(transform),"m_LocalRotation");for(size_t i=0;i<4;++i)SetFloat(Schema(transform),Child(Schema(transform),v,std::string(1,"xyzw"[i])),rotation[i]);}
@@ -464,26 +474,34 @@ class MemberBuilder {
  int64_t Component(int64_t anchor,const std::string& identity,int64_t go,const Template& donor,int64_t donorId){auto object=donor.layout.objects.at(donorId);auto tree=ObjectValue(donor.bytes,donor.layout,donorId,&donor.origins);const auto& originalType=donor.layout.types.at(object.type);RemapScript(donor,originalType,tree);auto type=Import(donor,object.type);auto id=Allocate(anchor,identity,"physics-component");Add(id,type,std::move(tree));Reference(id,"m_GameObject",go);Append(go,"m_Component",id,"component");return id;}
  Vector3 TransformPoint(int64_t id,Vector3 point,int64_t stop){for(auto current=id;current&&current!=stop;current=parents.at(current)){const auto& t=Schema(current);auto& tree=Tree(current);auto s=ReadVector(t,Child(t,tree,"m_LocalScale"));for(size_t i=0;i<3;++i)point[i]*=s[i];auto& q=Child(t,tree,"m_LocalRotation");double x=FloatValue(t,Child(t,q,"x")),y=FloatValue(t,Child(t,q,"y")),z=FloatValue(t,Child(t,q,"z")),w=FloatValue(t,Child(t,q,"w"));auto tx=2*(y*point[2]-z*point[1]),ty=2*(z*point[0]-x*point[2]),tz=2*(x*point[1]-y*point[0]);Vector3 next{point[0]+w*tx+y*tz-z*ty,point[1]+w*ty+z*tx-x*tz,point[2]+w*tz+x*ty-y*tx};auto p=ReadVector(t,Child(t,tree,"m_LocalPosition"));for(size_t i=0;i<3;++i)point[i]=next[i]+p[i];}return point;}
  bool SetNativeBoneExclusions(const ClothSelection& selection, const Type& type, Value& component){
-  std::set<int64_t> groupBones;
-  for(const auto& [path,bone]:selection.nodes)groupBones.insert(bone);
+  std::set<int64_t> activeGroupBones;
+  size_t activeNodeCount=0;
+  for(const auto& node:selection.group->nodes){
+   if(node.Ignored())continue;
+   ++activeNodeCount;
+   auto found=selection.nodes.find(node.path);
+   if(found==selection.nodes.end()||!found->second)return false;
+   activeGroupBones.insert(found->second);
+  }
+  if(activeGroupBones.empty()||activeGroupBones.size()!=activeNodeCount)return false;
   std::set<int64_t> excluded;
-  if(groupBones.size()!=selection.group->nodes.size())return false;
-  for(const auto& [path,move]:selection.group->nodes){
-   const auto bone=selection.nodes.at(path);
-   if(move!=(groupBones.count(parents.at(bone))!=0))return false;
+  for(const auto& node:selection.group->nodes){
+   if(node.Ignored())continue;
+   const auto bone=selection.nodes.at(node.path);
+   if(node.Moves()!=(activeGroupBones.count(parents.at(bone))!=0))return false;
    const auto& boneType=Schema(bone);
    for(const auto& child:ConstArray(boneType,Child(boneType,Tree(bone),"m_Children")).children){
     const auto ref=NullableReference(boneType,child,layout,cab);
     if(ref.first!=cab||!parents.count(ref.second))return false;
-    if(!groupBones.count(ref.second))excluded.insert(ref.second);
+    if(!activeGroupBones.count(ref.second))excluded.insert(ref.second);
    }
   }
   if(excluded.empty())return true;
   // A native exclusion prunes the whole subtree. A separately authored root
   // inside an excluded branch may require the explicit selection instead.
-  for(const auto& [path,move]:selection.group->nodes){
-   if(move)continue;
-   for(auto ancestor=parents.at(selection.nodes.at(path));ancestor;ancestor=parents.at(ancestor))
+  for(const auto& node:selection.group->nodes){
+   if(node.Ignored()||node.Moves())continue;
+   for(auto ancestor=parents.at(selection.nodes.at(node.path));ancestor;ancestor=parents.at(ancestor))
     if(excluded.count(ancestor))return false;
   }
   auto& data=Child(type,component,"serializeData");
@@ -513,18 +531,61 @@ class MemberBuilder {
     value=EmptyValue(t,value.node);
     continue;
    }
+   std::set<std::string> ignoredPaths;
+   std::set<int64_t> fallbackIgnoredBones;
+   for(const auto& node:selection.group->nodes)if(node.Ignored()){
+    ignoredPaths.insert(node.path);
+    auto found=selection.nodes.find(node.path);
+    if(found!=selection.nodes.end()&&found->second)fallbackIgnoredBones.insert(found->second);
+   }
+   if(!fallbackIgnoredBones.empty()){
+    // Do not ignore an ancestor of an active FIXED root in the same group.
+    for(const auto& node:selection.group->nodes){
+     if(node.Ignored()||node.Moves())continue;
+     auto found=selection.nodes.find(node.path);
+     if(found==selection.nodes.end()||!found->second)continue;
+     for(auto anc=parents.at(found->second);anc;anc=parents.at(anc))fallbackIgnoredBones.erase(anc);
+    }
+    auto& data=Child(t,component,"serializeData");
+    auto ignoreField=std::find_if(data.children.begin(),data.children.end(),[&](const Value& field){
+     return t.nodes.at(field.node).name=="ignoreFromRootBones";
+    });
+    if(ignoreField!=data.children.end()&&!fallbackIgnoredBones.empty()){
+     auto& ignored=ArrayValue(t,*ignoreField);
+     std::set<int64_t> alreadyIgnored;
+     for(const auto& existing:ignored.children){
+      const auto ref=NullableReference(t,existing,layout,cab);
+      if(ref.first==cab&&ref.second)alreadyIgnored.insert(ref.second);
+     }
+     for(auto bone:fallbackIgnoredBones){
+      if(!alreadyIgnored.insert(bone).second)continue;
+      auto pointer=ArrayElement(t,ignored);
+      SetReference(t,pointer,{cab,bone},layout,cab);
+      ignored.children.push_back(std::move(pointer));
+     }
+     ignored.count=ignored.children.size();
+    }
+   }
    auto& positions=ArrayValue(t,Child(t,value,"positions"));
    auto& attributes=ArrayValue(t,Child(t,value,"attributes"));
    double maxDistance=0;
-   for(const auto& [path,move]:selection.group->nodes){
+   for(const auto& node:selection.group->nodes){
+    auto found=selection.nodes.find(node.path);
+    if(found==selection.nodes.end()||!found->second){
+     if(node.Ignored())continue;
+     Require(false,"Physics selection bone missing: "+node.path);
+    }
     auto point=ArrayElement(t,positions);
-    auto position=TransformPoint(selection.nodes.at(path),{0,0,0},selection.anchor);
+    auto position=TransformPoint(found->second,{0,0,0},selection.anchor);
     SetVector(t,point,position);
     positions.children.push_back(std::move(point));
     auto attribute=ArrayElement(t,attributes);
-    SetInteger(t,Child(t,attribute,"Value"),move?2:1);
+    SetInteger(t,Child(t,attribute,"Value"),node.Ignored()?0:(node.Moves()?2:1));
     attributes.children.push_back(std::move(attribute));
-    const auto parent=selection.nodes.find(selection.document->nodes.at(path).parent);
+    if(node.Ignored())continue;
+    const auto& parentPath=selection.document->nodes.at(node.path).parent;
+    if(ignoredPaths.count(parentPath))continue;
+    const auto parent=selection.nodes.find(parentPath);
     if(parent==selection.nodes.end())continue;
     const auto other=TransformPoint(parent->second,{0,0,0},selection.anchor);
     double distance=0;
@@ -623,13 +684,13 @@ class MemberBuilder {
    auto owner=NewObject(anchor,parent,key,EiemPhysicsComponentIdentity::Name(package.id,meshParts?key:id),c.position,c.rotation,{1,1,1});
    auto component=Component(anchor,key,owner.first,d.templates.at(c.cab),c.object);colliders[id]=component;refs.emplace_back(cab,owner.first);refs.emplace_back(cab,owner.second);refs.emplace_back(cab,component);
   }
-  for(const auto* group:groups){std::map<std::string,int64_t> nodes;for(const auto& node:group->nodes){auto bone=Bone(anchor,d,node.first);if(node.second)Require(movingBones.insert(bone).second,"two authored Physics groups drive the same bone: "+node.first);nodes[node.first]=bone;}
+  for(const auto* group:groups){std::map<std::string,int64_t> nodes;for(const auto& node:group->nodes){if(node.Ignored()){const auto& meta=d.nodes.at(node.path);if(meta.source){if(auto existing=Resolve(anchor,node.path))nodes[node.path]=existing;}else{std::string cur=meta.path;bool ancestorOk=true;while(true){const auto& curMeta=d.nodes.at(cur);if(curMeta.source){ancestorOk=Resolve(anchor,cur)!=0;break;}if(!curMeta.hasParent)break;cur=curMeta.parent;}if(ancestorOk)nodes[node.path]=Bone(anchor,d,node.path);}continue;}auto bone=Bone(anchor,d,node.path);if(node.Moves())Require(movingBones.insert(bone).second,"two authored Physics groups drive the same bone: "+node.path);nodes[node.path]=bone;}
    auto key=meshParts?meshIdentity:d.id+":group:"+group->id;
    auto name=meshParts?EiemPhysicsComponentIdentity::MeshClothName(package.id,d.id+":"+std::to_string(preloadRenderer),group->id):
        EiemPhysicsComponentIdentity::Name(package.id,group->id);
    auto owner=NewObject(anchor,anchor,key,name,{0,0,0},{0,0,0,1},{1,1,1});auto component=Component(anchor,key,owner.first,d.templates.at(group->cab),group->object);const auto& t=Schema(component);auto& v=Tree(component);
-   auto& roots=ArrayValue(t,FieldPath(t,v,{"serializeData","rootBones"}));std::set<std::string> nodePaths;for(const auto& node:group->nodes)nodePaths.insert(node.first);
-   for(const auto& node:group->nodes)if(!nodePaths.count(d.nodes.at(node.first).parent)){auto p=ArrayElement(t,roots);SetReference(t,p,{cab,nodes.at(node.first)},layout,cab);roots.children.push_back(std::move(p));}roots.count=roots.children.size();Require(meshParts||roots.count,"Physics chain has no root");
+   auto& roots=ArrayValue(t,FieldPath(t,v,{"serializeData","rootBones"}));std::set<std::string> activePaths;for(const auto& node:group->nodes)if(!node.Ignored())activePaths.insert(node.path);
+   for(const auto& node:group->nodes)if(!node.Ignored()&&!activePaths.count(d.nodes.at(node.path).parent)){auto p=ArrayElement(t,roots);SetReference(t,p,{cab,nodes.at(node.path)},layout,cab);roots.children.push_back(std::move(p));}roots.count=roots.children.size();Require(meshParts||roots.count,"Physics chain has no root");
    auto& list=ArrayValue(t,FieldPath(t,v,{"serializeData","colliderCollisionConstraint","colliderList"}));for(const auto& id:group->colliders){auto p=ArrayElement(t,list);SetReference(t,p,{cab,colliders.at(id)},layout,cab);list.children.push_back(std::move(p));}list.count=list.children.size();
    if(meshParts)PopulateMeshSelection(component,anchor,*group,*meshParts);
    else clothSelections.push_back({component,anchor,&d,group,std::move(nodes)});

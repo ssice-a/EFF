@@ -119,14 +119,18 @@ void geometry() {
 struct Ref { void* value; void* Get() const {return value;} };
 struct RendererRecord {
     bool helperInitDetached=false, retiring=false, retiredIntentOnly=false;
-    struct {bool gameReplacingSlot0=false,externalMaterialOverride=false;} native;
+    struct {bool gameReplacingSlot0=false,externalMaterialOverride=false; Ref slot0Material{};} native;
     struct {Ref switchMaterial;} layer0;
 };
-namespace UnityApi { bool Alive(void* p) {return p!=nullptr;} }
+int deadSentinel=0;
+namespace UnityApi { bool Alive(void* p) {return p!=nullptr && p!=&deadSentinel;} }
 struct {bool bound=true; int infoSourceMatsField=1, infoSourceMatsPersistentField=2;} gameMatCtrl;
 void* ResolveGameRendererInfo(void* r) {return r;}
 void il2cpp_field_get_value(void* info,int n,void** out) { *out=static_cast<void**>(info)[n-1]; }
 int writes;
+void* ReadMaterialSlot0(void* arr) {
+    return *static_cast<void**>(arr);
+}
 void WriteMaterialSlot0(void* arr,void* mat) {
     auto& slot=*static_cast<void**>(arr);
     if (slot!=mat) {slot=mat; ++writes;}
@@ -156,6 +160,19 @@ void restores() {
     r[1]=r[0];
     ReconcileSwitchSource(r,rec);
     assert(src==&selected && writes==4);
+    // Non-switch renderer: stale/destroyed sourceMaterials[0] self-heals to native.slot0Material.
+    RendererRecord nonSwitch{};
+    int liveNative=2;
+    nonSwitch.native.slot0Material={&liveNative};
+    src=nullptr;
+    persistent=&old;
+    r[0]=&src; r[1]=&persistent;
+    ReconcileSwitchSource(r,nonSwitch);
+    assert(src==nullptr && writes==4); // null slot0 does not falsely heal
+    src=&deadSentinel;
+    persistent=&deadSentinel;
+    ReconcileSwitchSource(r,nonSwitch);
+    assert(src==&liveNative && persistent==&liveNative && writes==6);
     std::cout << "PASS renderer restore arrays, repeat, alias and ownership exclusions\n";
 }
 

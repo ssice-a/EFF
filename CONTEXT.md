@@ -34,6 +34,10 @@
 
 ## 当前实现与未验收边界
 
+- **2026-12-19 全量资产调研、物理/交互/渲染全面审查与修复（`EFF v2.0.35`）**：
+  - **UIModels 与自定义物理边界（Issue #29）**：基于全角色 148 份 `postmodel`/`uimodel` 与 120 份 NPC 解包及 `GameAssembly.dll` 反汇编确认 38/38 `uimodel` 均采用 `MagicaBoneCloth` 与 `Normal (0)` `Animator`。UI 预览原版物理继续完全交由游戏管理；EFF 自建 `type=physics`（`__EFF_*`）与 `[ClothProfile]` 在 `Preview` 下统一切至 `Unscaled (2)`、跳过游戏归零曲线并保留序列化权重与 `blendWeight`，正确解构 `CheckSliderSerializeData` 关闭距离裁剪，支持 `[ClothProfile]` 自动/显式多级骨链（`chain=true` / `chain_depth` / 父子合并）与下游飘带固定根回写标志剥离（实机日志已确认决 `chr_0032_lizhiyan` 乳摇及 4 条下游飘带、2 组作者物理组件零错误生效，4884 帧总开销 `< 0.5 ms`）。
+  - **骨骼约束、鼠标交互与渲染合成器**：修复 `overflowBones` 扩容悬垂改用 `std::deque`、双求解器逐节点协调与 `globalBonePoseNonCustomRevision` 去抖；加固 `[Interact*]`/`[Spring*]` 缩放、离屏相机过滤与 F10/F11 状态清理；加固冲刺材质替换/隐身与非切换 `sourceMaterials[0]` 自愈；修复 Blender 真实嵌套 `source/manifest.json` 槽位解析与表面翻转队列推导。
+
 - **2026-12-17 全面代码审查、表情链路与热重载加固（`EFF v2.0.33` / `EFF Blender v0.50.44`）**：
   - **运行时与 F10**：修复 `v2.0.28` 引入的旧快照删改文件抛异常导致 F10 拒绝整包回归（上一代快照探测统一改为不抛异常的 `TryFileFingerprint()` / `FileMatchesFingerprint()`）；补齐复用 `Catalog` 时 `PrepareForReuse()` 驱逐借用贴图与清除失败动画缓存、`FileFingerprints()`/`ControlOnlyFiles()` 覆盖 `[CustomGUI]` 脚本、工作线程 `ThreadJoinGuard` 异常安全、`dds_digest_v2.cache` 魔数/PID 原子写盘与 `directLease_` 读取前 `VerifyStable()`、全局快捷键规则 `EiemShortcutOverlapsGlobal()` 在 `Prepare`/`FindGlobalShortcutConflicts`/独立特效间完全统一，以及 `NativeFacePresets` / `PreviewFace` 在途异步租约安全退休。
   - **Ins ImGui 面板**：确认为早期历史构建遗漏 `DrawCameraTuningControls` 的 `PushID` 导致 ID 冲突弹窗；现已在 `SliderWithNumber` 防御性压入 `action`/`name` ID、补齐 `DrawStandaloneClipControls`/`DrawFreeStageWorkspace` 的 `PushID`，并在生产构建关闭 `io.ConfigDebugHighlightIdConflicts`（`EIEM_PANEL_TEST` 回归仍保持开启）。

@@ -165,6 +165,26 @@ void PhysicsBuilderOrigins(){
           ref(colliderBone,"m_Father")==NativeReference{source.cab,expectedMount},
           "cloth exclusion changed the chain or its collider mount");
  }
+ {
+  auto ignoreDocs=documents;
+  const EiemPhysicsInput::Node ignNode{"spine/ignored_sub","spine",false,true,{0,0,-0.1},{1,1,1},{0,0,0,1}};
+  ignoreDocs.front().nodes.emplace(ignNode.path,ignNode);
+  ignoreDocs.front().groups.front().nodes.emplace_back(ignNode.path,uint8_t(2));
+  auto ignAssembled=EiemPhysicsInput::MemberBuilder(variant,source.cab,package,assets,ignoreDocs).Build();
+  auto ignResult=ParseSerialized(ignAssembled);
+  for(auto anchor:{11,21}){
+   auto component=RendererObjectId(source.cab,package,"physics-component",anchor,document.id+":group:ribbon-group");
+   const auto& type=ignResult.types.at(ignResult.objects.at(component).type);
+   auto value=ObjectValue(ignAssembled,ignResult,component);
+   const auto& data=Child(type,value,"serializeData");
+   const auto& ignored=ConstArray(type,Child(type,data,"ignoreFromRootBones")).children;
+   std::set<NativeReference> exclusions;
+   for(const auto& pointer:ignored)exclusions.insert(NullableReference(type,pointer,ignResult,source.cab));
+   const auto ignBone=RendererObjectId(source.cab,package,"physics-transform",anchor,document.id+":bone:spine/ignored_sub");
+   Require(exclusions.count(NativeReference{source.cab,ignBone})==1,
+           "authored IGNORE (role=2) node missing from ignoreFromRootBones");
+  }
+ }
  document.groups.front().nodes.emplace_back(mount.path,false);
  bool rejected=false;
  try{EiemPhysicsInput::MemberBuilder(variant,source.cab,package,assets,documents).Build();}

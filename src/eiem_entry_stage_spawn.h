@@ -352,7 +352,10 @@ void EnsureAuthorPrefabSpawned(const Package& pkg,
         }
       }
       EnableOffscreenSkinning(spawn->instance.Get());
-      if (wantStandInCloth) GameAnimationCloth::ConfigureStandInCloth(spawn->instance.Get(), true);
+      if (wantStandInCloth) {
+        const int32_t targetMode = HasActiveUIModel() ? GameAnimationCloth::UnscaledUpdateMode() : 0;
+        GameAnimationCloth::ConfigureStandInCloth(spawn->instance.Get(), true, targetMode);
+      }
       auto rootTr = Call(FullResourceReload::api.goTransform, spawn->instance.Get());
       std::vector<RuntimeGlobalBonePoses::PreScannedBone> preScanned;
       CollectBoneIndex(rootTr, inst.leafBones, inst.pathBones, inst.exactBones, inst.restPoses, &inst.restPosesByTransform, &preScanned);
@@ -1874,7 +1877,10 @@ void EnsureGameStandInSpawned(const Package& pkg,
     }
     RuntimeGameBones::PreviewAnimationEffects::ClearEffectsForRoot(rootGo);
     EnableOffscreenSkinning(rootGo);
-    if (wantStandInCloth) clothCfg = GameAnimationCloth::ConfigureStandInCloth(rootGo, true);
+    if (wantStandInCloth) {
+      const int32_t targetMode = HasActiveUIModel() ? GameAnimationCloth::UnscaledUpdateMode() : 0;
+      clothCfg = GameAnimationCloth::ConfigureStandInCloth(rootGo, true, targetMode);
+    }
     inst.root = sp.instance;
     inst.animator = sp.animator;
     inst.isSpawned = true;

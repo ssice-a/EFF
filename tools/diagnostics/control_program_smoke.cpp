@@ -577,32 +577,69 @@ do=target.shape.Fold = $fold * 1e37
      });
    };
    using AK=EiemControlRenderRules::RendererRule::ActionKind;
-   Require(bodyIt!=materialControlProg->rendererRules.end()&&bodyIt->actions.size()==25&&
+   auto evalAct=[](const EiemControlRenderRules::RendererRule& r,AK k,const std::string& prop,unsigned comp,
+                   const EiemVariables& vars,double& out){
+     for(const auto& a:r.actions){
+       if(a.kind==k&&a.property==prop&&a.component==comp&&a.valueExpr){
+         EiemRendererQuery::EvalContext c;c.vars=&vars;
+         out=a.valueExpr->EvalNumber(c);
+         return true;
+       }
+     }
+     return false;
+   };
+   Require(bodyIt!=materialControlProg->rendererRules.end()&&bodyIt->actions.size()==30&&
            hasAct(*bodyIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
            hasAct(*bodyIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
            hasAct(*bodyIt,AK::MaterialKeyword,"_SHADOW_LUT_TEX")&&
+           hasAct(*bodyIt,AK::MaterialKeyword,"_METALLICSPECGLOSSMAP")&&
+           hasAct(*bodyIt,AK::MaterialKeyword,"_SPEC_RAMP_ON")&&
+           hasAct(*bodyIt,AK::MaterialKeyword,"_STYLIZED_FRESNEL")&&
            hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorBrightness")&&
            hasAct(*bodyIt,AK::MaterialFloat,"_ShadowColorSaturation")&&
            hasAct(*bodyIt,AK::MaterialFloat,"_Metallic")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_Specular")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_EmissionBrightness")&&
+           hasAct(*bodyIt,AK::MaterialFloat,"_EnableStylizedFresnel")&&
            hasAct(*bodyIt,AK::MaterialVectorComp,"_BaseColor")&&
            hasAct(*bodyIt,AK::MaterialColorComp,"_SilkStockingsColor"),
-           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (LUT path) with 25 actions");
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS dielectric body streak rule (LUT path) with 30 actions");
    auto bodyAltIt=std::find_if(materialControlProg->rendererRules.begin(),materialControlProg->rendererRules.end(),
      [](const auto& r){return r.id=="RuleBodyAltRainSilk";});
-   Require(bodyAltIt!=materialControlProg->rendererRules.end()&&bodyAltIt->actions.size()==23&&
+   Require(bodyAltIt!=materialControlProg->rendererRules.end()&&bodyAltIt->actions.size()==28&&
            hasAct(*bodyAltIt,AK::MaterialShader,"","HGRP/CharacterNPR")&&
            hasAct(*bodyAltIt,AK::MaterialKeyword,"_SILK_STOCKINGS")&&
+           hasAct(*bodyAltIt,AK::MaterialKeyword,"_METALLICSPECGLOSSMAP")&&
+           hasAct(*bodyAltIt,AK::MaterialKeyword,"_SPEC_RAMP_ON")&&
+           hasAct(*bodyAltIt,AK::MaterialKeyword,"_STYLIZED_FRESNEL")&&
            hasAct(*bodyAltIt,AK::MaterialFloat,"_ShadowColorBrightness")&&
            hasAct(*bodyAltIt,AK::MaterialFloat,"_Metallic")&&
+           hasAct(*bodyAltIt,AK::MaterialFloat,"_Specular")&&
+           hasAct(*bodyAltIt,AK::MaterialFloat,"_EmissionBrightness")&&
+           hasAct(*bodyAltIt,AK::MaterialFloat,"_EnableStylizedFresnel")&&
            hasAct(*bodyAltIt,AK::MaterialVectorComp,"_BaseColor")&&
            hasAct(*bodyAltIt,AK::MaterialColorComp,"_SilkStockingsColor"),
-           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS body streak rule (non-LUT path) with 23 actions");
-   struct KwStub { bool sdf, lut; };
-   auto evalBodyRule=[&](const auto& rule,bool hasSdf,bool hasLut,const std::string& src="part",const std::string& code="chr_0003_endminf",const std::string& entType="Character"){
-     KwStub st{hasSdf,hasLut};
+           "Material-Control must compile single batched blob-695 _SILK_STOCKINGS dielectric body streak rule (non-LUT path) with 28 actions");
+   // Verify pure dielectric water-film curve across $body_streak_level = 0, 1, 2 (eliminates metallic HDR skin bright spots).
+   for(int lvl=0;lvl<=2;++lvl){
+     auto lv=materialControlValues;lv["$body_streak_level"]=double(lvl);
+     double met=-1,spec=-1,baseR=-1,baseA=-1,emiss=-1,fres=-1,specMap=-1,specRamp=-1;
+     Require(evalAct(*bodyIt,AK::MaterialFloat,"_Metallic",0,lv,met)&&std::abs(met-0.0)<1e-6&&
+             evalAct(*bodyIt,AK::MaterialFloat,"_Specular",0,lv,spec)&&std::abs(spec-(0.45+lvl*0.30))<1e-6&&
+             evalAct(*bodyIt,AK::MaterialVectorComp,"_BaseColor",0,lv,baseR)&&std::abs(baseR-(0.98-lvl*0.01))<1e-6&&
+             evalAct(*bodyIt,AK::MaterialVectorComp,"_BaseColor",3,lv,baseA)&&std::abs(baseA-0.0)<1e-6&&
+             evalAct(*bodyIt,AK::MaterialFloat,"_EmissionBrightness",0,lv,emiss)&&std::abs(emiss-0.0)<1e-6&&
+             evalAct(*bodyIt,AK::MaterialFloat,"_EnableStylizedFresnel",0,lv,fres)&&std::abs(fres-0.0)<1e-6&&
+             evalAct(*bodyIt,AK::MaterialKeyword,"_METALLICSPECGLOSSMAP",0,lv,specMap)&&std::abs(specMap-0.0)<1e-6&&
+             evalAct(*bodyIt,AK::MaterialKeyword,"_SPEC_RAMP_ON",0,lv,specRamp)&&std::abs(specRamp-0.0)<1e-6,
+             "RuleBodyRainFlow must evaluate pure dielectric water-film parameters across levels 0..2");
+   }
+   struct KwStub { bool sdf, lut; bool inCutscene; bool raining; };
+   auto evalBodyRule=[&](const auto& rule,bool hasSdf,bool hasLut,const std::string& src="part",const std::string& code="chr_0003_endminf",const std::string& entType="Character",int layer=0){
+     KwStub st{hasSdf,hasLut,false,true};
      EiemRendererQuery::EvalContext ctx;
      const std::string skinShader="HGRP/CharacterNPR_Skin";
-     ctx.vars=&materialControlValues;ctx.entityType=&entType;ctx.entityCode=&code;ctx.source=&src;ctx.shader=&skinShader;ctx.user=&st;
+     ctx.vars=&materialControlValues;ctx.entityType=&entType;ctx.entityCode=&code;ctx.source=&src;ctx.shader=&skinShader;ctx.layer=layer;ctx.user=&st;
      ctx.hasProperty=[](void*,const std::string& p){return p=="_DisableRainEffectOnMaterial";};
      ctx.allHasProperty=[](void*,const std::string& p){return p=="_DisableRainEffectOnMaterial";};
      ctx.hasKeyword=[](void* u,const std::string& kw){
@@ -613,16 +650,37 @@ do=target.shape.Fold = $fold * 1e37
      };
      return rule.whereExpr->EvalBool(ctx);
    };
+   auto evalBodyWhen=[&](const auto& rule,bool inCutscene,bool raining){
+     KwStub st{false,true,inCutscene,raining};
+     EiemRendererQuery::EvalContext ctx;
+     ctx.vars=&materialControlValues;ctx.user=&st;
+     ctx.readGameState=[](void* u,EiemRendererQuery::GameStateKind k)->double{
+       const auto* s=static_cast<const KwStub*>(u);
+       if(k==EiemRendererQuery::GameStateKind::InCutscene)return s->inCutscene?1.0:0.0;
+       if(k==EiemRendererQuery::GameStateKind::WeatherRaining)return s->raining?1.0:0.0;
+       return 0.0;
+     };
+     return rule.whenExpr->EvalBool(ctx);
+   };
    Require(evalBodyRule(*bodyIt,false,true),"Body with _SHADOW_LUT_TEX must match blob-695 LUT-replacement rule");
    Require(!evalBodyRule(*bodyIt,false,true,"part","chr_0017_yvonne","AbilityEntity"),"AbilityEntity must be excluded from blob-695 Cloth swap");
    Require(!evalBodyRule(*bodyIt,false,true,"ui"),"UI model Body must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,false,true,"part","chr_0003_endminf","Character",13),"Layer 13 CharUI Body must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,false,true,"timeline"),"Timeline cutscene Body must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyIt,false,true,"performance"),"Performance cutscene Body must be excluded from blob-695 Cloth swap");
    Require(!evalBodyRule(*bodyIt,false,true,"helper","chr_0003_endminf_uimodel(Clone)"),"Helper-spawned uimodel Body must be excluded from blob-695 Cloth swap");
    Require(!evalBodyRule(*bodyIt,true,true),"Face with _SDFLIGHTMAP must be excluded from blob-695 LUT rule");
    Require(!evalBodyRule(*bodyIt,false,false),"Body without _SHADOW_LUT_TEX must not match blob-695 LUT rule");
    Require(evalBodyRule(*bodyAltIt,false,false),"Body without _SHADOW_LUT_TEX must match blob-695 alt rule");
    Require(!evalBodyRule(*bodyAltIt,false,false,"ui"),"UI model Body without LUT must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyAltIt,false,false,"part","chr_0003_endminf","Character",13),"Layer 13 CharUI Body without LUT must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyAltIt,false,false,"timeline"),"Timeline cutscene Body without LUT must be excluded from blob-695 Cloth swap");
+   Require(!evalBodyRule(*bodyAltIt,false,false,"performance"),"Performance cutscene Body without LUT must be excluded from blob-695 Cloth swap");
    Require(!evalBodyRule(*bodyAltIt,false,true),"Body with _SHADOW_LUT_TEX must not match blob-695 alt rule");
    Require(!evalBodyRule(*bodyAltIt,true,false),"Face with _SDFLIGHTMAP must be excluded from blob-695 alt rule");
+   Require(evalBodyWhen(*bodyIt,false,true)&&!evalBodyWhen(*bodyIt,true,true)&&
+           evalBodyWhen(*bodyAltIt,false,true)&&!evalBodyWhen(*bodyAltIt,true,true),
+           "Body blob-695 rules must suspend during cutscenes (!game.in_cutscene)");
    // Verify semicolon-separated batch do=, 3/4-component color/vector with nested clamp(), and arity rejection.
    {
      EiemVariables batchVals;
@@ -672,8 +730,9 @@ do=target.shape.Fold = $fold * 1e37
  Require(!Build(previousDissolve,previousDissolveValues)->dissolves.front().enabled,
          "a transition with no enable condition must stay unconditional");
  const auto& route=global->globalCloths.front();
- Require(route.id=="RuleSecondaryPhysics"&&route.paths.size()==20&&
-         std::count(route.paths.begin(),route.paths.end(),"**/Bip001_Spine2/xiong_L_0_skin_jnt")==1,
+ Require(route.id=="RuleSecondaryPhysics"&&route.paths.size()==30&&
+         std::count(route.paths.begin(),route.paths.end(),"**/Bip001_Spine2/xiong_L_0_skin_jnt")==1&&
+         std::count(route.paths.begin(),route.paths.end(),"**/Bip001_Spine2/breast_L_01_jnt/breast_L_02_jnt")==1,
          "bone hierarchy suffix lost");
  auto commentedExample=exampleText;
  const auto secondSelector=commentedExample.find("    **/Bip001_Spine2/xiong_R_0_skin_jnt,");
@@ -1399,7 +1458,7 @@ do=target.shape.Fold = $fold * 1e37
                    "target.shape.* with interact.* misrouted away from bindings");
          }
 
-         // Rejections: writing to [Spring*] variable, bad button, bad drag_space
+         // Rejections: writing to [Spring*] variable, bad button, bad drag_space, hyphen in [Interact*]
          Reject("[Mod]\nformat=3\nid=BadSprWrite\ncontrols=ini\nscript_version=3\n"
                 "[SpringA]\nvariable=$s\ninput=0\n"
                 "[RuleBad]\non=key.press(F7)\ndo=$s = 1\n");
@@ -1407,6 +1466,104 @@ do=target.shape.Fold = $fold * 1e37
                 "[InteractX]\nbone=Bip001_Head\nbutton=bogus\n");
          Reject("[Mod]\nformat=3\nid=BadIntSpace\ncontrols=ini\nscript_version=3\n"
                 "[InteractX]\nbone=Bip001_Head\ndrag_space=world\n");
+         Reject("[Mod]\nformat=3\nid=BadIntHyphen\ncontrols=ini\nscript_version=3\n"
+                "[InteractHead-Pat]\nbone=Bip001_Head\n");
+         Reject("[Mod]\nformat=3\nid=BadSpringBothInit\ncontrols=ini\nscript_version=3\n"
+                "[SpringA]\nvariable=$s\ninput=0\ndefault=0\ninitial=0.5\n");
+         Reject("[Mod]\nformat=3\nid=BadChain9Handles\ntype=logic\ncontrols=ini\nscript_version=3\n"
+                "[RuleHair]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=*hair*\n"
+                "chain.interact=H1,H2,H3,H4,H5,H6,H7,H8,H9\ndo=solve chain_pose\n");
+
+         // New physics & constraint regressions:
+         //  - [Spring*] initial= alias + high-k/high-c L-stable integration
+         //  - [ClothProfile] radius= + runtime Evaluate(..., clampRuntime=true)
+         //  - scope=mod target=game.character.bone_pose without type=logic
+         //  - whitespace-safe inline expressions in do=pull & do=look_at + pull.weight/look.weight/look.max_angle
+         {
+           double extremeV = 0.0, extremeVel = 0.0;
+           for (int i = 0; i < 60; ++i)
+             EiemPointerInteract::StepSpring1D(extremeV, extremeVel, 1.0, 5000.f, 500.f, 0.1, -2.0, 2.0);
+           Require(std::isfinite(extremeV) && std::isfinite(extremeVel) && std::abs(extremeV - 1.0) < 0.01,
+                   "StepSpring1D exploded under high stiffness/damping/dt");
+           double nanV = 0.5, nanVel = 0.1;
+           EiemPointerInteract::StepSpring1D(nanV, nanVel, std::numeric_limits<double>::quiet_NaN(), 120.f, 14.f, 0.016, -1.0, 1.0);
+           Require(std::isfinite(nanV) && std::isfinite(nanVel),
+                   "StepSpring1D poisoned state on NaN target");
+           EiemPointerInteract::Vec3 ext3{0.f, 0.f, 0.f}, extVel3{0.f, 0.f, 0.f};
+           for (int i = 0; i < 60; ++i)
+             EiemPointerInteract::StepSpring3D(ext3, extVel3, {0.3f, -0.2f, 0.1f}, 5000.f, 500.f, 0.1, 1.f);
+           Require(std::isfinite(ext3[0]) && std::abs(ext3[0] - 0.3f) < 0.01f,
+                   "StepSpring3D exploded under high stiffness/damping/dt");
+
+           const auto radProfile = P::ReadClothProfile({{"damping", "$d"}, {"radius", "0.025"}}, {{"$d", 0.2}}, "ClothProfileRadius");
+           const auto radEval = radProfile.Evaluate({{"$d", 0.2}});
+           Require(radEval.radius.has_value() && std::abs(*radEval.radius - 0.025f) < 1e-5f,
+                   "ClothProfile radius field not parsed");
+           const auto clampedEval = radProfile.Evaluate({{"$d", 1.8}}, false, true);
+           Require(std::abs(clampedEval.damping - 1.0f) < 1e-5f,
+                   "ClothProfile runtime clamping failed");
+           const auto chainProfile = P::ReadClothProfile({{"chain", "true"}, {"chain_depth", "8"}}, {}, "ClothProfileChain");
+           Require(chainProfile.chain && chainProfile.chainDepth == 8,
+                   "ClothProfile chain/chain_depth not parsed");
+           const auto depthOnlyProfile = P::ReadClothProfile({{"chain_depth", "4"}}, {}, "ClothProfileDepthOnly");
+           Require(depthOnlyProfile.chain && depthOnlyProfile.chainDepth == 4,
+                   "ClothProfile chain_depth>0 must implicitly enable chain");
+           const auto defaultChainProfile = P::ReadClothProfile({{"damping", "0.2"}}, {}, "ClothProfileSingle");
+           Require(!defaultChainProfile.chain && defaultChainProfile.chainDepth == 0,
+                   "ClothProfile chain must default to false");
+           Reject(exampleText + "\n[ClothProfileBadChain]\nchain=maybe\n");
+           Reject(exampleText + "\n[ClothProfileBadDepthNeg]\nchain_depth=-1\n");
+           Reject(exampleText + "\n[ClothProfileBadDepthBig]\nchain_depth=33\n");
+           Reject(exampleText + "\n[ClothProfileBadDepthFrac]\nchain_depth=2.5\n");
+           Reject(exampleText + "\n[ClothProfileChainConflict]\nchain=false\nchain_depth=4\n");
+
+           const std::string modScopedIni =
+             "[Mod]\nformat=3\nid=ModScopedInteractive\ncontrols=ini\nscript_version=3\n\n"
+             "[ParameterW]\nvariable=$w\ntype=float\ndefault=0.75\nmin=0\nmax=2\n\n"
+             "[SpringSoft]\nvariable=$soft\ninput=interact.Tail.ratio\ninitial=0.25\nmin=0\nmax=1\n\n"
+             "[InteractTail]\nbone=tail_01\nradius=0.12\n\n"
+             "[RulePullTail]\n"
+             "target=game.character.bone_pose\n"
+             "match.target=tail_02\n"
+             "pull.weight=0.5\n"
+             "do=pull interact.Tail weight=clamp($w, 0, 1) scale=$soft * 0.5 + 0.5 mode=both max_translate=0.12\n\n"
+             "[RuleLookTail]\n"
+             "target=game.character.bone_pose\n"
+             "match.target=Bip001_Head\n"
+             "look.weight=0.4\n"
+             "look.max_angle=32\n"
+             "do=look_at mouse weight=clamp($w * 0.8, 0, 1)\n";
+           auto mIni = Ini(modScopedIni);
+           EiemVariables mVars;
+           std::set<std::string> mSaved;
+           auto mProg = P::Declare(mIni, mVars, mSaved);
+           P::Compile(*mProg, mIni, mVars, {});
+           Require(std::abs(mProg->parameters.at("$soft").initial - 0.25) < 1e-6,
+                   "Spring initial= alias failed");
+           Require(mProg->usesMouseTokens && mProg->usesInteractTokens,
+                   "usesMouseTokens/usesInteractTokens not populated on pull/look_at/Spring");
+           Require(mProg->globalBonePoses.size() == 2 &&
+                   !mProg->globalBonePoses[0].global && !mProg->globalBonePoses[1].global,
+                   "scope=mod target=game.character.bone_pose failed");
+           // Reject invalid source.* reads and mismatched pull.*/look.* fields on GlobalBonePose rules.
+           Reject(modScopedIni +
+                  "\n[RulePullBadSource]\ntarget=game.character.bone_pose\nmatch.target=tail_02\n"
+                  "when=source.angle > 0\ndo=pull interact.Tail\n");
+           Reject(modScopedIni +
+                  "\n[RuleRegularBadPullField]\ntarget=game.character.bone_pose\nmatch.source=Bip001_Spine\n"
+                  "match.target=tail_02\npull.weight=0.5\nlimits=-30,30\ndo=target.rotation_offset = 5\n");
+           bool okPullExpr = false, okLookExpr = false;
+           for (const auto& r : mProg->globalBonePoses) {
+             if (r.id == "RulePullTail" && r.pullPose) {
+               okPullExpr = (r.pullPose->mode == P::GlobalBonePoseRule::PullPoseConfig::Mode::Both) &&
+                            std::abs(r.pullPose->maxTranslate - 0.12f) < 1e-5f;
+             } else if (r.id == "RuleLookTail" && r.lookAtPose) {
+               okLookExpr = std::abs(r.lookAtPose->maxAngleDeg - 32.f) < 1e-5f;
+             }
+           }
+           Require(okPullExpr && okLookExpr,
+                   "whitespace-safe do=pull / do=look_at inline options or look.max_angle failed");
+         }
        }
      }
    }

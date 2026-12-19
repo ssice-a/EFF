@@ -1,3 +1,20 @@
+# EFF v2.0.35
+
+- **UIModels & Custom `BeyondBoneCloth` Physics Fix ([#29](https://github.com/ssice-a/EFF/issues/29))**:
+  - Protects EFF-authored `type=physics` (`__EFF_*`) components from game `SetClothSimulateWeight*(0)` / `UIModels` `-1` zeroing curves (`gameSetter=skipped`, preserving `serializeData.clothSimulateWeight` and authored `blendWeight`), while leaving unmanaged vanilla `MagicaBoneCloth` and vanilla `BeyondBoneCloth` strictly under game control on `UIModels`.
+  - Runs Preview (`UIModels`) EFF `BeyondBoneCloth` and `[ClothProfile]` chains in `ClothUpdateMode::Unscaled (2)` so custom physics keep simulating smoothly even when `Time.timeScale == 0` in UI previews, and properly disables `CheckSliderSerializeData` distance culling (`CullingSettings.distanceCullingLength.use = false`) alongside camera/LOD culling across world, preview, and stage stand-ins.
+  - Adds full multi-link bone chain support to `[ClothProfile]` (`chain=true`, `chain_depth=0..32`, plus automatic merging of explicit parent-child matches such as two-segment breasts), splits nested direct parent-child external roots across team partitions, strips fixed-root writeback flags on downstream native cloth chains (fixing breast jiggle on characters like Zhiyan whose chest bones host downstream ribbons), and guards downstream `MagicaCloth` teams across all owners.
+  - Preserves three-state `FIXED` / `MOVE` / `IGNORE` physics nodes cleanly across `postmodel` and `uimodel` prefabs (`ignoreFromRootBones` merge-without-overwrite, optional native `IGNORE` nodes on `uimodel`, duplicate bone path & zero-`MOVE` group validation).
+- **Bone Pose, Pointer Interaction & INI Control Hardening**:
+  - Fixes a potential UAF in `RuntimeGlobalBonePoses` (`overflowBones` moved to `std::deque`), coordinates dual-solver Beyond/Magica replay per node, validates `InvertAffineMat4` before caching `smrInRoot`, eliminates idle 60 Hz `Reconcile` churn (`globalBonePoseNonCustomRevision`), and enforces `scope=mod` boundaries even when `match.character` is present.
+  - Hardens `[Interact*]` / `[Spring*]` pointer interaction with `NaN`-safe `StepSpring1D`, `Camera.targetTexture` offscreen filtering + `allCameras` fallback, 3D vs. screen-space drag scaling (`activeScale`), overlay capture/foreground guards, and clean F10/F11/scene-transition resets.
+  - Tightens INI control validation (rejecting mismatched `chain=false` + `chain_depth>0` and cross-mode `pull`/`look_at`/`chain_pose` fields).
+- **Renderer Compositor, Material Surface & Blender Exporter Fixes**:
+  - Hardens dash/VFX material replacement and vanish (`sharedMaterials=[]`) handling in `RendererCompositor` (inheritance-walking `ReadListBackingArray`, RAII `FreshCloneGuard` before slot-0 assignment, non-switch stale `sourceMaterials[0]` self-healing, `hasTextureOverrides` propagation, and `try/catch` guards on shared proxy loads).
+  - Prioritizes `liveUIModels` / `liveStoryAnimators` identity in `RuntimeCharacterSurface`, updates `Material-Control/mod.ini` to exclude `performance` cutscenes and disable `_STYLIZED_FRESNEL` on wet skin, and fixes Blender multi-material slot resolution for nested `source/manifest.json` (`pointer.identity` + `slot`) and automatic render queue inference on surface/alpha-test flips.
+
+Download `EFF_v2.0.35_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.34
 
 - Restores material properties and texture overrides when the game returns a renderer to its original material after a temporary effect. Reselecting a color also refreshes the source materials used by subsequent views.

@@ -4,7 +4,9 @@ namespace Entry {
 
 namespace RuntimeGlobalCloth {
 void UpdateNative(void* self,void* info,void (*update)(void*,void*));
+void RunMagicaWithPreviewGuard(void* magicaMgr,void* info,void (*update)(void*,void*)) noexcept;
 bool PreservesProjectedTwist(void* bone,void* animator,void* component);
+bool IsDrivenBone(void* tr) noexcept;
 }
 #ifndef EIEM_GLOBAL_BONE_POSE_TYPES_DEFINED
 namespace RuntimeGlobalBonePoses {
@@ -3395,8 +3397,9 @@ void UpdateMagicaCloth(void* self,void* info) {
   using namespace GameAnimationCloth;
   if(magicaProjection)return originalMagicaCloth(self,info);
   ReportNativeUiCloth();
-  if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&RuntimeControls::globalBonePoses.empty()){
-    originalMagicaCloth(self,info);
+  if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
+     RuntimeBones::poseBones.empty()&&RuntimeControls::globalBonePoses.empty()){
+    RuntimeGlobalCloth::RunMagicaWithPreviewGuard(self,info,originalMagicaCloth);
     return;
   }
   Projection next;
@@ -3404,19 +3407,28 @@ void UpdateMagicaCloth(void* self,void* info) {
   next.magicaManager=self;
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
-  if(!projection&&!magicaProjection&&OnMainThread()&&!RuntimeControls::globalBonePoses.empty()){
+  if(!projection&&!magicaProjection&&OnMainThread()&&
+     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty())){
     const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
-    RuntimeGlobalBonePoses::Apply(poseFrame, false, true);
+    if(RuntimeBones::liveCount)try {
+      RuntimeBones::FrameRetargets(false);
+    }catch(const std::exception& error){Log("[BONE-RETARGET-FRAME-GAP] reason=%s",error.what());}
+    if(!RuntimeBones::poseBones.empty())try {
+      RuntimeBones::ApplyBonePoses(poseFrame, false);
+    }catch(const std::exception& error){Log("[BONE-POSE-FRAME-GAP] reason=%s",error.what());}
+    if(!RuntimeControls::globalBonePoses.empty())
+      RuntimeGlobalBonePoses::Apply(poseFrame, false, true);
   }
   if(next.inputs.empty()){
     ReportMagicaProjection(next,frame);
-    return originalMagicaCloth(self,info);
+    RuntimeGlobalCloth::RunMagicaWithPreviewGuard(self,info,originalMagicaCloth);
+    return;
   }
   struct Scope {
     explicit Scope(Projection& next){magicaProjection=&next;}
     ~Scope(){magicaProjection=nullptr;}
   } scope(next);
-  originalMagicaCloth(self,info);
+  RuntimeGlobalCloth::RunMagicaWithPreviewGuard(self,info,originalMagicaCloth);
   PublishClothFrame(next,frame);
   ReportMagicaProjection(next,frame);
 }

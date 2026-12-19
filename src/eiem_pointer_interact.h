@@ -277,6 +277,7 @@ struct InteractState {
   float speed = 0.f;
   float stroke = 0.f;
   float hitT = 0.5f;
+  float activeScale = 1.f;
   void* activeRoot = nullptr;  // Opaque Unity root GameObject ptr (null when idle)
   void* activeBoneA = nullptr; // Opaque Unity Transform ptr of grabbed boneA
 
@@ -294,6 +295,7 @@ struct InteractState {
     speed = 0.f;
     stroke = 0.f;
     hitT = 0.5f;
+    activeScale = 1.f;
     activeRoot = nullptr;
     activeBoneA = nullptr;
   }
@@ -436,8 +438,11 @@ inline void StepSpring1D(double& value, double& velocity, double target,
                          float stiffness, float damping, double dt,
                          double minVal, double maxVal) noexcept {
   if (!std::isfinite(dt) || dt <= 0.0) return;
+  if (!std::isfinite(target)) target = std::isfinite(value) ? value : 0.0;
   dt = (std::min)(dt, 0.1);
   target = std::clamp(target, minVal, maxVal);
+  if (!std::isfinite(value)) value = target;
+  if (!std::isfinite(velocity)) velocity = 0.0;
   if (!(stiffness > 0.f)) {
     value = target;
     velocity = 0.0;
@@ -447,9 +452,9 @@ inline void StepSpring1D(double& value, double& velocity, double target,
   const double h = dt / double(steps);
   const double k = double(stiffness);
   const double c = double((std::max)(0.f, damping));
+  const double denom = 1.0 + c * h + k * h * h;
   for (int i = 0; i < steps; ++i) {
-    const double accel = k * (target - value) - c * velocity;
-    velocity += accel * h;
+    velocity = (velocity + k * (target - value) * h) / denom;
     value += velocity * h;
     if (value < minVal) {
       value = minVal;
@@ -481,12 +486,18 @@ inline void StepSpring3D(Vec3& pos, Vec3& vel, const Vec3& target,
     const float h = float(dt / double(steps));
     const float k = stiffness;
     const float c = (std::max)(0.f, damping);
+    const float denom = 1.f + c * h + k * h * h;
     for (int i = 0; i < steps; ++i) {
       for (int a = 0; a < 3; ++a) {
-        const float accel = k * (target[a] - pos[a]) - c * vel[a];
-        vel[a] += accel * h;
+        vel[a] = (vel[a] + k * (target[a] - pos[a]) * h) / denom;
         pos[a] += vel[a] * h;
       }
+    }
+  }
+  for (int a = 0; a < 3; ++a) {
+    if (!std::isfinite(pos[a]) || !std::isfinite(vel[a])) {
+      pos[a] = std::isfinite(target[a]) ? target[a] : 0.f;
+      vel[a] = 0.f;
     }
   }
   if (maxDist > 0.f) {

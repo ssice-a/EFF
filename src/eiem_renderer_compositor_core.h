@@ -222,7 +222,9 @@ inline bool HasVfxMaterialSuffix(std::string_view name, std::string_view extraPo
     else if (endsWith(name, "(Clone)")) name.remove_suffix(7);
     else break;
   }
-  return endsWith(name, extraPostfix) || endsWith(name, "_VFXInstance") || endsWith(name, "_RHClone");
+  // Do NOT treat _RHClone as a transient VFX replacement: RenderHelper persistent clones stay on
+  // the Renderer indefinitely and are handled via StripMaterialInstanceSuffix family matching.
+  return endsWith(name, extraPostfix) || endsWith(name, "_VFXInstance");
 }
 
 struct PropOverrideTier {

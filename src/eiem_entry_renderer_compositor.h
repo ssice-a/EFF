@@ -352,7 +352,8 @@ inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
   const bool surfaceUsesSlot = rec.layer1.active &&
       (rec.layer1.HasCloneNeed() || rec.layer1.HasBlockNeed() || rec.layer1.perDraw.mask != 0);
   if ((rec.native.gameReplacingSlot0 || rec.native.externalMaterialOverride) &&
-      (rec.layer0.switchMaterial.Get() || rec.layer2.active || surfaceUsesSlot))
+      (rec.layer0.switchMaterial.Get() || rec.layer2.active || surfaceUsesSlot ||
+       rec.hw.clonedMaterial.Get() != nullptr))
     pendingMaterialRestores.insert(rec.rawPtr);
   else
     pendingMaterialRestores.erase(rec.rawPtr);
@@ -480,7 +481,8 @@ inline void DestroyCloneObject(Ref& clonedMat) noexcept {
 
 inline void ScrubSharedMaterialsArray(void* r, void* deadClone, void* replacement) noexcept {
   if (!UnityApi::Alive(r) || !deadClone || !UnityApi::Alive(replacement)) return;
-  if (!UnityApi::rendererSharedMaterials || !UnityApi::arraySetValue || !originalSetMaterialArray) return;
+  if (!UnityApi::rendererSharedMaterials || !UnityApi::arraySetValue ||
+      (!originalSetMaterialArray && !originalSetMaterialArrayLen)) return;
   try {
     auto arr = Ref::Make(Call(UnityApi::rendererSharedMaterials, r), false);
     auto mats = UnityApi::ReferenceArray(arr.Get());
@@ -495,7 +497,8 @@ inline void ScrubSharedMaterialsArray(void* r, void* deadClone, void* replacemen
     }
     if (changed) {
       WriteScope ws(WriteMat);
-      originalSetMaterialArray(r, arr.Get());
+      if (originalSetMaterialArray) originalSetMaterialArray(r, arr.Get());
+      else originalSetMaterialArrayLen(r, arr.Get(), int(mats.size()));
     }
   } catch (const std::exception& e) {
     Log("[RENDERER-COMPOSITOR-GAP] scrubArray=%s", e.what());
@@ -523,21 +526,47 @@ inline bool HasVfxMaterialSuffix(std::string_view name) noexcept {
   return EiemRender::HasVfxMaterialSuffix(name, gameMatCtrl.vfxMaterialPostfix);
 }
 
-inline bool ReadListBackingArray(void* listObj, void*& outItems, int& outSize) noexcept {
+inline bool ReadListBackingArray(void* listObj, void*& outItems, int& outSize, bool* outIsList = nullptr) noexcept {
   outItems = nullptr;
   outSize = 0;
+  if (outIsList) *outIsList = false;
   if (!listObj || !il2cpp_object_get_class || !il2cpp_class_get_fields || !il2cpp_field_get_value) return false;
   void* klass = il2cpp_object_get_class(listObj);
   if (!klass) return false;
+  struct ListFieldSlot {
+    void* klass = nullptr;
+    void* itemsF = nullptr;
+    void* sizeF = nullptr;
+  };
+  thread_local std::array<ListFieldSlot, 8> listFieldCache{};
+  thread_local size_t listFieldNext = 0;
   void *itemsF = nullptr, *sizeF = nullptr;
-  void* iter = nullptr;
-  while (auto f = il2cpp_class_get_fields(klass, &iter)) {
-    auto fn = il2cpp_field_get_name(f);
-    if (!fn) continue;
-    if (std::strcmp(fn, "_items") == 0) itemsF = f;
-    else if (std::strcmp(fn, "_size") == 0) sizeF = f;
+  bool cached = false;
+  for (const auto& slot : listFieldCache) {
+    if (slot.klass == klass) {
+      itemsF = slot.itemsF;
+      sizeF = slot.sizeF;
+      cached = true;
+      break;
+    }
+  }
+  if (!cached) {
+    void* curCls = klass;
+    for (int hop = 0; hop < 8 && curCls && (!itemsF || !sizeF); ++hop) {
+      void* iter = nullptr;
+      while (auto f = il2cpp_class_get_fields(curCls, &iter)) {
+        auto fn = il2cpp_field_get_name(f);
+        if (!fn) continue;
+        if (!itemsF && std::strcmp(fn, "_items") == 0) itemsF = f;
+        else if (!sizeF && std::strcmp(fn, "_size") == 0) sizeF = f;
+      }
+      curCls = il2cpp_class_get_parent ? il2cpp_class_get_parent(curCls) : nullptr;
+    }
+    listFieldCache[listFieldNext] = {klass, itemsF, sizeF};
+    listFieldNext = (listFieldNext + 1) & 7u;
   }
   if (!itemsF || !sizeF) return false;
+  if (outIsList) *outIsList = true;
   void* items = nullptr;
   int sz = 0;
   il2cpp_field_get_value(listObj, itemsF, &items);
@@ -549,40 +578,45 @@ inline bool ReadListBackingArray(void* listObj, void*& outItems, int& outSize) n
   return true;
 }
 
-// Reads element 0 from either a UnityEngine.Material[] or List<UnityEngine.Material>.
+// Reads element 0 from either a List<UnityEngine.Material> or UnityEngine.Material[].
+// IMPORTANT: check ReadListBackingArray BEFORE ArrayLength because ArrayLength reads
+// raw offset +24 on any IL2CPP object without distinguishing List<T> from T[]!
 inline void* ReadMaterialSlot0(void* container) noexcept {
   if (!container) return nullptr;
   try {
+    void* items = nullptr;
+    int sz = 0;
+    bool isList = false;
+    if (ReadListBackingArray(container, items, sz, &isList)) {
+      if (sz <= 0) return nullptr;
+      void* m0 = nullptr;
+      return CopyRaw(static_cast<const char*>(items) + 32, &m0, sizeof(m0)) ? m0 : nullptr;
+    }
+    if (isList) return nullptr;
     size_t len = 0;
     if (ArrayLength(container, &len)) {
       if (len == 0) return nullptr;
       void* m0 = nullptr;
       return CopyRaw(static_cast<const char*>(container) + 32, &m0, sizeof(m0)) ? m0 : nullptr;
     }
-    void* items = nullptr;
-    int sz = 0;
-    if (ReadListBackingArray(container, items, sz) && sz > 0) {
-      void* m0 = nullptr;
-      return CopyRaw(static_cast<const char*>(items) + 32, &m0, sizeof(m0)) ? m0 : nullptr;
-    }
   } catch (...) {}
   return nullptr;
 }
 
-// Writes element 0 into either a UnityEngine.Material[] or List<UnityEngine.Material> via managed Array.SetValue
+// Writes element 0 into either a List<UnityEngine.Material> or UnityEngine.Material[] via managed Array.SetValue
 // so IL2CPP GC write barriers are strictly honored.
 inline bool WriteMaterialSlot0(void* container, void* mat) noexcept {
   if (!container || !UnityApi::Alive(mat) || !UnityApi::arraySetValue) return false;
   try {
-    size_t len = 0;
     void* targetArr = nullptr;
-    if (ArrayLength(container, &len)) {
-      if (len == 0) return false;
-      targetArr = container;
-    } else {
-      void* items = nullptr;
-      int sz = 0;
-      if (ReadListBackingArray(container, items, sz) && sz > 0) targetArr = items;
+    void* items = nullptr;
+    int sz = 0;
+    bool isList = false;
+    if (ReadListBackingArray(container, items, sz, &isList)) {
+      if (sz > 0) targetArr = items;
+    } else if (!isList) {
+      size_t len = 0;
+      if (ArrayLength(container, &len) && len > 0) targetArr = container;
     }
     if (!targetArr) return false;
     void* cur0 = nullptr;
@@ -638,8 +672,21 @@ inline void SyncGameRendererInfoSourceSlot0(void* r, void* baseMat) noexcept {
 inline void ReconcileSwitchSource(void* r, const RendererRecord& rec) noexcept {
   if (rec.helperInitDetached || rec.retiring || rec.retiredIntentOnly ||
       rec.native.gameReplacingSlot0 || rec.native.externalMaterialOverride) return;
-  if (void* selected = rec.layer0.switchMaterial.Get())
+  if (void* selected = rec.layer0.switchMaterial.Get(); UnityApi::Alive(selected)) {
     SyncGameRendererInfoSourceSlot0(r, selected);
+    return;
+  }
+  // Self-heal stale/destroyed sourceMaterials[0] on non-switch renderers too.
+  void* nativeMat = rec.native.slot0Material.Get();
+  if (!UnityApi::Alive(nativeMat) || !gameMatCtrl.bound) return;
+  if (void* info = ResolveGameRendererInfo(r)) {
+    try {
+      void* srcMats = nullptr;
+      il2cpp_field_get_value(info, gameMatCtrl.infoSourceMatsField, &srcMats);
+      void* s0 = srcMats ? ReadMaterialSlot0(srcMats) : nullptr;
+      if (s0 && !UnityApi::Alive(s0)) SyncGameRendererInfoSourceSlot0(r, nativeMat);
+    } catch (...) {}
+  }
 }
 
 inline bool IsGameReplacingMaterial(void* r, void* cur) noexcept {
@@ -687,6 +734,22 @@ inline void BindMaterialController(void* matCtrl, IsTrackedFn&& isTracked) noexc
     void* items = nullptr;
     int sz = 0;
     if (!ReadListBackingArray(listObj, items, sz) || sz <= 0) return;
+    // Hit-only at entity granularity: if any renderer in this EntityRenderHelperMaterialController
+    // belongs to a tracked character/mod, bind ALL live renderers of that controller (including
+    // unmodified Face/Hair/Body and initially-hidden lazy parts) so dash VFX and switches sync cleanly.
+    bool anyTracked = false;
+    for (int i = 0; i < sz; ++i) {
+      void* info = nullptr;
+      if (!CopyRaw(static_cast<const char*>(items) + 32 + i * sizeof(void*), &info, sizeof(info)) || !info)
+        continue;
+      void* r = nullptr;
+      il2cpp_field_get_value(info, gameMatCtrl.infoRendererField, &r);
+      if (r && UnityApi::Alive(r) && (FindRecord(r) || isTracked(r))) {
+        anyTracked = true;
+        break;
+      }
+    }
+    if (!anyTracked) return;
     for (int i = 0; i < sz; ++i) {
       void* info = nullptr;
       if (!CopyRaw(static_cast<const char*>(items) + 32 + i * sizeof(void*), &info, sizeof(info)) || !info)
@@ -695,7 +758,6 @@ inline void BindMaterialController(void* matCtrl, IsTrackedFn&& isTracked) noexc
       il2cpp_field_get_value(info, gameMatCtrl.infoRendererField, &r);
       if (!r || !UnityApi::Alive(r)) continue;
       auto* rec = FindRecord(r);
-      if (!rec && !isTracked(r)) continue;
       gameRendererInfos[r] = Ref::Make(info, true);
       if (rec && UnityApi::Alive(rec->layer0.switchMaterial.Get())) {
         SyncGameRendererInfoSourceSlot0(r, rec->layer0.switchMaterial.Get());
@@ -731,9 +793,12 @@ inline bool MatchesMaterialFamily(void* candidate, void* expectedMat,
 inline void CaptureNativeSlot0(RendererRecord& rec, void* mat) noexcept {
   if (!UnityApi::Alive(mat)) return;
   if (rec.native.slot0Material.Get() == mat) return;
+  std::string matName;
+  try { matName = UnityApi::Name(mat); } catch (...) {}
+  if (HasVfxMaterialSuffix(matName)) return;
   rec.native.slot0Material = Ref::Make(mat, false);
   CaptureShaderInfo(mat, rec.native.slot0Shader, rec.native.slot0ShaderName);
-  try { rec.native.slot0BaseName = StripMaterialInstanceSuffix(UnityApi::Name(mat)); } catch (...) { rec.native.slot0BaseName.clear(); }
+  rec.native.slot0BaseName = StripMaterialInstanceSuffix(matName);
 }
 
 // Write a VecPropOverride onto a MaterialPropertyBlock, cleanly handling Color (sRGB->linear)
@@ -1109,8 +1174,11 @@ inline void FlushRecord(RendererRecord& rec) {
       }
       if (rec.native.gameReplacingSlot0) {
         void* curCheck = UnityApi::GetSharedMaterial(r);
-        if (!UnityApi::Alive(curCheck) || curCheck == switchMat || curCheck == nativeMat ||
-            !IsGameReplacingMaterial(r, curCheck)) {
+        if (!curCheck) {
+          rec.native.externalMaterialOverride = true;
+          rec.native.gameReplacingSlot0 = false;
+        } else if (!UnityApi::Alive(curCheck) || curCheck == switchMat || curCheck == nativeMat ||
+                   !IsGameReplacingMaterial(r, curCheck)) {
           rec.native.gameReplacingSlot0 = false;
         }
       }
@@ -1279,59 +1347,61 @@ inline void FlushRecord(RendererRecord& rec) {
         const bool baseChanged = rec.hw.usingPooledClone ||
                                  (rec.hw.baseMaterial.Get() != baseMatPtr) ||
                                  !UnityApi::Alive(rec.hw.clonedMaterial.Get());
+        Ref freshClone;
+        struct FreshCloneGuard {
+          Ref* ref;
+          bool committed = false;
+          ~FreshCloneGuard() noexcept {
+            if (!committed && ref && ref->Get()) DestroyCloneObject(*ref);
+          }
+        } freshGuard{&freshClone};
+        void* clonedMat = nullptr;
+        Ref nextAppliedShader;
+        std::string nextAppliedShaderName;
+        std::map<std::string, bool> freshOrigKws;
         if (baseChanged) {
-          // Copy-and-swap: instantiate & attach new private clone BEFORE releasing the old clone.
+          // Configure the fresh private clone completely BEFORE attaching it to slot 0
+          // and before releasing the previous clone (exception-safe copy-and-swap).
           void* cArgs[] = {baseMatPtr};
-          auto cl = Ref::Make(Call(UnityApi::objectInstantiate, nullptr, cArgs), false);
-          Require(UnityApi::Alive(cl.Get()) && cl.Get() != baseMatPtr, "compositor Material clone failed");
-          UnityApi::SetDontUnloadFlag(cl.Get(), true);
-          void* oldClPtr = rec.hw.clonedMaterial.Get();
-          if (oldClPtr && oldClPtr != cl.Get()) {
-            ScrubSharedMaterialsArray(r, oldClPtr, cl.Get());
+          freshClone = Ref::Make(Call(UnityApi::objectInstantiate, nullptr, cArgs), false);
+          Require(UnityApi::Alive(freshClone.Get()) && freshClone.Get() != baseMatPtr, "compositor Material clone failed");
+          UnityApi::SetDontUnloadFlag(freshClone.Get(), true);
+          clonedMat = freshClone.Get();
+          nextAppliedShader = (baseMatPtr == switchMat) ? rec.layer0.switchShader : rec.native.slot0Shader;
+          nextAppliedShaderName = (baseMatPtr == switchMat) ? rec.layer0.switchShaderName : rec.native.slot0ShaderName;
+        } else {
+          if (intent.needsCopyFromBase && UnityApi::matCopyProperties) {
+            // Explicitly restore previously enabled keywords (e.g. VFX_CHARACTER_DISSOLVE) BEFORE
+            // clearing appliedKeywords, since CopyPropertiesFromMaterial does not strip local keywords!
+            if (!rec.hw.appliedKeywords.empty()) {
+              ApplyKeywordsDiff(rec, rec.hw.clonedMaterial.Get(), baseMatPtr, {});
+            }
+            void* srcArgs[] = {baseMatPtr};
+            Call(UnityApi::matCopyProperties, rec.hw.clonedMaterial.Get(), srcArgs);
+            if (UnityApi::matRenderQueueGet && UnityApi::matRenderQueueSet) {
+              try {
+                const int origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr);
+                const int curQueue = Scalar<int>(UnityApi::matRenderQueueGet, rec.hw.clonedMaterial.Get());
+                if (origQueue >= 0 && curQueue != origQueue) {
+                  int q = origQueue;
+                  void* qArgs[] = {&q};
+                  Call(UnityApi::matRenderQueueSet, rec.hw.clonedMaterial.Get(), qArgs);
+                }
+              } catch (...) {}
+            }
+            rec.hw.appliedKeywords.clear();
+            rec.hw.cloneHasDirectPropWrites = false;
+            rec.hw.appliedDirectFloatIds.clear();
+            rec.hw.appliedDirectVecIds.clear();
+            rec.hw.appliedDirectTexId = 0;
           }
-          ReleaseRecordClone(rec, true);
-          rec.retiring = false;
-          rec.hw.clonedMaterial = std::move(cl);
-          rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
-          rec.hw.appliedShader = (baseMatPtr == switchMat) ? rec.layer0.switchShader : rec.native.slot0Shader;
-          rec.hw.appliedShaderName = (baseMatPtr == switchMat) ? rec.layer0.switchShaderName : rec.native.slot0ShaderName;
-          rec.hw.appliedKeywords.clear();
-          rec.hw.originalKeywords.clear();
-          rec.hw.cloneHasDirectPropWrites = false;
-          rec.hw.appliedDirectFloatIds.clear();
-          rec.hw.appliedDirectVecIds.clear();
-          rec.hw.appliedDirectTexId = 0;
-          RuntimeCharacterSurface::OnBaseMaterialChanged(r, baseMatPtr);
-        } else if (intent.needsCopyFromBase && UnityApi::matCopyProperties) {
-          // Explicitly restore previously enabled keywords (e.g. VFX_CHARACTER_DISSOLVE) BEFORE
-          // clearing appliedKeywords, since CopyPropertiesFromMaterial does not strip local keywords!
-          if (!rec.hw.appliedKeywords.empty()) {
-            ApplyKeywordsDiff(rec, rec.hw.clonedMaterial.Get(), baseMatPtr, {});
-          }
-          void* srcArgs[] = {baseMatPtr};
-          Call(UnityApi::matCopyProperties, rec.hw.clonedMaterial.Get(), srcArgs);
-          if (UnityApi::matRenderQueueGet && UnityApi::matRenderQueueSet) {
-            try {
-              const int origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr);
-              const int curQueue = Scalar<int>(UnityApi::matRenderQueueGet, rec.hw.clonedMaterial.Get());
-              if (origQueue >= 0 && curQueue != origQueue) {
-                int q = origQueue;
-                void* qArgs[] = {&q};
-                Call(UnityApi::matRenderQueueSet, rec.hw.clonedMaterial.Get(), qArgs);
-              }
-            } catch (...) {}
-          }
-          rec.hw.appliedKeywords.clear();
-          rec.hw.cloneHasDirectPropWrites = false;
-          rec.hw.appliedDirectFloatIds.clear();
-          rec.hw.appliedDirectVecIds.clear();
-          rec.hw.appliedDirectTexId = 0;
+          clonedMat = rec.hw.clonedMaterial.Get();
         }
 
-        void* clonedMat = rec.hw.clonedMaterial.Get();
         // Set shader BEFORE keywords and BEFORE set_sharedMaterial on fresh clones,
         // preserving the base Material's original renderQueue (Unity's set_shader resets m_CustomRenderQueue).
-        if (UnityApi::Alive(effShaderPtr) && rec.hw.appliedShader.Get() != effShaderPtr && UnityApi::matShaderSet) {
+        void* curAppliedSh = baseChanged ? nextAppliedShader.Get() : rec.hw.appliedShader.Get();
+        if (UnityApi::Alive(effShaderPtr) && curAppliedSh != effShaderPtr && UnityApi::matShaderSet) {
           int origQueue = -1;
           if (UnityApi::matRenderQueueGet) {
             try { origQueue = Scalar<int>(UnityApi::matRenderQueueGet, baseMatPtr); } catch (...) {}
@@ -1348,14 +1418,34 @@ inline void FlushRecord(RendererRecord& rec) {
               }
             } catch (...) {}
           }
-          rec.hw.appliedShader = Ref::Make(effShaderPtr, true);
-          rec.hw.appliedShaderName = UnityApi::Name(effShaderPtr);
+          if (baseChanged) {
+            nextAppliedShader = Ref::Make(effShaderPtr, true);
+            nextAppliedShaderName = UnityApi::Name(effShaderPtr);
+          } else {
+            rec.hw.appliedShader = Ref::Make(effShaderPtr, true);
+            rec.hw.appliedShaderName = UnityApi::Name(effShaderPtr);
+          }
         }
 
-        if (rec.hw.appliedKeywords != intent.composedKeywords) {
+        if (baseChanged) {
+          if (UnityApi::matEnableKeyword && UnityApi::matDisableKeyword) {
+            for (const auto& [kw, en] : intent.composedKeywords) {
+              const bool orig = UnityApi::Alive(baseMatPtr) ? UnityApi::MatIsKeywordEnabled(baseMatPtr, kw) : false;
+              freshOrigKws.emplace(kw, orig);
+              if (void* s = UnityApi::InternString(kw)) {
+                void* kArgs[] = {s};
+                Call(en ? UnityApi::matEnableKeyword : UnityApi::matDisableKeyword, clonedMat, kArgs);
+              }
+            }
+          }
+        } else if (rec.hw.appliedKeywords != intent.composedKeywords) {
           ApplyKeywordsDiff(rec, clonedMat, baseMatPtr, intent.composedKeywords);
         }
 
+        bool wroteDirect = false;
+        std::vector<int> nextDirectFloatIds;
+        std::vector<int> nextDirectVecIds;
+        int nextDirectTexId = 0;
         if (intent.materialDirectPropsNeeded) {
           EiemRender::PropOverrideTier tAnim, tDissolve;
           if (!rec.native.externalMaterialOverride && rec.layer2.active) {
@@ -1385,20 +1475,49 @@ inline void FlushRecord(RendererRecord& rec) {
               Call(UnityApi::matSetTexture, clonedMat, args);
             }
           }
-          rec.hw.cloneHasDirectPropWrites = true;
-          rec.hw.appliedDirectFloatIds.clear();
-          rec.hw.appliedDirectFloatIds.reserve(direct.floats.size());
-          for (const auto& [id, _] : direct.floats) rec.hw.appliedDirectFloatIds.push_back(id);
-          rec.hw.appliedDirectVecIds.clear();
-          rec.hw.appliedDirectVecIds.reserve(direct.vecs.size());
-          for (const auto& [id, _] : direct.vecs) rec.hw.appliedDirectVecIds.push_back(id);
-          rec.hw.appliedDirectTexId = direct.texId;
+          wroteDirect = true;
+          nextDirectFloatIds.reserve(direct.floats.size());
+          for (const auto& [id, _] : direct.floats) nextDirectFloatIds.push_back(id);
+          nextDirectVecIds.reserve(direct.vecs.size());
+          for (const auto& [id, _] : direct.vecs) nextDirectVecIds.push_back(id);
+          nextDirectTexId = direct.texId;
         }
 
-        void* cur = UnityApi::GetSharedMaterial(r);
-        if (cur != clonedMat) {
-          AssignSlot0MaterialRaw(r, clonedMat);
-          rec.dirty |= EiemRender::DirtyPropertyBlock;
+        if (baseChanged) {
+          void* oldClPtr = rec.hw.clonedMaterial.Get();
+          if (UnityApi::GetSharedMaterial(r) != clonedMat) {
+            AssignSlot0MaterialRaw(r, clonedMat);
+            rec.dirty |= EiemRender::DirtyPropertyBlock;
+          }
+          if (oldClPtr && oldClPtr != clonedMat) {
+            ScrubSharedMaterialsArray(r, oldClPtr, clonedMat);
+          }
+          ReleaseRecordClone(rec, true);
+          rec.retiring = false;
+          rec.hw.clonedMaterial = std::move(freshClone);
+          freshGuard.committed = true;
+          rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
+          rec.hw.appliedShader = std::move(nextAppliedShader);
+          rec.hw.appliedShaderName = std::move(nextAppliedShaderName);
+          rec.hw.appliedKeywords = intent.composedKeywords;
+          rec.hw.originalKeywords = std::move(freshOrigKws);
+          rec.hw.cloneHasDirectPropWrites = wroteDirect;
+          rec.hw.appliedDirectFloatIds = std::move(nextDirectFloatIds);
+          rec.hw.appliedDirectVecIds = std::move(nextDirectVecIds);
+          rec.hw.appliedDirectTexId = nextDirectTexId;
+          RuntimeCharacterSurface::OnBaseMaterialChanged(r, baseMatPtr);
+        } else {
+          if (wroteDirect) {
+            rec.hw.cloneHasDirectPropWrites = true;
+            rec.hw.appliedDirectFloatIds = std::move(nextDirectFloatIds);
+            rec.hw.appliedDirectVecIds = std::move(nextDirectVecIds);
+            rec.hw.appliedDirectTexId = nextDirectTexId;
+          }
+          void* cur = UnityApi::GetSharedMaterial(r);
+          if (cur != clonedMat) {
+            AssignSlot0MaterialRaw(r, clonedMat);
+            rec.dirty |= EiemRender::DirtyPropertyBlock;
+          }
         }
       }
     }
@@ -1409,6 +1528,7 @@ inline void FlushRecord(RendererRecord& rec) {
     rec.dirty &= ~EiemRender::DirtyPropertyBlock;
     EiemRender::PropOverrideTier t1, t2, t3;
     if (rec.layer1.active && !rec.native.externalMaterialOverride &&
+        !(rec.native.gameReplacingSlot0 && rec.layer1.HasCloneNeed()) &&
         !(rec.hw.usingPooledClone && rec.hw.pooledBakedLayer1Props)) {
       t1.floats = rec.layer1.floats;
       t1.vecs = rec.layer1.vecs;
@@ -1598,12 +1718,19 @@ inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switch
     void* restoreMat = UnityApi::Alive(originalMat.Get()) ? originalMat.Get() : rec.native.slot0Material.Get();
     if (UnityApi::Alive(restoreMat)) SyncGameRendererInfoSourceSlot0(r, restoreMat);
   }
-  const bool isReplacingCur = (prevSwitch == switchMat.Get()) &&
-                              UnityApi::Alive(curUnwrapped) && IsGameReplacingMaterial(r, curUnwrapped) &&
-                              SameMaterialShader(curUnwrapped,
-                                                 switchTargetAlive ? rec.layer0.switchShader.Get() : rec.native.slot0Shader.Get(),
-                                                 switchTargetAlive ? switchMat.Get() : rec.native.slot0Material.Get());
-  if (!curUnwrapped || !UnityApi::Alive(curUnwrapped) ||
+  const bool isReplacingCur =
+      UnityApi::Alive(curUnwrapped) && IsGameReplacingMaterial(r, curUnwrapped) &&
+      (SameMaterialShader(curUnwrapped,
+                          switchTargetAlive ? rec.layer0.switchShader.Get() : rec.native.slot0Shader.Get(),
+                          switchTargetAlive ? switchMat.Get() : rec.native.slot0Material.Get()) ||
+       (prevSwitch && SameMaterialShader(curUnwrapped, prevSwitchShader.Get(), prevSwitch)));
+  const bool deadMaterialSlot = (curUnwrapped != nullptr && !UnityApi::Alive(curUnwrapped));
+  if (!curUnwrapped) {
+    // Empty slot-0 (e.g. dash vanish sharedMaterials=[]): yield to external override;
+    // do not stomp the game's vanish state while active.
+    rec.native.externalMaterialOverride = true;
+    rec.native.gameReplacingSlot0 = false;
+  } else if (deadMaterialSlot ||
       isReplacingCur ||
       MatchesMaterialFamily(curUnwrapped, originalMat.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
       MatchesMaterialFamily(curUnwrapped, rec.native.slot0Material.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
@@ -1611,6 +1738,10 @@ inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switch
       (switchTargetAlive && MatchesMaterialFamily(curUnwrapped, switchMat.Get(), rec.layer0.switchShader.Get(), rec.layer0.switchBaseName))) {
     rec.native.externalMaterialOverride = false;
     rec.native.gameReplacingSlot0 = isReplacingCur;
+  } else {
+    // Incompatible active VFX material (e.g. different shader during dash/skill): yield until restored.
+    rec.native.externalMaterialOverride = true;
+    rec.native.gameReplacingSlot0 = false;
   }
   rec.dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone | EiemRender::DirtyPropertyBlock;
   FlushRecord(rec);
@@ -1636,7 +1767,24 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     return false;
   try {
     void* cur = UnityApi::GetSharedMaterial(r);
-    if (!UnityApi::Alive(cur) || cur == rec->hw.clonedMaterial.Get()) return false;
+    if (!cur) return false;  // Empty material array (vanish) is still active.
+    if (!UnityApi::Alive(cur)) {
+      // Destroyed Material pointer restored by an unhooked game path: self-heal immediately!
+      void* switchMat = rec->layer0.switchMaterial.Get();
+      void* restore = UnityApi::Alive(switchMat) ? switchMat : rec->native.slot0Material.Get();
+      if (!UnityApi::Alive(restore)) return false;
+      AssignSlot0MaterialRaw(r, restore);
+      SyncGameRendererInfoSourceSlot0(r, restore);
+      rec->native.externalMaterialOverride = false;
+      rec->native.gameReplacingSlot0 = false;
+      rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
+                    EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
+      FlushRecord(*rec);
+      if (watchMaterialChanges.load(std::memory_order_relaxed))
+        RuntimeCharacterSurface::OnMaterialsChanged(r);
+      return true;
+    }
+    if (cur == rec->hw.clonedMaterial.Get()) return false;
     void* switchMat = rec->layer0.switchMaterial.Get();
     const bool isSwitchFamily = UnityApi::Alive(switchMat) &&
                                 MatchesMaterialFamily(cur, switchMat, rec->layer0.switchShader.Get(), rec->layer0.switchBaseName);
@@ -1665,7 +1813,7 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
       matched = isSwitchFamily || isOrigFamily;
     } else if (rec->layer2.active) {
       matched = isL2Family || isNativeFamily;
-    } else if (rec->layer1.active) {
+    } else {
       matched = isNativeFamily;
     }
     if (!matched) return false;
@@ -1688,6 +1836,8 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
                   EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
     FlushRecord(*rec);
+    if (!isGameRepl && watchMaterialChanges.load(std::memory_order_relaxed))
+      RuntimeCharacterSurface::OnMaterialsChanged(r);
     return true;
   } catch (...) {
     return false;
@@ -2348,7 +2498,10 @@ inline void RetireRenderer(void* r, bool suspendOnly, bool keepRetiredVisIntent 
   rec.native.perDrawCaptured = false;
   rec.native.externalMaterialOverride = false;
   rec.native.gameReplacingSlot0 = false;
-  if (!suspendOnly) gameRendererInfos.erase(r);
+  // Retain gameRendererInfos for still-alive Renderers across F10 reloads because the game
+  // does not re-run EntityRenderHelperMaterialController.Init on reused models; SweepDeadRecords
+  // reclaims dead Renderers automatically.
+  if (!suspendOnly && !alive) gameRendererInfos.erase(r);
   rec.layer0 = {};
   rec.layer1 = {};
   rec.layer2 = {};
@@ -2587,7 +2740,8 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
     return;
   }
   const bool hasTracked = activeMatCount.load(std::memory_order_relaxed) != 0 ||
-                          activePerDrawCount.load(std::memory_order_relaxed) != 0;
+                          activePerDrawCount.load(std::memory_order_relaxed) != 0 ||
+                          !pendingMaterialRestores.empty();
   const bool watch = watchMaterialChanges.load(std::memory_order_relaxed);
   if (!hasTracked && !watch) {
     callOriginal();
@@ -2610,13 +2764,19 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
     WriteScope ws(WriteMat);
     callOriginal();
   }
+  bool suppressSurfaceNotify = false;
   try {
     rec = FindRecord(r);
     if (rec && UnityApi::Alive(r)) {
       void* cur = UnityApi::GetSharedMaterial(r);
       if (cur != rec->hw.clonedMaterial.Get()) {
         if (void* oldCl = rec->hw.clonedMaterial.Get(); oldCl != nullptr) {
-          if (UnityApi::Alive(cur)) ScrubSharedMaterialsArray(r, oldCl, cur);
+          void* scrubMat = UnityApi::Alive(cur)
+                               ? cur
+                               : (UnityApi::Alive(rec->layer0.switchMaterial.Get())
+                                      ? rec->layer0.switchMaterial.Get()
+                                      : rec->native.slot0Material.Get());
+          if (UnityApi::Alive(scrubMat)) ScrubSharedMaterialsArray(r, oldCl, scrubMat);
           ReleaseRecordClone(*rec, true);
           rec->retiring = false;
           rec->hw.baseMaterial = {};
@@ -2625,6 +2785,16 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
           rec->hw.appliedKeywords.clear();
           rec->hw.originalKeywords.clear();
           rec->hw.cloneHasDirectPropWrites = false;
+        }
+        // Self-heal if an unhooked game path restored a destroyed Material object pointer
+        // (distinct from cur == nullptr, which is an intentional empty sharedMaterials=[] vanish).
+        if (cur != nullptr && !UnityApi::Alive(cur) && !rec->helperInitDetached) {
+          void* sw = rec->layer0.switchMaterial.Get();
+          void* restore = UnityApi::Alive(sw) ? sw : rec->native.slot0Material.Get();
+          if (UnityApi::Alive(restore)) {
+            AssignSlot0MaterialRaw(r, restore);
+            cur = restore;
+          }
         }
         void* switchMat = rec->layer0.switchMaterial.Get();
         const bool isSwitchExact = UnityApi::Alive(switchMat) && cur == switchMat;
@@ -2656,8 +2826,8 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
         bool extOverride = false;
         bool gameReplacing = false;
         // Yield immediately whenever the game swaps slot 0 to an incompatible combat/skill VFX
-        // shader, while coexisting natively with MeshMaterialController's same-shader clones
-        // (e.g. *_VFXInstance during dash dissolve) and same-family runtime clones.
+        // shader (or empty vanish array), while coexisting natively with MeshMaterialController's
+        // same-shader clones (e.g. *_VFXInstance during dash dissolve) and same-family runtime clones.
         if (!rec->helperInitDetached) {
           if (!UnityApi::Alive(cur)) {
             extOverride = true;
@@ -2668,7 +2838,7 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
             if (!isSwitchFamily && !isOrigMat) extOverride = true;
           } else if (rec->layer2.active && hasExpectedL2 && !isExpectedL2) {
             extOverride = true;
-          } else if (rec->layer1.active && hasNativeBase && !isNativeBase) {
+          } else if (hasNativeBase && !isNativeBase) {
             extOverride = true;
           }
         }
@@ -2711,13 +2881,14 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
         rec->dirty |= EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone |
                       EiemRender::DirtyPropertyBlock | EiemRender::DirtyPerDraw;
         FlushRecord(*rec);
+        suppressSurfaceNotify = rec->native.externalMaterialOverride || rec->native.gameReplacingSlot0;
       }
     }
   } catch (const std::exception& e) {
     Log("[RENDERER-COMPOSITOR-GAP] setMaterial=%s", e.what());
   }
   RuntimeShapes::OnExternalSlotChanged(r);
-  if (watch) RuntimeCharacterSurface::OnMaterialsChanged(r);
+  if (watch && !suppressSurfaceNotify) RuntimeCharacterSurface::OnMaterialsChanged(r);
 }
 
 inline void HookSetMaterial(void* r, void* mat) {
