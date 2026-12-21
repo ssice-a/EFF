@@ -1,7 +1,9 @@
 #pragma once
 #include "eiem_input_span_view.h"
+#include <algorithm>
 #include <functional>
 #include <optional>
+#include <unordered_map>
 namespace Entry {
 
 // Public AssetBundle bindings and file ownership used by the generation
@@ -18,7 +20,9 @@ struct Api {
   void *streamClass=nullptr,*streamCtor=nullptr;
   void *nativeStreamClass=nullptr,*nativeStreamCtor=nullptr;
   using StreamFn=void*(*)(void*,uint32_t,uint32_t);
+  using DoneFn=unsigned char(*)(void*);
   StreamFn streamIcall=nullptr,streamAsyncIcall=nullptr;
+  DoneFn doneIcall=nullptr;
 };
 using Handoff = std::function<bool(void* request,void* bundle)>;
 #endif
@@ -45,7 +49,7 @@ std::atomic<bool> memoryWork{false};
 std::atomic<bool> hasMemoryBundles{false};
 std::atomic<bool> hasMemoryRequests{false};
 struct PtrBloom {
-  static constexpr size_t kWords=64;
+  static constexpr size_t kWords=1024;
   std::array<std::atomic<uint64_t>,kWords> bits{};
   static uint64_t Mix(uint64_t x) noexcept {
     x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;x^=x>>31;return x;
@@ -75,7 +79,7 @@ using StreamReadFn=void(*)(void*,int32_t,int32_t,void*,void*,void*);
 using StreamSeekFn=void(*)(int64_t,uint32_t,void*,void*,void*);
 using StreamLengthFn=void(*)(void*,void*,void*);
 StreamReadFn originalStreamRead=nullptr;StreamSeekFn originalStreamSeek=nullptr;StreamLengthFn originalStreamLength=nullptr;
-std::mutex viewMutex;std::map<void*,std::weak_ptr<EiemInputSpanView::Cursor>> viewStreams;
+std::mutex viewMutex;std::unordered_map<void*,std::weak_ptr<EiemInputSpanView::Cursor>> viewStreams;
 std::atomic<bool> viewStreamsPresent{false};bool viewCallbacksReady=false;
 std::shared_ptr<EiemInputSpanView::Cursor> StreamView(void* stream){
  if(!viewStreamsPresent.load(std::memory_order_relaxed))return {};
@@ -199,29 +203,41 @@ void CollectMemory(){
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::StreamLifetime);
  // Public getters can reenter completion observers. Never hold this mutex
  // across a managed call, and retain seekable streams beyond request completion.
- struct Scratch {bool collecting=false;std::vector<std::pair<void*,MemoryRequest>> requests;std::vector<std::pair<void*,MemoryUnload>> unloads;};
+ struct ReqPoll {void* key=nullptr;Ref request;bool hasLoaded=false;};
+ struct UnloadPoll {void* key=nullptr;Ref request;void* bundle=nullptr;std::shared_ptr<uint32_t> identity;};
+ struct Scratch {bool collecting=false;std::vector<ReqPoll> requests;std::vector<UnloadPoll> unloads;};
  static thread_local Scratch scratch;if(scratch.collecting)return;
  struct Guard {Scratch& value;explicit Guard(Scratch& v):value(v){value.collecting=true;}~Guard(){value.requests.clear();value.unloads.clear();value.collecting=false;}}guard(scratch);
  auto& requests=scratch.requests;auto& unloads=scratch.unloads;
  {std::lock_guard<std::mutex> lock(memoryMutex);requests.reserve(memoryRequests.size());unloads.reserve(memoryUnloads.size());
-  for(const auto& item:memoryRequests)requests.push_back(item);for(const auto& item:memoryUnloads)unloads.push_back(item);}
+  for(const auto& item:memoryRequests)requests.push_back({item.first,item.second.request,bool(item.second.loaded)});
+  for(const auto& item:memoryUnloads)unloads.push_back({item.first,item.second.request,item.second.bundle,item.second.identity});}
+ auto isAsyncDone=[](void* req) -> bool {
+  if(!req)return false;
+  if(api.doneIcall)return api.doneIcall(req)!=0;
+  return RuntimeShapes::Scalar<unsigned char>(api.done,req)!=0;
+ };
  for(const auto& item:requests){
   try{
-   const auto& load=item.second;auto request=load.request.Get();
+   auto request=item.request.Get();
    if(!request)continue;
-   if(load.loaded)DeliverMemory(load);
-   else if(RuntimeShapes::Scalar<unsigned char>(api.done,request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
-  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-COLLECT-GAP] request=%p reason=%s",item.first,e.what());}
+   if(item.hasLoaded){
+    MemoryRequest load;bool found=false;
+    {std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryRequests.find(item.key);
+     if(it!=memoryRequests.end()&&it->second.loaded){load=it->second;found=true;}}
+    if(found)DeliverMemory(load);
+   }else if(isAsyncDone(request))CompleteMemory(request,RuntimeShapes::Call(api.bundle,request));
+  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-COLLECT-GAP] request=%p reason=%s",item.key,e.what());}
   catch(...){}
  }
  for(const auto& item:unloads){
   try{
-   if(RuntimeShapes::Scalar<unsigned char>(api.done,item.second.request.Get())){
-    ReleasedMemory(item.second.bundle,item.second.identity);
-    std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryUnloads.find(item.first);
-    if(it!=memoryUnloads.end()&&it->second.request.handle==item.second.request.handle)memoryUnloads.erase(it);
+   if(isAsyncDone(item.request.Get())){
+    ReleasedMemory(item.bundle,item.identity);
+    std::lock_guard<std::mutex> lock(memoryMutex);auto it=memoryUnloads.find(item.key);
+    if(it!=memoryUnloads.end()&&it->second.request.handle==item.request.handle)memoryUnloads.erase(it);
    }
-  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-UNLOAD-GAP] request=%p reason=%s",item.first,e.what());}
+  }catch(const std::exception& e){Log("[NATIVE-BUNDLE-UNLOAD-GAP] request=%p reason=%s",item.key,e.what());}
   catch(...){}
  }
  {std::lock_guard<std::mutex> lock(memoryMutex);memoryWork=!memoryRequests.empty()||!memoryUnloads.empty();}
@@ -254,7 +270,13 @@ void BindMemoryStream(void* bundle,void** assemblies,size_t count){
 void* SubmitStream(Ref stream,std::shared_ptr<const void> owner,uint32_t crc,bool asynchronous,std::shared_ptr<EiemInputSpanView::Cursor> view={},std::function<void(void*)> completed={},std::string fileIdentity={},Handoff handoff={}){
  Require(stream.Get()&&
              (asynchronous?(api.streamAsync||api.streamAsyncIcall):(api.stream||api.streamIcall)),"rule archive stream bindings absent");
- uint32_t bufferSize=0;auto icall=asynchronous?api.streamAsyncIcall:api.streamIcall;
+ uint32_t bufferSize=0u;
+ if(view){
+  const int64_t viewLen=view->Length();
+  if(viewLen>512*1024)bufferSize=256u*1024u;
+  else if(viewLen>64*1024)bufferSize=128u*1024u;
+ }
+ auto icall=asynchronous?api.streamAsyncIcall:api.streamIcall;
  void* args[]={stream.Get(),&crc,&bufferSize};
  // The archive stream entry preserves CAB members and external resource data.
  // LoadFromMemory eagerly decompresses through a different game reader.
@@ -330,6 +352,12 @@ void Install(void** assemblies, size_t count) {
     api.byteClass=FindClass("System","Byte",assemblies,count);
     BindMemoryStream(bundle,assemblies,count);
     api.done = Exact(operation, "get_isDone", {}, "System.Boolean", false);
+    api.doneIcall = nullptr;
+    if (il2cpp_resolve_icall) {
+      api.doneIcall = reinterpret_cast<Api::DoneFn>(il2cpp_resolve_icall("UnityEngine.AsyncOperation::get_isDone()"));
+      if (!api.doneIcall)
+        api.doneIcall = reinterpret_cast<Api::DoneFn>(il2cpp_resolve_icall("UnityEngine.AsyncOperation::get_isDone"));
+    }
     api.bundle = Exact(request, "get_assetBundle", {}, "UnityEngine.AssetBundle", false);
     api.assetLoad = Exact(bundle, "LoadAssetAsync_Internal",
                           {"System.String", "System.Type"}, "UnityEngine.AssetBundleRequest", false);

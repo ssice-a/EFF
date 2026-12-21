@@ -157,6 +157,7 @@ struct Expr {
   bool usesDynamic = false;
   bool usesLiveTarget = false;
   bool usesTarget = false;
+  bool usesLayer = false;
   bool usesGameState = false;
   bool usesPointer = false;
   bool usesMouse = false;
@@ -440,6 +441,7 @@ class Parser {
     dst.usesMouse = dst.usesMouse || child.usesMouse;
     dst.usesMouseWheel = dst.usesMouseWheel || child.usesMouseWheel;
     dst.usesInteract = dst.usesInteract || child.usesInteract;
+    dst.usesLayer = dst.usesLayer || child.usesLayer;
     dst.gameStateMask |= child.gameStateMask;
     dst.params.insert(child.params.begin(), child.params.end());
   }
@@ -714,7 +716,7 @@ class Parser {
       if (rest == "entity.type") return makeT(Expr::Op::TargetEntityType);
       if (rest == "entity.code") return makeT(Expr::Op::TargetEntityCode);
       if (rest == "render_helper_type") return makeT(Expr::Op::TargetRenderHelperType);
-      if (rest == "layer") return makeT(Expr::Op::TargetLayer);
+      if (rest == "layer") { auto n = makeT(Expr::Op::TargetLayer); n->usesLayer = true; return n; }
       if (rest == "material_count") return makeT(Expr::Op::TargetMaterialCount);
       if (rest == "is_stage_spawn") return makeT(Expr::Op::TargetIsStageSpawn);
       if (rest == "visible" || rest == "native_visible" || rest == "author_visible" || rest == "is_visible") {

@@ -1971,7 +1971,17 @@ void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isSta
     return;
   }
   auto generation = DemandLoadingProbe::CurrentInstalledGeneration();
+  const uint64_t curSerial = generation ? generation->serial : DemandLoadingProbe::CurrentInstalledGenerationSerial();
+  const bool curModsHidden = RuntimeControls::panel.modsHidden.load(std::memory_order_relaxed);
+  auto markWorldChecked = [&]() noexcept {
+    if (isStage) return;
+    if (auto it = liveWorldNpcRoots.find(rootGo); it != liveWorldNpcRoots.end()) {
+      it->second.overlayCheckedGenSerial = curSerial;
+      it->second.overlayCheckedModsHidden = curModsHidden;
+    }
+  };
   if (!generation || generation->authors.empty()) {
+    if (generation) markWorldChecked();
     if (isStage) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
     }
@@ -1984,6 +1994,7 @@ void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isSta
   const bool depResolved =
       DemandLoadingProbe::ResolveTargetsForLogicalPathHashes(meshPathHashes, allowedTargets);
   if (!depResolved || allowedTargets.empty()) {
+    if (depResolved) markWorldChecked();
     if (isStage) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
     }
@@ -1995,6 +2006,7 @@ void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isSta
     if (!norm.empty()) allowedAssets.insert(norm);
   }
   if (allowedAssets.empty()) {
+    markWorldChecked();
     if (isStage) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
     }
@@ -2031,6 +2043,24 @@ void ObserveNpcForModOverlay(void* rootGo, const std::string& charId, bool isSta
         coverage.nativeSmrs.size(), nativeSkipped, uncoveredMatches);
   }
 
+  if (anyHit || !coverage.vanillaCandidates.empty() || !coverage.nativeSmrs.empty()) {
+    markWorldChecked();
+  } else if (!isStage) {
+    // Async CreateSMSGO has not mounted SMRs yet on a logically-matched NPC:
+    // retry with a bounded cadence instead of permanently stamping this NPC checked.
+    if (auto it = liveWorldNpcRoots.find(rootGo); it != liveWorldNpcRoots.end()) {
+      if (it->second.overlayEmptySmrRetries < 12) {
+        ++it->second.overlayEmptySmrRetries;
+        const int retryFrame = RuntimeShapes::lastFrame + 15;
+        it->second.overlayNextRetryFrame = retryFrame;
+        if (!npcHasPendingSmrRetries || retryFrame < npcNextSmrRetryFrame)
+          npcNextSmrRetryFrame = retryFrame;
+        npcHasPendingSmrRetries = true;
+      } else {
+        markWorldChecked();
+      }
+    }
+  }
   if (!anyHit) {
     if (isStage || !coverage.nativeSmrs.empty()) {
       try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
@@ -2082,7 +2112,11 @@ void PumpNpcModOverlays() noexcept {
   const bool sceneChanged = (lastNpcPumpSceneRev != curSceneRev);
   const bool worldRevChanged = (lastNpcPumpWorldRev != curWorldRev);
   const bool modsUnhidden = (lastNpcPumpModsHidden && !curModsHidden);
-  const bool overlayEvent = genChanged || sceneChanged || worldRevChanged ||
+  const bool loadingNow = RuntimeControls::nativeSceneLoading || IsInLoadingOrTransition();
+  const bool effectiveWorldRevChanged = !loadingNow && worldRevChanged;
+  const int curFrame = RuntimeShapes::lastFrame;
+  const bool smrRetryDue = !loadingNow && npcHasPendingSmrRetries && curFrame >= npcNextSmrRetryFrame;
+  const bool overlayEvent = genChanged || sceneChanged || effectiveWorldRevChanged || smrRetryDue ||
                             (lastNpcPumpGenSerial != curSerial) ||
                             (lastNpcPumpCtrlRev != curCtrlRev) ||
                             (lastNpcPumpModsHidden != curModsHidden);
@@ -2093,7 +2127,7 @@ void PumpNpcModOverlays() noexcept {
   lastNpcPumpGenSerial = curSerial;
   lastNpcPumpCtrlRev = curCtrlRev;
   lastNpcPumpSceneRev = curSceneRev;
-  lastNpcPumpWorldRev = curWorldRev;
+  if (!loadingNow) lastNpcPumpWorldRev = curWorldRev;
   lastNpcPumpModsHidden = curModsHidden;
 
   std::shared_ptr<const DemandLoadingProbe::InstalledGeneration> generation;
@@ -2102,19 +2136,33 @@ void PumpNpcModOverlays() noexcept {
     return generation;
   };
 
-  // On F10 hot-add of a new NPC Mod, new open-world NPC discovery (liveHelperModels), or scene
-  // transition cleanup, re-check live open-world & Stage NPCs once.
-  if (genChanged || sceneChanged || worldRevChanged || modsUnhidden) {
+  // On F10 hot-add of a new NPC Mod, new open-world NPC discovery, or scene
+  // transition cleanup, check only unchecked live open-world & Stage NPCs (O(N) per generation).
+  if (genChanged || sceneChanged || effectiveWorldRevChanged || modsUnhidden || smrRetryDue) {
     lastNpcWorldRecheckGenSerial = curSerial;
+    npcHasPendingSmrRetries = false;
+    npcNextSmrRetryFrame = (std::numeric_limits<int>::max)();
     if (!liveWorldNpcRoots.empty()) {
       for (auto it = liveWorldNpcRoots.begin(); it != liveWorldNpcRoots.end();) {
         void* r = it->second.root.Get();
         if (!Alive(r)) {
           it = liveWorldNpcRoots.erase(it);
         } else {
-          if ((genChanged || worldRevChanged || modsUnhidden) && !npcModOverlays.count(r) &&
-              !it->second.npcMeshPathHashes.empty())
-            ObserveNpcForModOverlay(r, it->second.stem, false, it->second.npcMeshPathHashes);
+          if (genChanged || modsUnhidden) {
+            it->second.overlayEmptySmrRetries = 0;
+            it->second.overlayNextRetryFrame = 0;
+          }
+          const bool needsCheck = (it->second.overlayCheckedGenSerial != curSerial) ||
+                                  (it->second.overlayCheckedModsHidden != curModsHidden);
+          if (needsCheck && !npcModOverlays.count(r) && !it->second.npcMeshPathHashes.empty()) {
+            if (it->second.overlayEmptySmrRetries > 0 && curFrame < it->second.overlayNextRetryFrame) {
+              npcHasPendingSmrRetries = true;
+              if (it->second.overlayNextRetryFrame < npcNextSmrRetryFrame)
+                npcNextSmrRetryFrame = it->second.overlayNextRetryFrame;
+            } else if (genChanged || effectiveWorldRevChanged || modsUnhidden || smrRetryDue) {
+              ObserveNpcForModOverlay(r, it->second.stem, false, it->second.npcMeshPathHashes);
+            }
+          }
           ++it;
         }
       }

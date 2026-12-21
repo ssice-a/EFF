@@ -266,13 +266,14 @@ bool IsTrackedModelPrefabPathUtf16(void* il2cppStr) noexcept {
   if(contains(L"/effects/",9)||contains(L"/abilityentities/",17)||
      contains(L"abilityentity_",14)||contains(L"/fx/",4)||contains(L"p_fx",4))return false;
   return contains(L"/characters/",12)||contains(L"/postmodels/",12)||
-         contains(L"/uimodels/",10)||contains(L"/npc/",5)||
+         contains(L"/uimodels/",10)||contains(L"/npc/",5)||contains(L"/npcs/",6)||
          contains(L"/cutscene/",10)||contains(L"/memoryshells/",14)||
-         contains(L"/actors/",8)||contains(L"/weapons/",9)||
+         contains(L"/actors/",8)||contains(L"/actor/",7)||contains(L"/weapons/",9)||
          contains(L"/weapon/",8)||contains(L"wpn_",4)||
          contains(L"/enemies/",9)||contains(L"/enemy/",7)||
          contains(L"eny_",4)||contains(L"enemy_",6)||
-         contains(L"/avatar/",8)||contains(L"chr_",4);
+         contains(L"/avatar/",8)||contains(L"chr_",4)||
+         contains(L"/timeline/",10)||contains(L"/story/",7);
  }__except(EXCEPTION_EXECUTE_HANDLER){return true;}
 }
 void* ProxyGet(void* self){auto source=originalProxyGet(self);if(readingSource||!enabled||!source)return source;
@@ -286,9 +287,17 @@ void* ProxyGet(void* self){auto source=originalProxyGet(self);if(readingSource||
  if(!needRepl&&!needObs)return source;
  if(!RuntimeShapes::Main())return source;
  if(!api.proxyPath&&(!api.proxyInfo||!api.proxyAssetPath||!api.proxyInfoClass))return source;
- try{auto path=ProxyLogicalPath(self);
+ try{
+  const uint64_t pathHash=api.proxyHash?RuntimeShapes::Scalar<uint64_t>(api.proxyHash,self):0;
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+  const bool needObsNow=needObs&&!(pathHash&&DemandLoadingProbe::IsProvenanceMissHash(pathHash));
+#else
+  const bool needObsNow=false;
+#endif
+  if(!needRepl&&!needObsNow)return source;
+  auto path=ProxyLogicalPath(self);
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  if(needObsNow)DemandLoadingProbe::ObserveNativeMeshSource(source,path,pathHash);
 #endif
   return needRepl?EffectDebug::RouteReplacement(path,source):source;}
  catch(const std::exception& e){Log("[EFFECT-PREFAB-ROUTE-GAP] phase=asset-proxy-get reason=%s gameResourcePreserved=1",e.what());return source;}catch(...){return source;}}
@@ -611,14 +620,27 @@ inline auto& liveHelperModels = PrefabOwnerRegistry::liveHelperModels;
 PartFinishedFn originalHelperRelease=nullptr;
 void ForgetHelperModels(void* root);
 void ReleaseHelperRoot(void* root);
-void HelperReady(void* helper){
+void HelperReady(void* helper,bool hasModRenderers){
  if(!enabled||!api.componentGo||!RuntimeShapes::Main())return;
  auto root=Ref::Make(Call(api.componentGo,helper),true);Require(RuntimeShapes::Alive(root.Get()),"helper completed without a live model root");
  auto old=liveHelperModels.find(helper);
  Ref retired;if(old!=liveHelperModels.end()&&old->second.root.Get()!=root.Get())retired=old->second.root;
- bool changed=old==liveHelperModels.end()||old->second.root.Get()!=root.Get();
- liveHelperModels[helper]={Ref::Make(helper,true),root};if(changed)++ownerRevision;
- if(changed&&!RuntimeControls::panel.modsHidden)RuntimeAttachments::QueueOwnerReady(root.Get());
+ const bool rootChanged=(old==liveHelperModels.end()||old->second.root.Get()!=root.Get());
+ const bool oldRelevant=(old!=liveHelperModels.end())&&old->second.IsOwnerRelevant();
+ LiveHelperModel entry{Ref::Make(helper,true),root};
+ entry.hasModRenderers=hasModRenderers||(!rootChanged&&old!=liveHelperModels.end()&&old->second.hasModRenderers);
+ // Always re-classify on InitAll (ReFindRenderersInChildren calls ResetAll + InitAll and
+ // m_entity can bind between passes) so a Character/Npc/Enemy helper is never locked at stale state.
+ if(PrefabOwnerRegistry::classifyHelperFn){
+  if(PrefabOwnerRegistry::classifyHelperFn(helper,entry.cachedRenderType,entry.cachedEntityType))
+   entry.classified=true;
+ }
+ const bool newRelevant=entry.IsOwnerRelevant();
+ liveHelperModels[helper]=std::move(entry);
+ if((rootChanged&&(oldRelevant||newRelevant))||(!rootChanged&&oldRelevant!=newRelevant))++ownerRevision;
+ const bool needAttachCheck=newRelevant||RuntimeAttachments::NeedsAllHelpers();
+ if((rootChanged||(!oldRelevant&&newRelevant))&&needAttachCheck&&!RuntimeControls::panel.modsHidden)
+  RuntimeAttachments::QueueOwnerReady(root.Get());
  if(retired.handle)ReleaseHelperRoot(retired.Get());
  // Frame resolves this helper against completed part/UI owners after the
  // native completion stack has returned. Do not create duplicate bindings
@@ -627,9 +649,10 @@ void HelperReady(void* helper){
 void HelperReleased(void* helper,void* info){
  RuntimeMaterials::ReleaseScope materialRelease;
  try{if(RuntimeShapes::Main()){auto it=liveHelperModels.find(helper);if(it!=liveHelperModels.end()){auto root=it->second.root.Get();
+   const bool relevant=it->second.IsOwnerRelevant();
    // A part/UI lifecycle will own its own release. A helper-only NPC must
    // detach before the game clears/reuses its hierarchy.
-   liveHelperModels.erase(it);++ownerRevision;ReleaseHelperRoot(root);}}
+   liveHelperModels.erase(it);if(relevant)++ownerRevision;ReleaseHelperRoot(root);}}
  }catch(const std::exception& e){Log("[FULL-RELOAD-HELPER-GAP] release=%s",e.what());}
  originalHelperRelease(helper,info);
 }
@@ -1177,20 +1200,26 @@ void ProxyPreload(void* self,bool asynchronous,void* info){
     const bool needObs=false;
 #endif
     const bool controlled=ControlledCloneSource(source);
+    const uint64_t pathHash=api.proxyHash?RuntimeShapes::Scalar<uint64_t>(api.proxyHash,asset):0;
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    const bool needObsNow=needObs&&!(pathHash&&DemandLoadingProbe::IsProvenanceMissHash(pathHash));
+#else
+    const bool needObsNow=false;
+#endif
     void* rawPathStr=nullptr;
     if(auto getter=ProxyPathGetter(asset))rawPathStr=Call(getter,asset,nullptr);
-    if(!needRepl&&!needObs&&!controlled&&rawPathStr&&!IsTrackedModelPrefabPathUtf16(rawPathStr)){
+    if(!needRepl&&!needObsNow&&!controlled&&rawPathStr&&!IsTrackedModelPrefabPathUtf16(rawPathStr)){
      // Unmatched non-model prefab (props, terrain, UI icons, decals, VFX):
      // skip UTF-8 conversion, weak GCHandles, RememberPrefabProxy, and Clone interception!
     }else{
      auto path=rawPathStr?String(rawPathStr):ProxyLogicalPath(asset);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-     if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+     if(needObsNow)DemandLoadingProbe::ObserveNativeMeshSource(source,path,pathHash);
 #endif
      if(needRepl&&!path.empty()){
       auto before=source;source=EffectDebug::RouteReplacement(path,source);proxyOriginalSource=before;if(before!=source)scope.originalHeld=Ref::Make(before,false);
      }
-     scope.held=Ref::Make(source,false);proxySource=source;proxyLogicalPath=path;proxyPathHash=RuntimeShapes::Scalar<uint64_t>(api.proxyHash,asset);
+     scope.held=Ref::Make(source,false);proxySource=source;proxyLogicalPath=path;proxyPathHash=pathHash;
      RememberPrefabProxy(proxyPathHash,self,source);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
      PrefabAdaptationProbe::ObserveProxy(source,proxyPathHash,asset);
@@ -1225,7 +1254,7 @@ void* ResourceGet(void* self,void* info){
  try{
   auto path=NormalizeAssetPath(String(Call(api.handlePath,self)));
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path);
+  if(needObs)DemandLoadingProbe::ObserveNativeMeshSource(source,path,0);
 #endif
   if(controlled){
     Ref raw=RawAssetFromHandle(self);

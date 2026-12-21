@@ -69,7 +69,7 @@ BindingKey KeyFor(const std::string& package,const std::string& effect,void* own
 }
 std::map<BindingKey,Binding> bindings;
 uint64_t revision=0;
-bool needed=false;unsigned cleanupTick=0;
+bool needed=false,needsAllHelpers=false;unsigned cleanupTick=0;
 std::map<std::pair<std::string,std::string>,EffectAttachment> overrides;
 // Presence of a package is authoritative, including an intentionally empty map.
 std::map<std::string,std::map<std::string,EffectAttachment>> diskEffects;
@@ -95,6 +95,7 @@ std::mutex reloadMutex;std::atomic<bool> reloadPending{false};uint64_t reconcile
 std::map<void*,Ref> pendingOwners;
 std::map<void*,Ref> retryOwners;
 void QueueOwnerReady(void* root){if(!needed||!root)return;if(!pendingOwners.count(root))pendingOwners.emplace(root,Ref::Make(root,true));}
+bool NeedsAllHelpers() noexcept {return needed&&needsAllHelpers;}
 std::map<int,Ref> ReconcileOwners(){
  // The game lifecycle directory collapses descendants under model roots.
  // Attachment addresses belong to the exact root that completed its callback,
@@ -112,6 +113,22 @@ std::string OwnerPath(void* root){for(const auto& row:FullResourceReload::livePa
 void AddStamps(AttachmentStamps& result,unsigned source,const Package& package,const std::map<std::string,EffectAttachment>& effects,bool applyOverrides){for(const auto& row:effects){const EffectAttachment* effect=&row.second;if(applyOverrides){auto replacement=overrides.find({package.id,row.first});if(replacement!=overrides.end())effect=&replacement->second;}if(IsGamePrefabReplacement(*effect))continue;AttachmentStamp stamp;stamp.hierarchy=effect->hierarchy?RuntimeAuthorTransforms::Signature(package,*effect->hierarchy):std::string();stamp.node=effect->node;stamp.part=effect->part;stamp.bone=effect->bone;stamp.variable=effect->variable;stamp.nativeKey=effect->native?effect->native->key:std::string();stamp.targetPrefab=effect->targetPrefab;stamp.rendererPath=effect->rendererPath;stamp.targetPath=effect->targetPath;stamp.targetAsset=effect->targetAsset;stamp.targetBones=effect->targetBones;stamp.lodIdentity=EffectLodIdentity(*effect);stamp.audioSpawn=effect->audioSpawn;stamp.audioLoop=effect->audioLoop;stamp.audioStop=effect->audioStop;stamp.autoplay=effect->autoplay;stamp.position=effect->position;stamp.rotation=effect->rotation;stamp.scale=effect->scale;result.emplace(std::make_tuple(source,package.id,row.first),std::move(stamp));}}
 AttachmentStamps CaptureStamps(){AttachmentStamps result;auto graph=RuntimeControls::controlGraph;if(graph)for(const auto& p:*graph)if(!IsStandalonePackage(p)&&!RuntimeControls::disabledAppearanceMods.count(p.id)){AddStamps(result,0,p,p.effects,false);AddStamps(result,1,p,Effects(p),true);}if(standalone)for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))AddStamps(result,2,p,Effects(p),true);return result;}
 bool HasMountEffects(const std::map<std::string,EffectAttachment>& effects){return std::any_of(effects.begin(),effects.end(),[](const auto& row){return !IsGamePrefabReplacement(row.second);});}
+bool HasNonSurfaceMountTargets(const std::map<std::string,EffectAttachment>& effects){
+ for(const auto& row:effects){
+  const auto& e=row.second;
+  if(IsGamePrefabReplacement(e))continue;
+  if(!e.part.empty())continue; // part-mounted effects attach to controlled mod renderers (hasModRenderers=true)
+  if(e.targetPath.empty())return true;
+  auto lo=FullResourceReload::NormalizeAssetPath(e.targetPath);
+  const bool isCharNpcEnemy=lo.find("/characters/")!=std::string::npos||lo.find("chr_")!=std::string::npos||
+      lo.find("/npc/")!=std::string::npos||lo.find("/npcs/")!=std::string::npos||
+      lo.find("/actor/")!=std::string::npos||lo.find("/actors/")!=std::string::npos||
+      lo.find("/enemies/")!=std::string::npos||lo.find("/enemy/")!=std::string::npos||
+      lo.find("eny_")!=std::string::npos||lo.find("enemy_")!=std::string::npos;
+  if(!isCharNpcEnemy)return true;
+ }
+ return false;
+}
 void PublishPrefabReplacements(){auto packages=RuntimePackages();EffectDebug::PublishReplacements(packages);}
 void PrepareDiskReload(bool force=true){try{
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectDisk);
@@ -388,9 +405,9 @@ void Frame(){
  if(RuntimeControls::panel.modsHidden&&!reloadPending.load(std::memory_order_relaxed)&&
     revision==RuntimeControls::revision&&bindings.empty()&&pendingOwners.empty())return;
  bool diskReload=false,forceDiskReload=false;
- if(reloadPending.load()){std::lock_guard<std::mutex> lock(reloadMutex);if(reloadPending.exchange(false)){standalone=std::move(pendingStandalone);overrides.clear();diskEffects=std::move(pendingEffects);pendingEffects.clear();diskReload=true;forceDiskReload=pendingForceReload;pendingForceReload=false;needed=false;for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));for(const auto& p:diskEffects)if(!RuntimeControls::disabledAppearanceMods.count(p.first))needed|=HasMountEffects(p.second);if(forceDiskReload)for(auto& b:bindings){b.second.failed=false;if(b.second.mount)b.second.mount->failed.clear();if(b.second.generation&&b.second.generation->phase==Native::Phase::Rejected)b.second.generation->retryRequested=true;}PublishPrefabReplacements();}}
+ if(reloadPending.load()){std::lock_guard<std::mutex> lock(reloadMutex);if(reloadPending.exchange(false)){standalone=std::move(pendingStandalone);overrides.clear();diskEffects=std::move(pendingEffects);pendingEffects.clear();diskReload=true;forceDiskReload=pendingForceReload;pendingForceReload=false;needed=false;needsAllHelpers=false;for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id)){const auto& ef=Effects(p);needed|=HasMountEffects(ef);needsAllHelpers|=HasNonSurfaceMountTargets(ef);}for(const auto& p:diskEffects)if(!RuntimeControls::disabledAppearanceMods.count(p.first)){needed|=HasMountEffects(p.second);needsAllHelpers|=HasNonSurfaceMountTargets(p.second);}if(forceDiskReload)for(auto& b:bindings){b.second.failed=false;if(b.second.mount)b.second.mount->failed.clear();if(b.second.generation&&b.second.generation->phase==Native::Phase::Rejected)b.second.generation->retryRequested=true;}PublishPrefabReplacements();}}
   bool controlsChanged=revision!=RuntimeControls::revision;
- if(controlsChanged){revision=RuntimeControls::revision;if(!diskReload)overrides.clear();needed=false;if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p)&&!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));if(standalone)for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id))needed|=HasMountEffects(Effects(p));PublishPrefabReplacements();}
+ if(controlsChanged){revision=RuntimeControls::revision;if(!diskReload)overrides.clear();needed=false;needsAllHelpers=false;if(RuntimeControls::controlGraph)for(const auto& p:*RuntimeControls::controlGraph)if(!IsStandalonePackage(p)&&!RuntimeControls::disabledAppearanceMods.count(p.id)){const auto& ef=Effects(p);needed|=HasMountEffects(ef);needsAllHelpers|=HasNonSurfaceMountTargets(ef);}if(standalone)for(const auto& p:*standalone)if(!RuntimeControls::disabledAppearanceMods.count(p.id)){const auto& ef=Effects(p);needed|=HasMountEffects(ef);needsAllHelpers|=HasNonSurfaceMountTargets(ef);}PublishPrefabReplacements();}
  bool sourceChanged=controlsChanged||diskReload;bool definitionsChanged=false;
  if(sourceChanged||!stampsInitialized){auto next=CaptureStamps();definitionsChanged=!stampsInitialized||next!=activeStamps;activeStamps=std::move(next);stampsInitialized=true;}
  bool reconcileAll=definitionsChanged||(diskReload&&forceDiskReload);
@@ -404,14 +421,14 @@ void Frame(){
   if(forceDiskReload){for(auto& row:bindings){auto& b=row.second;Log("[EFFECT-ATTACHMENT-STATE] package=%s effect=%s owner=%p parent=%p renderers=%zu instance=%p failed=%d desiredDefault=%d",b.package.c_str(),b.id.c_str(),b.owner.Get(),b.parent.Get(),b.renderers.size(),b.instance?b.instance->object.Get():nullptr,int(b.failed),int(b.attachment.autoplay));
     if(b.instance){Native::Observation::Capture(*b.instance,"after-F10");b.instance->observationClock=NativeBundle::Clock();b.instance->observationStep=0;}}}
   Log("[EFFECT-RELOAD] committed standalone=%zu owners=%zu bindings=%zu diskReload=%d definitionsChanged=%d forced=%d modelRebuilds=0",standalone->size(),owners.size(),bindings.size(),int(diskReload),int(definitionsChanged),int(forceDiskReload));}
- else if(!pendingOwners.empty()){
+ else if(!pendingOwners.empty()&&!RuntimeControls::nativeSceneLoading&&!RuntimeStage::IsInLoadingOrTransition()){
   auto owners=std::move(pendingOwners);pendingOwners.clear();
   for(auto& owner:owners){void* live=owner.second.Get();if(live==owner.first&&RuntimeShapes::Alive(live))ModelReadyDetails(live,false);}
   reconcileClock=NativeBundle::Clock();
  }
  // A pooled model can rebuild its skeleton between owner callbacks. Retry
  // missing bindings against tracked game-owned models; never query the scene.
- if(!retryOwners.empty()&&NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry){void* live=owner.second.Get();if(live==owner.first&&RuntimeShapes::Alive(live))ModelReadyDetails(live,false);}}
+ if(!retryOwners.empty()&&!RuntimeControls::nativeSceneLoading&&!RuntimeStage::IsInLoadingOrTransition()&&NativeBundle::Ms(reconcileClock)>1000.){reconcileClock=NativeBundle::Clock();auto retry=std::move(retryOwners);retryOwners.clear();for(auto& owner:retry){void* live=owner.second.Get();if(live==owner.first&&RuntimeShapes::Alive(live))ModelReadyDetails(live,false);}}
  if(bindings.empty())return;performance.hit=true;auto clock=NativeBundle::Clock();std::set<Native::Generation*> stepped;++cleanupTick;
  const bool shown=active&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping&&
                   !RuntimeControls::SuspendForVideoCg()&&!RuntimeStage::IsInLoadingOrTransition();

@@ -43,16 +43,20 @@ std::atomic<uint64_t> timelineBindingRevision{0};
 uint64_t storyActorRevision=0;
 uint64_t ActorRevision() noexcept {return storyActorRevision;}
 
+ULONGLONG nextIdleCheck=0;
+
 void (*originalBindingTracks)(void*,void*,void*)=nullptr;
 void BindingTracks(void* self,void* handle,void* info) {
   originalBindingTracks(self,handle,info);
   ++timelineBindingRevision;
+  nextIdleCheck=0;
 }
 
 void (*originalAnimationTrackBinding)(void*,void*,void*,void*,void*,void*)=nullptr;
 void AnimationTrackBinding(void* self,void* descriptor,void* id,void* track,void* director,void* info) {
   originalAnimationTrackBinding(self,descriptor,id,track,director,info);
   ++timelineBindingRevision;
+  nextIdleCheck=0;
 }
 
 std::map<void*,Ref> ReadTimelineClothActors(void* handle) {
@@ -200,6 +204,7 @@ void InstallTimelineCloth(void* handle,const char* handleName,void** assemblies,
 }
 
 void Enter() {
+  nextIdleCheck=0;
   if(std::exchange(RuntimeControls::storyOwnsAnimation,true))return;
   // User Policy #1: Real-time story (skippable dialog & unskippable cutscene) allows
   // user-enabled animations / KeepLive Replace-mode Stage to stay active, while Camera,
@@ -210,6 +215,7 @@ void Enter() {
 }
 
 void EnterVideoCg(const char* source) {
+  nextIdleCheck=0;
   if(std::exchange(RuntimeControls::videoCgActive,true))return;
   RuntimeControls::panel.videoCgActive.store(true,std::memory_order_release);
   RuntimeGameBones::YieldToGame();
@@ -225,26 +231,58 @@ void ExitVideoCg() {
   Log("[VIDEO-CG] active=0");
 }
 
-bool MainTimelineBusy(void* manager){
-  return manager&&(Call(api.mainHandle,manager)||Scalar<unsigned char>(api.mainPlaying,manager)||
-                   Scalar<unsigned char>(api.beforeScreen,manager)||Scalar<unsigned char>(api.afterScreen,manager));
+bool worldReleaseHooked = false;
+bool cachedWorldPresent = false;
+ULONGLONG cachedWorldTick = 0;
+
+bool TryCachedWorldPresent(bool& outPresent) noexcept {
+  if (!installed || !worldReleaseHooked || cachedWorldTick == 0) return false;
+  if ((GetTickCount64() - cachedWorldTick) > 400) return false;
+  outPresent = cachedWorldPresent;
+  return true;
 }
 
-bool NativeBusy(void* world){
+bool MainTimelineBusy(void* manager, void** outHandle = nullptr){
+  if(!manager)return false;
+  auto h=Call(api.mainHandle,manager);
+  if(outHandle)*outHandle=h;
+  return h||Scalar<unsigned char>(api.mainPlaying,manager)||
+         Scalar<unsigned char>(api.beforeScreen,manager)||Scalar<unsigned char>(api.afterScreen,manager);
+}
+
+bool NativeBusy(void* world, std::array<void*,3>* outHandles = nullptr, size_t* outCount = nullptr){
+  if(outCount)*outCount=0;
   if(!world)return false;
-  if(MainTimelineBusy(ReadBoundObject(api.cutscene,world))||
-     MainTimelineBusy(ReadBoundObject(api.dialogTimeline,world)))return true;
-  const auto dialog=ReadBoundObject(api.dialog,world);
-  if(dialog&&(Scalar<unsigned char>(api.dialogPreparing,dialog)||Scalar<unsigned char>(api.dialogPlaying,dialog)||
-              Call(api.dialogHandle,dialog)))return true;
-  if(api.narrativeManager.field&&api.narrativeInNarrative){
-    const auto narr=ReadBoundObject(api.narrativeManager,world);
-    if(narr&&Scalar<unsigned char>(api.narrativeInNarrative,narr))return true;
+  bool busy=false;
+  auto capture=[&](void* h){
+    if(!h||!outHandles||!outCount)return;
+    if(*outCount<outHandles->size()&&std::find(outHandles->begin(),outHandles->begin()+*outCount,h)==outHandles->begin()+*outCount)
+      (*outHandles)[(*outCount)++]=h;
+  };
+  void *h1=nullptr,*h2=nullptr;
+  if(MainTimelineBusy(ReadBoundObject(api.cutscene,world), outHandles?&h1:nullptr))busy=true;
+  if(h1)capture(h1);
+  if(!busy||outHandles){
+    if(MainTimelineBusy(ReadBoundObject(api.dialogTimeline,world), outHandles?&h2:nullptr))busy=true;
+    if(h2)capture(h2);
   }
-  return false;
+  if(!busy||outHandles){
+    const auto dialog=ReadBoundObject(api.dialog,world);
+    if(dialog){
+      auto dh=Call(api.dialogHandle,dialog);
+      if(dh){busy=true;capture(dh);}
+      else if(!busy&&(Scalar<unsigned char>(api.dialogPreparing,dialog)||Scalar<unsigned char>(api.dialogPlaying,dialog)))
+        busy=true;
+    }
+  }
+  if(!busy&&api.narrativeManager.field&&api.narrativeInNarrative){
+    const auto narr=ReadBoundObject(api.narrativeManager,world);
+    if(narr&&Scalar<unsigned char>(api.narrativeInNarrative,narr))busy=true;
+  }
+  return busy;
 }
 
-bool NativeVideoCgBusy(void* instance,void* world){
+bool NativeVideoCgBusy(void* instance,void* world,bool hasKnownLoadingCg=false,bool knownLoadingCg=false){
   bool readLiveFmv=false;
   if(instance&&api.videoManager.field&&api.videoIsPlayingFmv){
     if(auto vm=ReadBoundObject(api.videoManager,instance)){
@@ -261,6 +299,7 @@ bool NativeVideoCgBusy(void* instance,void* world){
       it=activeCgPerformers.erase(it);
     else return true;
   }
+  if(hasKnownLoadingCg)return knownLoadingCg;
   if(world&&api.levelLoader.field&&api.loaderIsLoadingCg){
     if(auto loader=ReadBoundObject(api.levelLoader,world)){
       if(Scalar<unsigned char>(api.loaderIsLoadingCg,loader))return true;
@@ -269,13 +308,16 @@ bool NativeVideoCgBusy(void* instance,void* world){
   return false;
 }
 
-bool NativeSceneLoading(void* world){
+bool NativeSceneLoading(void* world,bool* outLoadingCg=nullptr){
+  if(outLoadingCg)*outLoadingCg=false;
   if(!world)return RuntimeControls::nativeSceneLoading;
   if(api.levelLoader.field){
     if(auto loader=ReadBoundObject(api.levelLoader,world)){
+      const bool cg=api.loaderIsLoadingCg&&Scalar<unsigned char>(api.loaderIsLoadingCg,loader)!=0;
+      if(outLoadingCg)*outLoadingCg=cg;
+      if(cg)return true;
       if(api.loaderIsLoading&&Scalar<unsigned char>(api.loaderIsLoading,loader))return true;
       if(api.loaderIsSeamless&&Scalar<unsigned char>(api.loaderIsSeamless,loader))return true;
-      if(api.loaderIsLoadingCg&&Scalar<unsigned char>(api.loaderIsLoadingCg,loader))return true;
       return false;
     }
   }
@@ -302,24 +344,24 @@ void PollSquadLeadSignal() noexcept {
 void Refresh() noexcept {
   if(!installed||!RuntimeControls::storyAnimationContract||entryDepth)return;
   // Story entry, FMV, CgPerformer, and GameWorld scene transitions are hooked synchronously.
-  // When idle (no story/CG/loading active), run a lightweight 8Hz (125ms) fallback & squad-lead poll
-  // so unhooked transitions, seamless loading, or 1/2/3/4 lead swaps never face a 1s blind spot.
+  // Throttle fallback polling: 100ms while story/CG/timeline is active, 150ms during loading/stage,
+  // 250ms when completely idle (eliminating 60-120Hz reflective polls during cutscenes/CG).
   const bool activeWatch=RuntimeControls::storyOwnsAnimation||RuntimeControls::videoCgActive||
                          !timelineClothHandles.empty();
-  if(!activeWatch){
-    static ULONGLONG nextIdleCheck=0;
-    const auto now=GetTickCount64();
-    if(now<nextIdleCheck)return;
-    const bool fastPoll=RuntimeControls::nativeSceneLoading||
-                        RuntimeControls::stageEngine.HasAnyStageSessions();
-    nextIdleCheck=now+(fastPoll?150:1000);
-  }
+  const auto now=GetTickCount64();
+  if(now<nextIdleCheck)return;
+  const bool fastPoll=RuntimeControls::nativeSceneLoading||
+                      RuntimeControls::stageEngine.HasAnyStageSessions();
+  nextIdleCheck=now+(activeWatch?100:(fastPoll?150:250));
   try {
     const auto instance=Call(FullResourceReload::api.instance);
     const auto world=instance?ReadBoundObject(FullResourceReload::api.world,instance):nullptr;
-    const bool loading=NativeSceneLoading(world);
+    cachedWorldPresent=(world!=nullptr);
+    cachedWorldTick=now;
+    bool loadingCg=false;
+    const bool loading=NativeSceneLoading(world,&loadingCg);
     RuntimeControls::nativeSceneLoading=loading;
-    const bool cgBusy=NativeVideoCgBusy(instance,world);
+    const bool cgBusy=NativeVideoCgBusy(instance,world,world!=nullptr,loadingCg);
     if(cgBusy)EnterVideoCg("poll");
     else ExitVideoCg();
     const auto busy=NativeBusy(world);
@@ -329,7 +371,12 @@ void Refresh() noexcept {
       Log("[STORY-ANIMATION] nativeOwnership=0");
     }
     if(busy||!timelineClothHandles.empty())RefreshTimelineCloth(busy?world:nullptr);
-    if(world&&!loading&&!cgBusy)PollSquadLeadSignal();
+    if(world&&!loading&&!cgBusy&&
+       (RuntimeControls::panel.open.load(std::memory_order_relaxed)||
+        RuntimeControls::stageEngine.HasAnyStageSessions()||
+        RuntimeStage::HasAnyActiveStage())){
+      PollSquadLeadSignal();
+    }
   }catch(const std::exception& error){
     // Transient IL2CPP read errors (e.g. mid-map-unload GameWorld teardown) must NEVER
     // permanently brick storyAnimationContract or spuriously yield unrelated active state.
@@ -378,6 +425,7 @@ void (*originalSetIsPlayingFmv)(void*,unsigned char,void*)=nullptr;
 void SetIsPlayingFmv(void* self,unsigned char playing,void* info){
   if(installed&&RuntimeShapes::Main()){
     hookFmvFlag=(playing!=0);
+    nextIdleCheck=0;
     if(playing)EnterVideoCg("VideoManager.set_isPlayingFMV");
   }
   originalSetIsPlayingFmv(self,playing,info);
@@ -393,12 +441,12 @@ void CgPerformerPlay(void* self,void* info){
 }
 void (*originalCgStop)(void*,void*)=nullptr;
 void CgPerformerStop(void* self,void* info){
-  if(installed&&RuntimeShapes::Main()&&self)activeCgPerformers.erase(self);
+  if(installed&&RuntimeShapes::Main()&&self){activeCgPerformers.erase(self);nextIdleCheck=0;}
   originalCgStop(self,info);
 }
 void (*originalCgEnd)(void*,void*)=nullptr;
 void CgPerformerEnd(void* self,void* info){
-  if(installed&&RuntimeShapes::Main()&&self)activeCgPerformers.erase(self);
+  if(installed&&RuntimeShapes::Main()&&self){activeCgPerformers.erase(self);nextIdleCheck=0;}
   originalCgEnd(self,info);
 }
 
@@ -406,6 +454,7 @@ void (*originalWorldPreInitChangeScene)(void*)=nullptr;
 void WorldPreInitChangeScene(void* info){
   if(installed&&RuntimeShapes::Main()){
     activeCgPerformers.clear();
+    nextIdleCheck=0;
     RuntimeControls::nativeSceneLoading=true;
     RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
     RuntimeCamera::YieldToGame();
@@ -415,6 +464,14 @@ void WorldPreInitChangeScene(void* info){
 void (*originalWorldPreInitEnterScene)(void*)=nullptr;
 void WorldPreInitEnterScene(void* info){
   if(installed&&RuntimeShapes::Main()){
+    nextIdleCheck=0;
+    try {
+      const auto instance=Call(FullResourceReload::api.instance);
+      const auto world=instance?ReadBoundObject(FullResourceReload::api.world,instance):nullptr;
+      RuntimeControls::nativeSceneLoading=!world||NativeSceneLoading(world);
+    }catch(...){
+      RuntimeControls::nativeSceneLoading=true;
+    }
     RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
   }
   originalWorldPreInitEnterScene(info);
@@ -423,6 +480,9 @@ void (*originalWorldRelease)(void*,void*)=nullptr;
 void WorldRelease(void* self,void* info){
   if(installed&&RuntimeShapes::Main()){
     activeCgPerformers.clear();
+    nextIdleCheck=0;
+    cachedWorldPresent=false;
+    cachedWorldTick=GetTickCount64();
     RuntimeControls::nativeSceneLoading=true;
     RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
     RuntimeCamera::YieldToGame();
@@ -433,6 +493,9 @@ void (*originalWorldStart)(void*,void*)=nullptr;
 void WorldStart(void* self,void* info){
   originalWorldStart(self,info);
   if(installed&&RuntimeShapes::Main()){
+    nextIdleCheck=0;
+    cachedWorldPresent=true;
+    cachedWorldTick=GetTickCount64();
     RuntimeControls::nativeSceneEventRevision.fetch_add(1,std::memory_order_release);
     RuntimeControls::nativeSquadEventRevision.fetch_add(1,std::memory_order_release);
   }
@@ -485,6 +548,7 @@ void InstallOptionalNativeObservers(void* world,void** assemblies,size_t count) 
                            (void*)WorldPreInitEnterScene,(void**)&originalWorldPreInitEnterScene);
     bool h3=Entry::Install(world,"OnRelease",{},"System.Void",false,
                            (void*)WorldRelease,(void**)&originalWorldRelease);
+    worldReleaseHooked=h3;
     bool h4=Entry::Install(world,"OnWorldStart",{},"System.Void",false,
                            (void*)WorldStart,(void**)&originalWorldStart);
     worldHooks=h1||h2||h3||h4;

@@ -463,9 +463,20 @@ void RefreshActorRegistry(bool force) noexcept {
       }
     }
     if (shortCode.empty()) {
-      // Never permanently blacklist an object whose skins haven't finished assembling yet!
-      if (!fromSquad && domain != ActorDomain::Story && !isAuthoritativeWorldNpc && !entry.skins.empty())
-        nonCharacterRoots.insert(rootGo);
+      // Never permanently blacklist an object whose skins haven't finished assembling yet,
+      // but cap retries on empty-skin static props so 0-SMR helpers aren't rescanned forever.
+      if (!fromSquad && domain != ActorDomain::Story && !isAuthoritativeWorldNpc) {
+        if (!entry.skins.empty()) {
+          nonCharacterRoots.insert(rootGo);
+        } else {
+          static std::unordered_map<void*, uint8_t> emptySkinRetries;
+          if (emptySkinRetries.size() > 4096) emptySkinRetries.clear();
+          if (++emptySkinRetries[rootGo] >= 4) {
+            emptySkinRetries.erase(rootGo);
+            nonCharacterRoots.insert(rootGo);
+          }
+        }
+      }
       return;
     }
     if (stem.rfind("chr_", 0) != 0) {
@@ -529,6 +540,7 @@ void RefreshActorRegistry(bool force) noexcept {
     }
   }
   for (const auto& [k, hl] : FullResourceReload::liveHelperModels) {
+    if (hl.classified && !hl.IsClothOrPoseCandidate()) continue;
     void* r = hl.root.Get();
     if (!Alive(r) || aliveNow.count(r) || IsSpawnedOrRetiredRoot(r) || isUnderUiRoot(r)) continue;
     // Backup NPC discovery: if an NPC was already live before StartNPC fired (or attached via
@@ -1020,12 +1032,21 @@ void RefreshSquadAndDiscovery() noexcept {
   if (squadListChanged) ++squadSigRevision;
   RefreshActorRegistry();
 
-  // Idle fast-path: when squad slots didn't change, panel is closed, no stage slots exist,
-  // and no revision changed, skip full scene actor scoring until panel opens or state changes.
-  if (skipSquadRescan && !panelOpen && !revChanged && !squadListChanged &&
+  // Idle fast-path: when panel is closed and no stage slots/sessions exist,
+  // defer CollectLiveSceneActors scoring until the panel opens or a stage session starts.
+  static bool visibleSceneStale = false;
+  if (!panelOpen && slots.empty() && !RuntimeControls::stageEngine.HasAnyStageSessions()) {
+    if (revChanged || squadListChanged || prevDiscoveredCount != discoveredGamePrefabs.size()) {
+      visibleSceneStale = true;
+      ++choicesRevision;
+    }
+    return;
+  }
+  if (skipSquadRescan && !panelJustOpened && !visibleSceneStale && !revChanged && !squadListChanged &&
       prevDiscoveredCount == discoveredGamePrefabs.size() && slots.empty()) {
     return;
   }
+  visibleSceneStale = false;
 
   std::set<std::string> nextVisibleStems;
   std::set<std::string> nextVisibleShorts;

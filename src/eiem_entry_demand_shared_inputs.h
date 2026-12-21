@@ -40,20 +40,22 @@ std::mutex nativeDependencyBindingsMutex;
 std::map<void*,NativeDependencyBinding> nativeDependencyBindings;
 std::atomic<bool> hasNativeDependencyBindings{false};
 std::shared_ptr<const SharedDependencySelection> NativeDependencySelection(void* proxy,uint64_t key,bool beginTree=false){
-  if(!hasNativeDependencyBindings.load(std::memory_order_acquire))return {};
+  if(!proxy||!hasNativeDependencyBindings.load(std::memory_order_acquire)||
+     !nativeDependencyProxyFilter.MayContainPtr(proxy))return {};
   std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
   auto found=nativeDependencyBindings.find(proxy);
   if(found==nativeDependencyBindings.end())return {};
   if(found->second.key!=key||found->second.parent.Get()!=proxy||(beginTree&&found->second.released)){
-    nativeDependencyBindings.erase(found);hasNativeDependencyBindings=!nativeDependencyBindings.empty();return {};
+    nativeDependencyBindings.erase(found);hasNativeDependencyBindings.store(!nativeDependencyBindings.empty(),std::memory_order_release);return {};
   }
   return found->second.selection;
 }
 void ForgetNativeDependencySelection(void* proxy) noexcept {
-  if(!hasNativeDependencyBindings.load(std::memory_order_acquire))return;
+  if(!proxy||!hasNativeDependencyBindings.load(std::memory_order_acquire)||
+     !nativeDependencyProxyFilter.MayContainPtr(proxy))return;
   std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
   nativeDependencyBindings.erase(proxy);
-  hasNativeDependencyBindings=!nativeDependencyBindings.empty();
+  hasNativeDependencyBindings.store(!nativeDependencyBindings.empty(),std::memory_order_release);
 }
 bool ClaimNativeDependencyRelease(void* proxy,const std::shared_ptr<const SharedDependencySelection>& selection){
   std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
@@ -113,7 +115,7 @@ struct SharedScope {
   // immediately release discovery/VFS maps in PruneSharedLocked().
   struct CachedVfsEntry { std::string name; std::string physical; uint64_t offset=0,length=0; };
   struct ActiveScopePlanner {
-    static constexpr size_t kMaxCacheEntries = 8192;
+    static constexpr size_t kMaxCacheEntries = 65536;
     std::map<std::string,uint64_t> cabKeys;
     std::set<uint64_t> inspectedBundleDirectories;
     std::unordered_map<uint64_t,CachedVfsEntry> vfsEntries;
@@ -864,8 +866,9 @@ struct SharedDependencyRetainScope {
       }else{
         NativeDependencyBinding binding{Ref::Make(parent,true),key,std::move(selection)};
         std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
+        nativeDependencyProxyFilter.AddPtr(parent);
         nativeDependencyBindings.try_emplace(parent,std::move(binding));
-        hasNativeDependencyBindings=true;
+        hasNativeDependencyBindings.store(true,std::memory_order_release);
       }
     }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=bind-dependencies parent=%016llX reason=%s",key,e.what());}
   }
@@ -874,7 +877,9 @@ thread_local SharedDependencyRetainScope* SharedDependencyRetainScope::current=n
 void SharedRetainBundleRef(void* dependency,void* parent,void* info){
   originalRetainBundleRef(dependency,parent,info);
   auto* top=SharedDependencyRetainScope::current;if(!top||!dependency)return;
-  if(!top->track&&!hasNativeDependencyBindings.load(std::memory_order_acquire))return;
+  const bool mayNativeDep=hasNativeDependencyBindings.load(std::memory_order_acquire)&&
+      nativeDependencyProxyFilter.MayContainPtr(dependency);
+  if(!top->track&&!mayNativeDep)return;
   try{
     uint64_t key=0;il2cpp_field_get_value(dependency,sharedApi.proxyHashField,&key);
     for(auto* route=activeSharedTreeMetadata;route;route=route->previous){
@@ -882,7 +887,7 @@ void SharedRetainBundleRef(void* dependency,void* parent,void* info){
     }
     // A cached native child can already own a remapped descendant. It may
     // return from its tree call without selecting or retaining any child again.
-    if(key&&!top->track&&NativeDependencySelection(dependency,key))
+    if(key&&!top->track&&mayNativeDep&&NativeDependencySelection(dependency,key))
       for(auto scope=top;scope&&scope->manifest==top->manifest;scope=scope->previous)scope->track=true;
     for(auto scope=top;scope&&scope->manifest==top->manifest;scope=scope->previous){
       if(scope->track&&!scope->bound&&key){
@@ -905,28 +910,36 @@ void SharedUnloadDependencies(void* manager,void* proxy,void* info){
   if(!sharedInputsEnabled.load(std::memory_order_acquire)||!proxy){originalSharedUnloadDependencies(manager,proxy,info);return;}
   uint64_t hash=0;
   il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
-  if(!sharedKeyFilter.MayContain(hash)&&!hasNativeDependencyBindings.load(std::memory_order_acquire)){
+  const bool mayShared=sharedKeyFilter.MayContain(hash);
+  const bool mayNativeDep=hasNativeDependencyBindings.load(std::memory_order_acquire)&&
+      nativeDependencyProxyFilter.MayContainPtr(proxy);
+  if(!mayShared&&!mayNativeDep){
     originalSharedUnloadDependencies(manager,proxy,info);return;
   }
-  auto manifest=Call(StartupDependencies::api.managerManifest,manager);
   EiemDemandSharedGraph::Input input;
-  auto shared=ExistingShared(manifest,hash);
+  std::shared_ptr<SharedScope> shared;
+  if(mayShared){
+    auto manifest=Call(StartupDependencies::api.managerManifest,manager);
+    shared=ExistingShared(manifest,hash);
+  }
   if(!shared||!shared->graph.Find(hash,input)){
-    if(auto binding=NativeDependencySelection(proxy,hash)){
-      if(!RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,proxy))return;
-      if(!ClaimNativeDependencyRelease(proxy,binding))return;
-      // Native builds may inline the manifest lookup in the unload loop.
-      // Resolve the retained keys and use the same release API as that loop.
-      for(auto key:binding->direct)try{
-        void* lookupArgs[]={&key};auto child=Call(sharedApi.managerTryGetBundleProxy,manager,lookupArgs);
-        if(!child)continue;
-        void* releaseArgs[]={proxy};Call(sharedApi.proxyReleaseBundleRef,child,releaseArgs);
-      }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=release-native-dependency parent=%016llX child=%016llX reason=%s",hash,key,e.what());}
-      return;
-    }
-    if(hasNativeDependencyBindings.load(std::memory_order_acquire)){
-      std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
-      if(nativeDependencyBindings.count(proxy))return;
+    if(mayNativeDep){
+      if(auto binding=NativeDependencySelection(proxy,hash)){
+        if(!RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,proxy))return;
+        if(!ClaimNativeDependencyRelease(proxy,binding))return;
+        // Native builds may inline the manifest lookup in the unload loop.
+        // Resolve the retained keys and use the same release API as that loop.
+        for(auto key:binding->direct)try{
+          void* lookupArgs[]={&key};auto child=Call(sharedApi.managerTryGetBundleProxy,manager,lookupArgs);
+          if(!child)continue;
+          void* releaseArgs[]={proxy};Call(sharedApi.proxyReleaseBundleRef,child,releaseArgs);
+        }catch(const std::exception& e){Log("[DEMAND-LIFETIME-GAP] phase=release-native-dependency parent=%016llX child=%016llX reason=%s",hash,key,e.what());}
+        return;
+      }
+      if(hasNativeDependencyBindings.load(std::memory_order_acquire)){
+        std::lock_guard<std::mutex> lock(nativeDependencyBindingsMutex);
+        if(nativeDependencyBindings.count(proxy))return;
+      }
     }
     originalSharedUnloadDependencies(manager,proxy,info);return;
   }
@@ -1017,6 +1030,32 @@ bool AppendSharedDependencies(void* manifest,uint64_t hash,void* list,bool direc
     return result||!added.empty();
   }catch(const std::exception& e){++gaps;Log("[DEMAND-SHARED-GAP] phase=append reason=%s",e.what());return result;}
 }
+bool DependenciesAndAppendShared(void* manifest,uint64_t hash,void* list,bool complete,bool direct,bool result) noexcept {
+  const bool wantDep=enabled&&hasActiveTargetsFlag.load(std::memory_order_acquire);
+  const bool wantAug=EiemDemandDependencyScope::MayAugment(sharedInputsEnabled,sharedRequestDepth)&&edgeSourceFilter.HasAny();
+  if(!wantDep&&!wantAug)return result;
+  const bool canFastDep=wantDep&&CanFastRejectDependencies(manifest);
+  bool needDep=wantDep&&(!canFastDep||candidateOrTargetFilter.MayContain(hash));
+  bool needAug=wantAug&&edgeSourceFilter.MayContain(hash);
+  const bool scanDep=wantDep&&canFastDep&&!needDep;
+  const bool scanAug=wantAug&&!direct&&!needAug;
+  if(scanDep||scanAug){
+    ScanListInPlace(list,[&](uint64_t dep){
+      if(scanDep&&!needDep&&candidateOrTargetFilter.MayContain(dep))needDep=true;
+      if(scanAug&&!needAug&&edgeSourceFilter.MayContain(dep))needAug=true;
+      return (!scanDep||needDep)&&(!scanAug||needAug);
+    });
+  }
+  if(needDep){
+    DependenciesSlow(manifest,hash,list,complete,direct);
+    // DependenciesSlow may have prepared a new group & populated edgeSourceFilter.
+    if(!needAug&&EiemDemandDependencyScope::MayAugment(sharedInputsEnabled,sharedRequestDepth)&&edgeSourceFilter.HasAny())
+      return AppendSharedDependencies(manifest,hash,list,direct,result);
+  }
+  if(needAug)return AppendSharedDependencies(manifest,hash,list,direct,result);
+  if(wantAug)++sharedQueueFastRejects;
+  return result;
+}
 bool SharedReverse(void* manifest,uint64_t hash,void* list,void* info){
   EiemDemandSharedGraph::Input input;bool own=SharedInput(manifest,hash,input);const auto graphKey=own?input.key:hash;
   auto result=own?true:originalSharedReverse(manifest,hash,list,info);
@@ -1057,13 +1096,16 @@ bool SharedTreeInput(void* manager,void* proxy,uint64_t& key,EiemDemandSharedGra
   try{if(!proxy)return false;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&key);
     if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(key))return false;
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);
-    if(manifestOut)*manifestOut=manifest;
     auto* route=activeSharedTreeMetadata;
     if(route&&route->manifest==manifest&&route->proxy==proxy&&route->source==key&&route->shared&&
         route->shared->graph.Find(route->alias,input)&&input.NativeMetadataKey()==route->source){
       key=route->alias;if(owner)*owner=route->shared;if(manifestOut)*manifestOut=manifest;return true;}
     auto own=sharedInputsEnabled?ExistingShared(manifest,key):nullptr;
     if(own&&own->graph.Find(key,input)){if(owner)*owner=std::move(own);if(manifestOut)*manifestOut=manifest;return true;}
+    // Native intermediaries loaded inside an active modded tree still need *manifestOut
+    // so SharedDependencyRetainScope records NativeDependencyBinding; outside modded trees,
+    // Bloom false positives leave *manifestOut null so unrelated trees stay untouched.
+    if(manifestOut&&activeSharedTreeMetadata)*manifestOut=manifest;
     if(settings.DetailedDiagnostics()){
       std::vector<std::shared_ptr<SharedScope>> active;{std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row.second);}
       for(const auto& scope:active)if(scope->graph.Find(key,input)){auto sequence=++sharedTreeScopeMisses;
@@ -1094,7 +1136,7 @@ void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
 }
 void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* info){
   if(!sharedInputsEnabled.load(std::memory_order_acquire))return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
-  if(!SharedDependencyRetainScope::current&&!aliasSourceFilter.MayContain(hash)&&
+  if(!(SharedDependencyRetainScope::current&&SharedDependencyRetainScope::current->bound)&&!aliasSourceFilter.MayContain(hash)&&
      !sharedKeyFilter.MayContain(hash)&&(!sharedRequestDepth||!candidateOrTargetFilter.MayContain(hash))){
     return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
   }
@@ -1230,8 +1272,12 @@ void ReportSharedDependencyWait(const std::shared_ptr<SharedScope>& shared,void*
 bool SharedDependenciesReady(void* proxy,void* info){
   std::shared_ptr<const SharedDependencySelection> nativeBinding;
   void* nativeManifest=nullptr;uint64_t nativeKey=0;
-  if(sharedInputsEnabled&&proxy&&hasNativeDependencyBindings.load(std::memory_order_acquire))try{
+  bool haveHash=false;
+  const bool sharedEnabled=sharedInputsEnabled.load(std::memory_order_acquire);
+  if(sharedEnabled&&proxy&&hasNativeDependencyBindings.load(std::memory_order_acquire)&&
+     nativeDependencyProxyFilter.MayContainPtr(proxy))try{
     il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&nativeKey);
+    haveHash=true;
     if(auto binding=NativeDependencySelection(proxy,nativeKey)){
       void* manager=nullptr;il2cpp_field_get_value(proxy,StartupDependencies::api.proxyManagerField,&manager);
       nativeManifest=Call(StartupDependencies::api.managerManifest,manager);nativeBinding=std::move(binding);
@@ -1242,8 +1288,9 @@ bool SharedDependenciesReady(void* proxy,void* info){
     return originalSharedDependencyReady(proxy,info);
   }
   auto result=originalSharedDependencyReady(proxy,info);
-  if(!sharedInputsEnabled.load(std::memory_order_acquire)||!proxy||!sharedKeyFilter.HasAny())return result;
-  uint64_t hash=0;il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
+  if(!sharedEnabled||!proxy||(!activeSharedTreeMetadata&&!sharedKeyFilter.HasAny()))return result;
+  uint64_t hash=nativeKey;
+  if(!haveHash)il2cpp_field_get_value(proxy,sharedApi.proxyHashField,&hash);
   if(!activeSharedTreeMetadata&&!sharedKeyFilter.MayContain(hash))return result;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandReady);
   try{void* manager=nullptr;
@@ -1783,7 +1830,9 @@ struct SharedPreparation {
   ~SharedPreparation(){if(lock.owns_lock())DrainPendingSharedRetiresLocked(shared,requestedSource);}
   void unlock(){DrainPendingSharedRetiresLocked(shared,requestedSource);lock.unlock();}
 };
+std::atomic<unsigned> totalActivePreparations{0};
 void PumpSharedRetirements() noexcept {
+  if(!sharedRetirementsPending.load(std::memory_order_relaxed))return;
   if(!sharedRetirementsPending.exchange(false,std::memory_order_acq_rel))return;
   try{
     if(!RuntimeShapes::Main()){sharedRetirementsPending.store(true,std::memory_order_release);return;}
@@ -1826,6 +1875,7 @@ void ObserveSharedRetire(void* manifest,uint64_t hash) noexcept {
    catch(...){Log("[DEMAND-LIFETIME-GAP] phase=retire-observation reason=unknown");}
 }
 void Watchdog() noexcept {
+  if(!totalActivePreparations.load(std::memory_order_relaxed))return;
   try {
     std::vector<std::pair<uint64_t,std::shared_ptr<SharedScope>>> active;
     {std::lock_guard<std::mutex> lock(mutex);for(const auto& row:sharedScopes)active.push_back(row);}
@@ -2949,7 +2999,8 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   ++shared->waitingPreparations;SharedPreparation serial(shared,hash);--shared->waitingPreparations;
   sharedWait.Pause();
   shared->activeRoot=hash;shared->activeKey=hash;shared->activePhase="read-native-dependencies";shared->preparationStarted=GetTickCount64();shared->watchdogReported=0;shared->activePreparations=1;
-  struct Activity {std::shared_ptr<SharedScope> scope;~Activity(){scope->activePreparations=0;scope->activePhase=nullptr;scope->activeRoot=0;scope->activeKey=0;scope->preparationStarted=0;}} activity{shared};
+  totalActivePreparations.fetch_add(1,std::memory_order_relaxed);
+  struct Activity {std::shared_ptr<SharedScope> scope;~Activity(){scope->activePreparations=0;scope->activePhase=nullptr;scope->activeRoot=0;scope->activeKey=0;scope->preparationStarted=0;totalActivePreparations.fetch_sub(1,std::memory_order_relaxed);}} activity{shared};
   auto prior=shared->preparedGroups.find(hash);if(prior!=shared->preparedGroups.end()&&registry.Get(prior->second).token)return true;
   uint64_t alias=0;
   if(shared->bundleNamespace.Alias(hash,alias)&&shared->graph.Find(alias,published))return true;
@@ -3076,11 +3127,13 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     if(!confirmed.empty()){
       for(const auto& address:confirmed)rememberBinding(binding.target,address);
     }else if(!binding.asset&&planner.meshCandidateMisses.count({binding.bundle,identity})){
-      manifest->PromoteUnresolvedTarget(binding.target);
-      shared->FastClearMisses();
+      if(manifest->PromoteUnresolvedTarget(binding.target)){
+        fastSafeDependenciesGen.store(0,std::memory_order_release);
+        shared->FastClearMisses();
+        Log("[DEMAND-TARGET-HINT-STALE] scope=%llu target=%s#%s bundle=%016llX",
+          manifest->serial,identity.path.c_str(),identity.asset.c_str(),binding.bundle);
+      }
       discoveryComplete=false;
-      Log("[DEMAND-TARGET-HINT-STALE] scope=%llu target=%s#%s bundle=%016llX",
-        manifest->serial,identity.path.c_str(),identity.asset.c_str(),binding.bundle);
     }
   }
   for(const auto& row:planner.discoveredTargets)for(const auto& binding:row.second)

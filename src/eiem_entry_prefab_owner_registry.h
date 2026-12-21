@@ -19,7 +19,27 @@ struct LivePart {
   std::string ownershipError;
   bool ownerRecorded = false;
 };
-struct LiveHelperModel { Ref helper, root; };
+struct LiveHelperModel {
+  Ref helper, root;
+  bool hasModRenderers = false;
+  mutable bool classified = false;
+  mutable std::string cachedRenderType;
+  mutable std::string cachedEntityType;
+  bool IsSurfaceCandidate() const noexcept {
+    if (cachedRenderType != "Character" && cachedRenderType != "Mix") return false;
+    return cachedEntityType != "AbilityEntity" && cachedEntityType != "Projectile" &&
+           cachedEntityType != "Interactive" && cachedEntityType != "FactoryRegion" &&
+           cachedEntityType != "SocialBuilding";
+  }
+  bool IsClothOrPoseCandidate() const noexcept {
+    if (cachedRenderType != "Character" && cachedRenderType != "Mix") return false;
+    return cachedEntityType.empty() || cachedEntityType == "Character" || cachedEntityType == "Npc";
+  }
+  bool IsOwnerRelevant() const noexcept {
+    return !classified || hasModRenderers || IsSurfaceCandidate();
+  }
+};
+inline bool (*classifyHelperFn)(void* helper, std::string& outRenderType, std::string& outEntityType) noexcept = nullptr;
 using UIRequestKey = std::pair<void*, int>;
 struct LiveUIModel {
   Ref loader, root, parent, callback;
@@ -127,8 +147,8 @@ inline void PruneExpiredCaches(void (*onDeadRoot)(void*, bool) noexcept = nullpt
     for (auto it = liveHelperModels.begin(); it != liveHelperModels.end();) {
       if (!UnityApi::Alive(it->second.root.Get())) {
         if (void* r = it->second.root.Get()) deadRoots.emplace_back(r, false);
+        if (it->second.IsOwnerRelevant()) ownersChanged = true;
         it = liveHelperModels.erase(it);
-        ownersChanged = true;
       } else {
         ++it;
       }

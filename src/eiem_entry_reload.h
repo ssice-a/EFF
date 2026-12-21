@@ -2,6 +2,7 @@
 namespace Entry {
 
 void ReportRuntimeMemory() noexcept {
+  if(RuntimeControls::nativeSceneLoading||RuntimeStage::IsInLoadingOrTransition())return;
   static ULONGLONG next=0;
   const auto now=GetTickCount64();
   if(now<next)return;
@@ -23,7 +24,7 @@ void ReportRuntimeMemory() noexcept {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     DemandLoadingProbe::PruneDeadVersionedProxies();
 #endif
-    if(settings.Get().detailedDiagnostics){
+    if(settings.DetailedDiagnostics()){
       using MemoryFn=BOOL(WINAPI*)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
       static const auto query=reinterpret_cast<MemoryFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
       PROCESS_MEMORY_COUNTERS_EX memory{};memory.cb=sizeof(memory);
@@ -47,6 +48,8 @@ void CommitPendingReload() {
   ::Entry::EffectDebug::Frame();
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   DemandLoadingProbe::PumpSharedRetirements();
+  if(!RuntimeControls::nativeSceneLoading&&!RuntimeStage::IsInLoadingOrTransition())
+    DemandLoadingProbe::FlushDeferredCaches(false);
 #endif
   ReportRuntimeMemory();
 #if defined(EIEM_NATIVE_ANIMATION_PROBE)

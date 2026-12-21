@@ -443,9 +443,10 @@ bool All(void* self,uint64_t hash,void* list,void* info){
 #endif
  auto result=originalAll(self,hash,list,info);
 #if defined(EIEM_DEMAND_LOADING_PROBE)
- DemandLoadingProbe::Dependencies(self,hash,list,result,false);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
- result=DemandLoadingProbe::AppendSharedDependencies(self,hash,list,false,result);
+ result=DemandLoadingProbe::DependenciesAndAppendShared(self,hash,list,result,false,result);
+#else
+ DemandLoadingProbe::Dependencies(self,hash,list,result,false);
 #endif
 #endif
 #if defined(EIEM_MESH_TARGET_PROBE)

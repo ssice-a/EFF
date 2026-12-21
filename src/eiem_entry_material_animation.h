@@ -802,8 +802,19 @@ void DissolveFrame(double elapsed) {
     }
   }
   if (!dissolveTextures.empty()) {
-    try { UpdateDissolveTextures(); }
-    catch (const std::exception& error) { Log("[LUA-DISSOLVE-GAP] texture=%s", error.what()); }
+    static ULONGLONG nextDissolveTexTick = 0;
+    bool anyPendingTex = !dissolving.empty();
+    if (!anyPendingTex) {
+      for (const auto& [k, dt] : dissolveTextures) {
+        if (!dt.lease.done) { anyPendingTex = true; break; }
+      }
+    }
+    const ULONGLONG nowTick = GetTickCount64();
+    if (anyPendingTex || nowTick >= nextDissolveTexTick) {
+      nextDissolveTexTick = nowTick + 2000;
+      try { UpdateDissolveTextures(); }
+      catch (const std::exception& error) { Log("[LUA-DISSOLVE-GAP] texture=%s", error.what()); }
+    }
   }
   for (auto it = dissolving.begin(); it != dissolving.end();) {
     auto renderer = *it++;
@@ -923,7 +934,8 @@ void Frame() {
             (b.rendererGo.Get() && UnityApi::Alive(b.rendererGo.Get()) &&
              !RuntimeShapes::ActiveInHierarchy(b.rendererGo.Get()))) {
           b.lastInactiveRev = curStateRev;
-          b.nextInactiveProbeFrame = curFrame >= 0 ? curFrame + 8 : 8;
+          const int step = settings.DetailedDiagnostics() ? 8 : 16;
+          b.nextInactiveProbeFrame = curFrame >= 0 ? curFrame + step : step;
           continue;
         }
         b.nextInactiveProbeFrame = -1;

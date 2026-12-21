@@ -421,6 +421,8 @@ struct RootCache {
   std::vector<InteractiveBinding> interactiveBindings;
   bool hasClothOnlyChainRules = false;
   bool hasAnyNonCustomRule = false;
+  bool cachedNonCustomActive = false;
+  uint64_t cachedNonCustomRev = ~uint64_t(0);
   bool isUiModel = false;
   bool anyAppliedState = false;
   size_t lastClothBoneCount = 0;
@@ -2171,8 +2173,18 @@ void Reconcile(int frame, bool anyCustomAnimActive, void* activeInteractRoot = n
   // Only scan liveHelperModels during active custom animations, gated to Character/Npc helpers.
   if (anyCustomAnimActive) {
     for (const auto& [k, hm] : FullResourceReload::liveHelperModels) {
-      if (RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hm.helper.Get()))
-        addRoot(hm.root.Get(), {}, true);
+      if (hm.classified && !hm.IsClothOrPoseCandidate()) continue;
+      if (!hm.classified) {
+        void* hPtr = hm.helper.Get();
+        if (PrefabOwnerRegistry::classifyHelperFn &&
+            PrefabOwnerRegistry::classifyHelperFn(hPtr, hm.cachedRenderType, hm.cachedEntityType)) {
+          hm.classified = true;
+          if (!hm.IsClothOrPoseCandidate()) continue;
+        } else if (!RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hPtr)) {
+          continue;
+        }
+      }
+      addRoot(hm.root.Get(), {}, true);
     }
   }
   {
@@ -2325,11 +2337,7 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
                      int frame = -1,
                      bool skipAutoClamp = false) noexcept {
   if (cache.chainRules.empty() || !api.getPos || !api.getRot) return;
-  if (postClothOnly && !display) {
-    // Ensure async BeyondBoneCloth double-buffer transform writeback jobs have completed
-    // before reading simulated bone world transforms for post-cloth collision clamping.
-    RuntimeGlobalCloth::CompleteMasterJob();
-  }
+  bool completedMasterJob = false;
   using namespace EiemChainPose;
   auto resolveTr = [&](void* srcTr) -> void* {
     if (!Alive(srcTr)) return nullptr;
@@ -2458,6 +2466,12 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
     bool& crDirty = display ? cr.anyDisplayApplied : cr.anyApplied;
     // Ultra-fast O(1) skip for custom-anim-only rules when this character is NOT custom-animated!
     if (rule.requiresCustomAnimation && !(stageActive || customAnimActive) && !crDirty) continue;
+    if (postClothOnly && !display && !completedMasterJob) {
+      // Ensure async BeyondBoneCloth double-buffer transform writeback jobs have completed
+      // lazily only when at least one post-cloth chain rule actually executes.
+      RuntimeGlobalCloth::CompleteMasterJob();
+      completedMasterJob = true;
+    }
 
     auto& inputs = cr.inputs;
     bool paramsChanged = false;
@@ -3779,6 +3793,14 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     if (lastPreClothFrame == frame) return;
     lastPreClothFrame = frame;
   }
+  auto rootNonCustomActive = [](RootCache& cache) noexcept -> bool {
+    if (!cache.hasAnyNonCustomRule) return false;
+    if (cache.cachedNonCustomRev != RuntimeControls::globalBonePoseRevision) {
+      cache.cachedNonCustomRev = RuntimeControls::globalBonePoseRevision;
+      cache.cachedNonCustomActive = RuntimeControls::CharacterHasNonCustomGlobalBonePose(cache.character);
+    }
+    return cache.cachedNonCustomActive;
+  };
   // The first solver has already consumed the shared pose and may have
   // written its results. Replay only the second solver's own inputs.
   if (!postPose && preRanThisFrame) {
@@ -3791,7 +3813,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
       if (!cache.HasAny()) continue;
       if (cache.lastPreSolveFrame != frame) {
         if (cache.anyAppliedState || anyCustomGlobal || anyInteractActive ||
-            (cache.hasAnyNonCustomRule && RuntimeControls::CharacterHasNonCustomGlobalBonePose(cache.character))) {
+            rootNonCustomActive(cache)) {
           allSolvedThisFrame = false;
         }
         continue;
@@ -3864,12 +3886,9 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
   const bool storyActive = RuntimeControls::ProtectNativeAnimation();
   const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
   const bool hasAnyAuthorLocalBones = !RuntimeBones::ownedTransforms.empty();
+  bool triedPostClampCam = false;
   bool hasPostClampCam = false;
   std::array<float, 3> postClampCamPos{0.f, 0.f, 0.f};
-  if (postPose && preRanThisFrame) {
-    std::array<float, 3> fwd{}, right{};
-    hasPostClampCam = RuntimeStage::TryGetCameraTransform(postClampCamPos, fwd, right);
-  }
   bool nextAnyRootApplied = false;
 
   for (auto& [rootPtr, cache] : roots) {
@@ -3878,13 +3897,19 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     const bool customAnimActive = stageActive || (anyCustomGlobal && RuntimeGameBones::IsRootCustomAnimated(rootPtr));
     // O(1) per-character early skip: idle squad members with no active non-custom rules do ZERO work!
     const bool rootIsInteractTarget = anyInteractActive && (rootPtr == activeInteractRoot);
-    const bool charNonCustom =
-        cache.hasAnyNonCustomRule && RuntimeControls::CharacterHasNonCustomGlobalBonePose(cache.character);
-    if (!customAnimActive && !charNonCustom && !rootIsInteractTarget && !cache.anyAppliedState) continue;
+    const bool charNonCustom = rootNonCustomActive(cache);
+    if (!customAnimActive && !charNonCustom && !rootIsInteractTarget && !cache.anyAppliedState) {
+      if (!postPose) cache.lastPreSolveFrame = frame;
+      continue;
+    }
 
     auto rootGo = cache.root.Get();
-    if (!Alive(rootGo)) continue;
+    if (!Alive(rootGo)) {
+      if (!postPose) cache.lastPreSolveFrame = frame;
+      continue;
+    }
     if (baseEnabled && !RuntimeShapes::ActiveInHierarchy(rootGo)) {
+      if (!postPose) cache.lastPreSolveFrame = frame;
       // Clear strand temporal state while squad actor is pooled/inactive so reactivating
       // at a different world position never injects a velocity/slerp spike.
       for (auto& cr : cache.chainRules) {
@@ -3903,6 +3928,7 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
     // Skip hidden native skeletons whose rendering is handled by a DisplayPose skeleton
     // (those are evaluated directly on the DisplayPose hierarchy via ApplyToDisplay).
     if (RuntimeStage::IsRootDisplayActive(rootPtr) || RuntimeGameBones::IsRootDisplayActive(rootPtr)) {
+      if (!postPose) cache.lastPreSolveFrame = frame;
       if (cache.anyAppliedState) RestoreCacheNative(cache);
       continue;
     }
@@ -3980,17 +4006,24 @@ void Apply(int frame, bool postPose, bool isMagica) noexcept {
         continue;
       }
       // Distant (>35m) stand-ins skip post-cloth collision clamping to save per-link world reads.
-      if (anyPostClamp && (stageActive || customAnimActive) && hasPostClampCam && Alive(clampRootTr) && UnityApi::trWorldPosGetIcall) {
-        ::Vector3 rp{};
-        UnityApi::trWorldPosGetIcall(clampRootTr, &rp);
-        const float dx = rp.x - postClampCamPos[0];
-        const float dy = rp.y - postClampCamPos[1];
-        const float dz = rp.z - postClampCamPos[2];
-        if ((dx * dx + dy * dy + dz * dz) > 35.f * 35.f) {
-          skipPostClothClampForDist = true;
-          if (!anyNonClothBinding) {
-            if (cache.anyAppliedState) nextAnyRootApplied = true;
-            continue;
+      if (anyPostClamp && (stageActive || customAnimActive) && Alive(clampRootTr) && UnityApi::trWorldPosGetIcall) {
+        if (!triedPostClampCam) {
+          triedPostClampCam = true;
+          std::array<float, 3> fwd{}, right{};
+          hasPostClampCam = RuntimeStage::TryGetCameraTransform(postClampCamPos, fwd, right);
+        }
+        if (hasPostClampCam) {
+          ::Vector3 rp{};
+          UnityApi::trWorldPosGetIcall(clampRootTr, &rp);
+          const float dx = rp.x - postClampCamPos[0];
+          const float dy = rp.y - postClampCamPos[1];
+          const float dz = rp.z - postClampCamPos[2];
+          if ((dx * dx + dy * dy + dz * dz) > 35.f * 35.f) {
+            skipPostClothClampForDist = true;
+            if (!anyNonClothBinding) {
+              if (cache.anyAppliedState) nextAnyRootApplied = true;
+              continue;
+            }
           }
         }
       }

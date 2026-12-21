@@ -114,12 +114,16 @@ std::set<std::string> DisabledAppearanceMods(
 void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration>) noexcept;
 bool SharedDependencies(void*,uint64_t,void*,bool,bool&) noexcept;
 bool AppendSharedDependencies(void*,uint64_t,void*,bool,bool) noexcept;
+bool DependenciesAndAppendShared(void*,uint64_t,void*,bool,bool,bool) noexcept;
 void ForgetNativeDependencySelection(void*) noexcept;
 bool SharedVfsLoad(uint64_t,uint32_t,bool,void*&) noexcept;
 void Watchdog() noexcept;
 void PumpSharedRetirements() noexcept;
-void ObserveNativeMeshSource(void*,const std::string&) noexcept;
+void ObserveNativeMeshSource(void*,const std::string&,uint64_t = 0) noexcept;
 bool HasObservedMeshTargets() noexcept;
+bool IsProvenanceMissHash(uint64_t) noexcept;
+bool HasActiveTargets() noexcept;
+void FlushDeferredCaches(bool) noexcept;
 bool MayBeTrackedClearKey(uint64_t) noexcept;
 extern std::atomic<bool> sharedInputsEnabled;
 std::set<EiemDirectory::Identity> ProvenNativeMeshIdentities(void*);

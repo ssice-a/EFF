@@ -98,6 +98,24 @@ struct ActiveGrab {
   }
 };
 
+struct BoneScanEntry {
+  std::string fullLower;
+  std::string leafLower;
+  void* tr = nullptr;
+};
+
+struct CachedBoneEntry {
+  std::string fullLower;
+  std::string leafLower;
+  Ref tr;
+};
+
+struct CachedRootBones {
+  Ref rootGo;
+  Ref rootTr;
+  std::vector<CachedBoneEntry> bones;
+};
+
 struct RuntimeState {
   MouseState mouse{};
   bool hasPrevMouse = false;
@@ -137,6 +155,7 @@ struct RuntimeState {
   std::string hoveredHandleId;
   std::string hoveredHandleName;
   ActiveGrab grab;
+  std::unordered_map<void*, CachedRootBones> boneScanCache;
 } state;
 
 inline uint8_t ButtonBit(InteractButton b) noexcept {
@@ -241,12 +260,6 @@ inline bool IsBehaviourActiveAndEnabled(void* beh) noexcept {
   try { return UnityApi::Scalar<unsigned char>(UnityApi::behaviourIsActiveAndEnabled, beh) != 0; }
   catch (...) { return false; }
 }
-
-struct BoneScanEntry {
-  std::string fullLower;
-  std::string leafLower;
-  void* tr = nullptr;
-};
 
 inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out) noexcept {
   if (!Alive(rootTr) || !UnityApi::trChildCount || !UnityApi::trGetChild) return;
@@ -483,6 +496,7 @@ inline void RebuildHandlesIfNeeded() noexcept {
   state.handleByName.clear();
   state.handleTargets.clear();
   state.activeHandleKeys.clear();
+  state.boneScanCache.clear();
   state.anyHandleAllowsHiddenCursor = false;
   state.cachedOwnerRev = ~uint64_t(0);  // force target re-resolution
   // If grab pointed into an old Package's InteractDef, release cleanly to avoid dangling pointers.
@@ -555,6 +569,12 @@ inline void RebuildTargetsIfNeeded() noexcept {
       state.cachedSceneRev == sceneRev &&
       state.handleTargets.size() == state.handles.size()) {
     return;
+  }
+  if (state.cachedOwnerRev != ownerRev ||
+      state.cachedSpawnRev != spawnRev ||
+      state.cachedNpcOverlayRev != npcOverlayRev ||
+      state.cachedSceneRev != sceneRev) {
+    state.boneScanCache.clear();
   }
   state.cachedOwnerRev = ownerRev;
   state.cachedSpawnRev = spawnRev;
@@ -676,7 +696,40 @@ inline void RebuildTargetsIfNeeded() noexcept {
       }
       if (!def.MatchesCharacter(cr.character)) continue;
       if (!cr.bonesScanned) {
-        CollectHierarchyBones(cr.tr, cr.bones);
+        bool hitCache = false;
+        if (auto cIt = state.boneScanCache.find(cr.go);
+            cIt != state.boneScanCache.end() &&
+            cIt->second.rootGo.Get() == cr.go && cIt->second.rootTr.Get() == cr.tr) {
+          cr.bones.clear();
+          cr.bones.reserve(cIt->second.bones.size());
+          hitCache = true;
+          for (const auto& cb : cIt->second.bones) {
+            void* btr = cb.tr.Get();
+            if (!Alive(btr)) {
+              hitCache = false;
+              cr.bones.clear();
+              break;
+            }
+            cr.bones.push_back({cb.fullLower, cb.leafLower, btr});
+          }
+        }
+        if (!hitCache) {
+          cr.bones.clear();
+          CollectHierarchyBones(cr.tr, cr.bones);
+          if (state.boneScanCache.size() >= 128) {
+            for (auto it = state.boneScanCache.begin(); it != state.boneScanCache.end();) {
+              if (!Alive(it->second.rootGo.Get())) it = state.boneScanCache.erase(it);
+              else ++it;
+            }
+            if (state.boneScanCache.size() >= 128) state.boneScanCache.clear();
+          }
+          CachedRootBones cached{Ref::Make(cr.go, true), Ref::Make(cr.tr, true), {}};
+          cached.bones.reserve(cr.bones.size());
+          for (const auto& be : cr.bones) {
+            if (Alive(be.tr)) cached.bones.push_back({be.fullLower, be.leafLower, Ref::Make(be.tr, true)});
+          }
+          state.boneScanCache.insert_or_assign(cr.go, std::move(cached));
+        }
         cr.bonesScanned = true;
       }
       void* boneA = nullptr;
@@ -780,7 +833,7 @@ inline Vec3 TransformWorldToDragSpace(const Vec3& worldDelta, DragSpace space,
   return Scale(worldDelta, invScale);
 }
 
-void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>& outEvents) noexcept {
+void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& outEvents) noexcept {
   outEvents.clear();
   state.activeThisFrame = false;
   if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return;
@@ -788,7 +841,10 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
   RebuildHandlesIfNeeded();
   // Release active grab, hover, and stale spring/camera state cleanly on hard scene transitions.
   const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
-  if (state.cachedSceneRev != ~uint64_t(0) && state.cachedSceneRev != curSceneRev) {
+  const bool sceneChanged = (state.cachedSceneRev != ~uint64_t(0) && state.cachedSceneRev != curSceneRev);
+  const bool loadingNow = RuntimeControls::nativeSceneLoading || RuntimeStage::IsInLoadingOrTransition();
+  if (sceneChanged || loadingNow) {
+    const bool hadCapture = state.grab.active || !state.hoveredHandleName.empty();
     if (state.grab.active) {
       if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
         it->second.dragging = false;
@@ -810,87 +866,110 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
       state.hoveredHandleId.clear();
       state.hoveredPackageId.clear();
     }
-    for (auto& [k, s] : state.states) s.Reset();
+    if (hadCapture) {
+      HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
+      RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
+    }
+    if (!outEvents.empty()) {
+      ++state.interactRevision;
+      ++state.revision;
+    }
+    if (sceneChanged) {
+      for (auto& [k, s] : state.states) s.Reset();
+      state.cachedUiCamera = {};
+      state.boneScanCache.clear();
+      state.cachedSceneRev = curSceneRev;
+      state.cachedOwnerRev = ~uint64_t(0);
+    }
     state.hoveredRootKey = nullptr;
     state.activeInteractRoot = nullptr;
-    state.cachedUiCamera = {};
     state.anyInteractActive = false;
+    if (loadingNow) {
+      state.activeThisFrame = false;
+      return;
+    }
   }
-  RebuildTargetsIfNeeded();
 
   HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
   const float dt = float(std::clamp(elapsed, 0.0, 0.05));
 
-  // ---- 1. Sample MouseState (0 managed allocations; ~2 us) ----
+  // ---- 1. Sample MouseState (skip Win32 queries completely when unfocused!) ----
   const MouseState prevMouse = state.mouse;
   MouseState cur{};
   cur.focused = focused;
 
   POINT screenPt{};
-  const bool gotCursor = GetCursorPos(&screenPt) != 0;
-  CURSORINFO ci{};
-  ci.cbSize = sizeof(CURSORINFO);
-  if (GetCursorInfo(&ci)) {
-    cur.cursorVisible = (ci.flags & CURSOR_SHOWING) != 0;
-  }
-
+  bool gotCursor = false;
   bool overViewport = false;
   int cw = 0, ch = 0;
   POINT clientPt{0, 0};
-  if (gotCursor && gameHwnd && IsWindow(gameHwnd)) {
-    RECT cr{};
-    if (GetClientRect(gameHwnd, &cr)) {
-      cw = cr.right - cr.left;
-      ch = cr.bottom - cr.top;
+  if (focused) {
+    gotCursor = GetCursorPos(&screenPt) != 0;
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(CURSORINFO);
+    if (GetCursorInfo(&ci)) {
+      cur.cursorVisible = (ci.flags & CURSOR_SHOWING) != 0;
     }
-    clientPt = screenPt;
-    if (ScreenToClient(gameHwnd, &clientPt) && cw > 0 && ch > 0) {
-      cur.viewportW = cw;
-      cur.viewportH = ch;
-      cur.x = double(clientPt.x);
-      cur.y = double(clientPt.y);
-      cur.u = std::clamp(cur.x / double(cw), 0.0, 1.0);
-      cur.v = std::clamp(cur.y / double(ch), 0.0, 1.0);
+    if (gotCursor && gameHwnd && IsWindow(gameHwnd)) {
+      RECT cr{};
+      if (GetClientRect(gameHwnd, &cr)) {
+        cw = cr.right - cr.left;
+        ch = cr.bottom - cr.top;
+      }
+      clientPt = screenPt;
+      if (ScreenToClient(gameHwnd, &clientPt) && cw > 0 && ch > 0) {
+        cur.viewportW = cw;
+        cur.viewportH = ch;
+        cur.x = double(clientPt.x);
+        cur.y = double(clientPt.y);
+        cur.u = std::clamp(cur.x / double(cw), 0.0, 1.0);
+        cur.v = std::clamp(cur.y / double(ch), 0.0, 1.0);
 
-      bool blockedByOverlay = false;
-      HWND panelHwnd = RuntimeControls::panel.window.load(std::memory_order_relaxed);
-      if (panelHwnd) {
-        if (GetCapture() == panelHwnd) blockedByOverlay = true;
-        else if (IsWindowVisible(panelHwnd)) {
-          if (GetForegroundWindow() == panelHwnd) blockedByOverlay = true;
-          else {
+        bool blockedByOverlay = false;
+        HWND panelHwnd = RuntimeControls::panel.window.load(std::memory_order_relaxed);
+        if (panelHwnd && IsWindowVisible(panelHwnd)) {
+          if (GetCapture() == panelHwnd || GetForegroundWindow() == panelHwnd) {
+            blockedByOverlay = true;
+          } else {
             RECT pr{};
             if (GetWindowRect(panelHwnd, &pr) && PtInRect(&pr, screenPt)) blockedByOverlay = true;
           }
         }
-      }
-      if (!blockedByOverlay && clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
-        HWND hitWin = WindowFromPoint(screenPt);
-        if (hitWin) {
-          HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
-          HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
-          if (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd)) {
+        if (!blockedByOverlay && clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
+          HWND hitWin = WindowFromPoint(screenPt);
+          if (hitWin) {
+            HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
+            HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
+            if (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd)) {
+              overViewport = true;
+            }
+          } else {
             overViewport = true;
           }
-        } else {
-          overViewport = true;
         }
       }
     }
   }
   cur.overViewport = overViewport;
 
-  if (state.hasPrevMouse && gotCursor && cw > 0 && ch > 0) {
+  if (state.hasPrevMouse && prevMouse.focused && gotCursor && cw > 0 && ch > 0) {
     cur.dx = cur.x - prevMouse.x;
     cur.dy = cur.y - prevMouse.y;
   }
 
-  const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
-  const int vkPrimary = swapped ? VK_RBUTTON : VK_LBUTTON;
-  const int vkSecondary = swapped ? VK_LBUTTON : VK_RBUTTON;
-  cur.lmb = focused && (GetAsyncKeyState(vkPrimary) & 0x8000) != 0;
-  cur.rmb = focused && (GetAsyncKeyState(vkSecondary) & 0x8000) != 0;
-  cur.mmb = focused && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+  if (focused) {
+    static int swappedSampleFrame = -1000;
+    static bool swappedCached = false;
+    if (frame < swappedSampleFrame || frame - swappedSampleFrame >= 120) {
+      swappedCached = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+      swappedSampleFrame = frame;
+    }
+    const int vkPrimary = swappedCached ? VK_RBUTTON : VK_LBUTTON;
+    const int vkSecondary = swappedCached ? VK_LBUTTON : VK_RBUTTON;
+    cur.lmb = (GetAsyncKeyState(vkPrimary) & 0x8000) != 0;
+    cur.rmb = (GetAsyncKeyState(vkSecondary) & 0x8000) != 0;
+    cur.mmb = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+  }
 
   // Wheel: prefer subclass WM_MOUSEWHEEL accumulator when hooked; fallback to EiemShortcutInput wheelFrame.
   const int rawWheel = RuntimeStageGizmo::GameInputInterceptor::Instance().DrainWheelDelta();
@@ -965,10 +1044,9 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
 
   const bool hadPrevMouse = state.hasPrevMouse;
   state.mouse = cur;
-  state.hasPrevMouse = true;
+  state.hasPrevMouse = focused && gotCursor && cw > 0 && ch > 0;
   state.activeThisFrame = true;
 
-  const uint32_t curMods = focused ? SampleModifiers() : 0u;
   bool anyInteractChanged = false;
 
   auto isHandleGlobal = [&](const std::string& pkgId, const std::string& hId, const std::string& name) noexcept -> bool {
@@ -1082,6 +1160,8 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
       Vec3 bestAnchorWorld{0.f, 0.f, 0.f};
 
       if (cur.overViewport && cur.hasRay && !blockedByGameMenuUi) {
+        RebuildTargetsIfNeeded();
+        const uint32_t curMods = focused ? SampleModifiers() : 0u;
         for (size_t hi = 0; hi < state.handles.size(); ++hi) {
           const auto& h = state.handles[hi];
           const auto& def = *h.def;
@@ -1285,6 +1365,7 @@ void Frame(bool focused, double elapsed, int /*frame*/, std::vector<FiredEvent>&
 
 void OwnerReleasing(void* rootGo) noexcept {
   if (!rootGo) return;
+  state.boneScanCache.erase(rootGo);
   bool changed = false;
   if (state.grab.active && state.grab.rootKey == rootGo) {
     if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
@@ -1344,6 +1425,8 @@ void ClearForHide() noexcept {
   state.handleByName.clear();
   state.handleTargets.clear();
   state.activeHandleKeys.clear();
+  state.boneScanCache.clear();
+  state.boneScanCache.clear();
   state.cachedControlRev = ~uint64_t(0);
   state.mouse = {};
   state.hasPrevMouse = false;

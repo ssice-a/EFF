@@ -21,7 +21,7 @@ using HelperInitScope = RendererCompositor::HelperInitScope;
 namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets(bool postPass=false);void ApplyBonePoses(int,bool postPass=false) noexcept;}
 namespace RuntimeGameBones {void Tail() noexcept;bool HasAnyRigs() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
 namespace RuntimeStage {void PinStagePlacement() noexcept;void OwnerReleasing(void* rootGo, bool skipSlots = false) noexcept;bool UpdateSceneTransitionState() noexcept;}
-namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);void OwnerReleasing(void*) noexcept;void Frame();}
+namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);bool NeedsAllHelpers() noexcept;void OwnerReleasing(void*) noexcept;void Frame();}
 namespace RuntimeAnimations {void Frame(double,int,bool);}
 namespace RuntimeStory {void Refresh() noexcept;}
 namespace RuntimeCharacterSurface {
@@ -31,7 +31,7 @@ namespace RuntimeGlobalCloth {void Frame() noexcept;}
 namespace RuntimeGlobalBonePoses {void Apply(int,bool=false,bool=false) noexcept;}
 namespace DemandLoadingProbe {struct Manifest;}
 namespace FullResourceReload {
-void HelperReady(void*);
+void HelperReady(void*, bool hasModRenderers = false);
 const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName,
     uint64_t* materialScope=nullptr,void** outgoingRenderer=nullptr,bool* isLazyMaterial=nullptr);
 }
@@ -625,13 +625,15 @@ void* SourceFilter(void* renderer) {
   Require(api.getComponent&&api.filterType&&api.filterMesh,"static MeshFilter access unavailable");
   void* args[]={api.filterType};return Call(api.getComponent,renderer,args);
 }
-void* SourceMesh(void* renderer) {
-  auto kind=RendererKind(renderer);
+void* SourceMeshWithKind(void* renderer,int kind) {
   if(kind==23){auto filter=Ref::Make(SourceFilter(renderer),false);
     if(!Alive(filter.Get()))return nullptr;
     return UnityApi::meshFilterSharedMeshGetIcall?UnityApi::meshFilterSharedMeshGetIcall(filter.Get()):Call(api.filterMesh,filter.Get());
   }
   return kind==137?(originalMeshGetter?originalMeshGetter(renderer):Call(api.mesh,renderer)):nullptr;
+}
+void* SourceMesh(void* renderer) {
+  return SourceMeshWithKind(renderer,RendererKind(renderer));
 }
 void* SourceMeshFor(void* renderer,const Bound& binding) {
   if(binding.filter.handle){
@@ -1195,10 +1197,11 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
       state.selectedPart=part;
     }
     const auto material=choice?controlOwners.at(spec.package)->parts.at(*choice).material:std::string{};
-    const bool warmCached=!choice||!isSwitchMaterialWarm||
-                          isSwitchMaterialWarm(state.owner,spec.package,material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
-    if(choice&&!binding.nativeEnabled&&!warmCached){
-      if(state.material!=material||!state.requested||state.requested->status!=SwitchMaterial::Ready){
+    if(choice&&!binding.nativeEnabled&&
+       (state.material!=material||!state.requested||state.requested->status!=SwitchMaterial::Ready)){
+      const bool warmCached=!isSwitchMaterialWarm||
+                            isSwitchMaterialWarm(state.owner,spec.package,material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+      if(!warmCached){
         state.deferredForInactive=true;
         deferredInactiveRenderers.insert(renderer);
         state.waiting=false;
@@ -1358,14 +1361,16 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
     // Skip cold async switch loads on disabled LOD1/2/3 renderers until Unity enables them;
     // warm cached materials still bind immediately with zero I/O, and OnNativeEnabledChanged
     // wakes deferred renderers with zero placeholder flash.
-    const bool warmCached=!isSwitchMaterialWarm||
-                          isSwitchMaterialWarm(lm.owner,spec.package,spec.material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
-    if(!binding.nativeEnabled&&!warmCached&&(!lm.requested||lm.requested->status!=SwitchMaterial::Ready||lm.material!=spec.material)){
-      lm.deferredForInactive=true;
-      deferredInactiveRenderers.insert(renderer);
-      lm.waiting=false;
-      binding.authorVisible=false;
-      return;
+    if(!binding.nativeEnabled&&(!lm.requested||lm.requested->status!=SwitchMaterial::Ready||lm.material!=spec.material)){
+      const bool warmCached=!isSwitchMaterialWarm||
+                            isSwitchMaterialWarm(lm.owner,spec.package,spec.material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+      if(!warmCached){
+        lm.deferredForInactive=true;
+        deferredInactiveRenderers.insert(renderer);
+        lm.waiting=false;
+        binding.authorVisible=false;
+        return;
+      }
     }
     lm.deferredForInactive=false;
     if(!binding.materialSwitch||!binding.materialSwitch->deferredForInactive)deferredInactiveRenderers.erase(renderer);
@@ -1832,8 +1837,8 @@ size_t RegisterRendererList(void* renderers,bool modelReady) {
     Require(CopyRaw((char*)items+32+i*sizeof(void*),&renderer,sizeof(renderer)),"runtime shape renderer list element");
     if(!Alive(renderer))continue;
     auto kind=RendererKind(renderer);
-    auto mesh=kind?SourceMesh(renderer):nullptr;
     if(!kind)continue;
+    auto mesh=SourceMeshWithKind(renderer,kind);
     if(modelReady)modelRenderers.push_back(renderer);
     RegisterRenderer(renderer,mesh,modelReady);
     auto binding=bound.find(renderer);
@@ -1861,8 +1866,8 @@ void HelperInitialized(void* self,void* info) {
     void* list=nullptr;il2cpp_field_get_value(self,helperRenderersField,&list);
     if(!list)return;
     auto renderers=Ref::Make(list,false);auto ready=RegisterRendererList(renderers.Get(),true);
-    FullResourceReload::HelperReady(self);
-    if(helperMatCtrlField&&(!bound.empty()||!RendererCompositor::Empty())){
+    FullResourceReload::HelperReady(self,ready>0);
+    if(helperMatCtrlField&&(ready>0||!RendererCompositor::Empty())){
       void* matCtrl=nullptr;
       il2cpp_field_get_value(self,helperMatCtrlField,&matCtrl);
       if(matCtrl){
@@ -2084,9 +2089,6 @@ void ApplyOutputs(int frame) {
       lazyPass1Applied.insert(renderer);
     }
   };
-  if (lazyBoundCount > 0 && needFullScan) {
-    for (auto& [renderer, binding] : bound) runLazyPass1On(renderer, binding);
-  }
 
   auto trackActiveSet = [&](void* key, bool la, bool sw) {
     if (la) lazyActiveRenderers.insert(key); else lazyActiveRenderers.erase(key);
@@ -2253,7 +2255,8 @@ void ApplyOutputs(int frame) {
     bool dummyL = false, dummyS = false;
     // Wake deferred LazyMaterial / MaterialSwitch renderers if Unity C++ (LODGroup or native
     // prefab activation) enabled them without calling managed Renderer.set_enabled(true).
-    if (!deferredInactiveRenderers.empty()) {
+    // Managed set_enabled(true) wakes immediately via OnNativeEnabledChanged; poll hardware every 8 frames.
+    if (!deferredInactiveRenderers.empty() && (frame & 7) == 0) {
       static thread_local std::vector<void*> defSnap;
       defSnap.clear();
       defSnap.reserve(deferredInactiveRenderers.size());
@@ -2308,11 +2311,22 @@ void ApplyOutputs(int frame) {
     }
     if (!shapeControlKeys.empty()) {
       // Blendshape channels can be overwritten by Unity's Animator every frame;
-      // keep checking only the bound renderers that actually declare shape controls.
+      // keep checking active bound renderers that actually declare shape controls,
+      // and periodically refresh hardware enabled state for C++-activated LOD renderers.
       static thread_local std::vector<void*> shapeSnap;
       shapeSnap.clear();
       shapeSnap.reserve(shapeControlKeys.size());
-      for (void* key : shapeControlKeys) shapeSnap.push_back(key);
+      const bool checkDisabledHw = ((frame & 7) == 0);
+      for (void* key : shapeControlKeys) {
+        auto it = bound.find(key);
+        if (it == bound.end()) continue;
+        if (it->second.tracksNativeEnabled && !it->second.nativeEnabled) {
+          if (!checkDisabledHw) continue;
+          if (!Alive(key) || !RendererCompositor::RefreshNativeEnabledFromHardware(key)) continue;
+          it->second.nativeEnabled = true;
+        }
+        shapeSnap.push_back(key);
+      }
       for (void* key : shapeSnap) processOne(key, false, dummyL, dummyS);
     }
   }

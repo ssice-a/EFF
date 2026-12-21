@@ -135,6 +135,13 @@ struct DigestStore {
       else writeDisabled=true;
     }
   }
+  void ClearVolatileLocked(){
+    for(auto it=cache.begin();it!=cache.end();){
+      if(it->first.snap[8]==0)it=cache.erase(it);
+      else ++it;
+    }
+    order.erase(std::remove_if(order.begin(),order.end(),[](const DigestKey& k){return k.snap[8]==0;}),order.end());
+  }
   void PersistLocked(const DigestKey& dKey,const std::array<unsigned char,32>& pixelDigest){
     if(dKey.snap[8]==0||writeDisabled||R::snapshotDirectory.empty())return;
     PersistBatchLocked({{dKey,pixelDigest}});
@@ -146,6 +153,16 @@ inline DigestStore& GlobalDigestStore(){
 }
 } // namespace detail
 
+// Evict non-USN (snap[8] == 0) RAM-only digest entries on F10 hot-reload so edited
+// DDS files on USN-disabled drives never serve a stale digest across generations.
+inline void ClearVolatileDigests() noexcept {
+  try {
+    auto& store=detail::GlobalDigestStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.ClearVolatileLocked();
+  } catch (...) {}
+}
+
 // Thread-safe content-addressed DDS pixel digest lookup & computation.
 // Cache hit takes microseconds with zero disk I/O; cache miss hashes in 256 KiB
 // chunks outside any lock, verifies file stability (size + LastWrite + NTFS USN)
@@ -154,10 +171,11 @@ inline std::array<unsigned char,32> ComputeOrLoadDigest(const A::Texture& author
   const auto& d=author.replacement;
   auto dds=author.dds;
   R::File::SnapshotKey snapKey{};
-  const bool hasTrustedKey=dds&&dds->GetSnapshotKey(snapKey)&&snapKey[8]!=0;
+  const bool hasSnapKey=dds&&dds->GetSnapshotKey(snapKey);
+  const bool canPersist=hasSnapKey&&snapKey[8]!=0;
   const detail::DigestKey dKey{snapKey,uint64_t(author.ddsReadOffset),uint64_t(d.bytes)};
   auto& store=detail::GlobalDigestStore();
-  if(hasTrustedKey){
+  if(hasSnapKey){
     std::array<unsigned char,32> cached{};
     bool hit=false;
     {
@@ -175,11 +193,11 @@ inline std::array<unsigned char,32> ComputeOrLoadDigest(const A::Texture& author
   });
   // Verify the source DDS was not modified in-place mid-hash before trusting or persisting the digest.
   dds->VerifyStable();
-  if(hasTrustedKey){
+  if(hasSnapKey){
     std::lock_guard<std::mutex> lock(store.mutex);
     store.EnsureLoadedLocked();
     store.InsertBoundedLocked(dKey,pixelDigest);
-    if(persistNow)store.PersistLocked(dKey,pixelDigest);
+    if(canPersist&&persistNow)store.PersistLocked(dKey,pixelDigest);
   }
   return pixelDigest;
 }
@@ -205,7 +223,7 @@ inline void PrewarmDigestsParallel(const std::vector<std::shared_ptr<const A::Te
     for(const auto& tex:textures){
       if(!tex||!tex->dds||tex->input||tex->replacement.bytes<256*1024)continue;
       R::File::SnapshotKey snapKey{};
-      if(!tex->dds->GetSnapshotKey(snapKey)||snapKey[8]==0)continue;
+      if(!tex->dds->GetSnapshotKey(snapKey))continue;
       const detail::DigestKey dKey{snapKey,uint64_t(tex->ddsReadOffset),uint64_t(tex->replacement.bytes)};
       if(store.cache.count(dKey)||!seen.insert(dKey).second)continue;
       ColdJob job{};job.tex=tex;job.key=dKey;

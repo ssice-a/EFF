@@ -15,7 +15,7 @@ using namespace EiemNativeInput;
 using RuntimeShapes::Ref;using RuntimeShapes::Call;
 namespace Q=EiemDemandRequests;
 namespace R=EiemNativeRandomAccess;
-struct Api {void *lookup=nullptr,*subLookup=nullptr,*packClass=nullptr,*proxyInfo=nullptr,*assetPath=nullptr;size_t packSize=0,bundleOffset=0,assetOffset=0;} api;
+struct Api {void *lookup=nullptr,*subLookup=nullptr,*packClass=nullptr,*assetProxyClass=nullptr,*proxyInfo=nullptr,*proxyPackField=nullptr,*assetPath=nullptr;size_t packSize=0,bundleOffset=0,assetOffset=0;std::atomic<int> proxyPackState{0};} api;
 struct Binding {size_t target=0;uint64_t bundle=0,asset=0;std::string cab;int64_t object=0;};
 struct LogicalRoute {uint64_t bundle=0,asset=0;bool found=false,exact=false;};
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
@@ -42,6 +42,9 @@ struct PersistedCabHintStore {
   std::mutex mutex;
   std::map<std::string,uint64_t> hints;
   std::deque<std::string> order;
+  std::vector<DiskRecord> pendingDiskWrites;
+  ULONGLONG lastFlushTick=0;
+  std::atomic<bool> hasPendingWrites{false};
   size_t diskRecordCount=0;
   bool loaded=false;
   bool writeDisabled=false;
@@ -135,19 +138,36 @@ struct PersistedCabHintStore {
     if(pairs.empty())return;
     std::lock_guard<std::mutex> lock(mutex);
     EnsureLoadedLocked();
-    std::vector<DiskRecord> toWrite;
-    toWrite.reserve(pairs.size());
     for(const auto& [key,cab]:pairs){
       if(!key||cab.empty()||cab.size()>sizeof(DiskRecord::cab))continue;
       auto it=hints.find(cab);
       if(it!=hints.end()&&it->second==key)continue;
       InsertBoundedLocked(cab,key);
-      DiskRecord rec{};
-      rec.magic=kMagic;
-      rec.bundleKey=key;
-      rec.cabLen=uint32_t(cab.size());
-      std::memcpy(rec.cab,cab.data(),cab.size());
-      toWrite.push_back(rec);
+      if(!writeDisabled&&pendingDiskWrites.size()<kMaxEntries*2){
+        DiskRecord rec{};
+        rec.magic=kMagic;
+        rec.bundleKey=key;
+        rec.cabLen=uint32_t(cab.size());
+        std::memcpy(rec.cab,cab.data(),cab.size());
+        pendingDiskWrites.push_back(rec);
+      }
+    }
+    if(!pendingDiskWrites.empty())hasPendingWrites.store(true,std::memory_order_release);
+  }
+  void FlushPending(bool force=false){
+    if(!hasPendingWrites.load(std::memory_order_acquire))return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if(pendingDiskWrites.empty()){hasPendingWrites.store(false,std::memory_order_release);return;}
+    const ULONGLONG now=GetTickCount64();
+    if(!force&&lastFlushTick!=0&&now>=lastFlushTick&&(now-lastFlushTick)<5000ULL)return;
+    lastFlushTick=now;
+    EnsureLoadedLocked();
+    std::vector<DiskRecord> toWrite;
+    toWrite.swap(pendingDiskWrites);
+    hasPendingWrites.store(false,std::memory_order_release);
+    for(const auto& rec:toWrite){
+      if(rec.bundleKey&&rec.cabLen>0&&rec.cabLen<=sizeof(rec.cab))
+        InsertBoundedLocked(std::string(rec.cab,rec.cabLen),rec.bundleKey);
     }
     FlushRecordsLocked(toWrite);
   }
@@ -163,6 +183,15 @@ inline PersistedCabHintStore& GlobalCabHintStore(){
   static PersistedCabHintStore store;
   return store;
 }
+#endif
+void FlushDeferredCaches(bool force) noexcept {
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  try{GlobalCabHintStore().FlushPending(force);}catch(...){}
+#else
+  (void)force;
+#endif
+}
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
 struct NativeMeshRoutes {
   struct CachedVfsEntry { std::string name; std::string physical; uint64_t offset=0,length=0; };
   using Addresses=std::vector<NativeMeshAddress>;
@@ -282,7 +311,7 @@ struct NativeMeshRoutes {
 #endif
 struct InstalledGeneration;
 struct ProvenNativeMesh {Ref mesh;std::set<Identity> identities;};
-struct Manifest {Ref object;uint64_t serial=0;std::vector<Binding> bindings;std::unordered_set<uint64_t> bundles;std::mutex candidateMutex;std::map<uint64_t,Q::Candidate> candidates;
+struct Manifest {Ref object;uint64_t serial=0;std::vector<Binding> bindings;std::unordered_set<uint64_t> bundles;std::mutex candidateMutex;std::unordered_map<uint64_t,Q::Candidate> candidates;
   std::vector<size_t> unresolved;
   std::vector<Identity> unresolvedRestorations;
   std::atomic<bool> hasDynamicUnresolved{false};
@@ -291,12 +320,13 @@ struct Manifest {Ref object;uint64_t serial=0;std::vector<Binding> bindings;std:
   bool HasUnresolvedTargets() const noexcept {
     return !unresolved.empty()||!unresolvedRestorations.empty()||hasDynamicUnresolved.load(std::memory_order_acquire);
   }
-  void PromoteUnresolvedTarget(size_t index){
+  bool PromoteUnresolvedTarget(size_t index){
     std::lock_guard<std::mutex> lock(dynamicUnresolvedMutex);
-    if(std::find(unresolved.begin(),unresolved.end(),index)!=unresolved.end())return;
-    if(std::find(dynamicUnresolved.begin(),dynamicUnresolved.end(),index)!=dynamicUnresolved.end())return;
+    if(std::find(unresolved.begin(),unresolved.end(),index)!=unresolved.end())return false;
+    if(std::find(dynamicUnresolved.begin(),dynamicUnresolved.end(),index)!=dynamicUnresolved.end())return false;
     dynamicUnresolved.push_back(index);
     hasDynamicUnresolved.store(true,std::memory_order_release);
+    return true;
   }
   std::vector<size_t> SnapshotUnresolvedTargets() const {
     if(!hasDynamicUnresolved.load(std::memory_order_acquire))return unresolved;
@@ -307,7 +337,7 @@ struct Manifest {Ref object;uint64_t serial=0;std::vector<Binding> bindings;std:
   }
   std::mutex provenanceMutex;
   std::map<std::string,std::shared_ptr<const EiemDemandMeshProvenance::Prefab>> provenancePrefabs;
-  std::set<std::string> provenanceMisses;
+  std::unordered_set<std::string> provenanceMisses;
   std::map<std::pair<void*,std::string>,Ref> provenPrefabSources;
   std::map<void*,ProvenNativeMesh> provenMeshes;
   std::map<Identity,std::pair<uint64_t,uint64_t>> observedMeshBindings;
@@ -334,7 +364,7 @@ struct Native {Ref weak;uint64_t token=0;std::chrono::steady_clock::time_point s
 std::map<void*,Native> requests,bundles;
 std::atomic<size_t> activeRequests{0},activeBundles{0};
 struct FastKeyFilter {
-  static constexpr size_t kWords=128;
+  static constexpr size_t kWords=2048;
   std::array<std::atomic<uint64_t>,kWords> bits{};
   std::atomic<size_t> count{0};
   static uint64_t Mix(uint64_t x) noexcept {
@@ -358,9 +388,37 @@ struct FastKeyFilter {
   }
   bool MayContainPtr(const void* p) const noexcept {return MayContain(reinterpret_cast<uintptr_t>(p));}
 };
-FastKeyFilter sharedKeyFilter,aliasSourceFilter,edgeSourceFilter,reverseTargetFilter,vfsHashFilter,candidateOrTargetFilter,activeBundlePtrFilter;
+FastKeyFilter sharedKeyFilter,aliasSourceFilter,edgeSourceFilter,reverseTargetFilter,vfsHashFilter,candidateOrTargetFilter,activeBundlePtrFilter,activeRequestPtrFilter,nativeDependencyProxyFilter;
 std::atomic<bool> hasObservedMeshTargetsFlag{false},hasActiveTargetsFlag{false};
+std::atomic<uint64_t> fastSafeDependenciesGen{0},fastManifestBuiltGen{0};
+std::atomic<void*> fastManifestObj{nullptr};
+std::mutex provenanceMissHashMutex;
+std::unordered_set<uint64_t> provenanceMissHashes;
+std::atomic<bool> hasProvenanceMissHashes{false};
 bool HasObservedMeshTargets() noexcept {return hasObservedMeshTargetsFlag.load(std::memory_order_acquire);}
+bool IsProvenanceMissHash(uint64_t pathHash) noexcept {
+  if(!pathHash||!hasProvenanceMissHashes.load(std::memory_order_acquire))return false;
+  std::lock_guard<std::mutex> lock(provenanceMissHashMutex);
+  return provenanceMissHashes.count(pathHash)!=0;
+}
+void RecordProvenanceMissHash(uint64_t pathHash) noexcept {
+  if(!pathHash)return;
+  try{
+    std::lock_guard<std::mutex> lock(provenanceMissHashMutex);
+    if(provenanceMissHashes.size()<65536){
+      provenanceMissHashes.insert(pathHash);
+      hasProvenanceMissHashes.store(true,std::memory_order_release);
+    }
+  }catch(...){}
+}
+void ClearProvenanceMissHashes() noexcept {
+  try{
+    std::lock_guard<std::mutex> lock(provenanceMissHashMutex);
+    provenanceMissHashes.clear();
+    hasProvenanceMissHashes.store(false,std::memory_order_release);
+  }catch(...){}
+}
+bool HasActiveTargets() noexcept {return hasActiveTargetsFlag.load(std::memory_order_acquire);}
 bool MayBeTrackedClearKey(uint64_t hash) noexcept {
   return hash&&(sharedKeyFilter.MayContain(hash)||aliasSourceFilter.MayContain(hash));
 }
@@ -762,7 +820,7 @@ void PruneLocked() {
   for(auto it=dependencyLogged.begin();it!=dependencyLogged.end();)if(!registry.Get(it->first).token)it=dependencyLogged.erase(it);else ++it;
   auto prune=[](auto& map){for(auto it=map.begin();it!=map.end();)if(!registry.Get(it->second.token).token||it->second.weak.Get()!=it->first)it=map.erase(it);else ++it;};
   prune(requests);prune(bundles);
-  activeRequests.store(requests.size(),std::memory_order_relaxed);
+  activeRequests.store(requests.size(),std::memory_order_release);
   activeBundles.store(bundles.size(),std::memory_order_release);
 }
 void UnsupportedInput(const char* kind) noexcept {
@@ -932,9 +990,20 @@ std::shared_ptr<Manifest> Current(void* object) {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(std::atomic_load(&installedGeneration)!=catalog)continue;
 #endif
+    fastSafeDependenciesGen.store(0,std::memory_order_release);
+    fastManifestBuiltGen.store(0,std::memory_order_release);
     for(auto it=manifests.begin();it!=manifests.end();)if(!it->second->object.Get()){registry.RetireScope(it->second->serial);scopes.erase(it->second->serial);it=manifests.erase(it);}else if(it->first==object){it=manifests.erase(it);}else ++it;
     PruneLocked();Require(manifests.size()<64,"demand manifest scope budget exhausted");
-    manifests[object]=state;scopes[state->serial]=state;}
+    manifests[object]=state;scopes[state->serial]=state;
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+    if(manifests.size()==1){
+      fastManifestObj.store(object,std::memory_order_relaxed);
+      fastManifestBuiltGen.store(catalog->serial,std::memory_order_release);
+      if(!state->HasUnresolvedTargets())
+        fastSafeDependenciesGen.store(catalog->serial,std::memory_order_release);
+    }
+#endif
+  }
   Log("[DEMAND-PROBE-DIRECTORY] scope=%llu generation=%llu declared=%zu resolved=%zu unresolved=%zu targetBundles=%zu ms=%.3f reverseSearch=0 payloadBytes=0",state->serial,
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
       (unsigned long long)catalog->serial,
@@ -968,7 +1037,7 @@ void CacheCandidate(const std::shared_ptr<Manifest>& state,uint64_t bundle,Q::Ca
   if(candidate==Q::Candidate::Unknown)return;
   if(candidate==Q::Candidate::Target||candidate==Q::Candidate::Yes)candidateOrTargetFilter.Add(bundle);
   std::lock_guard<std::mutex> lock(state->candidateMutex);
-  if(candidate==Q::Candidate::No&&state->candidates.size()>=4096&&!state->candidates.count(bundle))return;
+  if(candidate==Q::Candidate::No&&state->candidates.size()>=65536&&!state->candidates.count(bundle))return;
   auto& old=state->candidates[bundle];if(old!=Q::Candidate::Target)old=candidate;
 }
 std::atomic<unsigned> prefabCandidateObservations{0};
@@ -1012,13 +1081,48 @@ Q::Record PrefabAssetRequest(void* manager,void* asset) noexcept {
   if(!hasActiveTargetsFlag.load(std::memory_order_acquire))return {};
 #endif
   try{
-    auto boxed=Ref::Make(Call(api.proxyInfo,asset),false);
-    Require(boxed.Get()&&il2cpp_object_get_class(boxed.Get())==api.packClass,"Prefab asset request returned a different AssetInfoPack");
-    auto info=il2cpp_object_unbox(boxed.Get());
-    auto rawPath=Call(api.assetPath,info);
-    if(!EndsWithPrefabUtf16(rawPath))return {};
-    uint64_t bundle=0;std::memcpy(&bundle,(char*)info+api.bundleOffset,sizeof(bundle));
+    alignas(16) unsigned char stackPack[256]{};
+    Ref boxed;
+    void* info=nullptr;
+    uint64_t bundle=0;
+    void* rawPath=nullptr;
+    const int fastState=api.proxyPackState.load(std::memory_order_acquire);
+    if(fastState>=0&&api.proxyPackField&&api.packSize<=sizeof(stackPack)&&
+       il2cpp_object_get_class(asset)==api.assetProxyClass){
+      il2cpp_field_get_value(asset,api.proxyPackField,stackPack);
+      std::memcpy(&bundle,stackPack+api.bundleOffset,sizeof(bundle));
+      if(bundle){
+        if(fastState==0){
+          // One-time runtime self-verification against GetAssetInfo() so a stale/alias field
+          // can never silently diverge from the game's getter.
+          boxed=Ref::Make(Call(api.proxyInfo,asset),false);
+          Require(boxed.Get()&&il2cpp_object_get_class(boxed.Get())==api.packClass,"Prefab asset request returned a different AssetInfoPack");
+          info=il2cpp_object_unbox(boxed.Get());
+          uint64_t refBundle=0,refAsset=0,fieldAsset=0;
+          std::memcpy(&refBundle,(char*)info+api.bundleOffset,sizeof(refBundle));
+          std::memcpy(&refAsset,(char*)info+api.assetOffset,sizeof(refAsset));
+          std::memcpy(&fieldAsset,stackPack+api.assetOffset,sizeof(fieldAsset));
+          api.proxyPackState.store((refBundle==bundle&&refAsset==fieldAsset)?1:-1,std::memory_order_release);
+          bundle=refBundle;
+        }else{
+          info=stackPack;
+          rawPath=Call(api.assetPath,info);
+          if(!rawPath){
+            info=nullptr;
+            bundle=0;
+          }
+        }
+      }
+    }
+    if(!info){
+      boxed=Ref::Make(Call(api.proxyInfo,asset),false);
+      Require(boxed.Get()&&il2cpp_object_get_class(boxed.Get())==api.packClass,"Prefab asset request returned a different AssetInfoPack");
+      info=il2cpp_object_unbox(boxed.Get());
+      std::memcpy(&bundle,(char*)info+api.bundleOffset,sizeof(bundle));
+    }
     if(!bundle)return {};
+    if(!rawPath)rawPath=Call(api.assetPath,info);
+    if(!EndsWithPrefabUtf16(rawPath))return {};
     uint64_t pathHash=0;std::memcpy(&pathHash,(char*)info+api.assetOffset,sizeof(pathHash));
     auto manifest=Call(StartupDependencies::api.managerManifest,manager);if(!manifest)return {};
     auto state=Current(manifest);
@@ -1064,6 +1168,8 @@ Q::Record PrefabAssetRequest(void* manager,void* asset) noexcept {
 }
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
 void Submitted(uint64_t token,void* result,bool asynchronous) noexcept;
+bool CanFastRejectDependencies(void* manifest) noexcept;
+void DependenciesSlow(void* manifest,uint64_t hash,void* list,bool complete,bool direct=false) noexcept;
 } } // namespace Entry::DemandLoadingProbe
 #include "eiem_entry_demand_shared_inputs.h"
 namespace Entry { namespace DemandLoadingProbe {
@@ -1085,11 +1191,20 @@ void BundleRequest(void* manifest,uint64_t hash,const char* stage) noexcept {
     if(record.token)Log("[DEMAND-PROBE-REQUEST] token=%llu scope=%llu bundle=%016llX stage=%s name=%s target=%d beforeNativeInput=1",record.token,record.scope,hash,stage,name.c_str(),int(record.candidate==Q::Candidate::Target));
   }catch(const std::exception& e){++gaps;Log("[DEMAND-PROBE-GAP] phase=request reason=%s",e.what());}
 }
-void Dependencies(void* manifest,uint64_t hash,void* list,bool complete,bool direct=false) noexcept {
-  if(!enabled)return;
+bool CanFastRejectDependencies(void* manifest) noexcept {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
-  if(!hasActiveTargetsFlag.load(std::memory_order_acquire))return;
+  const auto& genAtom=(sharedRequestDepth==0)?fastManifestBuiltGen:fastSafeDependenciesGen;
+  const uint64_t safeGen=genAtom.load(std::memory_order_acquire);
+  const uint64_t curGen=publishedGenerationSerial.load(std::memory_order_acquire);
+  return safeGen!=0&&safeGen==curGen&&manifest==fastManifestObj.load(std::memory_order_relaxed)&&
+         genAtom.load(std::memory_order_acquire)==safeGen;
+#else
+  (void)manifest;
+  return false;
 #endif
+}
+void DependenciesSlow(void* manifest,uint64_t hash,void* list,bool complete,bool direct) noexcept {
+  (void)direct;
   try{auto state=Current(manifest);
     const bool hasUnresolved=state->HasUnresolvedTargets();
     if(state->bundles.empty()&&!hasUnresolved)return;
@@ -1123,6 +1238,17 @@ void Dependencies(void* manifest,uint64_t hash,void* list,bool complete,bool dir
 #endif
     }
   }catch(const std::exception& e){++gaps;Log("[DEMAND-PROBE-GAP] phase=dependencies reason=%s",e.what());}
+}
+void Dependencies(void* manifest,uint64_t hash,void* list,bool complete,bool direct=false) noexcept {
+  if(!enabled)return;
+#if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
+  if(!hasActiveTargetsFlag.load(std::memory_order_acquire))return;
+  if(CanFastRejectDependencies(manifest)){
+    if(!candidateOrTargetFilter.MayContain(hash)&&
+       !ScanListInPlace(list,[](uint64_t dep){return candidateOrTargetFilter.MayContain(dep);}))return;
+  }
+#endif
+  DependenciesSlow(manifest,hash,list,complete,direct);
 }
 void Retire(void* manifest,uint64_t hash) noexcept {
   try{
@@ -1231,10 +1357,11 @@ void Submitted(uint64_t token,void* result,bool asynchronous) noexcept {
     for(auto it=map.begin();it!=map.end();)if(!it->second.weak.Get())it=map.erase(it);else ++it;
     auto scope=scopes.find(record.scope);auto lease=scope==scopes.end()?nullptr:scope->second.lock();
     if(map.size()<8192){
-      if(!asynchronous)activeBundlePtrFilter.AddPtr(result);
+      if(asynchronous)activeRequestPtrFilter.AddPtr(result);
+      else activeBundlePtrFilter.AddPtr(result);
       map[result]={std::move(weak),token,std::chrono::steady_clock::now(),std::move(lease)};
     }else {++gaps;LogGap("bundle-submit-track","request map capacity exceeded");}
-    if(asynchronous)activeRequests.store(requests.size(),std::memory_order_relaxed);
+    if(asynchronous)activeRequests.store(requests.size(),std::memory_order_release);
     else activeBundles.store(bundles.size(),std::memory_order_release);
   }catch(const std::exception& e){++gaps;LogGap("bundle-submit-track",e.what());}catch(...){++gaps;LogGap("bundle-submit-track","unknown");}
 }
@@ -1261,8 +1388,8 @@ bool SubmitCurrentHelper(uint32_t crc,bool asynchronous,void*& result) noexcept 
   return false;
 }
 void Completed(void* request,void* bundle) noexcept {
-  if(!enabled||!bundle||activeRequests.load(std::memory_order_relaxed)==0)return;
-  uint64_t token=0;auto started=std::chrono::steady_clock::time_point{};{std::lock_guard<std::mutex> lock(mutex);auto found=requests.find(request);if(found!=requests.end()&&found->second.weak.Get()==request){token=found->second.token;started=found->second.submittedAt;requests.erase(found);activeRequests.store(requests.size(),std::memory_order_relaxed);}}
+  if(!enabled||!bundle||activeRequests.load(std::memory_order_acquire)==0||!activeRequestPtrFilter.MayContainPtr(request))return;
+  uint64_t token=0;auto started=std::chrono::steady_clock::time_point{};{std::lock_guard<std::mutex> lock(mutex);auto found=requests.find(request);if(found!=requests.end()&&found->second.weak.Get()==request){token=found->second.token;started=found->second.submittedAt;requests.erase(found);activeRequests.store(requests.size(),std::memory_order_release);}}
   if(token){if(started.time_since_epoch().count())LogTiming(token,"bundle-async-complete",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),"async=1");Submitted(token,bundle,false);Log("[DEMAND-PROBE-BUNDLE-COMPLETE] token=%llu bundle=%p",token,bundle);}
 }
 uint64_t AssetBeginning(void* bundle,uint64_t hash,void* label,const char* kind) noexcept {
@@ -1282,7 +1409,7 @@ void AssetSubmittedToken(uint64_t token,void* result,bool asynchronous) noexcept
   if(!enabled||!token||!result)return;try{
     if(asynchronous){auto weak=Ref::Make(result,true);std::lock_guard<std::mutex> lock(mutex);auto record=registry.Get(token);auto scope=scopes.find(record.scope);
       auto lease=scope==scopes.end()?nullptr:scope->second.lock();
-      if(requests.size()<8192){requests[result]={std::move(weak),token,std::chrono::steady_clock::now(),std::move(lease)};activeRequests.store(requests.size(),std::memory_order_relaxed);}else {++gaps;LogGap("asset-submit-track","request map capacity exceeded");}}
+      if(requests.size()<8192){activeRequestPtrFilter.AddPtr(result);requests[result]={std::move(weak),token,std::chrono::steady_clock::now(),std::move(lease)};activeRequests.store(requests.size(),std::memory_order_release);}else {++gaps;LogGap("asset-submit-track","request map capacity exceeded");}}
     else {if(++candidateAssetCompletions<=256)Log("[DEMAND-PROBE-ASSET-COMPLETE] token=%llu async=0 object=%p",token,result);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
       FullResourceReload::ObservePrefabSource(result);
@@ -1296,8 +1423,8 @@ void AssetSubmitted(void* bundle,void* result,bool asynchronous) noexcept {
   AssetSubmittedToken(AssetToken(bundle),result,asynchronous);
 }
 void AssetCompleted(void* request,void* object) noexcept {
-  if(!enabled||!object||activeRequests.load(std::memory_order_relaxed)==0)return;try{uint64_t token=0;auto started=std::chrono::steady_clock::time_point{};{std::lock_guard<std::mutex> lock(mutex);auto found=requests.find(request);
-    if(found!=requests.end()&&found->second.weak.Get()==request){token=found->second.token;started=found->second.submittedAt;if(++candidateAssetCompletions<=256)Log("[DEMAND-PROBE-ASSET-COMPLETE] token=%llu async=1 request=%p object=%p",token,request,object);requests.erase(found);activeRequests.store(requests.size(),std::memory_order_relaxed);}}
+  if(!enabled||!object||activeRequests.load(std::memory_order_acquire)==0||!activeRequestPtrFilter.MayContainPtr(request))return;try{uint64_t token=0;auto started=std::chrono::steady_clock::time_point{};{std::lock_guard<std::mutex> lock(mutex);auto found=requests.find(request);
+    if(found!=requests.end()&&found->second.weak.Get()==request){token=found->second.token;started=found->second.submittedAt;if(++candidateAssetCompletions<=256)Log("[DEMAND-PROBE-ASSET-COMPLETE] token=%llu async=1 request=%p object=%p",token,request,object);requests.erase(found);activeRequests.store(requests.size(),std::memory_order_release);}}
     if(token&&started.time_since_epoch().count())LogTiming(token,"asset-async-complete",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),"async=1");
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
     if(token){FullResourceReload::ObservePrefabSource(object);VerifyAsset(token,object);}
@@ -1669,6 +1796,10 @@ void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next)
     if(row.second&&row.second->catalog&&row.second->catalog->HasPhysicsResources()){anyModPhysics=true;break;}
   }
   PhysicsRuntime::SetHasModPhysicsGroups(anyModPhysics);
+  EiemDemandTextureBuild::ClearVolatileDigests();
+  ClearProvenanceMissHashes();
+  fastSafeDependenciesGen.store(0,std::memory_order_release);
+  fastManifestBuiltGen.store(0,std::memory_order_release);
   hasObservedMeshTargetsFlag.store(!next->observedMeshTargets.empty(),std::memory_order_release);
   hasActiveTargetsFlag.store(!next->targets.empty()||!next->restorationTargets.empty()||!next->deltaBundles.empty()||!next->delta.targets.empty(),std::memory_order_release);
   const uint64_t nextSerial=next->serial;
@@ -1830,7 +1961,7 @@ bool ResolveTargetsForLogicalPathHashes(const std::vector<uint64_t>& pathHashes,
               std::memcpy(&infoAsset,info.data()+api.assetOffset,sizeof(infoAsset));
             }
             std::lock_guard<std::mutex> lock(state->npcHashCacheMutex);
-            if(state->npcHashPackCache.size()<2048){
+            if(state->npcHashPackCache.size()<16384){
               state->npcHashPackCache.emplace(h,std::make_pair(infoBundle,infoAsset));
             }
           }
@@ -1881,8 +2012,26 @@ void Install(void** assemblies,size_t count){try{
   auto pack=StartupDependencies::TypeName(il2cpp_class_get_type(api.packClass))+"&";
   api.subLookup=FullResourceReload::Method(klass,"TryGetAssetInfoFromPath",{"System.String",pack.c_str(),"System.String"},"System.Boolean",false);
   auto assetProxy=FindClass("","AssetProxy",assemblies,count);Require(assetProxy,"demand Prefab AssetProxy class absent");
+  api.assetProxyClass=assetProxy;
   api.proxyInfo=FullResourceReload::Method(assetProxy,"GetAssetInfo",{},StartupDependencies::TypeName(il2cpp_class_get_type(api.packClass)).c_str(),false);
   api.assetPath=FullResourceReload::Method(api.packClass,"get_assetPath",{},"System.String",false);
+  api.proxyPackField=nullptr;
+  api.proxyPackState.store(0,std::memory_order_release);
+  uint32_t packAlign=0;
+  const bool alignOk=il2cpp_class_value_size&&(il2cpp_class_value_size(api.packClass,&packAlign),packAlign<=16);
+  if(alignOk&&api.packSize<=256&&il2cpp_class_get_fields&&il2cpp_field_get_type&&il2cpp_class_from_type&&il2cpp_field_get_flags){
+    void* matchedField=nullptr;
+    int matchCount=0;
+    for(void* cls=assetProxy;cls;cls=il2cpp_class_get_parent?il2cpp_class_get_parent(cls):nullptr){
+      void* fIter=nullptr;
+      while(auto f=il2cpp_class_get_fields(cls,&fIter)){
+        if(il2cpp_field_get_flags(f)&0x10)continue; // skip static fields
+        auto ft=il2cpp_field_get_type(f);
+        if(ft&&il2cpp_class_from_type(ft)==api.packClass){matchedField=f;++matchCount;}
+      }
+    }
+    if(matchCount==1)api.proxyPackField=matchedField;
+  }
   auto bundle=FindClass("UnityEngine","AssetBundle",assemblies,count);auto request=FindClass("UnityEngine","AssetBundleCreateRequest",assemblies,count);auto assetRequest=FindClass("UnityEngine","AssetBundleRequest",assemblies,count);
   auto hook=[&](void* type,const char* method,std::initializer_list<const char*> args,const char* result,const char* icall,void* detour,void** original,bool isStatic=false){Require(Exact(type,method,args,result,isStatic),std::string("demand native ABI absent: ")+method);Require(LoadingObservation::Hook(icall,detour,original),std::string("demand native hook absent: ")+method);};
   hook(bundle,"LoadAssetByHash_Internal",{"System.Int64","System.Type"},"UnityEngine.Object","UnityEngine.AssetBundle::LoadAssetByHash_Internal(System.Int64,System.Type)",(void*)HashAsset,(void**)&hashAsset);

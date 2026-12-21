@@ -28,7 +28,7 @@ struct PrefabCacheIdentity {
 struct PrefabCacheEntry {Ref proxy;PrefabCacheIdentity key;};
 std::map<void*,PrefabCacheEntry> versionedPrefabProxies;
 struct ProxyPtrBloom {
-  static constexpr size_t kWords=64;
+  static constexpr size_t kWords=1024;
   std::array<std::atomic<uint64_t>,kWords> bits{};
   static uint64_t Mix(uint64_t x) noexcept {
     x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;x^=x>>31;return x;

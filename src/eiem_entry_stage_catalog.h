@@ -1196,6 +1196,17 @@ void DiscoverTableOperators() noexcept {
 
   // 1. Beyond.Cfg.Tables.characterTable (all released operators + official localized names)
   if (!tableOperatorsDiscovered && api.checkExists && (api.characterTableField || api.getCharacterTable)) {
+    static int nullTableRetryCount = 0;
+    static int nextNullTableRetryFrame = -1;
+    static uint64_t nullTableSceneRev = ~uint64_t(0);
+    const uint64_t curSceneRev = SceneTransitionRevision();
+    if (nullTableSceneRev != curSceneRev) {
+      nullTableSceneRev = curSceneRev;
+      nullTableRetryCount = 0;
+      nextNullTableRetryFrame = -1;
+    }
+    const int curFrame = RuntimeShapes::lastFrame;
+    if (nextNullTableRetryFrame >= 0 && curFrame < nextNullTableRetryFrame) return;
     try {
       if (void* tableObj = ReadStaticTableObject(api.characterTableField, api.getCharacterTable)) {
         std::set<std::string> keys;
@@ -1204,6 +1215,8 @@ void DiscoverTableOperators() noexcept {
         std::string valDiag;
         CollectTableStringKeys(tableObj, keys, visited, 0, &names, "chr_", &valDiag);
         if (!keys.empty()) {
+          nullTableRetryCount = 0;
+          nextNullTableRetryFrame = -1;
           const size_t before = discoveredGamePrefabs.size();
           std::string unverified;
           for (const auto& rawKey : keys) {
@@ -1242,6 +1255,12 @@ void DiscoverTableOperators() noexcept {
       }
     } catch (const std::exception& error) {
       if (errorBudget++ < 8) Log("[STAGE-TABLE-CATALOG-GAP] reason=%s", error.what());
+    }
+    ++nullTableRetryCount;
+    if (nullTableRetryCount >= 20) {
+      nextNullTableRetryFrame = curFrame + 600;
+    } else {
+      nextNullTableRetryFrame = curFrame + (nullTableRetryCount < 6 ? 15 : 60);
     }
     return;
   }

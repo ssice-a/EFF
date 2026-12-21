@@ -272,9 +272,11 @@ bool IsRegisteredGlobalCloth(void* self, float* blend = nullptr) noexcept {
   return true;
 }
 
-bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float>::quiet_NaN()) noexcept {
+ULONGLONG lastPruneTick = 0;
+
+bool IsAuthoredGroupImpl(void* self, float incomingValue, float* outWeight, bool skipGlobalCheck) noexcept {
   if (!self || !enabled.load(std::memory_order_acquire)) return false;
-  if (IsRegisteredGlobalCloth(self)) return false;
+  if (!skipGlobalCheck && IsRegisteredGlobalCloth(self)) return false;
   const bool regActive = hasRegisteredAuthored.load(std::memory_order_acquire);
   const bool modPhys = hasModPhysicsGroups.load(std::memory_order_acquire);
   if (!regActive && !modPhys) return false;
@@ -282,7 +284,16 @@ bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float
     std::lock_guard<std::mutex> lock(componentsMutex);
     auto it = registeredAuthored.find(self);
     if (it != registeredAuthored.end()) {
-      if (it->second.Get() == self) return true;
+      if (it->second.Get() == self) {
+        if (outWeight) {
+          auto cf = components.find(self);
+          if (cf != components.end() && cf->second.weakObject.Get() == self &&
+              std::isfinite(cf->second.serializedWeight) && cf->second.serializedWeight >= 0.f) {
+            *outWeight = cf->second.serializedWeight;
+          }
+        }
+        return true;
+      }
       registeredAuthored.erase(it);
       if (registeredAuthored.empty()) hasRegisteredAuthored.store(false, std::memory_order_release);
     }
@@ -294,7 +305,13 @@ bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float
       std::lock_guard<std::mutex> lock(componentsMutex);
       auto found = components.find(self);
       if (found != components.end()) {
-        if (found->second.weakObject.Get() == self) return found->second.authored;
+        if (found->second.weakObject.Get() == self) {
+          if (outWeight && found->second.authored &&
+              std::isfinite(found->second.serializedWeight) && found->second.serializedWeight >= 0.f) {
+            *outWeight = found->second.serializedWeight;
+          }
+          return found->second.authored;
+        }
         components.erase(found);
       }
     }
@@ -322,12 +339,24 @@ bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float
       il2cpp_field_get_value(self, simField, &cur);
       if (std::isfinite(cur) && cur > 0.f) initialWeight = cur;
     }
+    if (outWeight && authored) *outWeight = initialWeight;
     {
       std::lock_guard<std::mutex> lock(componentsMutex);
       auto found = components.find(self);
-      if (found != components.end() && found->second.weakObject.Get() == self)
+      if (found != components.end() && found->second.weakObject.Get() == self) {
+        if (outWeight && found->second.authored &&
+            std::isfinite(found->second.serializedWeight) && found->second.serializedWeight >= 0.f) {
+          *outWeight = found->second.serializedWeight;
+        }
         return found->second.authored;
-      if (components.size() >= MaximumTrackedComponents) PruneExpiredLocked();
+      }
+      if (components.size() >= MaximumTrackedComponents) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - lastPruneTick >= 2000) {
+          lastPruneTick = nowTick;
+          PruneExpiredLocked();
+        }
+      }
       if (components.size() >= MaximumTrackedComponents) return authored;
       components.insert_or_assign(self, Component{RuntimeShapes::Ref::Make(self, true), authored, initialWeight});
     }
@@ -345,6 +374,10 @@ bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float
       Log("[PHYSICS-RUNTIME-GAP] phase=component-classification reason=%s policy=gameSetterFallback", error.what());
     return false;
   }
+}
+
+bool IsAuthoredGroup(void* self, float incomingValue = std::numeric_limits<float>::quiet_NaN()) noexcept {
+  return IsAuthoredGroupImpl(self, incomingValue, nullptr, false);
 }
 
 float AuthoredSerializedWeight(void* self) noexcept {
@@ -380,14 +413,14 @@ float AuthoredSerializedWeight(void* self) noexcept {
 void SetWeight(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
   if (IsRegisteredGlobalCloth(self)) return;
-  if (IsAuthoredGroup(self, value)) return;
+  if (IsAuthoredGroupImpl(self, value, nullptr, true)) return;
   if (originalSetWeight) originalSetWeight(self, value, methodInfo);
 }
 
 void SetWeightIgnorePlaying(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
   if (IsRegisteredGlobalCloth(self)) return;
-  if (IsAuthoredGroup(self, value)) return;
+  if (IsAuthoredGroupImpl(self, value, nullptr, true)) return;
   if (originalSetWeightIgnorePlaying) originalSetWeightIgnorePlaying(self, value, methodInfo);
 }
 
@@ -442,12 +475,15 @@ void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
       if (simField) il2cpp_field_set_value(self, simField, &one);
       if (lodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, lodField, &hi); }
       if (abilityLodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
-    } else if (!locked && il2cpp_field_set_value && IsAuthoredGroup(self)) {
-      constexpr int32_t kAuthoredLod = 999;
-      float targetWeight = AuthoredSerializedWeight(self);
-      if (simField) il2cpp_field_set_value(self, simField, &targetWeight);
-      if (lodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, lodField, &hi); }
-      if (abilityLodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
+    } else if (!locked && il2cpp_field_set_value) {
+      float targetWeight = std::numeric_limits<float>::quiet_NaN();
+      if (IsAuthoredGroupImpl(self, std::numeric_limits<float>::quiet_NaN(), &targetWeight, true)) {
+        constexpr int32_t kAuthoredLod = 999;
+        if (!std::isfinite(targetWeight)) targetWeight = AuthoredSerializedWeight(self);
+        if (simField) il2cpp_field_set_value(self, simField, &targetWeight);
+        if (lodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, lodField, &hi); }
+        if (abilityLodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
+      }
     }
   }
   if (originalApplyAnimProps) originalApplyAnimProps(self, methodInfo);

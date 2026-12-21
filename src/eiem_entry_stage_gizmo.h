@@ -185,7 +185,7 @@ struct OverlayWindow {
     hasVisualCache = false;
     lastInsertAfter = nullptr;
     lastRedrawTick = 0;
-    if (hwnd && IsWindow(hwnd) && visible) {
+    if (visible && hwnd && IsWindow(hwnd)) {
       ShowWindow(hwnd, SW_HIDE);
       visible = false;
     }

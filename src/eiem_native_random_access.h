@@ -48,6 +48,8 @@ private:
   std::mutex mutex_;
   bool frozen_ = false;
   bool directLease_ = false;
+  mutable std::atomic<ULONGLONG> lastDirectVerifyTick_{0};
+  mutable std::atomic<uint64_t> directBytesSinceVerify_{0};
   bool hasSnapshotKey_ = false;
   SnapshotKey snapshotKey_{};
   struct SourceHandle {
@@ -178,6 +180,8 @@ public:
     lease->stamp_ = stamp_;
     lease->frozen_ = false;
     lease->directLease_ = true;
+    lease->lastDirectVerifyTick_.store(GetTickCount64(), std::memory_order_relaxed);
+    lease->directBytesSinceVerify_.store(0, std::memory_order_relaxed);
     if (hasKey) {
       lease->snapshotKey_ = key;
       lease->hasSnapshotKey_ = true;
@@ -384,7 +388,16 @@ public:
       Require(ReadFile(handle_, output + p, count, &read, nullptr) && read == count,
               "native range source truncated"); p += read;
     }
-    if (directLease_) VerifyStable();
+    if (directLease_) {
+      const bool atBoundary = (at == 0 || at + size == available_);
+      const uint64_t accumulated = directBytesSinceVerify_.fetch_add(size, std::memory_order_relaxed) + size;
+      const ULONGLONG now = GetTickCount64();
+      const ULONGLONG last = lastDirectVerifyTick_.load(std::memory_order_relaxed);
+      if (atBoundary || accumulated >= 4ULL * 1024ULL * 1024ULL ||
+          last == 0 || (now > last && (now - last) >= 250ULL)) {
+        VerifyStable();
+      }
+    }
     EiemLoadPerformance::Bytes(EiemLoadPerformance::NativeRead,size);
   }
   void VerifyStable() const {
@@ -395,6 +408,8 @@ public:
         now.ftLastWriteTime.dwLowDateTime == stamp_.ftLastWriteTime.dwLowDateTime &&
         (!hasSnapshotKey_ || !snapshotKey_[8] || QueryUsn(handle_) == snapshotKey_[8]),
         "native range source changed during inspection");
+    lastDirectVerifyTick_.store(GetTickCount64(), std::memory_order_relaxed);
+    directBytesSinceVerify_.store(0, std::memory_order_relaxed);
   }
 };
 

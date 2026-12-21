@@ -124,6 +124,9 @@ inline void* componentTransform = nullptr;
 inline void* componentGetComponent = nullptr;
 inline void* componentGetComponentInParent = nullptr;
 inline bool componentGetComponentInParentTwoArg = false;
+inline void* (*componentGoIcall)(void*) = nullptr;
+inline void* (*componentTransformIcall)(void*) = nullptr;
+inline void* (*goTransformIcall)(void*) = nullptr;
 
 // ---- 4. UnityEngine.Transform ----
 inline void* trGetParent = nullptr;
@@ -548,6 +551,12 @@ inline void ForEachRenderer(void* rootGo, Fn&& fn) {
   }
 }
 
+inline void* ComponentGo(void* comp) {
+  if (!Alive(comp)) return nullptr;
+  if (componentGoIcall) return componentGoIcall(comp);
+  return componentGo ? Call(componentGo, comp) : nullptr;
+}
+
 inline bool ActiveInHierarchy(void* go) {
   if (!Alive(go)) return false;
   if (goActiveInHierarchyIcall) return goActiveInHierarchyIcall(go) != 0;
@@ -692,12 +701,15 @@ inline void Bind(void** assemblies, size_t count) noexcept {
       goActiveSelfIcall         = ResolveIcall<decltype(goActiveSelfIcall)>("UnityEngine.GameObject::get_activeSelf()", "UnityEngine.GameObject::get_activeSelf");
       goActiveInHierarchyIcall  = ResolveIcall<decltype(goActiveInHierarchyIcall)>("UnityEngine.GameObject::get_activeInHierarchy()", "UnityEngine.GameObject::get_activeInHierarchy");
       goGetLayerIcall           = ResolveIcall<decltype(goGetLayerIcall)>("UnityEngine.GameObject::get_layer()", "UnityEngine.GameObject::get_layer");
+      goTransformIcall          = ResolveIcall<decltype(goTransformIcall)>("UnityEngine.GameObject::get_transform()", "UnityEngine.GameObject::get_transform");
     }
 
     // 3. UnityEngine.Component
     if (componentClass) {
       componentGo           = Exact(componentClass, "get_gameObject", {}, "UnityEngine.GameObject", false);
       componentTransform    = Exact(componentClass, "get_transform", {}, "UnityEngine.Transform", false);
+      componentGoIcall      = ResolveIcall<decltype(componentGoIcall)>("UnityEngine.Component::get_gameObject()", "UnityEngine.Component::get_gameObject");
+      componentTransformIcall = ResolveIcall<decltype(componentTransformIcall)>("UnityEngine.Component::get_transform()", "UnityEngine.Component::get_transform");
       componentGetComponent = Exact(componentClass, "GetComponent", {"System.Type"}, "UnityEngine.Component", false);
       componentGetComponentInParent = Exact(componentClass, "GetComponentInParent", {"System.Type", "System.Boolean"}, "UnityEngine.Component", false);
       componentGetComponentInParentTwoArg = (componentGetComponentInParent != nullptr);
@@ -1035,6 +1047,9 @@ inline void MarkDetachableHelperComponent(void* comp) noexcept {
 }
 inline bool IsDetachableHelperRoot(void* go) noexcept {
   return go && (detachableHelperRootsOverflow || detachableHelperRoots.count(go) != 0);
+}
+inline bool HasAnyDetachableHelperRoots() noexcept {
+  return detachableHelperRootsOverflow || !detachableHelperRoots.empty();
 }
 
 // Tracks raw root keys currently being pruned via ReleaseKind::DeadKeyPrune so

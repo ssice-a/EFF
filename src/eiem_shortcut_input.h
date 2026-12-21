@@ -105,6 +105,10 @@ struct VkFrame {
     const bool allowLatch=focused&&!panelBlocked&&!prevPanelBlocked;
     prevPanelBlocked=panelBlocked;
     for(size_t w=0;w<pressed.size();++w) {
+      if(latchedVkPress[w].load(std::memory_order_relaxed)==0) {
+        pressed[w]=0u;
+        continue;
+      }
       const uint32_t bits=latchedVkPress[w].exchange(0,std::memory_order_acq_rel);
       pressed[w]=allowLatch?bits:0u;
       if(allowLatch&&bits) {

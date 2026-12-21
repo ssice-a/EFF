@@ -12,14 +12,30 @@ std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
  }
  auto miss=[&]()->std::shared_ptr<const EiemDemandMeshProvenance::Prefab>{
   std::lock_guard<std::mutex> lock(manifest->provenanceMutex);
-  if(manifest->provenanceMisses.size()<2048)manifest->provenanceMisses.insert(path);
+  if(manifest->provenanceMisses.size()<32768)manifest->provenanceMisses.insert(path);
   return {};
  };
  if(manifest->observedMeshBundles.empty())return {};
  Bytes info;bool exact=false;if(!LookupTarget(manifest->object.Get(),{path,""},info,exact))return miss();
  uint64_t root=0,rootAsset=0;std::memcpy(&root,info.data()+api.bundleOffset,sizeof(root));
  std::memcpy(&rootAsset,info.data()+api.assetOffset,sizeof(rootAsset));if(!root)return {};
- auto shared=SharedFor(manifest);std::unique_lock<std::mutex> serial(shared->preparation);
+ auto shared=SharedFor(manifest);
+ bool precheckedComplete=false;
+ std::vector<uint64_t> precheckedDeps;
+ if(!manifest->observedMeshBundles.count(root)){
+  try{
+   if(shared->graph.Native(root,precheckedDeps)){
+    precheckedComplete=true;
+   }else{
+    precheckedDeps=NativeDependencies(manifest->object.Get(),root,nullptr,precheckedComplete,false);
+   }
+   if(precheckedComplete&&std::none_of(precheckedDeps.begin(),precheckedDeps.end(),
+       [&](uint64_t key){return manifest->observedMeshBundles.count(key)!=0;})){
+    return miss();
+   }
+  }catch(...){precheckedComplete=false;precheckedDeps.clear();}
+ }
+ std::unique_lock<std::mutex> serial(shared->preparation);
  {
   std::lock_guard<std::mutex> lock(manifest->provenanceMutex);
   auto prior=manifest->provenancePrefabs.find(path);if(prior!=manifest->provenancePrefabs.end()){performance.hit=true;return prior->second;}
@@ -33,7 +49,12 @@ std::shared_ptr<const EiemDemandMeshProvenance::Prefab> NativePrefabProof(
  };
  // Strict hit-only rule: never open unmatched prefab bundles on disk!
  // Always require root or its native manifest dependencies to intersect observedMeshBundles.
- queryDependencies();
+ if(precheckedComplete){
+  group.native.emplace(root,precheckedDeps);
+  group.keys=std::move(precheckedDeps);group.keys.push_back(root);
+ }else{
+  queryDependencies();
+ }
  if(std::none_of(group.keys.begin(),group.keys.end(),[&](uint64_t key){return manifest->observedMeshBundles.count(key)!=0;}))return miss();
  auto source=group.Open(root);
  auto renderers=EiemDemandMeshProvenance::ReadRendererMeshes(*source->reader,path,manifest->catalog->observedMeshTargets,rootAsset);
@@ -123,19 +144,26 @@ std::set<Identity> ProvenNativeMeshIdentities(void* mesh){
  }
  return result;
 }
-void ObserveNativeMeshSource(void* source,const std::string& requestedPath) noexcept {
+void ObserveNativeMeshSource(void* source,const std::string& requestedPath,uint64_t pathHash) noexcept {
  if(!source||!enabled||!RuntimeShapes::Main())return;
  auto installed=std::atomic_load(&installedGeneration);if(!installed||installed->observedMeshTargets.empty())return;
+ if(pathHash&&IsProvenanceMissHash(pathHash))return;
  auto path=FullResourceReload::NormalizeAssetPath(requestedPath);
- if(path.size()<7||path.compare(path.size()-7,7,".prefab"))return;
+ if(path.size()<7||path.compare(path.size()-7,7,".prefab")){
+  if(pathHash&&!path.empty())RecordProvenanceMissHash(pathHash);
+  return;
+ }
  try{
   if(!RuntimeShapes::Alive(source)||!FullResourceReload::Inherits(source,"UnityEngine","GameObject"))return;
   std::vector<Ref> objects;
   {std::lock_guard<std::mutex> lock(mutex);for(const auto& row:manifests)if(row.second->object.Get())objects.push_back(row.second->object);}
+  bool anyMatched=false,anyRetryable=false,anyChecked=false;
   for(const auto& object:objects){auto state=Current(object.Get());if(state->catalog!=installed)continue;
+   anyChecked=true;
    std::shared_ptr<const EiemDemandMeshProvenance::Prefab> proof;
    try{proof=NativePrefabProof(state,path);}
    catch(const EiemDemandDependencySource::IncompleteSources& error){
+    anyRetryable=true;
     // A selected structural source may become available on a later native
     // request. Do not turn a partial walk into a generation-long miss.
     Log("[EFFECT-NATIVE-MESH-PROOF-GAP] scope=%llu path=%s reason=%s nameFallback=0 originalResourcePreserved=1 retryNextRequest=1",
@@ -144,11 +172,13 @@ void ObserveNativeMeshSource(void* source,const std::string& requestedPath) noex
    catch(const std::exception& error){
     // A missing/unsupported native input must not repeat disk inspection on
     // every owner reconciliation. F10 installs a fresh manifest and retries.
-    {std::lock_guard<std::mutex> lock(state->provenanceMutex);if(state->provenanceMisses.size()<2048)state->provenanceMisses.insert(path);}
+    {std::lock_guard<std::mutex> lock(state->provenanceMutex);if(state->provenanceMisses.size()<32768)state->provenanceMisses.insert(path);}
     Log("[EFFECT-NATIVE-MESH-PROOF-GAP] scope=%llu path=%s reason=%s nameFallback=0 originalResourcePreserved=1 retryNextGeneration=1",(unsigned long long)state->serial,path.c_str(),error.what());continue;
    }
+   if(proof&&!proof->uses.empty())anyMatched=true;
    BindNativeMeshProof(state,source,proof);
   }
+  if(pathHash&&anyChecked&&!anyMatched&&!anyRetryable)RecordProvenanceMissHash(pathHash);
  }catch(const std::exception& error){Log("[EFFECT-NATIVE-MESH-PROOF-GAP] path=%s reason=%s nameFallback=0 originalResourcePreserved=1",path.c_str(),error.what());}
  catch(...){Log("[EFFECT-NATIVE-MESH-PROOF-GAP] path=%s reason=unknown nameFallback=0",path.c_str());}
 }

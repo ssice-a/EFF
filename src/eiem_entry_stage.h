@@ -31,6 +31,7 @@ void ClearDisplayForRoot(void* rootGo) noexcept;
 namespace RuntimeStory {
 void CollectLiveStoryAnimators(std::vector<void*>& out) noexcept;
 uint64_t ActorRevision() noexcept;
+bool TryCachedWorldPresent(bool& outPresent) noexcept;
 }
 namespace RuntimeCamera {
 bool IsLeasingCamera() noexcept;
@@ -305,7 +306,13 @@ struct LiveWorldNpc {
   std::string templateId;
   std::string bodyType;
   std::vector<uint64_t> npcMeshPathHashes;
+  uint64_t overlayCheckedGenSerial = ~uint64_t(0);
+  bool overlayCheckedModsHidden = false;
+  uint8_t overlayEmptySmrRetries = 0;
+  int overlayNextRetryFrame = 0;
 };
+bool npcHasPendingSmrRetries = false;
+int npcNextSmrRetryFrame = -1;
 std::map<void*, LiveWorldNpc> liveWorldNpcRoots;
 uint64_t worldNpcRevision = 0;
 
@@ -1391,26 +1398,53 @@ bool IsGameObjectActive(void* go) noexcept;
 void RefreshActorRegistry(bool force = false) noexcept;
 bool IsActorVisible(CachedSceneActor& actor) noexcept;
 
+// Cached lightweight UI model probes (decoupled from actorRegistry so HasActiveUIModel()
+// never populates actorRegistry and triggers 60Hz YieldToGame()/++spawnRevision storms).
+struct CachedUiModelProbe {
+  Ref root;
+  bool classified = false;
+  bool isCharacter = false;
+  bool skinsScanned = false;
+  uint64_t skinsOwnerRev = ~uint64_t(0);
+  uint64_t skinsCtrlRev = ~uint64_t(0);
+  int lastEmptySkinsFrame = -1000;
+  std::vector<CachedSkinEntry> skins;
+};
+std::unordered_map<void*, CachedUiModelProbe> uiModelProbeCache;
+uint64_t uiModelProbeOwnerRev = ~uint64_t(0);
+uint64_t uiModelProbeSceneRev = ~uint64_t(0);
+int lastHasAnyUiFrame = -1;
+uint64_t lastHasAnyUiOwnerRev = ~uint64_t(0);
+bool lastHasAnyUiResult = false;
+int lastHasActiveUiFrame = -1;
+uint64_t lastHasActiveUiOwnerRev = ~uint64_t(0);
+uint64_t lastHasActiveUiCtrlRev = ~uint64_t(0);
+bool lastHasActiveUiResult = false;
+
 // True when ANY UI preview model (Character, Weapon, Enemy, Item, etc.) is active,
 // so non-character UI screens that hide/swap Camera.main never false-trigger loading or map change.
 bool HasAnyActiveUIModel() noexcept {
-  if (!RuntimeShapes::managedAlive || FullResourceReload::liveUIModels.empty()) return false;
+  if (!RuntimeShapes::managedAlive || FullResourceReload::liveUIModels.empty()) {
+    lastHasAnyUiFrame = -1;
+    lastHasAnyUiResult = false;
+    return false;
+  }
+  const int curFrame = RuntimeShapes::lastFrame;
+  const uint64_t curOwnerRev = FullResourceReload::ownerRevision;
+  if (curFrame >= 0 && curFrame == lastHasAnyUiFrame && curOwnerRev == lastHasAnyUiOwnerRev)
+    return lastHasAnyUiResult;
+  bool result = false;
   for (const auto& [rootPtr, ui] : FullResourceReload::liveUIModels) {
     auto r = ui.root.Get();
-    if (Alive(r) && IsGameObjectActive(r)) return true;
+    if (Alive(r) && IsGameObjectActive(r)) { result = true; break; }
   }
-  return false;
+  lastHasAnyUiFrame = curFrame;
+  lastHasAnyUiOwnerRev = curOwnerRev;
+  lastHasAnyUiResult = result;
+  return result;
 }
 
-bool HasActiveUIModel() noexcept {
-  if (!RuntimeShapes::managedAlive || FullResourceReload::liveUIModels.empty()) return false;
-  RefreshActorRegistry();
-  for (void* rootPtr : uiActorRoots) {
-    auto it = actorRegistry.find(rootPtr);
-    if (it != actorRegistry.end() && IsActorVisible(it->second)) return true;
-  }
-  return false;
-}
+bool HasActiveUIModel() noexcept;
 bool HasActiveUIPlayback(const std::string& packageId) noexcept {
   if (packageId.empty() || slots.empty()) return false;
   for (const auto& [k, inst] : slots) {
@@ -2097,6 +2131,15 @@ std::vector<uint64_t> CollectNpcSubMeshPathHashes(void* meshSo) noexcept {
       !api.npcSlotListSizeField || !api.npcSubMeshPathHashField) {
     return out;
   }
+  struct CachedNpcMeshHashes {
+    Ref so;
+    std::vector<uint64_t> hashes;
+  };
+  static std::unordered_map<void*, CachedNpcMeshHashes> cache;
+  if (auto it = cache.find(meshSo); it != cache.end()) {
+    if (it->second.so.Get() == meshSo) return it->second.hashes;
+    cache.erase(it);
+  }
   try {
     auto slotList = Ref::Make(Call(api.npcMeshGetAllSlots, meshSo), false);
     if (!slotList.Get()) return out;
@@ -2123,6 +2166,14 @@ std::vector<uint64_t> CollectNpcSubMeshPathHashes(void* meshSo) noexcept {
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (cache.size() >= 2048) {
+      for (auto it = cache.begin(); it != cache.end();) {
+        if (!Alive(it->second.so.Get())) it = cache.erase(it);
+        else ++it;
+      }
+      if (cache.size() >= 2048) cache.clear();
+    }
+    cache.emplace(meshSo, CachedNpcMeshHashes{Ref::Make(meshSo, true), out});
   } catch (...) {
     out.clear();
   }
@@ -2504,23 +2555,23 @@ void WriteQuat(void* setter, void* target, const std::array<float, 4>& q) {
 }
 
 void YieldToGame() noexcept {
-  RuntimeStageGizmo::Release();
   auto& eng = RuntimeControls::stageEngine;
+  const bool hadSlotsOrAnimators = !liveOwnedAnimators.empty() || !slots.empty();
   const bool hadLiveState =
-      !liveOwnedAnimators.empty() || !slots.empty() || !actorRegistry.empty() ||
+      hadSlotsOrAnimators || !actorRegistry.empty() ||
       !actorsByShortCode.empty() || !uiActorRoots.empty() ||
       !stageAnchors.empty() || !stageEffectiveAnchors.empty() ||
       !followingStageAnchors.empty() || !slotChoicesRevision.empty() ||
-      eng.global.gizmoTarget.has_value() ||
-      sceneTransitionActive || wasInLoadingTransition || wasUiActive ||
-      lastMainCameraRef.handle != 0 || hasLastCameraPos || hasActiveSceneHandle;
+      eng.global.gizmoTarget.has_value();
   if (!hadLiveState) {
+    if (RuntimeStageGizmo::overlay.hwnd) RuntimeStageGizmo::Release();
     PumpPendingLeaseDisposals();
     return;
   }
+  RuntimeStageGizmo::Release();
   liveOwnedAnimators.clear();
   for (auto& [key, inst] : slots) inst.ReleaseAll();
-  PhysicsRuntime::ClearStageLocks();
+  if (hadSlotsOrAnimators) PhysicsRuntime::ClearStageLocks();
   slots.clear();
   clipTrackFlagsCache.clear();
   actorRegistry.clear();
@@ -2544,21 +2595,16 @@ void YieldToGame() noexcept {
   for (auto& [sid, s] : eng.sessions) {
     if (s.stage) { s.stage->waitingForLead = false; s.stage->pendingPlacement = false; }
   }
-  sceneTransitionActive = false;
-  wasInLoadingTransition = false;
-  wasUiActive = false;
-  lastMainCameraRef = {};
-  hasLastCameraPos = false;
-  lastCameraPosSampledFrame = -1000;
+  // Never clear always-on scene/camera transition monitor fields (sceneTransitionActive,
+  // wasInLoadingTransition, wasUiActive, lastActiveSceneHandle, hasActiveSceneHandle,
+  // lastMainCameraRef, hasLastCameraPos, preUiWorldCamRef, hasPreUiWorldCamPos,
+  // preUiSceneHandle, hasPreUiSceneHandle) here — UpdateSceneTransitionState() owns them
+  // exclusively; clearing them causes a 60Hz fight while BaseBlocked() (F11 / CG video).
   nullMainCamStreak = 0;
-  lastActiveSceneHandle = 0;
-  hasActiveSceneHandle = false;
-  preUiWorldCamRef = {};
-  hasPreUiWorldCamPos = false;
-  preUiSceneHandle = 0;
-  hasPreUiSceneHandle = false;
-  InvalidateActiveRootIndex();
-  ++spawnRevision;
+  if (hadSlotsOrAnimators) {
+    InvalidateActiveRootIndex();
+    ++spawnRevision;
+  }
   PumpPendingLeaseDisposals();
 }
 
@@ -2910,6 +2956,146 @@ void* ResolveLiveAnchorTransform(void* rootGo, void* animator) noexcept {
 } } // namespace Entry::RuntimeStage
 #include "eiem_entry_stage_registry.h"
 namespace Entry { namespace RuntimeStage {
+
+bool HasActiveUIModel() noexcept {
+  if (!RuntimeShapes::managedAlive || FullResourceReload::liveUIModels.empty()) {
+    if (!uiModelProbeCache.empty()) uiModelProbeCache.clear();
+    lastHasActiveUiFrame = -1;
+    lastHasActiveUiResult = false;
+    return false;
+  }
+  const int curFrame = RuntimeShapes::lastFrame;
+  const uint64_t curOwnerRev = FullResourceReload::ownerRevision;
+  const uint64_t curCtrlRev = RuntimeControls::revision;
+  const uint64_t curSceneRev = SceneTransitionRevision();
+  if (curFrame >= 0 && curFrame == lastHasActiveUiFrame &&
+      curOwnerRev == lastHasActiveUiOwnerRev && curCtrlRev == lastHasActiveUiCtrlRev)
+    return lastHasActiveUiResult;
+
+  if (uiModelProbeSceneRev != curSceneRev) {
+    uiModelProbeCache.clear();
+    uiModelProbeSceneRev = curSceneRev;
+    uiModelProbeOwnerRev = ~uint64_t(0);
+  }
+  if (uiModelProbeOwnerRev != curOwnerRev) {
+    for (auto it = uiModelProbeCache.begin(); it != uiModelProbeCache.end();) {
+      if (!FullResourceReload::liveUIModels.count(it->first) || it->second.root.Get() != it->first)
+        it = uiModelProbeCache.erase(it);
+      else
+        ++it;
+    }
+    uiModelProbeOwnerRev = curOwnerRev;
+  }
+
+  auto scanProbeSkins = [&](CachedUiModelProbe& p, void* rootGo) {
+    p.skins.clear();
+    p.skinsScanned = true;
+    p.skinsOwnerRev = curOwnerRev;
+    p.skinsCtrlRev = RuntimeControls::revision;
+    p.lastEmptySkinsFrame = curFrame;
+    if (!Alive(rootGo) || !FullResourceReload::api.components || !RuntimeGameBones::api.skinType.Get()) return;
+    try {
+      unsigned char includeInactive = 1;
+      void* args[] = {RuntimeGameBones::api.skinType.Get(), &includeInactive};
+      auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, args), false);
+      for (auto r : FullResourceReload::ReferenceArray(arr.Get())) {
+        if (!Alive(r)) continue;
+        auto bound = RuntimeShapes::bound.find(r);
+        if (bound != RuntimeShapes::bound.end() && bound->second.animationCompanion) continue;
+        void* rgo = nullptr;
+        if (FullResourceReload::api.componentGo) {
+          try { rgo = Call(FullResourceReload::api.componentGo, r); } catch (...) {}
+        }
+        p.skins.push_back({Ref::Make(r, true), Alive(rgo) ? Ref::Make(rgo, true) : Ref{}});
+      }
+    } catch (...) {}
+  };
+
+  bool active = false;
+  for (const auto& [rootPtr, ui] : FullResourceReload::liveUIModels) {
+    auto r = ui.root.Get();
+    if (!Alive(r) || !IsGameObjectActive(r)) continue;
+    // Fast passive reuse when Stage actorRegistry already tracks this UI root.
+    if (auto aIt = actorRegistry.find(rootPtr); aIt != actorRegistry.end()) {
+      if (IsActorVisible(aIt->second)) { active = true; break; }
+      continue;
+    }
+    auto& probe = uiModelProbeCache[rootPtr];
+    if (probe.root.Get() != r) {
+      probe = {};
+      probe.root = Ref::Make(r, true);
+    }
+    if (!probe.classified || (!probe.isCharacter && probe.skinsOwnerRev != curOwnerRev)) {
+      std::string stem, shortCode, tag;
+      bool isChar = ExtractCharacterTokenFromText(ui.path, stem, shortCode) ||
+                    ExtractCharacterFromGameObject(r, nullptr, stem, shortCode, tag, true);
+      if (!isChar) {
+        if (!probe.skinsScanned || probe.skinsOwnerRev != curOwnerRev ||
+            (probe.skins.empty() && curFrame - probe.lastEmptySkinsFrame >= 15)) {
+          scanProbeSkins(probe, r);
+        }
+        for (const auto& sk : probe.skins) {
+          void* ren = sk.renderer.Get();
+          void* rgo = sk.go.Get();
+          if (Alive(rgo) && RuntimeShapes::api.name) {
+            try {
+              if (ExtractCharacterTokenFromText(String(Call(RuntimeShapes::api.name, rgo)), stem, shortCode)) {
+                isChar = true;
+                break;
+              }
+            } catch (...) {}
+          }
+          if (Alive(ren) && RuntimeShapes::api.name) {
+            try {
+              void* mesh = RuntimeShapes::SourceMesh(ren);
+              if (Alive(mesh) &&
+                  ExtractCharacterTokenFromText(String(Call(RuntimeShapes::api.name, mesh)), stem, shortCode)) {
+                isChar = true;
+                break;
+              }
+            } catch (...) {}
+          }
+        }
+      }
+      if (isChar) {
+        probe.isCharacter = true;
+        probe.classified = true;
+      } else if (!probe.skins.empty()) {
+        probe.isCharacter = false;
+        probe.classified = true;
+      }
+    }
+    if (!probe.isCharacter) continue;
+    if (!probe.skinsScanned) scanProbeSkins(probe, r);
+    auto checkVisible = [&]() -> std::pair<bool, bool> {
+      bool anyAlive = false;
+      for (const auto& sk : probe.skins) {
+        void* ren = sk.renderer.Get();
+        if (!Alive(ren)) continue;
+        anyAlive = true;
+        void* rgo = sk.go.Get();
+        if (rgo && !IsGameObjectActive(rgo)) continue;
+        if (RuntimeShapes::ActualEnabled(ren)) return {true, true};
+      }
+      return {false, anyAlive};
+    };
+    auto [vis, anyAlive] = checkVisible();
+    if (!vis && (probe.skinsOwnerRev != curOwnerRev || probe.skinsCtrlRev != curCtrlRev ||
+                 (!anyAlive && !probe.skins.empty()) ||
+                 (probe.skins.empty() && curFrame - probe.lastEmptySkinsFrame >= 15))) {
+      scanProbeSkins(probe, r);
+      vis = checkVisible().first;
+    }
+    if (vis) { active = true; break; }
+  }
+
+  lastHasActiveUiFrame = curFrame;
+  lastHasActiveUiOwnerRev = curOwnerRev;
+  lastHasActiveUiCtrlRev = curCtrlRev;
+  lastHasActiveUiResult = active;
+  return active;
+}
+
 } } // namespace Entry::RuntimeStage
 #include "eiem_entry_stage_spawn.h"
 namespace Entry { namespace RuntimeStage {
@@ -2927,13 +3113,21 @@ bool UpdateSceneTransitionState() noexcept {
   seenNativeSceneEventRev = curNativeSceneRev;
   const bool nativeLoading = RuntimeControls::nativeSceneLoading;
 
-  const bool anyUiActiveNow = HasAnyActiveUIModel();
   auto& eng = RuntimeControls::stageEngine;
   const bool hadActiveStageState = !slots.empty() || !stageAnchors.empty() ||
                                    !stageEffectiveAnchors.empty() || eng.HasAnyStageSessions();
-  void* curWorld = nullptr;
+  const bool anyUiActiveNow = hadActiveStageState ? HasAnyActiveUIModel() : false;
+  bool worldPresent = true;
   if (FullResourceReload::api.world.field) {
-    try { curWorld = FullResourceReload::ReadManager(FullResourceReload::api.world); } catch (...) {}
+    bool cachedPresent = true;
+    if (!nativeLoading && !nativeSceneEventTriggered && !sceneTransitionActive &&
+        RuntimeStory::TryCachedWorldPresent(cachedPresent)) {
+      worldPresent = cachedPresent;
+    } else {
+      void* curWorld = nullptr;
+      try { curWorld = FullResourceReload::ReadManager(FullResourceReload::api.world); } catch (...) {}
+      worldPresent = (curWorld != nullptr);
+    }
   }
   int32_t curSceneHandle = 0;
   bool hasCurScene = false;
@@ -2947,7 +3141,7 @@ bool UpdateSceneTransitionState() noexcept {
   // Never infer loading from a momentarily null Camera.main during ultimate/skill camera cut-ins!
   nullMainCamStreak = 0;
   const bool loadingNow = nativeLoading ||
-                          (FullResourceReload::api.world.field && !curWorld);
+                          (FullResourceReload::api.world.field && !worldPresent);
   if (loadingNow) {
     if (!sceneTransitionActive) {
       ++sceneTransitionRevision;
@@ -4095,15 +4289,22 @@ bool InspectAndRecordNpcAvatar(void* avatarObj, void* crowdComp, bool runModOver
   // load time by DemandNativeAssembly and never need runtime overlay.
   bool isPostModelNpc = (tplType == 2);
   if (api.npcShouldCreateByPostModel) {
-    try {
-      int32_t tv = int32_t(tplType);
-      void* pmArgs[] = {&tv};
-      isPostModelNpc = (Scalar<unsigned char>(api.npcShouldCreateByPostModel, nullptr, pmArgs) != 0);
-    } catch (...) {}
+    static std::unordered_map<int, bool> postModelTypeCache;
+    if (auto it = postModelTypeCache.find(tplType); it != postModelTypeCache.end()) {
+      isPostModelNpc = it->second;
+    } else {
+      try {
+        int32_t tv = int32_t(tplType);
+        void* pmArgs[] = {&tv};
+        isPostModelNpc = (Scalar<unsigned char>(api.npcShouldCreateByPostModel, nullptr, pmArgs) != 0);
+        if (postModelTypeCache.size() < 64) postModelTypeCache.emplace(tplType, isPostModelNpc);
+      } catch (...) {}
+    }
   }
   if (!stem.empty() && shortCode.empty()) shortCode = StripNpcPrefix(stem);
+  const bool anyActiveTargets = DemandLoadingProbe::HasActiveTargets();
   std::vector<uint64_t> npcMeshPathHashes;
-  if (!isPostModelNpc && api.npcAvatarMeshConfigField) {
+  if (!isPostModelNpc && api.npcAvatarMeshConfigField && (!stem.empty() || anyActiveTargets)) {
     void* meshSo = ReadFieldPtr(avatarObj, api.npcAvatarMeshConfigField);
     if (Alive(meshSo)) npcMeshPathHashes = CollectNpcSubMeshPathHashes(meshSo);
   }
@@ -4131,25 +4332,27 @@ bool InspectAndRecordNpcAvatar(void* avatarObj, void* crowdComp, bool runModOver
                           curIt->second.animator.Get() != bodyAnim ||
                           curIt->second.npcAvatar.Get() != avatarObj ||
                           curIt->second.npcCrowd.Get() != crowdComp);
-    LiveWorldNpc rec;
-    rec.root = Ref::Make(rootGo, true);
-    rec.animator = Alive(bodyAnim) ? Ref::Make(bodyAnim, true) : Ref{};
-    rec.npcAvatar = Ref::Make(avatarObj, true);
-    rec.npcCrowd = crowdComp ? Ref::Make(crowdComp, true) : Ref{};
-    rec.stem = stem;
-    rec.shortCode = shortCode;
-    rec.templateId = templateId;
-    rec.bodyType = bt;
-    rec.npcMeshPathHashes = npcMeshPathHashes;
-    liveWorldNpcRoots[rootGo] = std::move(rec);
-    if (changed) ++worldNpcRevision;
+    if (changed) {
+      LiveWorldNpc rec;
+      rec.root = Ref::Make(rootGo, true);
+      rec.animator = Alive(bodyAnim) ? Ref::Make(bodyAnim, true) : Ref{};
+      rec.npcAvatar = Ref::Make(avatarObj, true);
+      rec.npcCrowd = crowdComp ? Ref::Make(crowdComp, true) : Ref{};
+      rec.stem = stem;
+      rec.shortCode = shortCode;
+      rec.templateId = templateId;
+      rec.bodyType = bt;
+      rec.npcMeshPathHashes = npcMeshPathHashes;
+      liveWorldNpcRoots[rootGo] = std::move(rec);
+      ++worldNpcRevision;
+    }
     recorded = true;
   }
 
   // Strictly logical-path-matched overlay for CreateNpcComponent NPCs (Common/VIP).
   // Hits ONLY when a Format-3 Mod target's exact logical resource path matches one of the
   // SubMeshInfo.meshPathHash entries directly loaded by this NPC's NPCAvatarMeshAssetsSO.
-  if (runModOverlay && !isPostModelNpc && !npcMeshPathHashes.empty()) {
+  if (runModOverlay && anyActiveTargets && !isPostModelNpc && !npcMeshPathHashes.empty()) {
     ObserveNpcForModOverlay(rootGo, stem, false, npcMeshPathHashes);
   }
   return recorded;

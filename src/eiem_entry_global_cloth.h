@@ -104,20 +104,24 @@ struct PreviewBoneEntry {
 std::vector<PreviewBoneEntry> previewRotationBones;
 std::vector<PreviewBoneEntry> magicaGuardedBones;
 struct TrackedAuthoredCloth {
-  Ref component,animator,root;
+  Ref component,compGo,animator,root;
   OwnerKind ownerKind=OwnerKind::World;
   bool preview=false;
   unsigned waitFrames=0;
   unsigned notRunningFrames=0;
   uint8_t rebuildAttempts=0;
   int retryAfterFrame=-1;
+  int nextActiveCheckFrame=-1;
   bool initialized=false;
   bool rebuilt=false;
+  bool verified=false;
+  bool wasActive=false;
 };
 std::map<void*,TrackedAuthoredCloth> trackedAuthoredCloths;
 uint64_t seenAuthoredOwnerRev=~uint64_t(0),seenAuthoredCloneRev=~uint64_t(0);
 uint64_t seenAuthoredTimelineRev=~uint64_t(0),seenAuthoredStageRev=~uint64_t(0);
 uint64_t seenAuthoredControlsRev=~uint64_t(0),seenAuthoredSceneRev=~uint64_t(0);
+uint64_t seenAuthoredNpcOverlayRev=~uint64_t(0);
 uint64_t controls=~uint64_t(0),values=~uint64_t(0);
 uint64_t owners=~uint64_t(0),clones=~uint64_t(0),companionVisibility=~uint64_t(0);
 uint64_t timelineRevision=0,seenTimelineRevision=~uint64_t(0),seenStageSpawnRevision=~uint64_t(0);
@@ -1444,24 +1448,39 @@ void Reconcile(bool lifecycleChanged,bool overlayChanged=false) {
   for(const auto& [key,clone]:Models::liveMaterialClones)
     if(!isExcludedClonePath(clone.path))add(clone.root,clone.path,OwnerKind::Standalone);
   for(const auto& [key,model]:Models::liveHelperModels){
+    if(model.classified&&!model.IsClothOrPoseCandidate())continue;
     auto hlp=model.helper.Get();
     auto hRoot=model.root.Get();
     if(!Alive(hlp)||!Alive(hRoot))continue;
-    if(!RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hlp))continue;
-    if(RuntimeShapes::api.name){
-      try {
-        const auto rootName=String(Call(RuntimeShapes::api.name,hRoot));
-        if(isExcludedClonePath(rootName))continue;
-      }catch(...){}
+    if(!model.classified){
+      if(PrefabOwnerRegistry::classifyHelperFn&&
+         PrefabOwnerRegistry::classifyHelperFn(hlp,model.cachedRenderType,model.cachedEntityType)){
+        model.classified=true;
+        if(!model.IsClothOrPoseCandidate())continue;
+      }else if(!RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hlp)){
+        continue;
+      }
     }
-    bool insidePartOrUi=false;
-    for(const auto& [pk,part]:Models::liveParts)
-      if(part.root.Get()&&Models::RootContains(part.root.Get(),hRoot)){insidePartOrUi=true;break;}
-    if(!insidePartOrUi){
-      for(const auto& [uk,ui]:Models::liveUIModels)
-        if(ui.root.Get()&&Models::RootContains(ui.root.Get(),hRoot)){insidePartOrUi=true;break;}
+    auto existingRoot=roots.find(hRoot);
+    if(existingRoot==roots.end()){
+      if(RuntimeShapes::api.name){
+        try {
+          const auto rootName=String(Call(RuntimeShapes::api.name,hRoot));
+          if(isExcludedClonePath(rootName))continue;
+        }catch(...){}
+      }
     }
-    if(!insidePartOrUi)add(model.root,{},OwnerKind::Helper,model.helper);
+    if(existingRoot==roots.end()||existingRoot->second.source.kind==OwnerKind::Helper){
+      bool insidePartOrUi=false;
+      for(const auto& [pk,part]:Models::liveParts)
+        if(part.root.Get()&&Models::RootContains(part.root.Get(),hRoot)){insidePartOrUi=true;break;}
+      if(!insidePartOrUi){
+        for(const auto& [uk,ui]:Models::liveUIModels)
+          if(ui.root.Get()&&Models::RootContains(ui.root.Get(),hRoot)){insidePartOrUi=true;break;}
+      }
+      if(insidePartOrUi)continue;
+    }
+    add(model.root,{},OwnerKind::Helper,model.helper);
   }
   for(auto it=performance.begin();it!=performance.end();){
     auto& source=it->second;
@@ -1873,14 +1892,15 @@ bool Update(Binding& binding,const Profile* profile,int& buildsRemaining) {
         profile->rule->id.c_str(),component,team,Models::Id(animator),binding.boneKeys.size(),
         int(binding.registeredInCharAnim),binding.downstreamCloths.size());
   }else if(!binding.downstreamCloths.empty()&&--binding.downstreamCheckCountdown<=0){
-    binding.downstreamCheckCountdown=15;
     SyncDownstreamFixedRoots(binding);
+    binding.downstreamCheckCountdown=
+        (binding.strippedDownstreamTeams.size()>=binding.downstreamCloths.size())?120:15;
   }
   const bool settingsChanged=!(binding.settings==settings);
   const bool blendChanged=binding.blend!=profile->blend;
   if(settingsChanged||blendChanged){
     Require(Alive(component),"native cloth component retired");
-    if(!Scalar<unsigned char>(RuntimeShapes::api.activeInHierarchy,binding.host.Get()))return true;
+    if(!RuntimeShapes::ActiveInHierarchy(binding.host.Get()))return true;
     if(settingsChanged){
       const auto data=Ref::Make(Call(GameAnimationCloth::api.data,component),false);
       Require(data.Get(),"native cloth configuration retired");
@@ -2096,20 +2116,23 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
     if(!trackedAuthoredCloths.empty()){
       trackedAuthoredCloths.clear();
       seenAuthoredOwnerRev=seenAuthoredCloneRev=seenAuthoredTimelineRev=
-          seenAuthoredStageRev=seenAuthoredControlsRev=seenAuthoredSceneRev=~uint64_t(0);
+          seenAuthoredStageRev=seenAuthoredControlsRev=seenAuthoredSceneRev=seenAuthoredNpcOverlayRev=~uint64_t(0);
     }
     return;
   }
-  if(RuntimeControls::nativeSceneLoading)return;
+  if(RuntimeControls::nativeSceneLoading||RuntimeStage::IsInLoadingOrTransition())return;
   try {
     const uint64_t stageRev=RuntimeStage::spawnRevision;
     const uint64_t sceneRev=RuntimeStage::SceneTransitionRevision();
+    const uint64_t npcOvRev=RuntimeStage::NpcOverlayRevision();
+    const bool sceneChanged=seenAuthoredSceneRev!=sceneRev;
     const bool revChanged=seenAuthoredOwnerRev!=Models::ownerRevision||
         seenAuthoredCloneRev!=Models::materialCloneRevision||
         seenAuthoredTimelineRev!=timelineRevision||
         seenAuthoredStageRev!=stageRev||
         seenAuthoredControlsRev!=RuntimeControls::revision||
-        seenAuthoredSceneRev!=sceneRev;
+        sceneChanged||
+        seenAuthoredNpcOverlayRev!=npcOvRev;
     if(revChanged&&Models::api.goTransform){
       seenAuthoredOwnerRev=Models::ownerRevision;
       seenAuthoredCloneRev=Models::materialCloneRevision;
@@ -2117,6 +2140,7 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
       seenAuthoredStageRev=stageRev;
       seenAuthoredControlsRev=RuntimeControls::revision;
       seenAuthoredSceneRev=sceneRev;
+      seenAuthoredNpcOverlayRev=npcOvRev;
       std::set<void*> seen;
       std::set<void*> scannedRoots;
       auto scanRoot=[&](const Ref& rootRef,const Ref& ownerRef,const std::string& path,OwnerKind kind){
@@ -2138,18 +2162,37 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           seen.insert(comp);
           auto it=trackedAuthoredCloths.find(comp);
           if(it==trackedAuthoredCloths.end()||it->second.component.Get()!=comp){
+            Ref compGoRef;
+            if(Models::api.componentGo){
+              try {
+                if(void* cgo=Call(Models::api.componentGo,comp);Alive(cgo))compGoRef=Ref::Make(cgo,true);
+              }catch(...){}
+            }
             trackedAuthoredCloths.insert_or_assign(
-                comp,TrackedAuthoredCloth{Ref::Make(comp,true),anim?Ref::Make(anim,true):Ref{},rootRef,
-                                          kind,isPreview,0,0,0,-1,false,false});
+                comp,TrackedAuthoredCloth{Ref::Make(comp,true),std::move(compGoRef),
+                                          anim?Ref::Make(anim,true):Ref{},rootRef,
+                                          kind,isPreview,0,0,0,-1,-1,false,false,false,false});
           }else{
             if(anim)it->second.animator=Ref::Make(anim,true);
             it->second.root=rootRef;
+            if(!Alive(it->second.compGo.Get())&&Models::api.componentGo){
+              try {
+                if(void* cgo=Call(Models::api.componentGo,comp);Alive(cgo))it->second.compGo=Ref::Make(cgo,true);
+              }catch(...){}
+            }
             if(it->second.ownerKind!=kind||it->second.preview!=isPreview){
               it->second.ownerKind=kind;
               it->second.preview=isPreview;
               it->second.rebuilt=false;
+              it->second.verified=false;
               it->second.rebuildAttempts=0;
               it->second.retryAfterFrame=-1;
+              it->second.nextActiveCheckFrame=-1;
+            }else if(sceneChanged){
+              it->second.verified=false;
+              it->second.waitFrames=0;
+              it->second.notRunningFrames=0;
+              it->second.nextActiveCheckFrame=-1;
             }
           }
         }
@@ -2180,8 +2223,19 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
       for(const auto& [k,clone]:Models::liveMaterialClones)
         if(clone.root.Get())scanRoot(clone.root,{},clone.path,OwnerKind::Standalone);
       for(const auto& [k,hlp]:Models::liveHelperModels){
-        if(hlp.helper.Get()&&hlp.root.Get()&&RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hlp.helper.Get()))
-          scanRoot(hlp.root,hlp.helper,{},OwnerKind::Helper);
+        if(hlp.classified&&!hlp.IsClothOrPoseCandidate())continue;
+        void* hPtr=hlp.helper.Get();
+        if(!hPtr||!hlp.root.Get())continue;
+        if(!hlp.classified){
+          if(PrefabOwnerRegistry::classifyHelperFn&&
+             PrefabOwnerRegistry::classifyHelperFn(hPtr,hlp.cachedRenderType,hlp.cachedEntityType)){
+            hlp.classified=true;
+            if(!hlp.IsClothOrPoseCandidate())continue;
+          }else if(!RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hPtr)){
+            continue;
+          }
+        }
+        scanRoot(hlp.root,hlp.helper,{},OwnerKind::Helper);
       }
       for(auto it=trackedAuthoredCloths.begin();it!=trackedAuthoredCloths.end();){
         void* comp=it->second.component.Get();
@@ -2195,8 +2249,59 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
       void* comp=it->second.component.Get();
       if(!Alive(comp)){it=trackedAuthoredCloths.erase(it);continue;}
       auto& entry=it->second;
-      void* compGo=Models::api.componentGo?Call(Models::api.componentGo,comp):nullptr;
-      if(!Alive(compGo)||!RuntimeShapes::ActiveInHierarchy(compGo)){++it;continue;}
+      const bool settled=entry.initialized&&(entry.rebuilt||entry.verified||entry.rebuildAttempts>=3);
+      if(settled&&entry.wasActive&&curFrame<entry.nextActiveCheckFrame){++it;continue;}
+      void* compGo=entry.compGo.Get();
+      if(!Alive(compGo)&&Models::api.componentGo){
+        try {
+          compGo=Call(Models::api.componentGo,comp);
+          if(Alive(compGo))entry.compGo=Ref::Make(compGo,true);
+        }catch(...){}
+      }
+      const bool isActive=Alive(compGo)&&RuntimeShapes::ActiveInHierarchy(compGo);
+      if(!isActive){
+        entry.wasActive=false;
+        if(settled)entry.nextActiveCheckFrame=curFrame+15;
+        ++it;
+        continue;
+      }
+      if(settled){
+        if(!entry.wasActive){
+          // Pooled character/UI model just reactivated — re-verify once without forcing rebuild.
+          entry.wasActive=true;
+          entry.verified=false;
+          entry.waitFrames=0;
+          entry.notRunningFrames=0;
+          entry.nextActiveCheckFrame=curFrame+15;
+          if(entry.rebuilt||entry.rebuildAttempts>=3){++it;continue;}
+        }else{
+          // Periodic 15-frame (4Hz) health check on active verified cloth: catches short <15f
+          // deactivation/reactivation toggles or combat LOD stops without per-frame invoke churn.
+          if(entry.verified&&!entry.rebuilt&&entry.rebuildAttempts<3&&
+             GameAnimationCloth::api.process&&GameAnimationCloth::api.running){
+            bool stillRunning=true;
+            try {
+              auto proc=Ref::Make(Call(GameAnimationCloth::api.process,comp),false);
+              stillRunning=proc.Get()&&Scalar<unsigned char>(GameAnimationCloth::api.running,proc.Get())!=0;
+            }catch(...){}
+            if(!stillRunning){
+              entry.verified=false;
+              entry.waitFrames=0;
+              entry.notRunningFrames=1;
+              entry.nextActiveCheckFrame=-1;
+            }else{
+              entry.nextActiveCheckFrame=curFrame+15;
+              ++it;
+              continue;
+            }
+          }else{
+            entry.nextActiveCheckFrame=curFrame+15;
+            ++it;
+            continue;
+          }
+        }
+      }
+      entry.wasActive=true;
       if(!entry.initialized&&GameAnimationCloth::api.process&&GameAnimationCloth::api.running){
         try {
           auto proc=Ref::Make(Call(GameAnimationCloth::api.process,comp),false);
@@ -2206,7 +2311,7 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           }
         }catch(...){}
       }
-      if(!entry.rebuilt&&entry.rebuildAttempts<3&&curFrame>=entry.retryAfterFrame&&
+      if(!entry.rebuilt&&!entry.verified&&entry.rebuildAttempts<3&&curFrame>=entry.retryAfterFrame&&
          GameAnimationCloth::api.process&&GameAnimationCloth::api.running){
         void* anim=entry.animator.Get();
         auto proc=Ref::Make(Call(GameAnimationCloth::api.process,comp),false);
@@ -2224,6 +2329,7 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           if(rawMode<0)rawMode=effMode;
         }catch(...){}
         bool needRebuild=false;
+        bool healthyNow=false;
         int32_t targetMode=entry.preview?api.modeUnscaled:0;
         const char* reason="";
         if(!running){
@@ -2237,34 +2343,47 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
             if(rawMode!=api.modeUnscaled||effMode!=api.modeUnscaled){
               needRebuild=true;
               reason="preview-to-unscaled";
+            }else{
+              healthyNow=true;
             }
           }else if(rawMode==10&&
                    (entry.ownerKind==OwnerKind::Timeline||entry.ownerKind==OwnerKind::Performance||
                     (Alive(anim)&&RuntimeStage::IsAnimatorSpawned(anim)))){
             needRebuild=true;
             reason="independent-owner-linkage";
+          }else if(rawMode!=10){
+            healthyNow=true;
           }
-          if(!needRebuild&&rawMode==10&&api.team&&api.teamManager&&api.teamAnimators&&api.tryGetTeamAnimator){
-            try {
-              const int32_t team=Scalar<int32_t>(api.team,proc.Get());
-              if(team>0){
-                auto mgr=Ref::Make(Call(api.teamManager),false);
-                void* reg=nullptr;
-                if(mgr.Get())il2cpp_field_get_value(mgr.Get(),api.teamAnimators,&reg);
-                void* regAnim=nullptr;
-                void* lookup[]={const_cast<int32_t*>(&team),&regAnim};
-                const bool registered=reg&&Scalar<unsigned char>(api.tryGetTeamAnimator,reg,lookup)&&Alive(regAnim);
-                const unsigned limit=(entry.ownerKind==OwnerKind::World)?45u:12u;
-                if(!registered||(Alive(anim)&&regAnim!=anim)){
-                  if(++entry.waitFrames>=limit){
-                    needRebuild=true;
-                    reason="unregistered-animator";
+          if(!needRebuild&&rawMode==10){
+            if(api.team&&api.teamManager&&api.teamAnimators&&api.tryGetTeamAnimator){
+              try {
+                const int32_t team=Scalar<int32_t>(api.team,proc.Get());
+                if(team>0){
+                  auto mgr=Ref::Make(Call(api.teamManager),false);
+                  void* reg=nullptr;
+                  if(mgr.Get())il2cpp_field_get_value(mgr.Get(),api.teamAnimators,&reg);
+                  void* regAnim=nullptr;
+                  void* lookup[]={const_cast<int32_t*>(&team),&regAnim};
+                  const bool registered=reg&&Scalar<unsigned char>(api.tryGetTeamAnimator,reg,lookup)&&Alive(regAnim);
+                  const unsigned limit=(entry.ownerKind==OwnerKind::World)?45u:12u;
+                  if(!registered||(Alive(anim)&&regAnim!=anim)){
+                    if(++entry.waitFrames>=limit){
+                      needRebuild=true;
+                      reason="unregistered-animator";
+                    }
+                  }else{
+                    entry.waitFrames=0;
+                    healthyNow=true;
                   }
                 }else{
-                  entry.waitFrames=0;
+                  // team <= 0 under rawMode==10: do not prematurely mark verified; back off 15f
+                  // so late registration can complete cleanly without 60Hz churn.
+                  entry.retryAfterFrame=curFrame+15;
                 }
-              }
-            }catch(...){}
+              }catch(...){}
+            }else{
+              healthyNow=true;
+            }
           }
         }
         if(needRebuild){
@@ -2273,19 +2392,20 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
           entry.initialized=true;
           if(ok){
             entry.rebuilt=true;
+            entry.verified=true;
             entry.notRunningFrames=0;
+            entry.nextActiveCheckFrame=curFrame+15;
           }else{
             ++entry.rebuildAttempts;
             entry.retryAfterFrame=curFrame+30;
           }
           Log("[AUTHORED-CLOTH-FALLBACK] component=%p kind=%d reason=%s rawMode=%d effMode=%d->%d ok=%d attempt=%u",
               comp,int(entry.ownerKind),reason,rawMode,effMode,targetMode,int(ok),unsigned(entry.rebuildAttempts));
+        }else if(healthyNow&&entry.initialized){
+          entry.verified=true;
+          entry.nextActiveCheckFrame=curFrame+15;
         }
       }
-      // Do NOT call StripFixedRootWriteFlags on standalone type=physics authored chains:
-      // their FIXED root bone is often a weighted custom bone with rootRotation>0 whose
-      // Flag_WorldRotWrite|Flag_Restore bits must stay intact. Downstream authored chains
-      // rooted under a GlobalCloth breast bone are stripped selectively by SyncDownstreamFixedRoots.
       ++it;
     }
   }catch(...){}
@@ -2504,10 +2624,9 @@ void RunMagicaWithPreviewGuard(void* manager,void* info,void (*update)(void*,voi
   };
   static thread_local std::vector<Saved> saved;
   saved.clear();
-  // Ensure BeyondDynamicBone's async job has finished writing solved poses before snapshotting;
-  // otherwise multi-link or non-preview chains whose UpdateNative did not call CompleteMasterJob()
-  // would snapshot a stale pre-job pose and overwrite the solved pose after Magica runs.
-  CompleteMasterJob();
+  // Ensure BeyondDynamicBone's async job has finished writing solved poses lazily only when
+  // at least one guarded host is actually active on this frame.
+  bool completedMasterJob=false;
   try {
     for(const auto& entry:magicaGuardedBones){
       void* bone=entry.bone;
@@ -2515,6 +2634,10 @@ void RunMagicaWithPreviewGuard(void* manager,void* info,void (*update)(void*,voi
       if(!bindingPtr||!bindingPtr->hasMagicaDownstream||!CorrectsPreviewRotation(*bindingPtr))continue;
       const auto host=bindingPtr->host.Get();
       if(!Alive(bone)||!Alive(host)||!RuntimeShapes::ActiveInHierarchy(host))continue;
+      if(!completedMasterJob){
+        CompleteMasterJob();
+        completedMasterJob=true;
+      }
       saved.push_back({bone,RuntimeGameBones::ReadPose(bone)});
     }
   }catch(...){ saved.clear(); }

@@ -49,7 +49,9 @@ struct Api {
   void *streamClass = nullptr, *streamCtor = nullptr;
   void *nativeStreamClass = nullptr, *nativeStreamCtor = nullptr;
   using StreamFn = void* (*)(void*, uint32_t, uint32_t);
+  using DoneFn = unsigned char (*)(void*);
   StreamFn streamIcall = nullptr, streamAsyncIcall = nullptr;
+  DoneFn doneIcall = nullptr;
 };
 #define EIEM_NATIVE_BUNDLE_API_DEFINED 1
 extern Api api;
@@ -211,7 +213,7 @@ void Dispose(Lease& lease);
 const RuntimeControls::Spec* PrimaryRendererPart(void* owner, void* mesh, const std::string& meshName,
                                                  uint64_t* materialScope = nullptr, void** outgoingRenderer = nullptr,
                                                  bool* isLazyMaterial = nullptr);
-void HelperReady(void* helper);
+void HelperReady(void* helper, bool hasModRenderers = false);
 void ForgetHelperModels(void* root);
 void ObservePrefabSource(void* source, const std::string& path = {}) noexcept;
 void Install(void** assemblies, size_t count);
@@ -254,6 +256,9 @@ void PruneRefreshedPrefabCachePaths(uint64_t currentGeneration,
 void PruneDeadVersionedProxies() noexcept;
 void PruneDeadState() noexcept;
 bool HasObservedMeshTargets() noexcept;
+bool IsProvenanceMissHash(uint64_t pathHash) noexcept;
+bool HasActiveTargets() noexcept;
+void FlushDeferredCaches(bool force = false) noexcept;
 bool MayBeTrackedClearKey(uint64_t hash) noexcept;
 void RecordObservedPrefab(uint64_t pathHash, uint64_t bundle, const std::string& path) noexcept;
 bool ResolveTargetsForLogicalPathHashes(const std::vector<uint64_t>& pathHashes,
@@ -298,6 +303,7 @@ void CommitResourceGeneration(const std::shared_ptr<const DemandLoadingProbe::In
 void OwnerReleasing(void* root) noexcept;
 void ModelReady(void* root);
 void QueueOwnerReady(void* root);
+bool NeedsAllHelpers() noexcept;
 void Frame();
 void CollectEffectBones(void* animatorRoot, std::vector<void*>& out) noexcept;
 void SyncDisplayParents() noexcept;

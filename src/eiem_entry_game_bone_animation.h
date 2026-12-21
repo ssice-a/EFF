@@ -3399,7 +3399,10 @@ void UpdateMagicaCloth(void* self,void* info) {
   if(magicaProjection)return originalMagicaCloth(self,info);
   ReportNativeUiCloth();
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
-     RuntimeBones::poseBones.empty()&&RuntimeControls::globalBonePoses.empty()){
+     RuntimeBones::poseBones.empty()){
+    if(!RuntimeControls::globalBonePoses.empty()&&!projection&&!magicaProjection&&OnMainThread()){
+      RuntimeGlobalBonePoses::Apply(RuntimeShapes::CurrentFrame(), false, true);
+    }
     RuntimeGlobalCloth::RunMagicaWithPreviewGuard(self,info,originalMagicaCloth);
     return;
   }
@@ -3438,15 +3441,18 @@ void UpdateCloth(void* self,void* info) {
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
   GameAnimationOrderProbe::ClothBeginning();
 #endif
+  using namespace GameAnimationCloth;
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
-     RuntimeBones::poseBones.empty()&&RuntimeControls::globalBonePoses.empty()){
+     RuntimeBones::poseBones.empty()){
+    if(!RuntimeControls::globalBonePoses.empty()&&!projection&&!magicaProjection&&OnMainThread()){
+      RuntimeGlobalBonePoses::Apply(RuntimeShapes::CurrentFrame(), false);
+    }
     RuntimeGlobalCloth::UpdateNative(self,info,originalCloth);
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
     GameAnimationOrderProbe::ClothFinished();
 #endif
     return;
   }
-  using namespace GameAnimationCloth;
   Projection next;
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
@@ -3681,6 +3687,10 @@ void Tail() noexcept {
     return;
   }
   EnsureControlsCurrent();
+  const bool show=RuntimeControls::panel.open;
+  if(anchorBindings.empty()&&rigs.empty()&&coreFaceOverrides.empty()&&previewFaceOverrides.empty()&&
+     !RuntimeControls::hasFaceRules&&PreviewFace::requests.empty()&&GameFaceAnimation::presets.requests.empty()&&
+     (!show||RuntimeControls::boundAnimations.empty()))return;
   try {
     const auto frame=RuntimeShapes::api.frameIcall?RuntimeShapes::api.frameIcall():
       (RuntimeShapes::api.frame?Scalar<int>(RuntimeShapes::api.frame):0);
@@ -3693,7 +3703,6 @@ void Tail() noexcept {
       }
     }
     std::set<std::pair<std::string,std::string>> active;
-    const bool show=RuntimeControls::panel.open;
     for(auto& [animator,group]:rigs){
       DispatchAnimation(group,Stage::Tail);
       if(group.face){

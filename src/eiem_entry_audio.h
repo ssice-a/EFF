@@ -359,6 +359,7 @@ void StartStandaloneVoiceInternal(const std::string& ownerPkg, const std::string
   if (!clip.HasAudio() || HardBlocked()) return;
   const auto& aud = *clip.audio;
   if (aud.filePath.empty()) return;
+  RefreshGameAudioSettings();
   const bool inStory = RuntimeControls::storyOwnsAnimation && !RuntimeControls::videoCgActive;
   if (inStory && aud.inStory == EiemDirectory::ShapeAnimation::AudioTrack::StoryPolicy::Stop) return;
   if (gameSettings.gamePaused && aud.inMenu == EiemDirectory::ShapeAnimation::AudioTrack::MenuPolicy::Stop) return;
@@ -777,25 +778,33 @@ void Frame(bool focused) noexcept {
   auto& mixer = EiemAudioEngine::Mixer::Instance();
   mixer.TouchHeartbeat();
   auto& eng = RuntimeControls::stageEngine;
-  bool anyAudioRules = false;
-  if (RuntimeControls::controlGraph) {
-    for (const auto& p : *RuntimeControls::controlGraph) {
-      if (p.program && !p.program->audioRules.empty()) { anyAudioRules = true; break; }
+  static uint64_t cachedAudioRulesRev = ~uint64_t(0);
+  static bool cachedAnyAudioRules = false;
+  if (cachedAudioRulesRev != RuntimeControls::revision) {
+    cachedAudioRulesRev = RuntimeControls::revision;
+    cachedAnyAudioRules = false;
+    if (RuntimeControls::controlGraph) {
+      for (const auto& p : *RuntimeControls::controlGraph) {
+        if (p.program && !p.program->audioRules.empty()) { cachedAnyAudioRules = true; break; }
+      }
     }
   }
-  if (streams.empty() && standaloneVoices.empty() && !eng.HasAnyStageSessions() && !anyAudioRules) {
-    bool anyPlaying = false;
+  const bool anyAudioRules = cachedAnyAudioRules;
+  bool anyPlaying = false;
+  if (streams.empty() && standaloneVoices.empty() && !eng.HasAnyStageSessions()) {
     for (const auto& [pkgId, player] : RuntimeControls::animations) {
       if (player.HasActivePlayback()) { anyPlaying = true; break; }
     }
-    if (!anyPlaying) { SetGameBgmMuted(false); return; }
+    if (!anyPlaying && !anyAudioRules) { SetGameBgmMuted(false); return; }
   }
   if (HardBlocked()) {
     YieldToGame();
     return;
   }
 
-  RefreshGameAudioSettings();
+  if (!streams.empty() || !standaloneVoices.empty() || eng.HasAnyStageSessions() || anyPlaying) {
+    RefreshGameAudioSettings();
+  }
   const auto config = settings.Get();
   const float masterVolume = std::clamp(config.audioVolume, 0.f, 2.f);
   const bool focusMuted = config.audioMuteUnfocused && !focused;

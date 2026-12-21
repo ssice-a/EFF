@@ -27,9 +27,101 @@ def program():
     poses = read("global_bone_pose")
     spawn = read("stage_spawn")
     probe = read("demand_loading_probe")
+    shared_inputs = read("demand_shared_inputs")
+    story = read("story")
+    full_reload = read("full_resource_reload")
+    pointer = read("pointer")
+    registry = read("prefab_owner_registry")
+    stage = read("stage")
+    shapes = read("runtime_shapes")
+    surface = read("character_surface")
+    rquery = (ROOT / "src" / "eiem_renderer_query.h").read_text(encoding="utf8")
     maintain_authored = span(glob, "void MaintainAuthoredPhysics(", "void Frame() noexcept")
     assert "StripFixedRootWriteFlagsForComponent" not in maintain_authored, (
         "MaintainAuthoredPhysics must NOT strip FIXED root write flags from standalone type=physics chains (#29 follow-up)"
+    )
+    assert "entry.verified=true;" in maintain_authored and "const bool settled=entry.initialized&&(entry.rebuilt||entry.verified||entry.rebuildAttempts>=3);" in maintain_authored, (
+        "MaintainAuthoredPhysics must verify healthy running authored cloth once and skip per-frame invoke storm"
+    )
+    has_active_ui = span(stage, "bool HasActiveUIModel() noexcept {", "} } // namespace Entry::RuntimeStage")
+    assert "RefreshActorRegistry" not in has_active_ui, (
+        "HasActiveUIModel() must NOT call RefreshActorRegistry() (prevents 60Hz YieldToGame/++spawnRevision storm)"
+    )
+    yield_stage = span(stage, "void YieldToGame() noexcept {", "void EnableOffscreenSkinning(")
+    assert "sceneTransitionActive = false;" not in yield_stage and "hasActiveSceneHandle = false;" not in yield_stage and \
+           "hasLastCameraPos = false;" not in yield_stage and "if (hadSlotsOrAnimators) {" in yield_stage, (
+        "YieldToGame() must NOT clear scene/camera transition monitor fields or bump ++spawnRevision when slots are empty"
+    )
+    assert "nativeDependencyProxyFilter.MayContainPtr(" in span(shared_inputs, "NativeDependencySelection(", "struct NativeDependencyQueryScope") and \
+           "nativeDependencyProxyFilter.MayContainPtr(" in span(shared_inputs, "void SharedUnloadDependencies(", "bool SharedDependencies(") and \
+           "nativeDependencyProxyFilter.MayContainPtr(" in span(shared_inputs, "bool SharedDependenciesReady(", "bool SharedProxyInput("), (
+        "Native dependency hooks must filter unmatched BundleProxy pointers via lock-free nativeDependencyProxyFilter"
+    )
+    assert "DependenciesAndAppendShared(" in shared_inputs and "fastManifestBuiltGen" in probe and "api.proxyPackField" in probe, (
+        "Demand loading must fuse Dependencies+AppendShared scans, allow Bloom reject at depth 0, and avoid boxing AssetInfoPack"
+    )
+    helper_scope = span(renderer, "struct HelperInitScope {", "// ---- All 7 Unity Renderer Hooks")
+    assert helper_scope.index("FindRecord(r)") < helper_scope.index("UnityApi::Alive(r)") and "HasAnyDetachableHelperRoots()" in helper_scope, (
+        "HelperInitScope must check FindRecord before Alive and gate componentGo on tracked/detachable helpers"
+    )
+    apply_outputs = span(shapes, "void ApplyOutputs(", "void SweepDeadRuntimeState(")
+    assert "for (auto& [renderer, binding] : bound) runLazyPass1On(renderer, binding);" not in apply_outputs and \
+           "deferredInactiveRenderers.empty() && (frame & 7) == 0" in apply_outputs, (
+        "RuntimeShapes::ApplyOutputs must not run duplicate runLazyPass1On and must throttle deferredInactiveRenderers"
+    )
+    assert "anyRuleUsesLayer" in surface and "RefreshRendererRuleFlags()" in span(surface, "void Frame(int frame", "void Install(") and "usesLayer" in rquery, (
+        "RuntimeCharacterSurface must refresh anyRuleUsesLayer unconditionally in Frame/ReconcileUnified/SampleGameState"
+    )
+    assert "if (!Alive(comp)) return nullptr;" in read("unity_api"), (
+        "UnityApi::ComponentGo must check Alive(comp) before invoking raw icall"
+    )
+    assert "RuntimeShapes::CurrentFrame()" in span(bone, "void UpdateCloth(", "void UpdateMagicaCloth(" if "void UpdateMagicaCloth(" in bone[bone.index("void UpdateCloth("):] else "void Tail("), (
+        "UpdateCloth fast-path must use live RuntimeShapes::CurrentFrame(), never stale lastFrame"
+    )
+    ptr_frame = span(pointer, "void Frame(bool focused", "void Release() noexcept")
+    assert ptr_frame.index("if (cur.overViewport && cur.hasRay && !blockedByGameMenuUi)") < ptr_frame.index("RebuildTargetsIfNeeded();"), (
+        "RuntimePointer::Frame must defer RebuildTargetsIfNeeded until cursor ray is active"
+    )
+    assert "lastPruneTick" in physics and "IsAuthoredGroupImpl(" in physics, (
+        "PhysicsRuntime must throttle 4096-entry pruning and coalesce authored weight lookup under one lock"
+    )
+    shared_tree_fn = span(shared_inputs, "bool SharedTreeInput(", "void ObserveTreeEntry(")
+    assert "if(manifestOut)*manifestOut=manifest;" not in shared_tree_fn.split("auto* route=activeSharedTreeMetadata;")[0], (
+        "SharedTreeInput must NOT set *manifestOut before confirming a graph match (Bloom false-positive leak)"
+    )
+    assert "if(manifestOut&&activeSharedTreeMetadata)*manifestOut=manifest;" in shared_tree_fn, (
+        "SharedTreeInput must preserve *manifestOut for native intermediaries inside activeSharedTreeMetadata"
+    )
+    shared_get_fn = span(shared_inputs, "void* SharedGetOrCreate(", "void ReportSharedDependencyWait(")
+    assert "SharedDependencyRetainScope::current&&SharedDependencyRetainScope::current->bound" in shared_get_fn, (
+        "SharedGetOrCreate fast-path must require bound retain scope"
+    )
+    world_enter_fn = span(story, "void WorldPreInitEnterScene(", "void (*originalWorldRelease)")
+    assert "nextIdleCheck=0;" in world_enter_fn and "NativeSceneLoading(world)" in world_enter_fn, (
+        "WorldPreInitEnterScene must reset nextIdleCheck and query live NativeSceneLoading(world)"
+    )
+    bind_mat_fn = span(renderer, "inline void BindMaterialController(", "inline bool MatchesMaterialFamily(")
+    assert "(FindRecord(r) || isTracked(r)) && UnityApi::Alive(r)" in bind_mat_fn, (
+        "BindMaterialController must check pure-C++ tracked maps before calling UnityApi::Alive"
+    )
+    pump_npc_fn = span(spawn, "void PumpNpcModOverlays() noexcept {", "if (npcModOverlays.empty())")
+    assert "overlayCheckedGenSerial" in pump_npc_fn and "effectiveWorldRevChanged = !loadingNow && worldRevChanged" in pump_npc_fn, (
+        "PumpNpcModOverlays must skip worldRev scan during loading and check each NPC at most once per generation"
+    )
+    obs_npc_fn = span(spawn, "void ObserveNpcForModOverlay(", "void ReleaseNpcModOverlay(")
+    assert "overlayEmptySmrRetries" in obs_npc_fn, (
+        "ObserveNpcForModOverlay must retry boundedly when matched NPC SMRs have not mounted yet"
+    )
+    helper_ready_fn = span(full_reload, "void HelperReady(void* helper,bool hasModRenderers){", "void HelperReleased(")
+    assert "if((rootChanged&&(oldRelevant||newRelevant))||(!rootChanged&&oldRelevant!=newRelevant))++ownerRevision;" in helper_ready_fn, (
+        "HelperReady must skip ownerRevision for excluded props while still notifying on relevant add/remove/transition"
+    )
+    resource_get_fn = span(full_reload, "void* ResourceGet(", "void Install(")
+    assert resource_get_fn.index("try{") < resource_get_fn.index("Call(api.handlePath,self)"), (
+        "ResourceGet must keep Call(api.handlePath, self) inside try/catch"
+    )
+    assert "struct CachedBoneEntry" in pointer and "Ref tr;" in pointer and "SetPointerCapture(gameHwnd, false, 0u, 0u);" in span(pointer, "void Frame(", "RebuildTargetsIfNeeded();"), (
+        "RuntimePointer must store weak Ref per cached bone and release SetPointerCapture on loading/scene transition"
     )
     dual_replay = span(poses, "if (!postPose && preRanThisFrame) {", "void* activeInteractRoot =")
     assert dual_replay.count("BonePosePhase::PostCloth") >= 3, (
@@ -67,10 +159,17 @@ def program():
 #include <stdexcept>
 #include <cstring>
 #include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
 #include <atomic>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "eiem_native_random_access.h"
 #include "eiem_control_program.h"
 #include "eiem_renderer_compositor_core.h"
 #include "eiem_material_switch_plan.h"
@@ -458,6 +557,12 @@ struct Record {
         bool externalMaterialOverride=false, gameReplacingSlot0=true;
         Ref slot0Material,slot0Shader;
         std::string slot0BaseName;
+        Ref lastRejectedExternalMat;
+        void* lastRejectedExternalSwitchMat=nullptr;
+        void* lastRejectedExternalNativeMat=nullptr;
+        void* lastRejectedExternalOrigMat=nullptr;
+        void* lastRejectedExternalL2Mat=nullptr;
+        bool lastRejectedExternalL2=false;
     } native;
     struct { Ref switchMaterial,switchShader,originalMaterial;std::string switchBaseName;
         bool active=false,tracksVisibility=false,isOutgoingClone=false,hasSwitchCapability=false;
@@ -472,7 +577,7 @@ struct Record {
     uint32_t dirty=0;
     bool helperInitDetached=false,retiring=false;
 } record;
-int src,selected,overlay,unrelated,deadMat,flushes=0,syncs=0,rawAssigns=0;
+int src,selected,overlay,unrelated,deadMat,flushes=0,syncs=0,rawAssigns=0,familyChecks=0;
 void* current=&overlay;
 namespace UnityApi {
 bool rendererSharedMaterial=true;
@@ -484,7 +589,7 @@ void AssignSlot0MaterialRaw(void*,void* m){current=m;++rawAssigns;}
 std::atomic<bool> watchMaterialChanges{false};
 namespace RuntimeCharacterSurface {int notified=0;void OnMaterialsChanged(void*){++notified;}}
 Record* FindRecord(void*){return &record;}
-bool MatchesMaterialFamily(void* p,void* ref,void*,const std::string&){return p==ref;}
+bool MatchesMaterialFamily(void* p,void* ref,void*,const std::string&){++familyChecks;return p==ref;}
 bool IsGameReplacingMaterial(void*,void* p){return p==&overlay;}
 bool SameMaterialShader(void*,void*,void*){return true;}
 void CaptureNativeSlot0(Record& rec,void* mat){rec.native.slot0Material={mat};}
@@ -1496,6 +1601,101 @@ void run() {
     RuntimeShapes::managedAlive = true;
 }
 }
+namespace MapLoadHitOnlyTest {
+namespace R = EiemNativeRandomAccess;
+struct Ref { void* handle = nullptr; };
+''' + span(probe, 'struct PersistedCabHintStore {', 'inline PersistedCabHintStore& GlobalCabHintStore(){') + r'''
+''' + span(registry, 'struct LiveHelperModel {', 'inline bool (*classifyHelperFn)') + r'''
+void run() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+        ("eff-mapload-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    struct Cleanup {
+        fs::path d;
+        std::filesystem::path prevSnap;
+        ~Cleanup() {
+            R::snapshotDirectory = prevSnap;
+            std::error_code e;
+            fs::remove_all(d, e);
+        }
+    } cleanup{dir, R::snapshotDirectory};
+    R::snapshotDirectory = dir;
+
+    // 1. Direct-lease multi-chunk read + start/EOF/4MiB in-place overwrite detection.
+    {
+        const fs::path ddsPath = dir / "fake_4k.dds";
+        const size_t totalBytes = 64 * 32 * 1024; // 2 MiB (64 x 32 KiB chunks)
+        std::vector<unsigned char> payload(totalBytes, 0x5Au);
+        {
+            std::ofstream out(ddsPath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+        }
+        R::File base(ddsPath, 0, false);
+        auto lease = base.LeaseDirectRange(0, totalBytes);
+        std::vector<unsigned char> chunk(32 * 1024);
+        bool cleanRead = true;
+        for (size_t off = 0; off < totalBytes; off += chunk.size()) {
+            lease->ReadAt(off, chunk.data(), chunk.size());
+            if (chunk[0] != 0x5Au) { cleanRead = false; break; }
+        }
+        check(cleanRead, "LeaseDirectRange streams 64x32KiB chunks cleanly with atomic VerifyStable throttling");
+        // Modify the file in-place mid-stream (same size, new content & timestamp/USN) and verify at==0 AND EOF throw!
+        lease->ReadAt(32 * 1024, chunk.data(), chunk.size());
+        {
+            HANDLE h = CreateFileW(ddsPath.c_str(), GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(h != INVALID_HANDLE_VALUE, "In-place test writer opens direct-leased file");
+            if (h != INVALID_HANDLE_VALUE) {
+                const unsigned char modByte = 0xA5u;
+                DWORD written = 0;
+                WriteFile(h, &modByte, 1, &written, nullptr);
+                FlushFileBuffers(h);
+                CloseHandle(h);
+            }
+        }
+        bool caughtStart = false, caughtEnd = false;
+        try { lease->ReadAt(0, chunk.data(), chunk.size()); } catch (const std::exception&) { caughtStart = true; }
+        try { lease->ReadAt(totalBytes - chunk.size(), chunk.data(), chunk.size()); } catch (const std::exception&) { caughtEnd = true; }
+        check(caughtStart && caughtEnd, "LeaseDirectRange at==0 (Mip0) and EOF ReadAt both catch mid-stream in-place overwrite immediately");
+    }
+
+    // 2. PersistedCabHintStore: zero disk I/O during RememberPairs, batched write on FlushPending(true).
+    {
+        const fs::path cachePath = dir / L"cab_hints_v1.cache";
+        PersistedCabHintStore store;
+        store.RememberPairs({{0x1111222233334444ULL, "CAB-test-alpha"}, {0x5555666677778888ULL, "CAB-test-beta"}});
+        check(store.Lookup("CAB-test-alpha") == 0x1111222233334444ULL &&
+              store.Lookup("CAB-test-beta") == 0x5555666677778888ULL &&
+              !fs::exists(cachePath, ec),
+              "PersistedCabHintStore serves RAM hits immediately without synchronous disk I/O during map load");
+        store.FlushPending(true);
+        check(fs::exists(cachePath, ec) && !store.hasPendingWrites.load(),
+              "PersistedCabHintStore::FlushPending(true) persists deferred hints in one batch");
+        PersistedCabHintStore reloaded;
+        check(reloaded.Lookup("CAB-test-alpha") == 0x1111222233334444ULL &&
+              reloaded.Lookup("CAB-test-beta") == 0x5555666677778888ULL,
+              "PersistedCabHintStore reloads batched cab_hints_v1.cache cleanly");
+    }
+
+    // 3. LiveHelperModel predicates keep Surface (incl. Enemy) and Cloth/BonePose (Character/Npc only) cleanly separated.
+    {
+        LiveHelperModel enemy{{}, {}, false, true, "Character", "Enemy"};
+        LiveHelperModel npc{{}, {}, false, true, "Mix", "Npc"};
+        LiveHelperModel prop{{}, {}, false, true, "Lit", "Interactive"};
+        LiveHelperModel moddedProp{{}, {}, true, true, "Lit", "Interactive"};
+        LiveHelperModel unknown{{}, {}, false, false, "", ""};
+        check(enemy.IsSurfaceCandidate() && !enemy.IsClothOrPoseCandidate() && enemy.IsOwnerRelevant() &&
+              npc.IsSurfaceCandidate() && npc.IsClothOrPoseCandidate() && npc.IsOwnerRelevant() &&
+              !prop.IsSurfaceCandidate() && !prop.IsClothOrPoseCandidate() && !prop.IsOwnerRelevant() &&
+              !moddedProp.IsSurfaceCandidate() && !moddedProp.IsClothOrPoseCandidate() && moddedProp.IsOwnerRelevant() &&
+              unknown.IsOwnerRelevant(),
+              "LiveHelperModel separates Surface (including Enemy), Cloth/Pose (Character/Npc), modded props, and excluded scene props");
+    }
+}
+}
 int failures=0;
 void check(bool ok,const char* label){
     std::cout<<(ok?"PASS ":"FAIL ")<<label<<"\n";
@@ -1635,6 +1835,7 @@ int main(){
  NpcSubMeshHashMatchTest::run();
  BonePosePhaseTest::run();
  DualClothCompleteJobTest::run();
+ MapLoadHitOnlyTest::run();
  check(MatTest::alpha(),"VFX clone alpha preserves live RGB");
  {
     using namespace SlotTest;
@@ -1642,8 +1843,13 @@ int main(){
     record.native.slot0Material={&src};
     SyncExternalOverrideIfRestored(&record);
     check(!flushes&&record.native.gameReplacingSlot0,"active VFX owns slot");
-    current=&unrelated;SyncExternalOverrideIfRestored(&record);
-    check(!flushes,"unrelated material not replaced");
+    current=&unrelated;
+    familyChecks=0;
+    SyncExternalOverrideIfRestored(&record);
+    const int checksAfterFirstReject=familyChecks;
+    SyncExternalOverrideIfRestored(&record);
+    check(!flushes&&checksAfterFirstReject>0&&familyChecks==checksAfterFirstReject,
+          "unrelated material rejected once and cached without repeating MatchesMaterialFamily");
     record.rawPtr=&record;
     UpdateRecordCounters(record);
     current=&src;CheckPendingMaterialRestores(7);
@@ -1737,7 +1943,7 @@ def main():
         path = Path(tmp)
         (path / "check.cpp").write_text(program(), encoding="utf8")
         cmd = (f'call "{vcvars}" >nul && cl /nologo /utf-8 /EHsc /std:c++17 /MT '
-               f'/I"{ROOT / "src"}" check.cpp /Fecheck.exe')
+               f'/I"{ROOT / "src"}" check.cpp bcrypt.lib /Fecheck.exe')
         subprocess.run('cmd.exe /d /s /c "' + cmd + '"', cwd=tmp, check=True)
         return subprocess.call([path / "check.exe"], cwd=tmp)
 

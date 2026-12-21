@@ -67,6 +67,12 @@ struct NativeBaseline {
   std::string slot0BaseName;         // Stripped base material name for same-family runtime clone recognition
   bool externalMaterialOverride = false;
   bool gameReplacingSlot0 = false;   // True while game's MeshMaterialController holds a same-shader VFX clone in slot 0
+  Ref lastRejectedExternalMat;       // Weak Ref cache to avoid repeating 4x MatchesMaterialFamily every 8 frames
+  void* lastRejectedExternalSwitchMat = nullptr;
+  void* lastRejectedExternalNativeMat = nullptr;
+  void* lastRejectedExternalOrigMat = nullptr;
+  void* lastRejectedExternalL2Mat = nullptr;
+  bool lastRejectedExternalL2 = false;
 
   Ref block;                         // Strong Ref to native slot-0 MaterialPropertyBlock (allocated lazily)
   bool blockEmpty = true;            // True if native slot-0 MPB was empty (global MPB is baseline)
@@ -744,7 +750,7 @@ inline void BindMaterialController(void* matCtrl, IsTrackedFn&& isTracked) noexc
         continue;
       void* r = nullptr;
       il2cpp_field_get_value(info, gameMatCtrl.infoRendererField, &r);
-      if (r && UnityApi::Alive(r) && (FindRecord(r) || isTracked(r))) {
+      if (r && (FindRecord(r) || isTracked(r)) && UnityApi::Alive(r)) {
         anyTracked = true;
         break;
       }
@@ -799,6 +805,7 @@ inline void CaptureNativeSlot0(RendererRecord& rec, void* mat) noexcept {
   rec.native.slot0Material = Ref::Make(mat, false);
   CaptureShaderInfo(mat, rec.native.slot0Shader, rec.native.slot0ShaderName);
   rec.native.slot0BaseName = StripMaterialInstanceSuffix(matName);
+  rec.native.lastRejectedExternalMat = {};
 }
 
 // Write a VecPropOverride onto a MaterialPropertyBlock, cleanly handling Color (sRGB->linear)
@@ -1786,25 +1793,37 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     }
     if (cur == rec->hw.clonedMaterial.Get()) return false;
     void* switchMat = rec->layer0.switchMaterial.Get();
-    const bool isSwitchFamily = UnityApi::Alive(switchMat) &&
-                                MatchesMaterialFamily(cur, switchMat, rec->layer0.switchShader.Get(), rec->layer0.switchBaseName);
-    const bool isOrigFamily = (rec->layer0.originalMaterial.Get() || !rec->native.slot0BaseName.empty()) &&
-                              MatchesMaterialFamily(cur, rec->layer0.originalMaterial.Get(),
-                                                    rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
-    const bool isL2Family = rec->layer2.active &&
-                            MatchesMaterialFamily(cur, rec->layer2.expectedSourceMaterial.Get(),
-                                                  rec->layer2.expectedSourceShader.Get(), rec->layer2.expectedSourceBaseName);
-    const bool isNativeFamily = MatchesMaterialFamily(cur, rec->native.slot0Material.Get(),
-                                                      rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
+    void* nativeMat = rec->native.slot0Material.Get();
+    void* origMat = rec->layer0.originalMaterial.Get();
+    void* l2Mat = rec->layer2.expectedSourceMaterial.Get();
+    const bool cachedFamilyRejected =
+        cur == rec->native.lastRejectedExternalMat.Get() &&
+        rec->native.lastRejectedExternalSwitchMat == switchMat &&
+        rec->native.lastRejectedExternalNativeMat == nativeMat &&
+        rec->native.lastRejectedExternalOrigMat == origMat &&
+        rec->native.lastRejectedExternalL2Mat == l2Mat &&
+        rec->native.lastRejectedExternalL2 == rec->layer2.active;
     void* activeRefSh = UnityApi::Alive(switchMat)
                             ? rec->layer0.switchShader.Get()
                             : (rec->layer2.active ? rec->layer2.expectedSourceShader.Get() : rec->native.slot0Shader.Get());
     void* activeRefMat = UnityApi::Alive(switchMat)
                              ? switchMat
-                             : (rec->layer2.active ? rec->layer2.expectedSourceMaterial.Get() : rec->native.slot0Material.Get());
+                             : (rec->layer2.active ? l2Mat : nativeMat);
     const bool isGameRepl = cur != switchMat && IsGameReplacingMaterial(r, cur) &&
                             SameMaterialShader(cur, activeRefSh, activeRefMat);
     if (isGameRepl && rec->native.gameReplacingSlot0) return false;
+    if (!isGameRepl && cachedFamilyRejected) return false;
+
+    const bool isSwitchFamily = UnityApi::Alive(switchMat) &&
+                                MatchesMaterialFamily(cur, switchMat, rec->layer0.switchShader.Get(), rec->layer0.switchBaseName);
+    const bool isOrigFamily = (origMat || !rec->native.slot0BaseName.empty()) &&
+                              MatchesMaterialFamily(cur, origMat,
+                                                    rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
+    const bool isL2Family = rec->layer2.active &&
+                            MatchesMaterialFamily(cur, l2Mat,
+                                                  rec->layer2.expectedSourceShader.Get(), rec->layer2.expectedSourceBaseName);
+    const bool isNativeFamily = MatchesMaterialFamily(cur, nativeMat,
+                                                      rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
 
     bool matched = false;
     if (isGameRepl) {
@@ -1816,7 +1835,16 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
     } else {
       matched = isNativeFamily;
     }
-    if (!matched) return false;
+    if (!matched) {
+      rec->native.lastRejectedExternalMat = Ref::Make(cur, true);
+      rec->native.lastRejectedExternalSwitchMat = switchMat;
+      rec->native.lastRejectedExternalNativeMat = nativeMat;
+      rec->native.lastRejectedExternalOrigMat = origMat;
+      rec->native.lastRejectedExternalL2Mat = l2Mat;
+      rec->native.lastRejectedExternalL2 = rec->layer2.active;
+      return false;
+    }
+    rec->native.lastRejectedExternalMat = {};
     if (!isGameRepl && UnityApi::Alive(switchMat))
       SyncGameRendererInfoSourceSlot0(r, switchMat);
     rec->native.externalMaterialOverride = false;
@@ -2574,9 +2602,10 @@ struct HelperInitScope {
          activeBlockCount.load(std::memory_order_relaxed) == 0)) return;
     bool anyListTracked = false;
     auto detachOne = [&](void* r) {
-      if (!r || !UnityApi::Alive(r)) return;
+      if (!r) return;
       auto* rec = FindRecord(r);
       if (!rec) return;
+      if (!UnityApi::Alive(r)) return;
       anyListTracked = true;
       if (rec->helperInitDetached) return;
       // Fast-path: untouched renderers with no installed MPB, cloned material, switch capability,
@@ -2645,9 +2674,10 @@ struct HelperInitScope {
     // Hit-only rule: only walk child Renderers under helperObj when this helper already
     // owns a tracked/detachable renderer (e.g. a modded/ruled character with a newly attached weapon),
     // never on unmatched props, rocks, trees, enemies, or background NPCs!
-    if (helperObj && UnityApi::componentGo) {
+    if (UnityApi::Alive(helperObj) && (UnityApi::componentGoIcall || UnityApi::componentGo) &&
+        (anyListTracked || UnityApi::HasAnyDetachableHelperRoots())) {
       try {
-        void* go = Call(UnityApi::componentGo, helperObj);
+        void* go = UnityApi::ComponentGo(helperObj);
         if (UnityApi::Alive(go) && (anyListTracked || UnityApi::IsDetachableHelperRoot(go)))
           UnityApi::ForEachRenderer(go, detachOne);
       } catch (...) {}

@@ -89,6 +89,7 @@ struct RootMeta {
 
 struct RendererMeta {
   Ref ref;
+  Ref gameObject;
   void* root = nullptr;
   std::string name;
   std::string path;
@@ -133,6 +134,7 @@ std::unordered_set<std::string> globalWhereParamOwnerPackages;
 std::unordered_set<void*> materialsDirty;
 std::unordered_set<void*> pendingShaderRenderers;
 uint16_t activeGameStateMask = 0;
+bool anyRuleUsesLayer = false;
 uint64_t activeGameStateMaskRev = ~uint64_t(0);
 uint64_t gameStateRevision = 0;
 uint64_t appliedGameStateRevision = ~uint64_t(0);
@@ -513,7 +515,24 @@ double ReadRendererPerDrawChannel(void* renderer, EiemRendererQuery::PerDrawKind
   return double((word >> shift) & 0xffu) / 255.0;
 }
 
+void RefreshRendererRuleFlags() noexcept {
+  if (activeGameStateMaskRev == RuntimeControls::rendererRulesRevision) return;
+  uint16_t mask = 0;
+  bool usesLayer = false;
+  for (const auto& [owner, rule] : RuntimeControls::renderRules.rendererRules) {
+    if (!rule) continue;
+    if (rule->whereExpr) { mask |= rule->whereExpr->gameStateMask; usesLayer = usesLayer || rule->whereExpr->usesLayer; }
+    if (rule->whenExpr) { mask |= rule->whenExpr->gameStateMask; usesLayer = usesLayer || rule->whenExpr->usesLayer; }
+    if (rule->valueExpr) { mask |= rule->valueExpr->gameStateMask; usesLayer = usesLayer || rule->valueExpr->usesLayer; }
+    for (const auto& act : rule->actions) if (act.valueExpr) { mask |= act.valueExpr->gameStateMask; usesLayer = usesLayer || act.valueExpr->usesLayer; }
+  }
+  activeGameStateMask = mask;
+  anyRuleUsesLayer = usesLayer;
+  activeGameStateMaskRev = RuntimeControls::rendererRulesRevision;
+}
+
 void SampleGameState(int frame, double dt, uint16_t extraMask = 0) noexcept {
+  RefreshRendererRuleFlags();
   static uint16_t sampledFrameMask = 0;
   static uint16_t sampledManagedMask = 0;
   if (gameState.sampledFrame == frame && (extraMask & ~sampledFrameMask) == 0) return;
@@ -522,18 +541,6 @@ void SampleGameState(int frame, double dt, uint16_t extraMask = 0) noexcept {
     gameState.frame = frame;
     gameState.dt = dt;
     sampledFrameMask = 0;
-  }
-  if (activeGameStateMaskRev != RuntimeControls::rendererRulesRevision) {
-    uint16_t mask = 0;
-    for (const auto& [owner, rule] : RuntimeControls::renderRules.rendererRules) {
-      if (!rule) continue;
-      if (rule->whereExpr) mask |= rule->whereExpr->gameStateMask;
-      if (rule->whenExpr) mask |= rule->whenExpr->gameStateMask;
-      if (rule->valueExpr) mask |= rule->valueExpr->gameStateMask;
-      for (const auto& act : rule->actions) if (act.valueExpr) mask |= act.valueExpr->gameStateMask;
-    }
-    activeGameStateMask = mask;
-    activeGameStateMaskRev = RuntimeControls::rendererRulesRevision;
   }
   const uint16_t mask = activeGameStateMask | extraMask;
   sampledFrameMask |= mask;
@@ -702,12 +709,16 @@ void PopulateRendererMeta(void* renderer, void* root, const RootMeta& rmeta, Ren
   meta.path = !rmeta.path.empty() ? rmeta.path : meta.name;
   meta.shadowOnly = (UnityApi::ShadowMode(renderer) == 3);
   meta.layer = 0;
-  if (UnityApi::goGetLayer && UnityApi::componentGo) {
+  meta.gameObject = {};
+  if (UnityApi::componentGoIcall || UnityApi::componentGo) {
     try {
-      void* go = UnityApi::Call(UnityApi::componentGo, renderer);
+      void* go = UnityApi::ComponentGo(renderer);
       if (UnityApi::Alive(go)) {
-        meta.layer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
-                                               : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
+        meta.gameObject = Ref::Make(go, true);
+        if (anyRuleUsesLayer && (UnityApi::goGetLayerIcall || UnityApi::goGetLayer)) {
+          meta.layer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
+                                                 : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
+        }
       }
     } catch (...) {}
   }
@@ -1332,6 +1343,7 @@ bool AnyGlobalRulePotentiallyActive() noexcept {
 
 void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged, bool ruleValuesChanged,
                       bool scanGlobalOwners) {
+  RefreshRendererRuleFlags();
   // Build helper lookup by root first so ALL owners (even liveParts / clones) get real ObjectType & RenderHelperType!
   std::unordered_map<void*, void*> helperByRoot;
   struct PendingOwner {
@@ -1356,12 +1368,11 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
   };
 
   if (scanGlobalOwners) {
-    helperByRoot.reserve(FullResourceReload::liveHelperModels.size() * 2 + 8);
+    helperByRoot.reserve(FullResourceReload::liveHelperModels.size() + 8);
     for (const auto& entry : FullResourceReload::liveHelperModels) {
       auto root = entry.second.root.Get();
       auto hlp = entry.second.helper.Get();
-      if (root && RuntimeShapes::Alive(root) && RuntimeShapes::Alive(hlp))
-        helperByRoot.emplace(root, hlp);
+      if (root && hlp) helperByRoot.emplace(root, hlp);
     }
     nextOwners.reserve(rootMetas.size() + 16);
     orderedOwnerRoots.reserve(rootMetas.size() + 16);
@@ -1381,10 +1392,24 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       if (po.entityType.empty()) po.entityType = prev->entityType;
       return;
     }
-    if (hlp) {
-      po.renderHelperType = HelperRenderTypeName(hlp);
-      auto et = HelperEntityTypeName(hlp);
-      if (!et.empty()) po.entityType = std::move(et);
+    if (hlp && RuntimeShapes::Alive(hlp)) {
+      if (auto hmIt = FullResourceReload::liveHelperModels.find(hlp);
+          hmIt != FullResourceReload::liveHelperModels.end() && hmIt->second.classified) {
+        po.renderHelperType = hmIt->second.cachedRenderType;
+        if (!hmIt->second.cachedEntityType.empty()) {
+          po.entityType = hmIt->second.cachedEntityType;
+        } else if (hmIt->second.cachedRenderType == "Character" || hmIt->second.cachedRenderType == "Mix") {
+          auto et = HelperEntityTypeName(hlp);
+          if (!et.empty()) {
+            hmIt->second.cachedEntityType = et;
+            po.entityType = std::move(et);
+          }
+        }
+      } else {
+        po.renderHelperType = HelperRenderTypeName(hlp);
+        auto et = HelperEntityTypeName(hlp);
+        if (!et.empty()) po.entityType = std::move(et);
+      }
     } else if (po.renderHelperType.empty()) {
       po.renderHelperType = "None";
     }
@@ -1522,15 +1547,24 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
   // so vanilla characters & NPCs still work cleanly while zero non-character/VFX renderers enter!
   for (const auto& entry : FullResourceReload::liveHelperModels) {
     const auto& model = entry.second;
+    if (model.classified && !model.IsSurfaceCandidate()) continue;
     auto root = model.root.Get();
     auto hlp = model.helper.Get();
     if (!root || nextOwners.count(root) || !RuntimeShapes::Alive(root) || !RuntimeShapes::Alive(hlp)) continue;
+    if (!model.classified) {
+      model.cachedRenderType = HelperRenderTypeName(hlp);
+      model.cachedEntityType = HelperEntityTypeName(hlp);
+      model.classified = true;
+      if (!model.IsSurfaceCandidate()) continue;
+    }
     PendingOwner po;
     po.ref = model.root;
     po.source = "helper";
     if (const auto* prev = findPrevRoot(root); prev && !prev->entityCode.empty()) po.entityCode = prev->entityCode;
     else po.entityCode = ObjectName(root);
-    fillHelperInfo(root, po);
+    po.renderHelperType = model.cachedRenderType;
+    if (!model.cachedEntityType.empty()) po.entityType = model.cachedEntityType;
+    else po.entityType = InferEntityTypeFromText(po.entityCode);
     if (po.renderHelperType != "Character" && po.renderHelperType != "Mix") continue;
     if (isExcludedEntityType(po.entityType) || isExcludedSurfacePath(po.entityCode)) continue;
     recordOwner(root, std::move(po));
@@ -1606,9 +1640,13 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
         if (mIt == rendererMetas.end()) continue;
         mIt->second.root = root;
         bool touched = rootMetaChanged;
-        if (UnityApi::goGetLayer && UnityApi::componentGo) {
+        if (anyRuleUsesLayer && (UnityApi::goGetLayerIcall || UnityApi::goGetLayer)) {
           try {
-            void* go = UnityApi::Call(UnityApi::componentGo, r);
+            void* go = mIt->second.gameObject.Get();
+            if (!UnityApi::Alive(go) && (UnityApi::componentGoIcall || UnityApi::componentGo)) {
+              go = UnityApi::ComponentGo(r);
+              if (UnityApi::Alive(go)) mIt->second.gameObject = Ref::Make(go, true);
+            }
             if (UnityApi::Alive(go)) {
               const int curLayer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
                                                              : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
@@ -1661,9 +1699,13 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       } else {
         mIt->second.root = root;
         bool touched = rootMetaChanged;
-        if (UnityApi::goGetLayer && UnityApi::componentGo) {
+        if (anyRuleUsesLayer && (UnityApi::goGetLayerIcall || UnityApi::goGetLayer)) {
           try {
-            void* go = UnityApi::Call(UnityApi::componentGo, r);
+            void* go = mIt->second.gameObject.Get();
+            if (!UnityApi::Alive(go) && (UnityApi::componentGoIcall || UnityApi::componentGo)) {
+              go = UnityApi::ComponentGo(r);
+              if (UnityApi::Alive(go)) mIt->second.gameObject = Ref::Make(go, true);
+            }
             if (UnityApi::Alive(go)) {
               const int curLayer = UnityApi::goGetLayerIcall ? UnityApi::goGetLayerIcall(go)
                                                              : UnityApi::Scalar<int>(UnityApi::goGetLayer, go);
@@ -1817,8 +1859,13 @@ void ReconcileLegacy(Patch patch) {
   for (const auto& [root, sr] : stageRoots) owners.emplace(root, sr.root);
   for (const auto& entry : FullResourceReload::liveHelperModels) {
     const auto& model = entry.second;
+    if (model.classified && model.cachedRenderType != "Character" && model.cachedRenderType != "Mix") continue;
     auto root = model.root.Get(), hlp = model.helper.Get();
     if (!root || owners.count(root) || !UnityApi::Alive(hlp)) continue;
+    if (model.classified && (model.cachedRenderType == "Character" || model.cachedRenderType == "Mix")) {
+      owners.emplace(root, model.root);
+      continue;
+    }
     unsigned char force = 0;
     void* args[] = {&force};
     const auto type = UnityApi::Scalar<uint32_t>(
@@ -1910,8 +1957,11 @@ void Frame(int frame, double dt) noexcept {
     }
     // Defer all global/surface scans and rule evaluations while the game is mid-loading-screen!
     if (RuntimeControls::nativeSceneLoading) return;
+    const bool prevUsesLayer = anyRuleUsesLayer;
+    RefreshRendererRuleFlags();
+    const bool layerNeedActivated = (!prevUsesLayer && anyRuleUsesLayer);
     if (RuntimeControls::renderRules.hasGameStateRendererRules) SampleGameState(frame, dt);
-    const bool structuralRulesChanged = appliedRuleRevision != RuntimeControls::rendererRulesRevision;
+    const bool structuralRulesChanged = appliedRuleRevision != RuntimeControls::rendererRulesRevision || layerNeedActivated;
     const bool ruleValuesChanged = appliedRuleValuesRevision != RuntimeControls::rendererRuleValuesRevision;
     const bool gameStateChanged = appliedGameStateRevision != gameStateRevision;
     const bool wantGlobalScan =
@@ -2383,6 +2433,14 @@ void Install(void** assemblies, size_t count) noexcept {
             hasEntityObjectType = !objectTypeNames.empty();
           }
         }
+      }
+      if (helperType) {
+        PrefabOwnerRegistry::classifyHelperFn = [](void* hlp, std::string& outRt, std::string& outEt) noexcept -> bool {
+          if (!hlp || !RuntimeShapes::Alive(hlp)) return false;
+          outRt = HelperRenderTypeName(hlp);
+          outEt = HelperEntityTypeName(hlp);
+          return true;
+        };
       }
     } catch (...) {}
 

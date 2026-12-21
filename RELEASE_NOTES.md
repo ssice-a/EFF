@@ -1,3 +1,17 @@
+# EFF v2.0.37
+
+- **Map-Loading & Non-Hit Bundle Hot-Path Acceleration**:
+  - Eliminates per-bundle mutex and IL2CPP overhead for non-modded assets during map loads and Dijiang transitions by adding a unified fast-reject path (`DependenciesAndAppendShared`) backed by an expanded `2048`-word atomic Bloom filter (`candidateOrTargetFilter` / `edgeSourceFilter`), direct `AssetProxy.m_pack` struct reads (with alignment, exact-class, and one-time `GetAssetInfo()` self-verification), `unordered_map` manifest candidate lookups, hash-keyed `provenanceMissHashes` negative caching, and a `65536`-entry dependency cache.
+  - Offloads persistent `cab_hints_v1.cache` disk writes off the load hot path via deferred coalesced flushing (`FlushPending` / `FlushDeferredCaches`), expands pooled native bundle source handles with safer eviction, and evicts volatile non-USN RAM-only DDS digest entries on F10 hot-reload (`ClearVolatileDigests`) so edited DDS files on USN-disabled drives never serve stale digests.
+  - Prevents idle/non-modded `EntityRenderHelper` instances from entering per-frame renderer tracking (`HelperReady` only registers helpers with modded renderers), reducing active visibility hook churn (`hooks(vis)`).
+- **Per-Frame Polling & Runtime CPU Optimization (`-31% ~ -38%` `effMs`)**:
+  - **Stage, UI Models & NPC Overlays**: Decouples `HasActiveUIModel()` from `actorRegistry` via a lightweight revision-cached `UiModelProbe` (eliminating 60 Hz `YieldToGame()` / `spawnRevision` storms), caches `NpcModOverlay` generation/hidden checks and `NPCAvatarManager.ShouldCreateByPostModel` lookups while retaining pending SMR retries, and preserves `UpdateSceneTransitionState()` camera fields during `YieldToGame()`.
+  - **Physics, Global Cloth & Bone Poses**: Replaces 60 Hz `MaintainAuthoredPhysics` reflection polling with revision-gated verification + 4 Hz (`15`-frame) running-state health checks and `team <= 0` backoff, triggers `CompleteMasterJob()` lazily only when post-cloth or guarded hosts actually execute, skips redundant `GlobalCloth` containment scans without leaking nested Part/UI exclusions, and caches non-custom `RuntimeGlobalBonePoses` activity per revision.
+  - **Story, Surface, Shapes, Pointer, Audio & Compositor**: Throttles `RuntimeStory` fallback polling (`100–250 ms` by state) with hooked `World` release tracking (`TryCachedWorldPresent`) and deduplicated `VideoCG` checks; caches `RuntimeCharacterSurface` layer-rule flags unconditionally (`RefreshRendererRuleFlags`); refreshes hardware `enabled` state for C++-activated LOD blendshapes every 8 frames; skips unfocused Win32 pointer queries and caches bone-scan / system-button state in `RuntimePointer`; refreshes game audio settings on standalone voice start and active playback; and narrows `RendererCompositor` external-override rejection caching with full slot-0 material identity keys.
+  - **Live Verification**: Reduces measured per-frame EFF CPU overhead (`effMs`) by `31%–34%` on title/idle screens (`0.238–0.265 ms` -> `0.173–0.176 ms`) and `34%–38%` in open-world 4-character gameplay (`0.519–0.552 ms` -> `0.341–0.343 ms`, with `anim` and `post` buckets down `30%–45%`), trims startup declaration scanning by `14.8%`, and eliminates `[AUTHORED-CLOTH-FALLBACK]` hits.
+
+Download `EFF_v2.0.37_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.36
 
 - **Custom `BeyondBoneCloth` (`type=physics`) World & `UIModels` Follow-Up Fix ([#29](https://github.com/ssice-a/EFF/issues/29))**:

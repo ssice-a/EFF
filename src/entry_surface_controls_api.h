@@ -504,6 +504,7 @@ namespace RuntimeStory {
 void Install(void** assemblies, size_t count);
 uint64_t ActorRevision() noexcept;
 void CollectLiveStoryAnimators(std::vector<void*>& out) noexcept;
+bool TryCachedWorldPresent(bool& outPresent) noexcept;
 }
 
 namespace RuntimeAnimations {
