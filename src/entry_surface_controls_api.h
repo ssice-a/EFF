@@ -349,6 +349,9 @@ struct Bound {
     uint64_t failedControlsRev = ~uint64_t(0);
     bool pendingTarget = false, settled = false, prevWantVisible = false;
     bool scoped = false, waiting = false, slotChanged = false, holdingForSibling = false, deferredForInactive = false;
+    Ref bindingSource;
+    bool bindingPending = false;
+    ULONGLONG bindingRetryAt = 0;
     ULONGLONG failedAt = 0;
   };
   std::shared_ptr<LazyMaterial> lazyMaterial;
