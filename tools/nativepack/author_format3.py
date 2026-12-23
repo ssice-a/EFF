@@ -288,6 +288,17 @@ def _decode_bone_animation_payload(payload, label):
                 loop=bool(loop), tracks=tracks)
 
 
+def _default_shape_variable(part_object, control):
+    token = re.sub(r"[^A-Za-z0-9_]", "_", part_object)
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", str(control["shape"])).strip("_")
+    slug = re.sub(r"(?:^|_)[0-9a-fA-F]{12,}(?=_|$)", "", slug).strip("_")
+    if slug:
+        slug = slug[:32].rstrip("_")
+    else:
+        slug = "k" + hashlib.sha256(str(control["shape"]).encode("utf-8")).hexdigest()[:8]
+    return "$shape_" + token + "_" + slug + "_" + _identifier(control["identity"])
+
+
 def _controls_resource(mod_id, parts, switches, material_clips, effects,
                        state_defaults=None, persistent_states=None,
                        key_bindings=None, bone_animations=(), return_state=False,
@@ -385,8 +396,7 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
             key = (token, control["identity"])
             variable = shape_bindings.get(key)
             if variable is None:
-                variable = control.get("variable") or (
-                    "$shape_" + token + "_" + _identifier(control["identity"]))
+                variable = control.get("variable") or _default_shape_variable(part["object"], control)
                 shape_bindings[key] = variable
                 default(variable, control["default"])
                 controls[variable] = (control["label"], float(control["minimum"]),
@@ -399,7 +409,11 @@ def _controls_resource(mod_id, parts, switches, material_clips, effects,
                     if chord:
                         binding_key = "\0".join((token, control["identity"], variable))
                         binding_id = hashlib.sha256(binding_key.encode("utf-8")).hexdigest()[:16]
-                        bindings.append(("KeyShape" + binding_id + suffix,
+                        key_stem = re.sub(r"[^A-Za-z0-9_]+", "_", variable.lstrip("$")).strip("_")
+                        key_stem = re.sub(r"(?:^|_)[0-9a-fA-F]{12,}(?=_|$)", "", key_stem).strip("_")
+                        key_prefix = f"KeyShape_{key_stem}_" if key_stem else "KeyShape"
+                        key_tail = f"_{suffix}" if key_stem else suffix
+                        bindings.append((key_prefix + binding_id + key_tail,
                                          variable, "hold", *_key_chord(chord),
                                          float(control["hotkey_speed"]), control["label"],
                                          [float(target)]))
@@ -937,7 +951,8 @@ def _retain_resource_ids(generated, existing, reserved):
     return result
 
 
-def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, reserved_ids=()):
+def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, reserved_ids=(),
+                         reserved_variables=()):
     """Hide generated identity suffixes without changing logical game paths."""
     aliases = {}
     occupied = set(ini.sections()) | set(reserved_ids)
@@ -971,7 +986,7 @@ def _readable_public_ini(root, ini, stable_variables=(), published_ids=None, res
         aliases[section] = candidate;occupied.add(candidate)
     variables = {token for section in ini.sections() for key, value in ini[section].items()
                  for token in re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', key + ' ' + value)}
-    used = set(variables)
+    used = set(variables) | set(reserved_variables)
     for variable in sorted(variables):
         if variable in stable_variables:continue
         if not re.search(r'[0-9a-fA-F]{12,}', variable):continue
@@ -2393,9 +2408,8 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
             continue
         for control in part.get("shapeControls", ()):
             if control["enabled"]:
-                token = re.sub(r"[^A-Za-z0-9_]", "_", part["object"])
-                shape_variables[section][control["shape"]] = control.get("variable") or (
-                    "$shape_" + token + "_" + _identifier(control["identity"]))
+                shape_variables[section][control["shape"]] = control.get("variable") or _default_shape_variable(
+                    part["object"], control)
     for part in parts:
         section = ids_by_part[part["partId"]]
         if part.get("animationOnly"):
@@ -2814,7 +2828,18 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     resource_locations = {s: {'id': s, 'path': v.get('dds') or v.get('path', '')}
                           for s, v in ini.items() if s.startswith(('Mesh', 'Material', 'Texture'))
                           and not s.startswith(('MaterialTrack', 'MaterialAnimation'))}
-    translate, aliases = _readable_public_ini(root, ini, stable_variables, published_ids, reserved_ids)
+    text_sections = set()
+    text_variables = set()
+    if text:
+        text_parser = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
+        text_parser.optionxform = str
+        text_parser.read_string(text)
+        text_sections = set(text_parser.sections())
+        text_variables = set(re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', text))
+    combined_reserved_ids = set(reserved_ids) | text_sections
+    translate, aliases = _readable_public_ini(
+        root, ini, stable_variables, published_ids, combined_reserved_ids,
+        reserved_variables=text_variables)
     for identity in material_ids:
         row = ini[aliases.get(identity, identity)]
         del row['source.path'], row['source.asset']
@@ -2828,6 +2853,12 @@ def write_format3_directory(root, mod_id, parts, materials, textures, rules,
     _write_ini(root, ini)
     if text:
         text = translate(text)
+        appended = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
+        appended.optionxform = str
+        appended.read_string(text)
+        overlap = set(ini.sections()) & set(appended.sections())
+        require(not overlap,
+                'Control program section collides after INI formatting: ' + ', '.join(sorted(overlap)))
         with (root / 'mod.ini').open('a', encoding='utf-8', newline='\n') as stream:
             stream.write('\n' + text.rstrip('\r\n') + '\n')
         ini.read_string(text)
