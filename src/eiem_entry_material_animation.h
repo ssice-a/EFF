@@ -413,9 +413,19 @@ void Define(Bound& b, const Package& owner, std::vector<Property> properties) {
   b.definitionRevision = RuntimeControls::revision;
 }
 
-void Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try {
+// Only retire the binding owned by the departing lease. Forget also stops
+// animation and dissolve, so a renderer-wide reset would affect a new owner.
+void ForgetLazySource(void* renderer, void* source) {
+  auto it = bound.find(renderer);
+  if (it != bound.end() && it->second.renderer.Get() == renderer &&
+      it->second.sourceMaterial.Get() == source)
+    Forget(renderer);
+}
+
+// False indicates a retryable registration failure. An untracked material is complete.
+bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try {
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRegister);
-  if (!enabled || spec.material.empty()) return;
+  if (!enabled || spec.material.empty()) return true;
   auto prior = bound.find(renderer);
   if (prior != bound.end() && prior->second.renderer.Get() != renderer) { Forget(renderer); prior = bound.end(); }
   if (prior != bound.end()) {
@@ -425,14 +435,14 @@ void Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
       prior = bound.end();
     } else {
       b.suspended = false;
-      if (b.definitionRevision == RuntimeControls::revision) return;
+      if (b.definitionRevision == RuntimeControls::revision) return true;
     }
   }
   auto graph = RuntimeControls::controlGraph;
-  if (!graph) return;
+  if (!graph) return false;
   const Package* owner = nullptr;
   for (const auto& p : *graph) if (p.id == spec.package) { owner = &p; break; }
-  if (!owner) return;
+  if (!owner) return true;
   std::map<std::string, Property> properties;
   for (const auto& [variable, track] : owner->materialTracks) {
     if (track.material != spec.material || (!track.part.empty() && track.part != spec.part)) continue;
@@ -453,19 +463,19 @@ void Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
       } catch (...) {}
     }
     Define(b, *owner, Describe(b.sourceMaterial.Get(), std::move(properties), spec.part));
-    return;
+    return true;
   }
-  if (properties.empty()) return;
+  if (properties.empty()) return true;
   performance.hit = true;
   auto source = Ref::Make(RendererCompositor::UnwrappedBaseMaterial(renderer), false);
   Require(UnityApi::Alive(source.Get()), "material animation requires a live material in the assembled slot");
   if (spec.scopedMaterial) {
-    if (!UnityApi::matGetTag) return;
+    if (!UnityApi::matGetTag) return true;
     auto key = Ref::Make(il2cpp_string_new(EiemDemandMaterialAssembly::scopedMaterialTag), false);
     auto fallback = UnityApi::matGetTagWithDefault ? Ref::Make(il2cpp_string_new(""), false) : Ref{};
     bool searchFallbacks = false;
     void* args[] = {key.Get(), &searchFallbacks, fallback.Get()};
-    if (String(Call(UnityApi::matGetTag, source.Get(), args)) != "1") return;
+    if (String(Call(UnityApi::matGetTag, source.Get(), args)) != "1") return true;
   }
   auto definition = Describe(source.Get(), std::move(properties), spec.part);
   Bound b;
@@ -489,9 +499,11 @@ void Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
         spec.package.c_str(), spec.part.c_str(), b.properties.size());
   }
   bound.emplace(renderer, std::move(b));
+  return true;
 } catch (const std::exception& error) {
   Log("[MATERIAL-ANIMATION-GAP] package=%s part=%s renderer=%p registration=%s",
       spec.package.c_str(), spec.part.c_str(), renderer, error.what());
+  return false;
 }
 
 const FullResourceReload::Lease* RequestDissolveTexture(const std::string& path) {
@@ -899,6 +911,10 @@ void Frame() {
     for (const auto& row : RuntimeShapes::bound) {
       auto spec = RuntimeControls::specs.find(row.second.marker);
       if (spec != RuntimeControls::specs.end() && row.second.modelReady) {
+        const auto& lazy = row.second.lazyMaterial;
+        if (lazy && lazy->scoped && (!lazy->displayed || lazy->bindingPending ||
+            RendererCompositor::UnwrappedBaseMaterial(row.second.renderer.Get()) != lazy->displayed->object.Get()))
+          continue;
         Register(row.second.renderer.Get(), row.second.mesh.Get(), spec->second);
       }
     }
