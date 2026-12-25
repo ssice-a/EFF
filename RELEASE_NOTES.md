@@ -1,3 +1,15 @@
+# EFF v2.0.38
+
+- **Lazy-Loaded Material Parameter & Animation Track Registration ([#31](https://github.com/ssice-a/EFF/pull/31))**:
+  - Registers material parameter sliders and animation tracks after asynchronous `LazyMaterial` slot handoff completes and model readiness is reached, with 2-second retry scheduling on transient registration errors and source-matched cleanup (`ForgetLazySource`) so releasing an old lease never interrupts a subsequent owner's animation or dissolve.
+  - Hardens F10 control-revision reloads during active external material overrides (re-arming `bindingPending` and waking lazy renderers once the override clears), prevents `RuntimeMaterials::Register` from short-circuiting on `transient` dissolve entries or mismatched base materials, unifies deferred track registration across both scoped and non-scoped lazy materials, and keeps `RestoreLazySlot` dissolve cleanup and `material_scope` change re-requests safe.
+- **INI Control Panel Right Alignment ([#32](https://github.com/ssice-a/EFF/pull/32))**:
+  - Adds optional `align=left|right` (default `left`) to `[UI*]` `button` and `checkbox` controls (including auto-inferred boolean checkboxes), allowing two-column rows inside collapsible groups to align cleanly with the group header's right edge while falling back to left-aligned wrapping when space is tight ([INI control program](https://github.com/ssice-a/EFF/blob/v2.0.38/docs/ini-control-program.md)).
+- **Format 3 INI & Blender Submodule Sync**:
+  - Fixes Format 3 INI section-shortening collisions and updates the pinned `tools/Blender` exporter submodule.
+
+Download `EFF_v2.0.38_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.37
 
 - **Map-Loading & Non-Hit Bundle Hot-Path Acceleration**:
