@@ -99,10 +99,17 @@ parent=UIRoot
 variable=$enabled
 [UIButton]
 type=button
+align=right
 parent=UIRoot
 action=ActionToggle
 )ini";
  EiemVariables values;auto p=Build(source,values);Require(P::Evaluate(*p,values).at("$result")==3,"derived evaluation");
+ Require(p->ui.at("UIButton").alignRight&&!p->ui.at("UISwitch").alignRight,"UI alignment and default");
+ EiemVariables alignValues;
+ auto aligned=Build("[ParameterFlag]\nvariable=$flag\ntype=bool\npublic=true\n[UIFlag]\nvariable=$flag\nalign=right\n",alignValues);
+ Require(aligned->ui.at("UIFlag").alignRight,"inferred checkbox alignment");
+ Reject("[UIX]\ntype=text\nalign=right\n");
+ Reject("[ParameterFlag]\nvariable=$flag\ntype=bool\npublic=true\n[UIFlag]\nvariable=$flag\nalign=center\n");
  auto off=P::Execute(*p,"ActionToggle",values,0);Require(off.updates.size()==1&&off.updates.at("$enabled")==0&&off.commands.empty(),"if branch returned untouched state");
  auto disabled=values;disabled.at("$enabled")=off.updates.at("$enabled");
  auto on=P::Execute(*p,"ActionToggle",disabled,0);Require(on.updates.size()==2&&on.updates.at("$enabled")==1&&on.updates.at("$value")==5&&on.commands.size()==1,"else/nested branch");
