@@ -212,6 +212,32 @@ code=
 
 `[UI…]` 只引用 `variable` 时，控件类型默认取参数的 `ui.type`，布尔值用复选框，其余数值用滑块。只引用 `action` 时使用按钮。省略 `label` 则继承参数或动作的标签。没有自定义布局时，`public=true` 已足够在 Ins 显示参数。
 
+按钮和复选框可设置 `align=right`，使控件右边缘对齐当前列或内容区的右边缘。默认值为 `left`。按钮文字变化时，右对齐的按钮向左伸缩。折叠组中的直接子行使用双列布局时，将右列按钮或复选框设为右对齐，可使它与组标题右边缘齐平。空间不足时从列首绘制。下面的示例假设已声明公开动作 `ActionCycle`。
+
+```ini
+[UIStyleGroup]
+type=group
+label=服装
+
+[UIStyleRow]
+type=row
+parent=UIStyleGroup
+
+[UIStyleName]
+type=text
+parent=UIStyleRow
+order=1
+label=款式
+
+[UIStyleButton]
+type=button
+parent=UIStyleRow
+order=2
+action=ActionCycle
+label=款式一
+align=right
+```
+
 UI 按钮产生与按键相同的动作命令，UI 线程不直接修改游戏对象。父子环、缺失参数/动作、非法控件组合在加载时拒绝；布局最多嵌套 64 层，单 row 最多 64 列。运行期 UI 表达式出错会显示诊断，不破坏其他控件的绘制。
 
 ## F10 与作者往返

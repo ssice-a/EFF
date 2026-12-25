@@ -392,9 +392,20 @@ class Window {
     }
     return false;
   }
-  static bool CheckboxWrapped(const char* id,const char* label,bool* value){
+  static void AlignControlRight(float width){
+    const float space=ImGui::GetContentRegionAvail().x-width;
+    if(space>0.f)ImGui::SetCursorPosX(ImGui::GetCursorPosX()+space);
+  }
+  static bool CheckboxWrapped(const char* id,const char* label,bool* value,bool alignRight=false){
     const float avail=ImGui::GetContentRegionAvail().x;
-    if(CalcCheckboxWidth(label)<=avail){
+    float width=CalcCheckboxWidth(label);
+    if(alignRight){
+      // The wrapped layout reserves extra space. Match the native checkbox bounds instead.
+      const float text=ImGui::CalcTextSize(label,nullptr,true).x;
+      width=ImGui::GetFrameHeight()+(text>0.f?ImGui::GetStyle().ItemInnerSpacing.x+text:0.f);
+    }
+    if(width<=avail){
+      if(alignRight)AlignControlRight(width);
       std::string full=std::string(label)+"##"+id;
       return ImGui::Checkbox(full.c_str(),value);
     }
@@ -544,12 +555,12 @@ class Window {
     ImGui::PopID();
     return typed||changed;
   }
-  void Parameter(const EiemDirectory::Package& p,const EiemControlProgram::Parameter& d,const std::string& type,const std::string& label){
+  void Parameter(const EiemDirectory::Package& p,const EiemControlProgram::Parameter& d,const std::string& type,const std::string& label,bool alignRight=false){
     double actual=Playback(p.id).effective.at(d.variable);
     const bool readOnly=d.IsReadOnly();
     double value=readOnly?actual:view->values.at(p.id).at(d.variable);
     ImGui::BeginDisabled(readOnly);bool changed=false;
-    if(type=="checkbox"||(type.empty()&&d.type==EiemControlProgram::Type::Boolean)){bool b=value!=0;changed=CheckboxWrapped(d.variable.c_str(),label.c_str(),&b);value=b?1:0;}
+    if(type=="checkbox"||(type.empty()&&d.type==EiemControlProgram::Type::Boolean)){bool b=value!=0;changed=CheckboxWrapped(d.variable.c_str(),label.c_str(),&b,alignRight);value=b?1:0;}
     else if(type=="number"){ImGui::TextWrapped("%s",label.c_str());ImGui::SetNextItemWidth(-1);changed=ImGui::InputDouble("##value",&value,0,0,"%.6g");}
     else changed=SliderWithNumber(label.c_str(),value,d.softMin,d.softMax,"%.4g",Action::Value,p.id,d.variable);
     if(d.type==EiemControlProgram::Type::Integer)value=std::round(value);
@@ -2020,13 +2031,27 @@ class Window {
     auto children=[&](){auto f=program.children.find(id);if(f==program.children.end()||f->second.empty())return;
       const float minColWidth=std::max(110.f,fontSize*6.5f);
       const bool useTable=u.type=="row"&&f->second.size()>1&&ImGui::GetContentRegionAvail().x>=minColWidth*float(f->second.size());
-      if(useTable){if(ImGui::BeginTable("##row",int(f->second.size()),ImGuiTableFlags_SizingStretchSame)){for(const auto& child:f->second){ImGui::TableNextColumn();ProgramNode(p,child);}ImGui::EndTable();}}
+      if(useTable){
+        // Framed headers extend by half the window padding. Include that margin
+        // in the outer row so the last control stays inside its table clip rect.
+        const auto& last=program.ui.at(f->second.back());
+        const bool matchHeader=last.alignRight&&!u.parent.empty()&&program.ui.at(u.parent).type=="group"&&ImGui::TableGetColumnCount()==0;
+        const float width=matchHeader?ImGui::GetContentRegionAvail().x+std::floor(ImGui::GetStyle().WindowPadding.x*0.5f):0.f;
+        if(ImGui::BeginTable("##row",int(f->second.size()),ImGuiTableFlags_SizingStretchSame,{width,0.f})){
+          for(const auto& child:f->second){ImGui::TableNextColumn();ProgramNode(p,child);}
+          ImGui::EndTable();
+        }
+      }
       else for(const auto& child:f->second)ProgramNode(p,child);};
     if(u.type=="group"){if(ImGui::CollapsingHeader(u.label.c_str(),u.expanded?ImGuiTreeNodeFlags_DefaultOpen:0))children();}
     else if(u.type=="row")children();
     else if(u.type=="tabs"){if(ImGui::BeginTabBar("##tabs",ImGuiTabBarFlags_FittingPolicyScroll)){children();ImGui::EndTabBar();}}
     else if(u.type=="tab"){if(ImGui::BeginTabItem(u.label.c_str())){children();ImGui::EndTabItem();}}
-    else if(u.type=="button"){if(ImGui::Button(u.label.c_str()))Send(Action::InvokeAction,p.id,u.action);Item(Action::InvokeAction,p.id,u.action);}
+    else if(u.type=="button"){
+      if(u.alignRight)AlignControlRight(ImGui::CalcTextSize(u.label.c_str(),nullptr,true).x+2.f*ImGui::GetStyle().FramePadding.x);
+      if(ImGui::Button(u.label.c_str()))Send(Action::InvokeAction,p.id,u.action);
+      Item(Action::InvokeAction,p.id,u.action);
+    }
     else if(u.type=="dropdown"){
       const auto& param=program.parameters.at(u.variable);
       const int current=int(std::llround(view->values.at(p.id).at(u.variable)));
@@ -2358,7 +2383,7 @@ class Window {
       }
     }
     else if(u.type=="text"){if(u.variable.empty())ImGui::TextWrapped("%s",u.label.c_str());else ImGui::TextWrapped("%s: %.6g",u.label.c_str(),values.at(u.variable));}
-    else Parameter(p,program.parameters.at(u.variable),u.type,u.label);
+    else Parameter(p,program.parameters.at(u.variable),u.type,u.label,u.alignRight);
     ImGui::EndDisabled();ImGui::PopID();return true;
   }
   void ProgramParameters(const EiemDirectory::Package& p){

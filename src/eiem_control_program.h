@@ -179,7 +179,7 @@ struct Binding {
 struct Ui {
   std::string id,type,parent,label,variable,action,description;
   int order=0;
-  bool expanded=false;
+  bool expanded=false,alignRight=false;
   Expr visible,enabled;
   std::vector<std::string> options;
   std::string timeline,slot,stage,scope;
@@ -3774,6 +3774,12 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
           const auto& value=parameter->second;
           u.type=value.type==Type::Boolean?"checkbox":value.uiType.empty()?"slider":value.uiType;
         }
+      }
+      if(v.count("align")){
+        Check(u.type=="button"||u.type=="checkbox","UI align requires a button or checkbox");
+        const auto& align=v.at("align");
+        Check(align=="left"||align=="right","UI align must be left or right");
+        u.alignRight=align=="right";
       }
       u.label=get("label",u.id);
       if(!v.count("label")){
