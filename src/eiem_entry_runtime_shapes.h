@@ -456,15 +456,30 @@ void RestoreSwitchSlot(void* renderer,Bound& binding) {
 }
 // Slot installation and model readiness can finish in either order.
 // A slot event wakes a blocked handoff. Successful leases leave the active set.
+void WakeLazyRenderer(void* renderer) noexcept {
+  if(!renderer)return;
+  lazyActiveRenderers.insert(renderer);
+  anyLazyInFlight=true;
+}
 void BindLazySource(void* renderer,Bound& binding,const Spec& spec) {
   auto& lm=*binding.lazyMaterial;
-  if(!lm.scoped||!lm.bindingPending||!binding.modelReady||!lm.displayed)return;
-  if(lm.bindingRetryAt&&GetTickCount64()<lm.bindingRetryAt)return;
+  if(!lm.bindingPending||!binding.modelReady||!lm.displayed)return;
+  if(lm.bindingRetryAt&&GetTickCount64()<lm.bindingRetryAt){
+    WakeLazyRenderer(renderer);
+    return;
+  }
   auto mat=lm.displayed->object.Get();
   if(!Alive(mat)||RendererCompositor::UnwrappedBaseMaterial(renderer)!=mat)return;
-  lm.bindingSource=lm.displayed->object;
-  lm.bindingPending=!RuntimeMaterials::Register(renderer,binding.mesh.Get(),spec);
-  lm.bindingRetryAt=lm.bindingPending?GetTickCount64()+2000:0;
+  if(RuntimeMaterials::Register(renderer,binding.mesh.Get(),spec)){
+    lm.bindingSource=lm.displayed->object;
+    lm.bindingPending=false;
+    lm.bindingRetryAt=0;
+  }else{
+    lm.bindingSource={};
+    lm.bindingPending=true;
+    lm.bindingRetryAt=GetTickCount64()+2000;
+    WakeLazyRenderer(renderer);
+  }
 }
 void ReleaseLazySource(void* renderer,Bound::LazyMaterial& lm) {
   // The lease may have cleared its object before the dead-slot notification.
@@ -476,8 +491,8 @@ void ReleaseLazySource(void* renderer,Bound::LazyMaterial& lm) {
 void RestoreLazySlot(void* renderer,Bound& binding) {
   if(!binding.lazyMaterial)return;
   auto& lm=*binding.lazyMaterial;
-  if(lm.scoped)ReleaseLazySource(renderer,lm);
-  else RuntimeMaterials::RetireDissolve(renderer);
+  ReleaseLazySource(renderer,lm);
+  RuntimeMaterials::RetireDissolve(renderer);
   if(lm.displayed&&Alive(renderer))
     RendererCompositor::SetSwitchMaterial(renderer,lm.original,{});
   lm.displayed.reset();
@@ -1413,10 +1428,11 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
       lm.failedAt=0;
     }
     const bool retryAfterFailure=isFailed&&
-      (!wasWantVisible||lm.material!=spec.material||
+      (!wasWantVisible||lm.material!=spec.material||lm.scoped!=spec.scopedMaterial||
        lm.failedStateRev!=curStateRev||lm.failedControlsRev!=RuntimeControls::revision||
        (lm.failedAt!=0&&now-lm.failedAt>=2000));
-    const bool needRequest=(!lm.requested&&lm.failedAt==0)||lm.material!=spec.material||retryAfterFailure;
+    const bool needRequest=(!lm.requested&&lm.failedAt==0)||lm.material!=spec.material||
+      lm.scoped!=spec.scopedMaterial||retryAfterFailure;
     if(needRequest){
       lm.material=spec.material;
       lm.scoped=spec.scopedMaterial;
@@ -1451,7 +1467,7 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
         if(needApply){
           if(lm.displayed!=lm.requested){
             if(lm.displayed&&lm.displayed->object.Get()!=mat)ReleaseLazySource(renderer,lm);
-            lm.bindingPending=lm.scoped;
+            lm.bindingPending=true;
             lm.bindingRetryAt=0;
           }
           const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
@@ -1707,11 +1723,14 @@ void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
       binding.modelReady=true;
     }
     if(!alreadyBoundSame) ApplyVisibility(renderer,binding,*spec);
+    if(binding.lazyMaterial&&binding.lazyMaterial->bindingPending&&
+       (LazyActive(binding)||binding.lazyMaterial->bindingRetryAt!=0))
+      WakeLazyRenderer(renderer);
     const bool hasModFace = RuntimeControls::modFaceRules.count(spec->package) != 0;
     if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty()||hasModFace)&&!binding.bonesRegistered){
       RuntimeBones::Register(renderer,*spec);binding.bonesRegistered=true;
     }
-    if(modelReady&&!alreadyBoundSame&&!(binding.lazyMaterial&&binding.lazyMaterial->scoped))
+    if(modelReady&&!alreadyBoundSame&&!binding.lazyMaterial)
       RuntimeMaterials::Register(renderer,mesh,*spec);
   }else if(isOutgoing)return;
   else{

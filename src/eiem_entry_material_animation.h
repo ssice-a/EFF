@@ -422,20 +422,34 @@ void ForgetLazySource(void* renderer, void* source) {
     Forget(renderer);
 }
 
+bool HasScopedMaterialTag(void* source) {
+  if (!UnityApi::matGetTag) return false;
+  auto key = Ref::Make(il2cpp_string_new(EiemDemandMaterialAssembly::scopedMaterialTag), false);
+  auto fallback = UnityApi::matGetTagWithDefault ? Ref::Make(il2cpp_string_new(""), false) : Ref{};
+  bool searchFallbacks = false;
+  void* args[] = {key.Get(), &searchFallbacks, fallback.Get()};
+  return String(Call(UnityApi::matGetTag, source, args)) == "1";
+}
+
 // False indicates a retryable registration failure. An untracked material is complete.
 bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try {
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRegister);
   if (!enabled || spec.material.empty()) return true;
+  const bool externallyReplaced =
+      RendererCompositor::HasExternalMaterialOverride(renderer) ||
+      RendererCompositor::IsGameReplacingSlot0(renderer);
+  void* liveBase = externallyReplaced ? nullptr : RendererCompositor::UnwrappedBaseMaterial(renderer);
   auto prior = bound.find(renderer);
   if (prior != bound.end() && prior->second.renderer.Get() != renderer) { Forget(renderer); prior = bound.end(); }
   if (prior != bound.end()) {
     auto& b = prior->second;
-    if (b.mesh.Get() != mesh || b.marker != spec.marker || b.material != spec.material) {
+    const bool sourceMismatch = !b.transient && UnityApi::Alive(liveBase) && b.sourceMaterial.Get() != liveBase;
+    if (b.mesh.Get() != mesh || b.marker != spec.marker || b.material != spec.material || sourceMismatch) {
       Forget(renderer);
       prior = bound.end();
     } else {
       b.suspended = false;
-      if (b.definitionRevision == RuntimeControls::revision) return true;
+      if (!b.transient && b.definitionRevision == RuntimeControls::revision) return true;
     }
   }
   auto graph = RuntimeControls::controlGraph;
@@ -455,7 +469,14 @@ bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
   }
   if (prior != bound.end()) {
     auto& b = prior->second;
-    if (!properties.empty()) b.transient = false;
+    if (b.transient) {
+      if (properties.empty()) return true;
+      void* targetSource = UnityApi::Alive(liveBase) ? liveBase : b.sourceMaterial.Get();
+      Require(UnityApi::Alive(targetSource), "material animation requires a live material in the assembled slot");
+      if (spec.scopedMaterial && !HasScopedMaterialTag(targetSource)) return true;
+      b.transient = false;
+      if (b.sourceMaterial.Get() != targetSource) b.sourceMaterial = Ref::Make(targetSource, false);
+    }
     if (!b.rendererGo.handle && UnityApi::componentGo) {
       try {
         if (void* go = Call(UnityApi::componentGo, renderer); UnityApi::Alive(go))
@@ -469,14 +490,7 @@ bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
   performance.hit = true;
   auto source = Ref::Make(RendererCompositor::UnwrappedBaseMaterial(renderer), false);
   Require(UnityApi::Alive(source.Get()), "material animation requires a live material in the assembled slot");
-  if (spec.scopedMaterial) {
-    if (!UnityApi::matGetTag) return true;
-    auto key = Ref::Make(il2cpp_string_new(EiemDemandMaterialAssembly::scopedMaterialTag), false);
-    auto fallback = UnityApi::matGetTagWithDefault ? Ref::Make(il2cpp_string_new(""), false) : Ref{};
-    bool searchFallbacks = false;
-    void* args[] = {key.Get(), &searchFallbacks, fallback.Get()};
-    if (String(Call(UnityApi::matGetTag, source.Get(), args)) != "1") return true;
-  }
+  if (spec.scopedMaterial && !HasScopedMaterialTag(source.Get())) return true;
   auto definition = Describe(source.Get(), std::move(properties), spec.part);
   Bound b;
   b.renderer = Ref::Make(renderer, true);
@@ -908,13 +922,32 @@ void Frame() {
   performance.hit = !bound.empty();
   if (revision != RuntimeControls::revision) {
     revision = RuntimeControls::revision;
-    for (const auto& row : RuntimeShapes::bound) {
+    for (auto& row : RuntimeShapes::bound) {
       auto spec = RuntimeControls::specs.find(row.second.marker);
       if (spec != RuntimeControls::specs.end() && row.second.modelReady) {
         const auto& lazy = row.second.lazyMaterial;
-        if (lazy && lazy->scoped && (!lazy->displayed || lazy->bindingPending ||
-            RendererCompositor::UnwrappedBaseMaterial(row.second.renderer.Get()) != lazy->displayed->object.Get()))
+        if (lazy) {
+          void* r = row.second.renderer.Get();
+          if (!lazy->displayed || !UnityApi::Alive(lazy->displayed->object.Get())) continue;
+          if (lazy->bindingPending ||
+              RendererCompositor::UnwrappedBaseMaterial(r) != lazy->displayed->object.Get()) {
+            lazy->bindingPending = true;
+            lazy->bindingRetryAt = 0;
+            if (!RendererCompositor::HasExternalMaterialOverride(r) &&
+                !RendererCompositor::IsGameReplacingSlot0(r))
+              RuntimeShapes::WakeLazyRenderer(r);
+            continue;
+          }
+          if (!Register(r, row.second.mesh.Get(), spec->second)) {
+            lazy->bindingSource = {};
+            lazy->bindingPending = true;
+            lazy->bindingRetryAt = GetTickCount64() + 2000;
+            RuntimeShapes::WakeLazyRenderer(r);
+          } else {
+            lazy->bindingSource = lazy->displayed->object;
+          }
           continue;
+        }
         Register(row.second.renderer.Get(), row.second.mesh.Get(), spec->second);
       }
     }
