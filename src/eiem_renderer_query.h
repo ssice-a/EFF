@@ -47,6 +47,7 @@ enum class GameStateKind : int {
   WeatherSnowIntensity = 7,
   Frame = 8,
   DeltaTime = 9,
+  InWorld = 10,
 };
 
 struct EvalContext {
@@ -162,6 +163,7 @@ struct Expr {
   bool usesPointer = false;
   bool usesMouse = false;
   bool usesMouseWheel = false;
+  bool usesMouseOverUi = false;
   bool usesInteract = false;
   uint16_t gameStateMask = 0;
   std::set<std::string> params;
@@ -440,6 +442,7 @@ class Parser {
     dst.usesPointer = dst.usesPointer || child.usesPointer;
     dst.usesMouse = dst.usesMouse || child.usesMouse;
     dst.usesMouseWheel = dst.usesMouseWheel || child.usesMouseWheel;
+    dst.usesMouseOverUi = dst.usesMouseOverUi || child.usesMouseOverUi;
     dst.usesInteract = dst.usesInteract || child.usesInteract;
     dst.usesLayer = dst.usesLayer || child.usesLayer;
     dst.gameStateMask |= child.gameStateMask;
@@ -657,6 +660,7 @@ class Parser {
       n->usesPointer = true;
       n->usesMouse = true;
       if (mf == EiemPointerInteract::MouseField::Wheel) n->usesMouseWheel = true;
+      if (mf == EiemPointerInteract::MouseField::OverUi) n->usesMouseOverUi = true;
       return n;
     }
 
@@ -688,6 +692,7 @@ class Parser {
       if (ident == "game.in_combat") return makeGame(GameStateKind::InCombat);
       if (ident == "game.in_boss_fight") return makeGame(GameStateKind::InBossFight);
       if (ident == "game.in_ui") return makeGame(GameStateKind::InUi);
+      if (ident == "game.in_world") return makeGame(GameStateKind::InWorld);
       if (ident == "game.in_cutscene") return makeGame(GameStateKind::InCutscene);
       if (ident == "game.weather.raining") return makeGame(GameStateKind::WeatherRaining);
       if (ident == "game.weather.rain_intensity") return makeGame(GameStateKind::WeatherRainIntensity);

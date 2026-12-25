@@ -1,6 +1,10 @@
 #pragma once
 namespace Entry {
 
+namespace RuntimeCharacterSurface {
+double ReadGameStateQuery(EiemRendererQuery::GameStateKind kind) noexcept;
+}
+
 // Shared Pointer, Camera Ray, and 3D Character Interaction Handle ([Interact*]) runtime.
 // Lives in TU8 (eff_runtime_stage.cpp) right after eiem_entry_stage_gizmo.h and eiem_entry_stage.h
 // so it directly reuses RuntimeStageGizmo's Camera API, GameInputInterceptor, and live Stage/UI roots.
@@ -24,8 +28,10 @@ struct FiredEvent {
 #endif
 
 using EiemPointerInteract::Add;
+using EiemPointerInteract::BlockOverUi;
 using EiemPointerInteract::CaptureMode;
 using EiemPointerInteract::Cross;
+using EiemPointerInteract::CursorMode;
 using EiemPointerInteract::Dot;
 using EiemPointerInteract::DragSpace;
 using EiemPointerInteract::InteractButton;
@@ -35,6 +41,7 @@ using EiemPointerInteract::InteractField;
 using EiemPointerInteract::InteractState;
 using EiemPointerInteract::Length;
 using EiemPointerInteract::LengthSq;
+using EiemPointerInteract::ModifierMatch;
 using EiemPointerInteract::MouseField;
 using EiemPointerInteract::MouseState;
 using EiemPointerInteract::NormalizeVec;
@@ -51,14 +58,39 @@ struct HandleEntry {
   const InteractDef* def = nullptr;
 };
 
-struct ResolvedTarget {
-  Ref rootGo;
-  Ref rootTr;
+struct BoundHandleBone {
+  size_t handleIdx = 0;
   Ref boneATr;
   Ref boneBTr;
-  void* rootKey = nullptr;
   void* boneAKey = nullptr;
+};
+
+struct RootCacheEntry {
+  Ref rootGo;
+  Ref rootTr;
+  Ref probeTr;
+  void* rootKey = nullptr;
+  std::string character;
   bool isUI = false;
+  bool isNpc = false;
+  float cachedRootScale = 1.f;
+  float broadRadius = 4.5f;
+  uint64_t syncStamp = 0;
+  std::unordered_set<std::string> packages;
+  bool bonesResolved = false;
+  bool hasAnyPotentialHandle = false;
+  bool potentialDirty = true;
+  std::vector<BoundHandleBone> boundHandles;
+};
+
+struct MemoBoneXform {
+  void* liveTr = nullptr;
+  Vec3 pos{0.f, 0.f, 0.f};
+  Vec3 scaleVec{1.f, 1.f, 1.f};
+  float scaleMag = 1.f;
+  std::array<float, 4> rot{0.f, 0.f, 0.f, 1.f};
+  bool hasRot = false;
+  bool valid = false;
 };
 
 struct ActiveGrab {
@@ -80,6 +112,9 @@ struct ActiveGrab {
   Vec3 lastDragWorld{0.f, 0.f, 0.f};
   double grabScreenX = 0.0;
   double grabScreenY = 0.0;
+  bool usesVirtualCursor = false;
+  double virtualScreenX = 0.0;
+  double virtualScreenY = 0.0;
   float hitT = 0.5f;
 
   void Clear() noexcept {
@@ -94,6 +129,9 @@ struct ActiveGrab {
     boneBTr = {};
     rootKey = nullptr;
     boneAKey = nullptr;
+    usesVirtualCursor = false;
+    virtualScreenX = 0.0;
+    virtualScreenY = 0.0;
     hitT = 0.5f;
   }
 };
@@ -104,27 +142,28 @@ struct BoneScanEntry {
   void* tr = nullptr;
 };
 
-struct CachedBoneEntry {
-  std::string fullLower;
-  std::string leafLower;
-  Ref tr;
+struct BoneScanQueueItem {
+  void* tr = nullptr;
+  std::string prefix;
 };
 
-struct CachedRootBones {
-  Ref rootGo;
-  Ref rootTr;
-  std::vector<CachedBoneEntry> bones;
+struct PkgVarsSlot {
+  const std::string* pkg = nullptr;
+  const EiemVariables* vars = nullptr;
 };
 
 struct RuntimeState {
   MouseState mouse{};
   bool hasPrevMouse = false;
-  bool prevLmb = false;
-  bool prevRmb = false;
-  bool prevMmb = false;
+  std::array<bool, 256> curVkDown{};
+  std::array<bool, 256> prevVkDown{};
+  bool hasPrevVk = false;
   bool activeThisFrame = false;
   bool anyInteractActive = false;
   bool anyHandleAllowsHiddenCursor = false;
+  bool anyHandleAllowsStory = false;
+  bool anyHandleUsesOverUi = false;
+  bool anyNonGlobalHandle = false;
   bool rayIsUiCamera = false;
   void* activeInteractRoot = nullptr;
   void* hoveredRootKey = nullptr;
@@ -144,45 +183,58 @@ struct RuntimeState {
   uint64_t cachedNpcOverlayRev = ~uint64_t(0);
   uint64_t cachedBoundRev = ~uint64_t(0);
   uint64_t cachedSceneRev = ~uint64_t(0);
+  uint64_t rootSyncStamp = 0;
 
   std::vector<HandleEntry> handles;
-  std::vector<std::vector<ResolvedTarget>> handleTargets;
+  std::vector<uint32_t> watchedVks;
+  std::unordered_map<void*, RootCacheEntry> rootCache;
+  std::vector<RootCacheEntry*> activeWorldRoots;
+  std::vector<RootCacheEntry*> activeUiRoots;
   std::unordered_map<std::string, InteractState> states;
   std::unordered_map<std::string, const HandleEntry*> handleByName;
   std::unordered_map<std::string, std::pair<std::string, std::string>> activeHandleKeys;
+
+  // Reusable per-frame scratch buffers (zero heap allocation in steady state!)
+  std::vector<void*> uiRootsScratch;
+  std::vector<size_t> preEligibleScratch;
+  std::vector<uint8_t> eligibleFlagScratch;
+  std::vector<MemoBoneXform> boneMemoScratch;
+  std::vector<BoneScanEntry> boneScanScratch;
+  std::vector<BoneScanQueueItem> boneScanQueueScratch;
+  std::vector<PkgVarsSlot> pkgVarsScratch;
 
   std::string hoveredPackageId;
   std::string hoveredHandleId;
   std::string hoveredHandleName;
   ActiveGrab grab;
-  std::unordered_map<void*, CachedRootBones> boneScanCache;
 } state;
 
-inline uint8_t ButtonBit(InteractButton b) noexcept {
-  switch (b) {
-    case InteractButton::Left: return 1u;
-    case InteractButton::Right: return 2u;
-    case InteractButton::Middle: return 4u;
+inline bool PollVkDown(uint32_t vk, bool swappedMouse) noexcept {
+  if (vk == 0u || vk >= 256u) return false;
+  int queryVk = int(vk);
+  if (swappedMouse) {
+    if (queryVk == VK_LBUTTON) queryVk = VK_RBUTTON;
+    else if (queryVk == VK_RBUTTON) queryVk = VK_LBUTTON;
   }
-  return 1u;
+  return (GetAsyncKeyState(queryVk) & 0x8000) != 0;
 }
 
-inline bool IsButtonDown(const MouseState& m, InteractButton b) noexcept {
-  switch (b) {
-    case InteractButton::Left: return m.lmb;
-    case InteractButton::Right: return m.rmb;
-    case InteractButton::Middle: return m.mmb;
-  }
-  return false;
+inline bool IsVkDown(uint32_t vk) noexcept {
+  return vk > 0u && vk < 256u && state.curVkDown[vk];
 }
 
-inline bool WasButtonDown(InteractButton b) noexcept {
-  switch (b) {
-    case InteractButton::Left: return state.prevLmb;
-    case InteractButton::Right: return state.prevRmb;
-    case InteractButton::Middle: return state.prevMmb;
-  }
-  return false;
+inline bool WasVkDown(uint32_t vk) noexcept {
+  if (vk == 0u || vk >= 256u) return false;
+  return state.hasPrevVk ? state.prevVkDown[vk] : state.curVkDown[vk];
+}
+
+inline int PopCount4(uint32_t m) noexcept {
+  int n = 0;
+  if (m & EiemPointerInteract::kModAlt) ++n;
+  if (m & EiemPointerInteract::kModCtrl) ++n;
+  if (m & EiemPointerInteract::kModShift) ++n;
+  if (m & EiemPointerInteract::kModWin) ++n;
+  return n;
 }
 
 inline uint32_t SampleModifiers() noexcept {
@@ -261,15 +313,29 @@ inline bool IsBehaviourActiveAndEnabled(void* beh) noexcept {
   catch (...) { return false; }
 }
 
-inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out) noexcept {
-  if (!Alive(rootTr) || !UnityApi::trChildCount || !UnityApi::trGetChild) return;
+inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out,
+                                  std::vector<BoneScanQueueItem>& queue) noexcept {
+  out.clear();
+  queue.clear();
+  if (!Alive(rootTr)) return;
+  static bool icallsResolved = false;
+  static int (*childCountIcall)(void*) = nullptr;
+  static void* (*getChildIcall)(void*, int) = nullptr;
+  if (!icallsResolved) {
+    icallsResolved = true;
+    if (il2cpp_resolve_icall) {
+      childCountIcall = reinterpret_cast<int (*)(void*)>(
+          il2cpp_resolve_icall("UnityEngine.Transform::get_childCount()"));
+      getChildIcall = reinterpret_cast<void* (*)(void*, int)>(
+          il2cpp_resolve_icall("UnityEngine.Transform::GetChild(System.Int32)"));
+    }
+  }
+  if (!childCountIcall && !UnityApi::trChildCount) return;
+  if (!getChildIcall && !UnityApi::trGetChild) return;
+
   constexpr size_t kMaxBones = 2048;
-  struct QueueItem {
-    void* tr;
-    std::string prefix;
-  };
-  std::vector<QueueItem> queue;
-  queue.reserve(256);
+  if (queue.capacity() < 256) queue.reserve(256);
+  if (out.capacity() < 256) out.reserve(256);
   queue.push_back({rootTr, {}});
   for (size_t qi = 0; qi < queue.size() && out.size() < kMaxBones; ++qi) {
     void* cur = queue[qi].tr;
@@ -286,12 +352,18 @@ inline void CollectHierarchyBones(void* rootTr, std::vector<BoneScanEntry>& out)
       }
     }
     try {
-      const int cc = UnityApi::Scalar<int>(UnityApi::trChildCount, cur);
+      const int cc = childCountIcall ? childCountIcall(cur)
+                                     : UnityApi::Scalar<int>(UnityApi::trChildCount, cur);
       const int lim = (std::min)(cc, 128);
       for (int i = 0; i < lim; ++i) {
-        int idx = i;
-        void* args[] = {&idx};
-        void* ch = UnityApi::Call(UnityApi::trGetChild, cur, args);
+        void* ch = nullptr;
+        if (getChildIcall) {
+          ch = getChildIcall(cur, i);
+        } else {
+          int idx = i;
+          void* args[] = {&idx};
+          ch = UnityApi::Call(UnityApi::trGetChild, cur, args);
+        }
         if (Alive(ch)) queue.push_back({ch, nextPrefix});
       }
     } catch (...) {}
@@ -329,6 +401,63 @@ inline void ReadLossyScaleVec(void* tr, Vec3& outVec, float& outMag) noexcept {
       }
     }
   } catch (...) {}
+}
+
+inline const MemoBoneXform* ReadMemoizedBone(void* boneTr, bool needRot,
+                                             std::vector<MemoBoneXform>& memo) noexcept {
+  void* live = ResolveLiveTransform(boneTr);
+  if (!live) return nullptr;
+  for (auto& e : memo) {
+    if (e.liveTr == live) {
+      if (!e.valid) return nullptr;
+      if (needRot && !e.hasRot) {
+        e.hasRot = ReadWorldRot(live, e.rot);
+      }
+      return &e;
+    }
+  }
+  MemoBoneXform entry{};
+  entry.liveTr = live;
+  if (ReadWorldPos(live, entry.pos)) {
+    ReadLossyScaleVec(live, entry.scaleVec, entry.scaleMag);
+    if (needRot) entry.hasRot = ReadWorldRot(live, entry.rot);
+    entry.valid = true;
+  }
+  memo.push_back(entry);
+  return memo.back().valid ? &memo.back() : nullptr;
+}
+
+inline bool ComputeCapsuleWorldMemo(const InteractDef& def, void* boneATr, void* boneBTr,
+                                    std::vector<MemoBoneXform>& memo,
+                                    Vec3& outA, Vec3& outB, float& outRa, float& outRb,
+                                    float* outScaleA = nullptr) noexcept {
+  const bool needRotA = LengthSq(def.offsetA) > 1e-10f;
+  const auto* mA = ReadMemoizedBone(boneATr, needRotA, memo);
+  if (!mA) return false;
+  Vec3 posA = mA->pos;
+  if (outScaleA) *outScaleA = mA->scaleMag;
+  if (needRotA && mA->hasRot) {
+    const Vec3 scaledOffA{def.offsetA[0] * mA->scaleVec[0], def.offsetA[1] * mA->scaleVec[1], def.offsetA[2] * mA->scaleVec[2]};
+    posA = Add(posA, EiemMath3D::QuatRotate(mA->rot, scaledOffA));
+  }
+  outA = posA;
+  outRa = def.radius * mA->scaleMag;
+  if (boneBTr) {
+    const bool needRotB = LengthSq(def.offsetB) > 1e-10f;
+    if (const auto* mB = ReadMemoizedBone(boneBTr, needRotB, memo)) {
+      Vec3 posB = mB->pos;
+      if (needRotB && mB->hasRot) {
+        const Vec3 scaledOffB{def.offsetB[0] * mB->scaleVec[0], def.offsetB[1] * mB->scaleVec[1], def.offsetB[2] * mB->scaleVec[2]};
+        posB = Add(posB, EiemMath3D::QuatRotate(mB->rot, scaledOffB));
+      }
+      outB = posB;
+      outRb = def.radiusB * mB->scaleMag;
+      return true;
+    }
+  }
+  outB = posA;
+  outRb = outRa;
+  return true;
 }
 
 inline bool ComputeCapsuleWorld(const InteractDef& def, void* boneATr, void* boneBTr,
@@ -493,12 +622,22 @@ inline void RebuildHandlesIfNeeded() noexcept {
   if (state.cachedControlRev == ctrlRev) return;
   state.cachedControlRev = ctrlRev;
   state.handles.clear();
+  state.watchedVks.clear();
   state.handleByName.clear();
-  state.handleTargets.clear();
   state.activeHandleKeys.clear();
-  state.boneScanCache.clear();
+  state.activeWorldRoots.clear();
+  state.activeUiRoots.clear();
+  for (auto& [k, rc] : state.rootCache) {
+    rc.bonesResolved = false;
+    rc.hasAnyPotentialHandle = false;
+    rc.potentialDirty = true;
+    rc.boundHandles.clear();
+  }
   state.anyHandleAllowsHiddenCursor = false;
-  state.cachedOwnerRev = ~uint64_t(0);  // force target re-resolution
+  state.anyHandleAllowsStory = false;
+  state.anyHandleUsesOverUi = false;
+  state.anyNonGlobalHandle = false;
+  state.cachedOwnerRev = ~uint64_t(0);  // force root potential re-evaluation
   // If grab pointed into an old Package's InteractDef, release cleanly to avoid dangling pointers.
   if (state.grab.active) {
     if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
@@ -537,9 +676,18 @@ inline void RebuildHandlesIfNeeded() noexcept {
             });
 
   std::unordered_set<std::string> liveNames;
+  std::array<bool, 256> seenVk{};
   for (const auto& h : state.handles) {
     liveNames.insert(h.def->name);
-    if (!h.def->requireCursor) state.anyHandleAllowsHiddenCursor = true;
+    if (h.def->AllowsHiddenCursor()) state.anyHandleAllowsHiddenCursor = true;
+    if ((h.def->allowScenes & EiemPointerInteract::kSceneStory) != 0u) state.anyHandleAllowsStory = true;
+    if (h.def->usesOverUi) state.anyHandleUsesOverUi = true;
+    if (!h.def->global) state.anyNonGlobalHandle = true;
+    const uint32_t vk = h.def->triggerVk;
+    if (vk > 0u && vk < 256u && !seenVk[vk]) {
+      seenVk[vk] = true;
+      state.watchedVks.push_back(vk);
+    }
     state.handleByName.emplace(h.def->name, &h);  // first (highest priority) wins
     state.states.try_emplace(h.def->name);
   }
@@ -549,9 +697,125 @@ inline void RebuildHandlesIfNeeded() noexcept {
   }
 }
 
-inline void RebuildTargetsIfNeeded() noexcept {
+inline bool SameCharacterCode(const std::string& a, const std::string& b) noexcept {
+  if (a.empty() || b.empty()) return false;
+  const auto sa = EiemStringUtil::ShortCharacterCode(EiemStringUtil::LowerAscii(a));
+  const auto sb = EiemStringUtil::ShortCharacterCode(EiemStringUtil::LowerAscii(b));
+  return !sa.empty() && sa == sb;
+}
+
+inline bool HandlePotentiallyMatchesRoot(const HandleEntry& h, const RootCacheEntry& root) noexcept {
+  const auto& def = *h.def;
+  if (!def.global) {
+    const bool ownsPkg = root.packages.count(h.packageId) > 0;
+    const bool fallbackCharMod = !h.packageHasParts && !h.packageCharacter.empty() &&
+                                 SameCharacterCode(root.character, h.packageCharacter);
+    if (!ownsPkg && !fallbackCharMod) return false;
+  }
+  return def.MatchesCharacter(root.character);
+}
+
+// Lazily scans a single root's bone hierarchy ONCE, binds ONLY matched handle bones (typically
+// 1-8 weak refs instead of 1,000+ transforms), chooses a moving torso/pelvis broad-phase probe
+// bone, and computes an accurate broad-phase bounding sphere radius.
+inline void ResolveRootBones(RootCacheEntry& root) noexcept {
+  root.boundHandles.clear();
+  root.bonesResolved = true;
+  void* rootTr = root.rootTr.Get();
+  if (!Alive(rootTr)) {
+    root.hasAnyPotentialHandle = false;
+    return;
+  }
+
+  CollectHierarchyBones(rootTr, state.boneScanScratch, state.boneScanQueueScratch);
+  const auto& bones = state.boneScanScratch;
+
+  void* preferredProbe = nullptr;
+  void* fallbackSpineProbe = nullptr;
+  for (const auto& be : bones) {
+    if (!preferredProbe &&
+        (be.leafLower == "bip001_pelvis" || be.leafLower == "pelvis" || be.leafLower == "hips" ||
+         be.leafLower == "bip001 pelvis" || be.leafLower == "mixamorig:hips")) {
+      preferredProbe = be.tr;
+    } else if (!fallbackSpineProbe &&
+               (be.leafLower == "bip001_spine1" || be.leafLower == "bip001_spine" ||
+                be.leafLower == "spine" || be.leafLower == "spine1")) {
+      fallbackSpineProbe = be.tr;
+    }
+    if (preferredProbe) break;
+  }
+  if (!preferredProbe) preferredProbe = fallbackSpineProbe;
+
+  void* firstMatchedBone = nullptr;
+  for (size_t hi = 0; hi < state.handles.size(); ++hi) {
+    const auto& h = state.handles[hi];
+    if (!HandlePotentiallyMatchesRoot(h, root)) continue;
+    const auto& def = *h.def;
+    void* boneA = nullptr;
+    void* boneB = nullptr;
+    for (const auto& be : bones) {
+      if (!boneA && EiemControlProgram::GlobalBonePoseRule::MatchesBonePattern(be.fullLower, be.leafLower, def.boneA)) {
+        boneA = be.tr;
+      }
+      if (!def.boneB.empty() && !boneB &&
+          EiemControlProgram::GlobalBonePoseRule::MatchesBonePattern(be.fullLower, be.leafLower, def.boneB)) {
+        boneB = be.tr;
+      }
+      if (boneA && (def.boneB.empty() || boneB)) break;
+    }
+    if (!boneA) continue;
+    if (!firstMatchedBone) firstMatchedBone = boneA;
+    BoundHandleBone bh;
+    bh.handleIdx = hi;
+    bh.boneATr = Ref::Make(boneA, true);
+    if (boneB) bh.boneBTr = Ref::Make(boneB, true);
+    bh.boneAKey = boneA;
+    root.boundHandles.push_back(std::move(bh));
+  }
+
+  state.boneScanScratch.clear();
+  state.boneScanQueueScratch.clear();
+
+  if (root.boundHandles.empty()) {
+    root.hasAnyPotentialHandle = false;
+    return;
+  }
+
+  void* chosenProbe = preferredProbe ? preferredProbe : (firstMatchedBone ? firstMatchedBone : rootTr);
+  root.probeTr = Ref::Make(chosenProbe, true);
+
+  Vec3 probePos{};
+  float maxExtent = 1.0f;
+  if (ReadWorldPos(ResolveLiveTransform(chosenProbe), probePos)) {
+    for (const auto& bh : root.boundHandles) {
+      const auto& def = *state.handles[bh.handleIdx].def;
+      Vec3 pA{};
+      if (ReadWorldPos(ResolveLiveTransform(bh.boneATr.Get()), pA)) {
+        const float dA = Length(Sub(pA, probePos)) +
+                         (Length(def.offsetA) + def.radius) * root.cachedRootScale;
+        if (dA > maxExtent) maxExtent = dA;
+      }
+      if (void* bB = bh.boneBTr.Get(); Alive(bB)) {
+        Vec3 pB{};
+        if (ReadWorldPos(ResolveLiveTransform(bB), pB)) {
+          const float dB = Length(Sub(pB, probePos)) +
+                           (Length(def.offsetB) + def.radiusB) * root.cachedRootScale;
+          if (dB > maxExtent) maxExtent = dB;
+        }
+      }
+    }
+  }
+  // Add generous motion margin so limbs/hair moving away from pelvis never suffer false broad-phase culls.
+  root.broadRadius = std::clamp(maxExtent + 1.8f * (std::max)(1.f, root.cachedRootScale), 2.5f, 12.0f);
+}
+
+// Purely event-driven, incremental root registry sync:
+// - NEVER wipes already-resolved roots on ownerRev/spawnRev/worldNpcRev/boundRev bumps!
+// - NEVER scans bone hierarchies upfront (defers per-root scan lazily in Frame() with a frame budget).
+inline void SyncRootsIfNeeded() noexcept {
   if (state.handles.empty()) {
-    state.handleTargets.clear();
+    state.activeWorldRoots.clear();
+    state.activeUiRoots.clear();
     return;
   }
   const uint64_t ownerRev = FullResourceReload::ownerRevision;
@@ -560,22 +824,16 @@ inline void RebuildTargetsIfNeeded() noexcept {
   const uint64_t npcOverlayRev = RuntimeStage::npcOverlayRevision;
   const uint64_t boundRev = RuntimeShapes::boundRevision.load(std::memory_order_acquire);
   const uint64_t sceneRev = RuntimeStage::SceneTransitionRevision();
-  // Purely event-driven target rebuild: ZERO periodic polling!
   if (state.cachedOwnerRev == ownerRev &&
       state.cachedSpawnRev == spawnRev &&
       state.cachedWorldNpcRev == worldNpcRev &&
       state.cachedNpcOverlayRev == npcOverlayRev &&
       state.cachedBoundRev == boundRev &&
-      state.cachedSceneRev == sceneRev &&
-      state.handleTargets.size() == state.handles.size()) {
+      state.cachedSceneRev == sceneRev) {
     return;
   }
-  if (state.cachedOwnerRev != ownerRev ||
-      state.cachedSpawnRev != spawnRev ||
-      state.cachedNpcOverlayRev != npcOverlayRev ||
-      state.cachedSceneRev != sceneRev) {
-    state.boneScanCache.clear();
-  }
+  const bool boundChanged = (state.cachedBoundRev != boundRev) || (state.cachedOwnerRev != ownerRev) ||
+                            (state.cachedSceneRev != sceneRev);
   state.cachedOwnerRev = ownerRev;
   state.cachedSpawnRev = spawnRev;
   state.cachedWorldNpcRev = worldNpcRev;
@@ -583,178 +841,155 @@ inline void RebuildTargetsIfNeeded() noexcept {
   state.cachedBoundRev = boundRev;
   state.cachedSceneRev = sceneRev;
 
-  struct CandidateRoot {
-    void* go = nullptr;
-    void* tr = nullptr;
-    std::string character;
-    bool isUI = false;
-    std::unordered_set<std::string> packages;
-    std::vector<BoneScanEntry> bones;
-    bool bonesScanned = false;
-  };
-  std::vector<CandidateRoot> roots;
-  std::unordered_map<void*, size_t> rootIdxByGo;
-  std::unordered_map<void*, size_t> rootIdxByTr;
+  const uint64_t stamp = ++state.rootSyncStamp;
+  bool anyNewRoot = false;
 
-  auto addRoot = [&](void* go, const std::string& charCode, bool isUI) {
+  auto touchRoot = [&](void* go, const std::string& charCode, bool isUI, bool isNpcSource) {
     if (!Alive(go)) return;
-    if (auto it = rootIdxByGo.find(go); it != rootIdxByGo.end()) {
-      auto& existing = roots[it->second];
-      if (existing.character.empty() && !charCode.empty()) existing.character = charCode;
+    const std::string lowerChar = EiemStringUtil::LowerAscii(charCode);
+    auto it = state.rootCache.find(go);
+    if (it != state.rootCache.end() && it->second.rootGo.Get() == go && Alive(it->second.rootTr.Get())) {
+      auto& existing = it->second;
+      existing.syncStamp = stamp;
       if (isUI) existing.isUI = true;
+      if (!isNpcSource) existing.isNpc = false;
+      if (existing.character.empty() && !lowerChar.empty()) {
+        existing.character = lowerChar;
+        existing.bonesResolved = false;
+        existing.potentialDirty = true;
+        existing.boundHandles.clear();
+      }
       return;
     }
     void* tr = GetGoTransform(go);
     if (!Alive(tr)) return;
-    const size_t idx = roots.size();
-    CandidateRoot cr;
-    cr.go = go;
-    cr.tr = tr;
-    cr.character = EiemStringUtil::LowerAscii(charCode);
-    cr.isUI = isUI;
-    roots.push_back(std::move(cr));
-    rootIdxByGo.emplace(go, idx);
-    rootIdxByTr.emplace(tr, idx);
+    RootCacheEntry entry;
+    entry.rootGo = Ref::Make(go, true);
+    entry.rootTr = Ref::Make(tr, true);
+    entry.probeTr = entry.rootTr;
+    entry.rootKey = go;
+    entry.character = lowerChar;
+    entry.isUI = isUI;
+    entry.isNpc = isNpcSource;
+    entry.syncStamp = stamp;
+    Vec3 sVec{1.f, 1.f, 1.f};
+    float sMag = 1.f;
+    ReadLossyScaleVec(tr, sVec, sMag);
+    entry.cachedRootScale = std::clamp(sMag, 0.25f, 10.f);
+    entry.broadRadius = 4.5f * (std::max)(1.f, entry.cachedRootScale);
+    entry.potentialDirty = true;
+    state.rootCache.insert_or_assign(go, std::move(entry));
+    anyNewRoot = true;
   };
 
   for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
     void* root = ui.root.Get();
     if (!Alive(root)) continue;
     const std::string ch = EiemCharacterMods::Character(FullResourceReload::NormalizeAssetPath(ui.path));
-    addRoot(root, ch, true);
+    touchRoot(root, ch, true, false);
   }
   struct SlotCollectCtx {
-    decltype(addRoot)* fn;
-  } slotCtx{&addRoot};
+    decltype(touchRoot)* fn;
+  } slotCtx{&touchRoot};
   RuntimeStage::ForEachActiveSlotRoot(
       [](void* ctx, void* root, const char* code) {
         auto* c = static_cast<SlotCollectCtx*>(ctx);
-        (*c->fn)(root, code ? std::string(code) : std::string{}, false);
+        (*c->fn)(root, code ? std::string(code) : std::string{}, false, false);
       },
       &slotCtx);
   for (const auto& [k, part] : FullResourceReload::liveParts) {
     void* root = part.root.Get();
     if (!Alive(root)) continue;
     const std::string ch = EiemCharacterMods::Character(FullResourceReload::NormalizeAssetPath(part.path));
-    addRoot(root, ch, false);
+    touchRoot(root, ch, false, false);
   }
   for (const auto& [k, cl] : FullResourceReload::liveControlledClones) {
     void* root = cl.root.Get();
     if (!Alive(root)) continue;
     const std::string ch = EiemCharacterMods::Character(FullResourceReload::NormalizeAssetPath(cl.path));
-    addRoot(root, ch, false);
+    touchRoot(root, ch, false, false);
   }
   for (const auto& [k, mt] : FullResourceReload::liveMaterialClones) {
     void* root = mt.root.Get();
     if (!Alive(root)) continue;
     const std::string ch = EiemCharacterMods::Character(FullResourceReload::NormalizeAssetPath(mt.path));
-    addRoot(root, ch, false);
+    touchRoot(root, ch, false, false);
   }
   for (const auto& [k, npc] : RuntimeStage::liveWorldNpcRoots) {
     void* root = npc.root.Get();
     if (!Alive(root)) continue;
-    addRoot(root, !npc.shortCode.empty() ? npc.shortCode : npc.stem, false);
+    touchRoot(root, !npc.shortCode.empty() ? npc.shortCode : npc.stem, false, true);
   }
-  // Intentionally do NOT scan FullResourceReload::liveHelperModels (200+ enemies/props/chests):
-  // player squad, UI previews, stage actors, and major NPCs are already registered above (1-8 roots total).
 
-  // Map each root to the Mod packages currently bound to any renderer under it (for scope=mod handles).
-  if (!roots.empty() && UnityApi::trGetParentIcall) {
+  // Prune roots that are no longer live in any registry (prevents unbounded growth in huge worlds).
+  for (auto it = state.rootCache.begin(); it != state.rootCache.end();) {
+    if (it->second.syncStamp != stamp || !Alive(it->second.rootGo.Get())) {
+      it = state.rootCache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // Only walk RuntimeShapes::bound when at least one scope=mod handle exists AND bindings changed.
+  if (state.anyNonGlobalHandle && (boundChanged || anyNewRoot) && !state.rootCache.empty() && UnityApi::trGetParentIcall) {
+    std::unordered_map<void*, RootCacheEntry*> rootByTr;
+    rootByTr.reserve(state.rootCache.size());
+    for (auto& [go, rc] : state.rootCache) {
+      if (void* rtr = rc.rootTr.Get(); Alive(rtr)) rootByTr.emplace(rtr, &rc);
+    }
+    std::unordered_map<RootCacheEntry*, std::unordered_set<std::string>> freshPkgs;
     for (const auto& [renderer, binding] : RuntimeShapes::bound) {
       if (!Alive(renderer)) continue;
       const auto* spec = RuntimeControls::FindPartSpec(binding.marker);
       if (!spec || spec->package.empty()) continue;
       void* tr = GetCompTransform(renderer);
       for (int depth = 0; depth < 24 && Alive(tr); ++depth) {
-        if (auto it = rootIdxByTr.find(tr); it != rootIdxByTr.end()) {
-          roots[it->second].packages.insert(spec->package);
+        if (auto it = rootByTr.find(tr); it != rootByTr.end()) {
+          freshPkgs[it->second].insert(spec->package);
           break;
         }
         tr = UnityApi::trGetParentIcall(tr);
       }
     }
+    for (auto& [go, rc] : state.rootCache) {
+      auto fpIt = freshPkgs.find(&rc);
+      if (fpIt != freshPkgs.end()) {
+        if (rc.packages != fpIt->second) {
+          rc.packages = std::move(fpIt->second);
+          rc.bonesResolved = false;
+          rc.potentialDirty = true;
+          rc.boundHandles.clear();
+        }
+      } else if (!rc.packages.empty()) {
+        rc.packages.clear();
+        rc.bonesResolved = false;
+        rc.potentialDirty = true;
+        rc.boundHandles.clear();
+      }
+    }
   }
 
-  auto sameCharacter = [](const std::string& a, const std::string& b) noexcept -> bool {
-    if (a.empty() || b.empty()) return false;
-    const auto sa = EiemStringUtil::ShortCharacterCode(EiemStringUtil::LowerAscii(a));
-    const auto sb = EiemStringUtil::ShortCharacterCode(EiemStringUtil::LowerAscii(b));
-    return !sa.empty() && sa == sb;
-  };
-
-  state.handleTargets.assign(state.handles.size(), {});
-  for (size_t hi = 0; hi < state.handles.size(); ++hi) {
-    const auto& h = state.handles[hi];
-    const auto& def = *h.def;
-    auto& outTargets = state.handleTargets[hi];
-    for (auto& cr : roots) {
-      if (!def.global) {
-        const bool ownsPkg = cr.packages.count(h.packageId) > 0;
-        const bool fallbackCharMod = !h.packageHasParts && !h.packageCharacter.empty() &&
-                                     sameCharacter(cr.character, h.packageCharacter);
-        if (!ownsPkg && !fallbackCharMod) continue;
+  state.activeWorldRoots.clear();
+  state.activeUiRoots.clear();
+  for (auto& [go, rc] : state.rootCache) {
+    if (rc.potentialDirty) {
+      rc.potentialDirty = false;
+      bool anyMatch = false;
+      for (const auto& h : state.handles) {
+        if (HandlePotentiallyMatchesRoot(h, rc)) {
+          anyMatch = true;
+          break;
+        }
       }
-      if (!def.MatchesCharacter(cr.character)) continue;
-      if (!cr.bonesScanned) {
-        bool hitCache = false;
-        if (auto cIt = state.boneScanCache.find(cr.go);
-            cIt != state.boneScanCache.end() &&
-            cIt->second.rootGo.Get() == cr.go && cIt->second.rootTr.Get() == cr.tr) {
-          cr.bones.clear();
-          cr.bones.reserve(cIt->second.bones.size());
-          hitCache = true;
-          for (const auto& cb : cIt->second.bones) {
-            void* btr = cb.tr.Get();
-            if (!Alive(btr)) {
-              hitCache = false;
-              cr.bones.clear();
-              break;
-            }
-            cr.bones.push_back({cb.fullLower, cb.leafLower, btr});
-          }
-        }
-        if (!hitCache) {
-          cr.bones.clear();
-          CollectHierarchyBones(cr.tr, cr.bones);
-          if (state.boneScanCache.size() >= 128) {
-            for (auto it = state.boneScanCache.begin(); it != state.boneScanCache.end();) {
-              if (!Alive(it->second.rootGo.Get())) it = state.boneScanCache.erase(it);
-              else ++it;
-            }
-            if (state.boneScanCache.size() >= 128) state.boneScanCache.clear();
-          }
-          CachedRootBones cached{Ref::Make(cr.go, true), Ref::Make(cr.tr, true), {}};
-          cached.bones.reserve(cr.bones.size());
-          for (const auto& be : cr.bones) {
-            if (Alive(be.tr)) cached.bones.push_back({be.fullLower, be.leafLower, Ref::Make(be.tr, true)});
-          }
-          state.boneScanCache.insert_or_assign(cr.go, std::move(cached));
-        }
-        cr.bonesScanned = true;
+      rc.hasAnyPotentialHandle = anyMatch;
+      if (!anyMatch) {
+        rc.boundHandles.clear();
+        rc.bonesResolved = true;
       }
-      void* boneA = nullptr;
-      void* boneB = nullptr;
-      for (const auto& be : cr.bones) {
-        if (!boneA && EiemControlProgram::GlobalBonePoseRule::MatchesBonePattern(be.fullLower, be.leafLower, def.boneA)) {
-          boneA = be.tr;
-        }
-        if (!def.boneB.empty() && !boneB &&
-            EiemControlProgram::GlobalBonePoseRule::MatchesBonePattern(be.fullLower, be.leafLower, def.boneB)) {
-          boneB = be.tr;
-        }
-        if (boneA && (def.boneB.empty() || boneB)) break;
-      }
-      if (!boneA) continue;
-      ResolvedTarget rt;
-      rt.rootGo = Ref::Make(cr.go, true);
-      rt.rootTr = Ref::Make(cr.tr, true);
-      rt.boneATr = Ref::Make(boneA, true);
-      if (boneB) rt.boneBTr = Ref::Make(boneB, true);
-      rt.rootKey = cr.go;
-      rt.boneAKey = boneA;
-      rt.isUI = cr.isUI;
-      outTargets.push_back(std::move(rt));
     }
+    if (!rc.hasAnyPotentialHandle) continue;
+    if (rc.isUI) state.activeUiRoots.push_back(&rc);
+    else state.activeWorldRoots.push_back(&rc);
   }
 }
 
@@ -775,10 +1010,58 @@ inline void EmitEvent(std::vector<FiredEvent>& out, const std::string& pkgId,
   out.push_back({pkgId, handleId, handleName, isGlobal, kind, BuildPayload(s)});
 }
 
-inline bool CheckHandleEnabled(const HandleEntry& h) noexcept {
-  if (!h.def->enabled) return true;
+inline const EiemVariables* LookupPkgVarsFrame(const std::string& packageId) noexcept {
+  for (const auto& slot : state.pkgVarsScratch) {
+    if (slot.pkg && *slot.pkg == packageId) return slot.vars;
+  }
+  const EiemVariables* vars = &RuntimeControls::EffectiveValues(packageId);
+  state.pkgVarsScratch.push_back({&packageId, vars});
+  return vars;
+}
+
+inline bool CheckHandleEnabled(const HandleEntry& h, const MouseState& cur,
+                               bool inUi, bool inStory) noexcept {
+  const auto* def = h.def;
+  if (!def) return false;
+  if (!def->enabled && !def->when) return true;
   try {
-    return h.def->enabled->Evaluate(RuntimeControls::EffectiveValues(h.packageId)) != 0.0;
+    const EiemVariables* vars = def->condUsesVars ? LookupPkgVarsFrame(h.packageId) : nullptr;
+    auto lookup = [&](const EiemExpression& node) -> double {
+      const auto& name = node.variable;
+      if (!name.empty() && name[0] == '$') {
+        if (vars) {
+          if (auto it = vars->find(name); it != vars->end()) return it->second;
+        }
+        return 0.0;
+      }
+      MouseField mf{};
+      if (EiemPointerInteract::ParseMouseField(name, mf)) {
+        return EiemPointerInteract::ReadMouseField(cur, mf);
+      }
+      if (name.rfind("game.", 0) == 0) {
+        if (name == "game.in_ui") return inUi ? 1.0 : 0.0;
+        if (name == "game.in_cutscene") return inStory ? 1.0 : 0.0;
+        if (name == "game.in_world") return (!inUi && !inStory) ? 1.0 : 0.0;
+        if (name == "game.in_combat") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::InCombat);
+        if (name == "game.in_boss_fight") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::InBossFight);
+        if (name == "game.weather.raining") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::WeatherRaining);
+        if (name == "game.weather.rain_intensity") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::WeatherRainIntensity);
+        if (name == "game.weather.snowing") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::WeatherSnowing);
+        if (name == "game.weather.snow_intensity") return RuntimeCharacterSurface::ReadGameStateQuery(EiemRendererQuery::GameStateKind::WeatherSnowIntensity);
+        return 0.0;
+      }
+      std::string hName;
+      InteractField inf{};
+      if (EiemPointerInteract::SplitInteractToken(name, hName, inf)) {
+        if (auto it = state.states.find(hName); it != state.states.end()) {
+          return EiemPointerInteract::ReadInteractField(it->second, inf);
+        }
+      }
+      return 0.0;
+    };
+    if (def->enabled && def->enabled->EvaluateWith(lookup) == 0.0) return false;
+    if (def->when && def->when->EvaluateWith(lookup) == 0.0) return false;
+    return true;
   } catch (...) {
     return false;
   }
@@ -798,7 +1081,8 @@ inline const HandleEntry* FindHandleEntry(const std::string& packageId,
 
 inline Vec3 TransformWorldToDragSpace(const Vec3& worldDelta, DragSpace space,
                                       void* rootTr, void* boneATr,
-                                      const MouseState& m, double grabSx, double grabSy,
+                                      const MouseState& m, double curSx, double curSy,
+                                      double grabSx, double grabSy,
                                       float unscaledMaxDist, float scaleA) noexcept {
   const float invScale = (scaleA > 1e-4f) ? (1.f / scaleA) : 1.f;
   switch (space) {
@@ -822,7 +1106,7 @@ inline Vec3 TransformWorldToDragSpace(const Vec3& worldDelta, DragSpace space,
     case DragSpace::Screen: {
       const float invW = m.viewportW > 0 ? (1.f / float(m.viewportW)) : 0.f;
       const float invH = m.viewportH > 0 ? (1.f / float(m.viewportH)) : 0.f;
-      Vec3 d{float(m.x - grabSx) * invW, float(m.y - grabSy) * invH, 0.f};
+      Vec3 d{float(curSx - grabSx) * invW, float(curSy - grabSy) * invH, 0.f};
       if (unscaledMaxDist > 1e-4f) {
         const float len = Length(d);
         if (len > unscaledMaxDist) d = Scale(d, unscaledMaxDist / len);
@@ -877,7 +1161,9 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     if (sceneChanged) {
       for (auto& [k, s] : state.states) s.Reset();
       state.cachedUiCamera = {};
-      state.boneScanCache.clear();
+      state.rootCache.clear();
+      state.activeWorldRoots.clear();
+      state.activeUiRoots.clear();
       state.cachedSceneRev = curSceneRev;
       state.cachedOwnerRev = ~uint64_t(0);
     }
@@ -901,6 +1187,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
   POINT screenPt{};
   bool gotCursor = false;
   bool overViewport = false;
+  bool crosshairActive = false;
   int cw = 0, ch = 0;
   POINT clientPt{0, 0};
   if (focused) {
@@ -910,41 +1197,58 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     if (GetCursorInfo(&ci)) {
       cur.cursorVisible = (ci.flags & CURSOR_SHOWING) != 0;
     }
-    if (gotCursor && gameHwnd && IsWindow(gameHwnd)) {
+    if (gameHwnd && IsWindow(gameHwnd)) {
       RECT cr{};
       if (GetClientRect(gameHwnd, &cr)) {
         cw = cr.right - cr.left;
         ch = cr.bottom - cr.top;
       }
-      clientPt = screenPt;
-      if (ScreenToClient(gameHwnd, &clientPt) && cw > 0 && ch > 0) {
+      if (cw > 0 && ch > 0) {
         cur.viewportW = cw;
         cur.viewportH = ch;
-        cur.x = double(clientPt.x);
-        cur.y = double(clientPt.y);
-        cur.u = std::clamp(cur.x / double(cw), 0.0, 1.0);
-        cur.v = std::clamp(cur.y / double(ch), 0.0, 1.0);
-
-        bool blockedByOverlay = false;
         HWND panelHwnd = RuntimeControls::panel.window.load(std::memory_order_relaxed);
+        bool panelForegroundOrCaptured = false;
+        bool blockedByOverlay = false;
         if (panelHwnd && IsWindowVisible(panelHwnd)) {
           if (GetCapture() == panelHwnd || GetForegroundWindow() == panelHwnd) {
+            panelForegroundOrCaptured = true;
             blockedByOverlay = true;
-          } else {
+          } else if (gotCursor) {
             RECT pr{};
             if (GetWindowRect(panelHwnd, &pr) && PtInRect(&pr, screenPt)) blockedByOverlay = true;
           }
         }
-        if (!blockedByOverlay && clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
-          HWND hitWin = WindowFromPoint(screenPt);
-          if (hitWin) {
-            HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
-            HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
-            if (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd)) {
-              overViewport = true;
+        crosshairActive = !cur.cursorVisible && !panelForegroundOrCaptured;
+        if (gotCursor) {
+          clientPt = screenPt;
+          if (ScreenToClient(gameHwnd, &clientPt)) {
+            cur.x = double(clientPt.x);
+            cur.y = double(clientPt.y);
+            cur.u = std::clamp(cur.x / double(cw), 0.0, 1.0);
+            cur.v = std::clamp(cur.y / double(ch), 0.0, 1.0);
+            // Skip Win32 WindowFromPoint kernel hit-test when cursor is hidden (crosshair mode).
+            if (cur.cursorVisible && !blockedByOverlay &&
+                clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
+              HWND hitWin = WindowFromPoint(screenPt);
+              if (hitWin) {
+                HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
+                HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
+                if (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd)) {
+                  overViewport = true;
+                }
+              } else {
+                overViewport = true;
+              }
             }
-          } else {
-            overViewport = true;
+          }
+        }
+        if (!cur.cursorVisible && crosshairActive) {
+          overViewport = true;
+          if (!gotCursor) {
+            cur.x = double(cw) * 0.5;
+            cur.y = double(ch) * 0.5;
+            cur.u = 0.5;
+            cur.v = 0.5;
           }
         }
       }
@@ -957,6 +1261,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     cur.dy = cur.y - prevMouse.y;
   }
 
+  state.curVkDown.fill(false);
   if (focused) {
     static int swappedSampleFrame = -1000;
     static bool swappedCached = false;
@@ -964,11 +1269,21 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       swappedCached = GetSystemMetrics(SM_SWAPBUTTON) != 0;
       swappedSampleFrame = frame;
     }
-    const int vkPrimary = swappedCached ? VK_RBUTTON : VK_LBUTTON;
-    const int vkSecondary = swappedCached ? VK_LBUTTON : VK_RBUTTON;
-    cur.lmb = (GetAsyncKeyState(vkPrimary) & 0x8000) != 0;
-    cur.rmb = (GetAsyncKeyState(vkSecondary) & 0x8000) != 0;
-    cur.mmb = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+    cur.lmb = PollVkDown(VK_LBUTTON, swappedCached);
+    cur.rmb = PollVkDown(VK_RBUTTON, swappedCached);
+    cur.mmb = PollVkDown(VK_MBUTTON, swappedCached);
+    cur.xmb1 = PollVkDown(VK_XBUTTON1, swappedCached);
+    cur.xmb2 = PollVkDown(VK_XBUTTON2, swappedCached);
+    state.curVkDown[VK_LBUTTON] = cur.lmb;
+    state.curVkDown[VK_RBUTTON] = cur.rmb;
+    state.curVkDown[VK_MBUTTON] = cur.mmb;
+    state.curVkDown[VK_XBUTTON1] = cur.xmb1;
+    state.curVkDown[VK_XBUTTON2] = cur.xmb2;
+    for (uint32_t vk : state.watchedVks) {
+      if (!EiemPointerInteract::IsMouseVk(vk) && vk > 0u && vk < 256u) {
+        state.curVkDown[vk] = PollVkDown(vk, swappedCached);
+      }
+    }
   }
 
   // Wheel: prefer subclass WM_MOUSEWHEEL accumulator when hooked; fallback to EiemShortcutInput wheelFrame.
@@ -982,37 +1297,100 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     }
   }
 
-  // ---- 2. Active Camera & 3D Ray (ZERO Unity calls when cursor is hidden in FPS mode!) ----
+  // ---- 2. Pre-Raycast Early-Out + Active Camera & 3D Ray ----
   const bool inLiveStory = RuntimeControls::storyOwnsAnimation;
   const bool hardBlocked = !focused ||
                            RuntimeControls::panel.modsHidden ||
                            RuntimeControls::panel.stopping ||
                            RuntimeControls::SuspendForVideoCg() ||
-                           inLiveStory ||
                            RuntimeStage::IsInLoadingOrTransition() ||
                            RuntimeControls::panel.editingText.load(std::memory_order_relaxed) ||
                            RuntimeStageGizmo::IsDragging() ||
                            RuntimeStageGizmo::IsHovering();
 
+  const uint32_t curMods = focused ? SampleModifiers() : 0u;
+  const bool fastInUi = (!hardBlocked && !FullResourceReload::liveUIModels.empty())
+                            ? RuntimeStage::HasActiveUIModel()
+                            : false;
+
+  // Pre-filter handles using pure-CPU checks BEFORE touching EventSystem, Camera, or Roots!
+  // In combat (when=!game.in_combat), when modifiers aren't held (key=Ctrl+MOUSE4), or when
+  // allow_in=ui in open world, this skips 100% of Unity Camera/Ray/Bone calls!
+  state.preEligibleScratch.clear();
+  state.pkgVarsScratch.clear();
+  bool anyPreUsesOverUi = false;
+  if (!hardBlocked && !state.grab.active && !state.handles.empty() &&
+      (cur.cursorVisible ? cur.overViewport : crosshairActive)) {
+    for (size_t hi = 0; hi < state.handles.size(); ++hi) {
+      const auto& def = *state.handles[hi].def;
+      if (!def.AllowsCursorState(cur.cursorVisible)) continue;
+      if (inLiveStory) {
+        if ((def.allowScenes & EiemPointerInteract::kSceneStory) == 0u) continue;
+      } else if (!fastInUi) {
+        if ((def.allowScenes & EiemPointerInteract::kSceneWorld) == 0u) continue;
+      } else {
+        if ((def.allowScenes & (EiemPointerInteract::kSceneUi | EiemPointerInteract::kSceneWorld)) == 0u) continue;
+      }
+      const bool allowAltPre = !fastInUi || def.IsMouseTrigger();
+      if (!def.MatchesModifiers(curMods, cur.cursorVisible, allowAltPre)) continue;
+      state.preEligibleScratch.push_back(hi);
+      if (def.usesOverUi) anyPreUsesOverUi = true;
+    }
+  }
+
+  // Lazily sample Unity EventSystem over-UI state ONLY when a non-interact rule OR an
+  // already-pre-eligible interact handle actually needs it!
+  if (!hardBlocked && cur.cursorVisible &&
+      (RuntimeControls::anyPointerUsesOverUi || anyPreUsesOverUi)) {
+    cur.overUi = RuntimeStageGizmo::IsPointerOverGameUi();
+  }
+
+  // Evaluate enabled=/when= BEFORE camera raycast when !fastInUi (where hasActiveUiModel is
+  // guaranteed false), immediately short-circuiting Unity camera/raycast in combat or disabled state.
+  if (!hardBlocked && !state.grab.active && !state.preEligibleScratch.empty() && !fastInUi) {
+    size_t writeIdx = 0;
+    for (size_t hi : state.preEligibleScratch) {
+      const auto& h = state.handles[hi];
+      const auto& def = *h.def;
+      if (cur.cursorVisible &&
+          (def.blockOverUi == BlockOverUi::True ||
+           (def.blockOverUi == BlockOverUi::Auto &&
+            def.triggerVk == EiemPointerInteract::kVkLButton && def.modifiers == 0u)) &&
+          cur.overUi) {
+        continue;
+      }
+      if (!CheckHandleEnabled(h, cur, false, inLiveStory)) continue;
+      state.preEligibleScratch[writeIdx++] = hi;
+    }
+    state.preEligibleScratch.resize(writeIdx);
+  }
+
   bool hasActiveUiModel = false;
-  bool blockedByGameMenuUi = false;
-  const bool needRay = !hardBlocked && cur.overViewport && cw > 0 && ch > 0 && RuntimeStageGizmo::rayReady &&
-                       (cur.cursorVisible || state.anyHandleAllowsHiddenCursor || state.grab.active) &&
-                       (!state.handles.empty() || RuntimeControls::anyLookAtMouseConsumer);
+  double dragRawStep = 0.0;
+  const bool lookAtNeedsRay = !inLiveStory && RuntimeControls::anyLookAtMouseConsumer &&
+                              cur.cursorVisible && cur.overViewport;
+  const bool interactNeedsRay = state.grab.active || !state.preEligibleScratch.empty();
+  const bool cursorPermitsRay = cur.cursorVisible
+                                    ? cur.overViewport
+                                    : (crosshairActive && (state.anyHandleAllowsHiddenCursor || state.grab.active));
+  const bool needRay = !hardBlocked && (interactNeedsRay || lookAtNeedsRay) &&
+                       cursorPermitsRay && cw > 0 && ch > 0 && RuntimeStageGizmo::rayReady;
   void* cam = nullptr;
   if (needRay) {
-    std::vector<void*> uiRoots;
-    for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
-      if (void* r = ui.root.Get(); Alive(r) && UnityApi::ActiveInHierarchy(r)) uiRoots.push_back(r);
+    state.uiRootsScratch.clear();
+    // Only probe UI Preview cameras when RuntimeStage confirms a visible UI character exists;
+    // eliminates Camera.get_allCameras() managed GC allocations in Open World!
+    if (fastInUi) {
+      for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
+        if (void* r = ui.root.Get(); Alive(r) && UnityApi::ActiveInHierarchy(r)) {
+          state.uiRootsScratch.push_back(r);
+        }
+      }
     }
     bool camIsUi = false;
-    cam = ResolveActiveCamera(uiRoots, camIsUi);
+    cam = ResolveActiveCamera(state.uiRootsScratch, camIsUi);
     hasActiveUiModel = camIsUi;
-    // In Open World (!hasActiveUiModel), NEVER hit-test 3D characters or run look_at mouse
-    // behind 2D game UI menus (Map / Backpack / ESC / Settings / HUD buttons)!
-    blockedByGameMenuUi = !hasActiveUiModel && cur.cursorVisible && !state.grab.active &&
-                          RuntimeStageGizmo::IsPointerOverGameUi();
-    if (Alive(cam) && !blockedByGameMenuUi) {
+    if (Alive(cam)) {
       int camW = cw, camH = ch;
       try {
         if (RuntimeStageGizmo::api.getPixelWidth && RuntimeStageGizmo::api.getPixelHeight) {
@@ -1021,8 +1399,28 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           if (pw > 0 && ph > 0) { camW = pw; camH = ph; }
         }
       } catch (...) {}
-      const float ux = (float(clientPt.x) / float(cw)) * float(camW);
-      const float uy = (1.0f - float(clientPt.y) / float(ch)) * float(camH);
+
+      float rayScreenX = cur.cursorVisible ? float(clientPt.x) : (float(cw) * 0.5f);
+      float rayScreenY = cur.cursorVisible ? float(clientPt.y) : (float(ch) * 0.5f);
+      if (state.grab.active && state.grab.usesVirtualCursor) {
+        int rawDx = 0, rawDy = 0;
+        RuntimeStageGizmo::GameInputInterceptor::Instance().DrainRawMouseDelta(rawDx, rawDy);
+        const float sens = state.grab.def ? state.grab.def->dragSensitivity : 1.0f;
+        if (rawDx != 0 || rawDy != 0) {
+          state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + double(rawDx) * double(sens), 0.0, double(cw));
+          state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + double(rawDy) * double(sens), 0.0, double(ch));
+          dragRawStep = std::hypot(double(rawDx), double(rawDy));
+        } else if (cur.cursorVisible && (std::abs(cur.dx) > 1e-6 || std::abs(cur.dy) > 1e-6)) {
+          state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + cur.dx * double(sens), 0.0, double(cw));
+          state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + cur.dy * double(sens), 0.0, double(ch));
+          dragRawStep = std::hypot(cur.dx, cur.dy);
+        }
+        rayScreenX = float(state.grab.virtualScreenX);
+        rayScreenY = float(state.grab.virtualScreenY);
+      }
+
+      const float ux = (rayScreenX / float(cw)) * float(camW);
+      const float uy = (1.0f - rayScreenY / float(ch)) * float(camH);
       Vec3 rOrig{}, rDir{};
       if (RuntimeStageGizmo::TryScreenPointToRay(cam, ux, uy, rOrig, rDir)) {
         cur.rayOrigin = rOrig;
@@ -1089,6 +1487,21 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
   // ---- 3. [Interact*] Hit-Testing & Drag State Machine ----
   uint8_t wantCaptureMask = 0u;
   uint8_t dragCaptureMask = 0u;
+  std::array<uint32_t, 8> wantVkBits{};
+  std::array<uint32_t, 8> dragVkBits{};
+  bool anyWantVk = false;
+  bool anyDragVk = false;
+  bool draggingCaptureAny = false;
+
+  auto addCaptureBit = [](uint32_t vk, uint8_t& mouseMask, std::array<uint32_t, 8>& vkBits, bool& hasVk) noexcept {
+    const uint8_t mb = EiemPointerInteract::MouseBitForVk(vk);
+    if (mb != 0u) {
+      mouseMask |= mb;
+    } else if (vk > 0u && vk < 256u) {
+      vkBits[vk >> 5] |= (1u << (vk & 31u));
+      hasVk = true;
+    }
+  };
 
   if (hardBlocked || state.handles.empty()) {
     releaseActiveGrab();
@@ -1104,8 +1517,9 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       const auto* hEntry = FindHandleEntry(state.grab.packageId, state.grab.handleId, state.grab.handleName);
       const bool stillValid = def && hEntry && hEntry->def == def && Alive(rootGo) && Alive(boneATr) &&
                               UnityApi::ActiveInHierarchy(rootGo) &&
-                              IsButtonDown(cur, def->button) &&
-                              CheckHandleEnabled(*hEntry);
+                              def->AllowsScene(hasActiveUiModel, inLiveStory) &&
+                              IsVkDown(def->triggerVk) &&
+                              CheckHandleEnabled(*hEntry, cur, hasActiveUiModel, inLiveStory);
       if (!stillValid) {
         releaseActiveGrab();
       } else {
@@ -1132,11 +1546,14 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
               st.stroke = (std::min)(1000.f, st.stroke + stepWorld);
               state.grab.lastDragWorld = curHitWorld;
             }
+            const double activeSx = state.grab.usesVirtualCursor ? state.grab.virtualScreenX : cur.x;
+            const double activeSy = state.grab.usesVirtualCursor ? state.grab.virtualScreenY : cur.y;
             st.worldRawOffset = worldRaw;
             st.raw = TransformWorldToDragSpace(worldRaw, def->dragSpace, rootTr, boneATr, cur,
+                                               activeSx, activeSy,
                                                state.grab.grabScreenX, state.grab.grabScreenY,
                                                def->maxDistance, scaleA);
-            if (stepWorld > 5e-4f || std::hypot(cur.dx, cur.dy) > 0.5) {
+            if (stepWorld > 5e-4f || dragRawStep > 0.5 || std::hypot(cur.dx, cur.dy) > 0.5) {
               EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
                         def->global, InteractEventKind::Drag, st);
             }
@@ -1144,80 +1561,219 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           }
         }
         if (def->capture != CaptureMode::None) {
-          dragCaptureMask |= ButtonBit(def->button);
+          addCaptureBit(def->triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
+          draggingCaptureAny = true;
         }
       }
     }
 
-    // 3b. Hover + Press initiation (when not currently dragging)
+    // 3b. Root-First Broad-Phase + Lazy Per-Root Bone Resolution + Multi-Key Overlap Arbitration
     if (!state.grab.active) {
-      int bestHandleIdx = -1;
-      int bestTargetIdx = -1;
-      int bestPriority = (std::numeric_limits<int>::min)();
-      float bestRayT = (std::numeric_limits<float>::max)();
-      float bestSegT = 0.5f;
-      Vec3 bestHitWorld{0.f, 0.f, 0.f};
-      Vec3 bestAnchorWorld{0.f, 0.f, 0.f};
+      struct HitCandidate {
+        int handleIdx = -1;
+        RootCacheEntry* root = nullptr;
+        size_t boundIdx = 0;
+        int priority = (std::numeric_limits<int>::min)();
+        bool exactMod = false;
+        int modBits = 0;
+        float rayT = (std::numeric_limits<float>::max)();
+        float segT = 0.5f;
+        Vec3 hitWorld{0.f, 0.f, 0.f};
+        Vec3 anchorWorld{0.f, 0.f, 0.f};
+        bool Valid() const noexcept { return handleIdx >= 0 && root != nullptr; }
+      };
+      auto isBetterHit = [](const HitCandidate& a, const HitCandidate& b) noexcept -> bool {
+        if (!b.Valid()) return true;
+        if (a.priority != b.priority) return a.priority > b.priority;
+        if (a.exactMod != b.exactMod) return a.exactMod;
+        if (a.modBits != b.modBits) return a.modBits > b.modBits;
+        return a.rayT < b.rayT;
+      };
+      struct VkBestCapture {
+        uint32_t vk = 0u;
+        HitCandidate best{};
+        CaptureMode capture = CaptureMode::None;
+      };
 
-      if (cur.overViewport && cur.hasRay && !blockedByGameMenuUi) {
-        RebuildTargetsIfNeeded();
-        const uint32_t curMods = focused ? SampleModifiers() : 0u;
-        for (size_t hi = 0; hi < state.handles.size(); ++hi) {
+      HitCandidate bestHover{};
+      HitCandidate bestPress{};
+      std::array<VkBestCapture, 16> bestPerVkInline{};
+      size_t bestPerVkCount = 0;
+
+      auto isBlockedByOverUi = [&](const InteractDef& def) noexcept -> bool {
+        if (!cur.cursorVisible || hasActiveUiModel) return false;
+        if (def.blockOverUi == BlockOverUi::True) return cur.overUi;
+        if (def.blockOverUi == BlockOverUi::Auto) {
+          return def.triggerVk == EiemPointerInteract::kVkLButton && def.modifiers == 0u && cur.overUi;
+        }
+        return false;
+      };
+
+      if (cur.hasRay && !state.preEligibleScratch.empty() &&
+          (cur.cursorVisible ? cur.overViewport : crosshairActive)) {
+        state.eligibleFlagScratch.assign(state.handles.size(), 0u);
+        size_t eligibleCount = 0;
+        float maxEligibleHitDist = 0.f;
+        for (size_t hi : state.preEligibleScratch) {
           const auto& h = state.handles[hi];
           const auto& def = *h.def;
-          if (bestHandleIdx >= 0 && def.priority < bestPriority) break;  // sorted desc by priority
-          if (def.requireCursor && !cur.cursorVisible) continue;
-          if ((curMods & def.modifiers) != def.modifiers) continue;
-          if (!CheckHandleEnabled(h)) continue;
-          if (hi >= state.handleTargets.size()) continue;
-          const auto& targets = state.handleTargets[hi];
-          for (size_t ti = 0; ti < targets.size(); ++ti) {
-            const auto& rt = targets[ti];
-            // Strictly isolate UI Preview Camera hits (rt.isUI==true) from Open-World hits (rt.isUI==false)!
-            if (rt.isUI != hasActiveUiModel) continue;
-            void* rootGo = rt.rootGo.Get();
-            void* boneATr = rt.boneATr.Get();
-            if (!Alive(rootGo) || !Alive(boneATr) || !UnityApi::ActiveInHierarchy(rootGo)) continue;
-            Vec3 posA{}, posB{};
-            float rA = def.radius, rB = def.radius;
-            if (!ComputeCapsuleWorld(def, boneATr, rt.boneBTr.Get(), posA, posB, rA, rB)) continue;
-            float rayT = 0.f, segT = 0.5f;
-            Vec3 hitW{};
-            if (!EiemPointerInteract::RayCapsuleIntersect(cur.rayOrigin, cur.rayDir,
-                                                          posA, posB, rA, rB,
-                                                          rayT, segT, hitW)) {
-              continue;
+          if (!def.AllowsScene(hasActiveUiModel, inLiveStory)) continue;
+          const bool allowAltReveal = !hasActiveUiModel || def.IsMouseTrigger();
+          if (!def.MatchesModifiers(curMods, cur.cursorVisible, allowAltReveal)) continue;
+          if (isBlockedByOverUi(def)) continue;
+          // If fastInUi was false, CheckHandleEnabled was already evaluated in Step 2!
+          if (fastInUi && !CheckHandleEnabled(h, cur, hasActiveUiModel, inLiveStory)) continue;
+          state.eligibleFlagScratch[hi] = 1u;
+          ++eligibleCount;
+          if (def.maxHitDistance > maxEligibleHitDist) maxEligibleHitDist = def.maxHitDistance;
+        }
+
+        if (eligibleCount > 0) {
+          SyncRootsIfNeeded();
+          const auto& rootList = hasActiveUiModel ? state.activeUiRoots : state.activeWorldRoots;
+          constexpr int kMaxBoneScansPerFrame = 2;
+          int scansThisFrame = 0;
+
+          for (RootCacheEntry* rootPtr : rootList) {
+            if (!rootPtr || !rootPtr->hasAnyPotentialHandle) continue;
+            auto& root = *rootPtr;
+
+            // Fast O(K) skip if this resolved root has NO bound handle in the current eligible set (0 Unity calls!)
+            if (root.bonesResolved) {
+              bool anyEligibleOnRoot = false;
+              for (const auto& bh : root.boundHandles) {
+                if (bh.handleIdx < state.eligibleFlagScratch.size() && state.eligibleFlagScratch[bh.handleIdx]) {
+                  anyEligibleOnRoot = true;
+                  break;
+                }
+              }
+              if (!anyEligibleOnRoot) continue;
             }
-            if (bestHandleIdx < 0 || def.priority > bestPriority || rayT < bestRayT) {
-              bestHandleIdx = int(hi);
-              bestTargetIdx = int(ti);
-              bestPriority = def.priority;
-              bestRayT = rayT;
-              bestSegT = segT;
-              bestHitWorld = hitW;
-              bestAnchorWorld = Add(posA, Scale(Sub(posB, posA), segT));
+
+            void* rootGo = root.rootGo.Get();
+            if (!Alive(rootGo) || !UnityApi::ActiveInHierarchy(rootGo)) continue;
+
+            // Root-level Broad-Phase Ray-vs-Sphere Culling (1 icall + 5ns math rejects 95-99% of scene models!).
+            // Unresolved non-NPC squad/stage/UI roots (1-5 total) bypass pre-scan culling so root-motion stage
+            // actors resolve their moving pelvis/spine probe cleanly within the frame scan budget.
+            if (root.bonesResolved || root.isNpc) {
+              void* probeSrc = root.bonesResolved ? root.probeTr.Get() : root.rootTr.Get();
+              void* liveProbe = ResolveLiveTransform(probeSrc);
+              Vec3 probePos{};
+              if (!ReadWorldPos(liveProbe, probePos)) {
+                if (root.bonesResolved && !Alive(probeSrc)) {
+                  root.bonesResolved = false;
+                }
+                continue;
+              }
+              if (!root.bonesResolved) probePos[1] += 1.0f * root.cachedRootScale;
+              const float R = root.broadRadius;
+              const Vec3 toCenter = Sub(probePos, cur.rayOrigin);
+              const float proj = Dot(toCenter, cur.rayDir);
+              if (proj + R < 0.f || proj - R > maxEligibleHitDist) continue;
+              const float distSq = LengthSq(toCenter) - proj * proj;
+              if (distSq > R * R) continue;
             }
+
+            // Lazy per-root bone scan on demand (budgeted <= 2/frame -> zero hitch entering dense towns!)
+            if (!root.bonesResolved) {
+              if (scansThisFrame >= kMaxBoneScansPerFrame) continue;
+              ++scansThisFrame;
+              ResolveRootBones(root);
+              if (root.boundHandles.empty()) continue;
+            }
+
+            // Narrow-phase: per-root bone transform memoization eliminates duplicate icalls across shared bones!
+            state.boneMemoScratch.clear();
+            bool needRescanRoot = false;
+            for (size_t bi = 0; bi < root.boundHandles.size(); ++bi) {
+              const auto& bh = root.boundHandles[bi];
+              if (bh.handleIdx >= state.eligibleFlagScratch.size() || !state.eligibleFlagScratch[bh.handleIdx]) continue;
+              void* boneATr = bh.boneATr.Get();
+              if (!Alive(boneATr)) {
+                needRescanRoot = true;
+                continue;
+              }
+              const auto& def = *state.handles[bh.handleIdx].def;
+              Vec3 posA{}, posB{};
+              float rA = def.radius, rB = def.radius;
+              if (!ComputeCapsuleWorldMemo(def, boneATr, bh.boneBTr.Get(), state.boneMemoScratch,
+                                           posA, posB, rA, rB)) {
+                continue;
+              }
+              float rayT = 0.f, segT = 0.5f;
+              Vec3 hitW{};
+              if (!EiemPointerInteract::RayCapsuleIntersect(cur.rayOrigin, cur.rayDir,
+                                                            posA, posB, rA, rB,
+                                                            rayT, segT, hitW)) {
+                continue;
+              }
+              if (rayT > def.maxHitDistance) continue;
+
+              const uint32_t selfMod = EiemPointerInteract::SelfModifierForVk(def.triggerVk);
+              const uint32_t reqMods = def.modifiers & ~selfMod;
+              const uint32_t actMods = curMods & ~selfMod;
+              HitCandidate cand{};
+              cand.handleIdx = int(bh.handleIdx);
+              cand.root = &root;
+              cand.boundIdx = bi;
+              cand.priority = def.priority;
+              cand.exactMod = (actMods == reqMods);
+              cand.modBits = PopCount4(reqMods);
+              cand.rayT = rayT;
+              cand.segT = segT;
+              cand.hitWorld = hitW;
+              cand.anchorWorld = Add(posA, Scale(Sub(posB, posA), segT));
+
+              if (isBetterHit(cand, bestHover)) bestHover = cand;
+              if (IsVkDown(def.triggerVk) && !WasVkDown(def.triggerVk) && isBetterHit(cand, bestPress)) {
+                bestPress = cand;
+              }
+              bool foundVk = false;
+              for (size_t vi = 0; vi < bestPerVkCount; ++vi) {
+                if (bestPerVkInline[vi].vk == def.triggerVk) {
+                  if (isBetterHit(cand, bestPerVkInline[vi].best)) {
+                    bestPerVkInline[vi].best = cand;
+                    bestPerVkInline[vi].capture = def.capture;
+                  }
+                  foundVk = true;
+                  break;
+                }
+              }
+              if (!foundVk && bestPerVkCount < bestPerVkInline.size()) {
+                bestPerVkInline[bestPerVkCount++] = {def.triggerVk, cand, def.capture};
+              }
+            }
+            if (needRescanRoot) root.bonesResolved = false;
           }
         }
       }
 
-      if (bestHandleIdx >= 0) {
-        const auto& h = state.handles[size_t(bestHandleIdx)];
+      for (size_t vi = 0; vi < bestPerVkCount; ++vi) {
+        if (bestPerVkInline[vi].capture != CaptureMode::None) {
+          addCaptureBit(bestPerVkInline[vi].vk, wantCaptureMask, wantVkBits, anyWantVk);
+        }
+      }
+
+      const HitCandidate& chosen = bestPress.Valid() ? bestPress : bestHover;
+      if (chosen.Valid()) {
+        const auto& h = state.handles[size_t(chosen.handleIdx)];
         const auto& def = *h.def;
-        const auto& rt = state.handleTargets[size_t(bestHandleIdx)][size_t(bestTargetIdx)];
+        const auto& root = *chosen.root;
+        const auto& bh = root.boundHandles[chosen.boundIdx];
         auto& st = state.states[def.name];
-        const bool isPress = IsButtonDown(cur, def.button) && !WasButtonDown(def.button);
+        const bool isPress = bestPress.Valid();
         const bool otherRootSpringActive =
-            st.activeRoot && st.activeRoot != rt.rootKey &&
+            st.activeRoot && st.activeRoot != root.rootKey &&
             (LengthSq(st.worldOffset) > 1e-7f || LengthSq(st.worldVel) > 1e-6f ||
              LengthSq(st.value) > 1e-7f || LengthSq(st.vel) > 1e-6f);
         if (!isPress && !otherRootSpringActive) {
-          st.worldAnchor = bestAnchorWorld;
-          st.hitT = bestSegT;
-          st.activeRoot = rt.rootKey;
-          st.activeBoneA = rt.boneAKey;
+          st.worldAnchor = chosen.anchorWorld;
+          st.hitT = chosen.segT;
+          st.activeRoot = root.rootKey;
+          st.activeBoneA = bh.boneAKey;
         }
-        state.hoveredRootKey = rt.rootKey;
+        state.hoveredRootKey = root.rootKey;
 
         if (state.hoveredHandleName != def.name) {
           clearHover();
@@ -1232,12 +1788,8 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           anyInteractChanged = true;
         }
 
-        if (def.capture != CaptureMode::None) {
-          wantCaptureMask |= ButtonBit(def.button);
-        }
-
         if (isPress) {
-          if (st.activeRoot && st.activeRoot != rt.rootKey) {
+          if (st.activeRoot && st.activeRoot != root.rootKey) {
             st.value = {0.f, 0.f, 0.f};
             st.vel = {0.f, 0.f, 0.f};
             st.worldOffset = {0.f, 0.f, 0.f};
@@ -1248,37 +1800,47 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             st.stroke = 0.f;
             st.activeScale = 1.f;
           }
+          const bool useVirt = !cur.cursorVisible;
+          const double startSx = useVirt ? (double(cw) * 0.5) : cur.x;
+          const double startSy = useVirt ? (double(ch) * 0.5) : cur.y;
+          int flushDx = 0, flushDy = 0;
+          RuntimeStageGizmo::GameInputInterceptor::Instance().DrainRawMouseDelta(flushDx, flushDy);
+
           state.activeHandleKeys[def.name] = {h.packageId, def.id};
           state.grab.active = true;
           state.grab.packageId = h.packageId;
           state.grab.handleId = def.id;
           state.grab.handleName = def.name;
           state.grab.def = &def;
-          state.grab.rootGo = rt.rootGo;
-          state.grab.rootTr = rt.rootTr;
-          state.grab.boneATr = rt.boneATr;
-          state.grab.boneBTr = rt.boneBTr;
-          state.grab.rootKey = rt.rootKey;
-          state.grab.boneAKey = rt.boneAKey;
-          state.grab.grabPlaneOrigin = bestHitWorld;
+          state.grab.rootGo = root.rootGo;
+          state.grab.rootTr = root.rootTr;
+          state.grab.boneATr = bh.boneATr;
+          state.grab.boneBTr = bh.boneBTr;
+          state.grab.rootKey = root.rootKey;
+          state.grab.boneAKey = bh.boneAKey;
+          state.grab.grabPlaneOrigin = chosen.hitWorld;
           state.grab.grabPlaneNormal = NormalizeVec(Scale(cur.camForward, -1.f), Scale(cur.rayDir, -1.f));
-          state.grab.grabHitWorld = bestHitWorld;
-          state.grab.grabAnchorWorld = bestAnchorWorld;
-          state.grab.lastDragWorld = bestHitWorld;
-          state.grab.grabScreenX = cur.x;
-          state.grab.grabScreenY = cur.y;
-          state.grab.hitT = bestSegT;
+          state.grab.grabHitWorld = chosen.hitWorld;
+          state.grab.grabAnchorWorld = chosen.anchorWorld;
+          state.grab.lastDragWorld = chosen.hitWorld;
+          state.grab.grabScreenX = startSx;
+          state.grab.grabScreenY = startSy;
+          state.grab.usesVirtualCursor = useVirt;
+          state.grab.virtualScreenX = startSx;
+          state.grab.virtualScreenY = startSy;
+          state.grab.hitT = chosen.segT;
 
           st.dragging = true;
-          st.worldAnchor = bestAnchorWorld;
-          st.hitT = bestSegT;
-          st.activeRoot = rt.rootKey;
-          st.activeBoneA = rt.boneAKey;
+          st.worldAnchor = chosen.anchorWorld;
+          st.hitT = chosen.segT;
+          st.activeRoot = root.rootKey;
+          st.activeBoneA = bh.boneAKey;
           st.raw = {0.f, 0.f, 0.f};
           st.worldRawOffset = {0.f, 0.f, 0.f};
           EmitEvent(outEvents, h.packageId, def.id, def.name, def.global, InteractEventKind::Press, st);
           if (def.capture != CaptureMode::None) {
-            dragCaptureMask |= ButtonBit(def.button);
+            addCaptureBit(def.triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
+            draggingCaptureAny = true;
           }
           anyInteractChanged = true;
         }
@@ -1339,9 +1901,14 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
   state.activeInteractRoot = foundActiveRoot;
 
   // ---- 5. Subclass Input Capture Arbitration (only hooks WndProc while actually hovering/dragging!) ----
-  const bool needHook = !hardBlocked && (wantCaptureMask != 0u || dragCaptureMask != 0u);
+  const bool needHook = !hardBlocked &&
+                        (wantCaptureMask != 0u || dragCaptureMask != 0u ||
+                         anyWantVk || anyDragVk || draggingCaptureAny);
   RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(
-      gameHwnd, needHook, wantCaptureMask, dragCaptureMask);
+      gameHwnd, needHook, wantCaptureMask, dragCaptureMask,
+      anyWantVk ? &wantVkBits : nullptr,
+      anyDragVk ? &dragVkBits : nullptr,
+      draggingCaptureAny);
 
   // ---- 6. Split Revision Bumps ONLY on actual state change ----
   const bool mouseChanged = !hadPrevMouse ||
@@ -1351,21 +1918,30 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
                             std::abs(prevMouse.dx) > 1e-6 || std::abs(prevMouse.dy) > 1e-6 ||
                             std::abs(cur.wheel) > 1e-6 || std::abs(prevMouse.wheel) > 1e-6 ||
                             cur.lmb != prevMouse.lmb || cur.rmb != prevMouse.rmb || cur.mmb != prevMouse.mmb ||
+                            cur.xmb1 != prevMouse.xmb1 || cur.xmb2 != prevMouse.xmb2 ||
                             cur.cursorVisible != prevMouse.cursorVisible ||
-                            cur.overViewport != prevMouse.overViewport;
+                            cur.overViewport != prevMouse.overViewport ||
+                            cur.overUi != prevMouse.overUi;
   const bool interactChanged = anyInteractChanged || !outEvents.empty();
   if (mouseChanged) ++state.mouseRevision;
   if (interactChanged) ++state.interactRevision;
   if (mouseChanged || interactChanged) ++state.revision;
 
-  state.prevLmb = cur.lmb;
-  state.prevRmb = cur.rmb;
-  state.prevMmb = cur.mmb;
+  state.prevVkDown = state.curVkDown;
+  state.hasPrevVk = focused;
 }
 
 void OwnerReleasing(void* rootGo) noexcept {
   if (!rootGo) return;
-  state.boneScanCache.erase(rootGo);
+  if (auto it = state.rootCache.find(rootGo); it != state.rootCache.end()) {
+    RootCacheEntry* ptr = &it->second;
+    auto erasePtr = [ptr](std::vector<RootCacheEntry*>& vec) {
+      vec.erase(std::remove(vec.begin(), vec.end(), ptr), vec.end());
+    };
+    erasePtr(state.activeWorldRoots);
+    erasePtr(state.activeUiRoots);
+    state.rootCache.erase(it);
+  }
   bool changed = false;
   if (state.grab.active && state.grab.rootKey == rootGo) {
     if (auto it = state.states.find(state.grab.handleName); it != state.states.end()) {
@@ -1413,7 +1989,7 @@ void OwnerReleasing(void* rootGo) noexcept {
 
 void ClearForHide() noexcept {
   const bool hadAnything = state.activeThisFrame || state.grab.active || !state.hoveredHandleName.empty() ||
-                           state.anyInteractActive || !state.handles.empty() || !state.handleTargets.empty() ||
+                           state.anyInteractActive || !state.handles.empty() || !state.rootCache.empty() ||
                            state.cachedUiCamera.handle != 0;
   state.grab.Clear();
   state.hoveredHandleName.clear();
@@ -1422,17 +1998,31 @@ void ClearForHide() noexcept {
   for (auto& [k, s] : state.states) s.Reset();
   state.cachedUiCamera = {};
   state.handles.clear();
+  state.watchedVks.clear();
   state.handleByName.clear();
-  state.handleTargets.clear();
+  state.rootCache.clear();
+  state.activeWorldRoots.clear();
+  state.activeUiRoots.clear();
   state.activeHandleKeys.clear();
-  state.boneScanCache.clear();
-  state.boneScanCache.clear();
+  state.uiRootsScratch.clear();
+  state.preEligibleScratch.clear();
+  state.eligibleFlagScratch.clear();
+  state.boneMemoScratch.clear();
+  state.boneScanScratch.clear();
+  state.boneScanQueueScratch.clear();
+  state.pkgVarsScratch.clear();
   state.cachedControlRev = ~uint64_t(0);
   state.mouse = {};
   state.hasPrevMouse = false;
-  state.prevLmb = state.prevRmb = state.prevMmb = false;
+  state.curVkDown.fill(false);
+  state.prevVkDown.fill(false);
+  state.hasPrevVk = false;
   state.activeThisFrame = false;
   state.anyInteractActive = false;
+  state.anyHandleAllowsHiddenCursor = false;
+  state.anyHandleAllowsStory = false;
+  state.anyHandleUsesOverUi = false;
+  state.anyNonGlobalHandle = false;
   state.rayIsUiCamera = false;
   state.activeInteractRoot = nullptr;
   state.hoveredRootKey = nullptr;
@@ -1457,7 +2047,8 @@ uint64_t InteractRevision() noexcept { return state.interactRevision; }
 bool ActiveThisFrame() noexcept { return state.activeThisFrame; }
 bool AnyInteractActive() noexcept { return state.anyInteractActive; }
 bool CursorVisibleAndOverViewport() noexcept {
-  return state.mouse.cursorVisible && state.mouse.overViewport && state.mouse.hasRay;
+  return state.mouse.cursorVisible && state.mouse.overViewport && state.mouse.hasRay &&
+         !RuntimeControls::storyOwnsAnimation;
 }
 bool IsRayForUiCamera() noexcept { return state.rayIsUiCamera; }
 void* ActiveInteractRoot() noexcept { return state.activeInteractRoot; }

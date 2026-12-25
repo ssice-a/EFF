@@ -359,6 +359,7 @@ struct BonePoseRule {
   Expr condition;
   Block block;
   std::vector<std::string> parameters;
+  uint8_t pointerTokenMask=0;  // bit 0 = mouse.*, bit 1 = interact.*
 
   Values Evaluate(const std::vector<double>& inputs) const {
     auto values=Rest;
@@ -470,6 +471,7 @@ struct GlobalBonePoseRule {
   Expr condition;
   Block block;
   std::vector<std::string> parameters;
+  uint8_t pointerTokenMask=0;  // bit 0 = mouse.*, bit 1 = interact.*
 
   static bool ConditionRequiresCustomAnim(const EiemExpression* node) noexcept {
     if(!node)return false;
@@ -1505,6 +1507,10 @@ inline void AddBonePose(Program& p,const std::string& id,const RuleFields& field
   for(const auto& parameter:rule.parameters){
     const auto slot=slots.size();
     slots.emplace(parameter,slot);
+    if(EiemPointerInteract::IsPointerOrInteractToken(parameter)){
+      if(Starts(parameter,"mouse."))rule.pointerTokenMask|=1u;
+      else if(Starts(parameter,"interact."))rule.pointerTokenMask|=2u;
+    }
   }
   rule.condition->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
   if(rule.influence)rule.influence->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
@@ -2037,8 +2043,13 @@ inline void AddGlobalBonePose(Program& p,const std::string& id,const RuleFields&
     if(EiemPointerInteract::IsPointerOrInteractToken(parameter)){
       p.pointerInputs.insert(parameter);
       p.usesPointer=true;
-      if(Starts(parameter,"mouse."))p.usesMouseTokens=true;
-      else if(Starts(parameter,"interact."))p.usesInteractTokens=true;
+      if(Starts(parameter,"mouse.")){
+        p.usesMouseTokens=true;
+        rule.pointerTokenMask|=1u;
+      }else if(Starts(parameter,"interact.")){
+        p.usesInteractTokens=true;
+        rule.pointerTokenMask|=2u;
+      }
     }
   }
   rule.condition->CompileSlots([&](const EiemExpression& node){return slots.at(node.variable);});
@@ -3039,6 +3050,12 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     if(s.size()<=n||s.compare(0,n,prefix)!=0)return false;
     return std::all_of(s.begin(),s.end(),[](unsigned char c){return std::isalnum(c)||c=='_'||c=='-';});
   };
+  std::set<std::string> declaredInteractNames;
+  for(const auto& section:sections)if(Starts(section.id,"Interact")&&section.id.size()>8){
+    const auto nm=section.id.substr(8);
+    if(std::all_of(nm.begin(),nm.end(),[](unsigned char c){return std::isalnum(c)||c=='_';}))
+      declaredInteractNames.insert(nm);
+  }
   for(const auto& section:sections)if(Starts(section.id,"Interact"))try{
     Check(p.scriptVersion>=3&&section.id.size()>8,"Interact requires script_version=3 and a named section");
     Check(p.interacts.size()<64,"too many Interact sections");
@@ -3046,13 +3063,21 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
     for(const auto& [name,value]:fields)
       Check(name=="scope"||name=="match.character"||name=="bone"||name=="bone_a"||name=="bone_b"||
             name=="offset"||name=="offset_a"||name=="offset_b"||name=="radius"||name=="radius_b"||
-            name=="button"||name=="modifier"||name=="modifiers"||name=="require_cursor"||name=="capture"||
-            name=="drag_space"||name=="max_distance"||name=="spring_stiffness"||
-            name=="spring_damping"||name=="stroke_decay"||name=="priority"||name=="enabled",
+            name=="key"||name=="trigger"||name=="button"||name=="modifier"||name=="modifiers"||
+            name=="require_cursor"||name=="cursor_mode"||name=="modifier_match"||
+            name=="allow_in"||name=="block_over_ui"||name=="max_hit_distance"||name=="drag_sensitivity"||
+            name=="capture"||name=="drag_space"||name=="max_distance"||name=="spring_stiffness"||
+            name=="spring_damping"||name=="stroke_decay"||name=="priority"||name=="enabled"||name=="when",
             "unknown Interact field: "+name);
     Check(!(fields.count("bone")&&fields.count("bone_a")),"Interact cannot set both bone and bone_a");
     Check(!(fields.count("offset")&&fields.count("offset_a")),"Interact cannot set both offset and offset_a");
     Check(!(fields.count("modifier")&&fields.count("modifiers")),"Interact cannot set both modifier and modifiers");
+    Check(!(fields.count("key")&&fields.count("trigger")),"Interact cannot set both key and trigger");
+    const bool hasKeyField=fields.count("key")||fields.count("trigger");
+    Check(!(hasKeyField&&(fields.count("button")||fields.count("modifier")||fields.count("modifiers"))),
+          "Interact key/trigger cannot be combined with button or modifier/modifiers");
+    Check(!(fields.count("cursor_mode")&&fields.count("require_cursor")),
+          "Interact cannot set both cursor_mode and require_cursor");
     const bool hasBoneA=fields.count("bone_a")||fields.count("bone");
     Check(hasBoneA,"Interact requires bone or bone_a");
     EiemPointerInteract::InteractDef def;
@@ -3093,12 +3118,39 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
       Check(rb>=0.01&&rb<=2.0,"Interact radius_b must be in [0.01, 2.0]");
       def.radiusB=float(rb);
     }
-    if(fields.count("button")){
+    if(hasKeyField){
+      const std::string rawKey=Trim(fields.count("key")?fields.at("key"):fields.at("trigger"));
+      EiemKeyChord chord{};
+      Check(EiemParseKeyChord(rawKey,&chord),"invalid Interact key/trigger: "+rawKey);
+      Check(chord.vk>=1u&&chord.vk<=0xFEu,
+            "Interact key/trigger requires a mouse button or keyboard key (wheel/gamepad not supported): "+rawKey);
+      def.triggerVk=chord.vk;
+      def.button=EiemPointerInteract::ButtonForVk(chord.vk);
+      def.modifiers=0u;
+      if(chord.modifiers&MOD_ALT)def.modifiers|=EiemPointerInteract::kModAlt;
+      if(chord.modifiers&MOD_CONTROL)def.modifiers|=EiemPointerInteract::kModCtrl;
+      if(chord.modifiers&MOD_SHIFT)def.modifiers|=EiemPointerInteract::kModShift;
+      if(chord.modifiers&MOD_WIN)def.modifiers|=EiemPointerInteract::kModWin;
+    }else if(fields.count("button")){
       const auto bt=EiemRigProfile::NormalizeKey(Trim(fields.at("button")));
-      if(bt=="mouse1"||bt=="mouseleft"||bt=="left")def.button=EiemPointerInteract::InteractButton::Left;
-      else if(bt=="mouse2"||bt=="mouseright"||bt=="right")def.button=EiemPointerInteract::InteractButton::Right;
-      else if(bt=="mouse3"||bt=="mousemiddle"||bt=="middle")def.button=EiemPointerInteract::InteractButton::Middle;
-      else Check(false,"Interact button must be MOUSE1, MOUSE2, or MOUSE3: "+fields.at("button"));
+      if(bt=="mouse1"||bt=="mouseleft"||bt=="left"){
+        def.triggerVk=EiemPointerInteract::kVkLButton;
+        def.button=EiemPointerInteract::InteractButton::Left;
+      }else if(bt=="mouse2"||bt=="mouseright"||bt=="right"){
+        def.triggerVk=EiemPointerInteract::kVkRButton;
+        def.button=EiemPointerInteract::InteractButton::Right;
+      }else if(bt=="mouse3"||bt=="mousemiddle"||bt=="middle"){
+        def.triggerVk=EiemPointerInteract::kVkMButton;
+        def.button=EiemPointerInteract::InteractButton::Middle;
+      }else if(bt=="mouse4"||bt=="mousex1"||bt=="x1"||bt=="xbutton1"||
+               bt=="side1"||bt=="xmb1"||bt=="mb4"||bt=="back"){
+        def.triggerVk=EiemPointerInteract::kVkXButton1;
+        def.button=EiemPointerInteract::InteractButton::X1;
+      }else if(bt=="mouse5"||bt=="mousex2"||bt=="x2"||bt=="xbutton2"||
+               bt=="side2"||bt=="xmb2"||bt=="mb5"||bt=="forward"){
+        def.triggerVk=EiemPointerInteract::kVkXButton2;
+        def.button=EiemPointerInteract::InteractButton::X2;
+      }else Check(false,"Interact button must be MOUSE1..MOUSE5 (left/right/middle/x1/x2/side1/side2): "+fields.at("button"));
     }
     if(fields.count("modifier")||fields.count("modifiers")){
       const auto mt=EiemRigProfile::NormalizeKey(Trim(fields.count("modifier")?fields.at("modifier"):fields.at("modifiers")));
@@ -3117,7 +3169,51 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
         }
       }
     }
-    if(fields.count("require_cursor"))def.requireCursor=Boolean(fields.at("require_cursor"));
+    if(fields.count("cursor_mode")){
+      const auto cm=EiemRigProfile::NormalizeKey(Trim(fields.at("cursor_mode")));
+      if(cm=="cursor")def.cursorMode=EiemPointerInteract::CursorMode::Cursor;
+      else if(cm=="crosshair"||cm=="locked"||cm=="hidden")def.cursorMode=EiemPointerInteract::CursorMode::Crosshair;
+      else if(cm=="any"||cm=="auto")def.cursorMode=EiemPointerInteract::CursorMode::Any;
+      else Check(false,"Interact cursor_mode must be cursor, crosshair, or any: "+fields.at("cursor_mode"));
+      def.requireCursor=(def.cursorMode==EiemPointerInteract::CursorMode::Cursor);
+    }else if(fields.count("require_cursor")){
+      def.requireCursor=Boolean(fields.at("require_cursor"));
+      def.cursorMode=def.requireCursor?EiemPointerInteract::CursorMode::Cursor:EiemPointerInteract::CursorMode::Any;
+    }else{
+      const bool primaryMouse=(def.triggerVk==EiemPointerInteract::kVkLButton||
+                               def.triggerVk==EiemPointerInteract::kVkRButton);
+      def.cursorMode=primaryMouse?EiemPointerInteract::CursorMode::Cursor:EiemPointerInteract::CursorMode::Any;
+      def.requireCursor=primaryMouse;
+    }
+    if(fields.count("modifier_match")){
+      const auto mm=EiemRigProfile::NormalizeKey(Trim(fields.at("modifier_match")));
+      if(mm=="auto")def.modifierMatch=EiemPointerInteract::ModifierMatch::Auto;
+      else if(mm=="exact"||mm=="strict")def.modifierMatch=EiemPointerInteract::ModifierMatch::Exact;
+      else if(mm=="loose"||mm=="subset")def.modifierMatch=EiemPointerInteract::ModifierMatch::Loose;
+      else Check(false,"Interact modifier_match must be auto, exact, or loose: "+fields.at("modifier_match"));
+    }
+    if(fields.count("allow_in")){
+      const auto items=EiemControlRenderRules::List(fields.at("allow_in"));
+      Check(!items.empty(),"Interact allow_in requires at least one scene (world, ui, story, all)");
+      uint8_t mask=0u;
+      for(const auto& raw:items){
+        const auto sc=EiemRigProfile::NormalizeKey(Trim(raw));
+        if(sc=="world"||sc=="open_world"||sc=="openworld")mask|=EiemPointerInteract::kSceneWorld;
+        else if(sc=="ui"||sc=="preview")mask|=EiemPointerInteract::kSceneUi;
+        else if(sc=="story"||sc=="cutscene")mask|=EiemPointerInteract::kSceneStory;
+        else if(sc=="all"||sc=="*")mask|=EiemPointerInteract::kSceneAll;
+        else Check(false,"unknown Interact allow_in scene (expected world, ui, story, all): "+raw);
+      }
+      Check(mask!=0u,"Interact allow_in cannot be empty");
+      def.allowScenes=mask;
+    }
+    if(fields.count("block_over_ui")){
+      const auto bu=EiemRigProfile::NormalizeKey(Trim(fields.at("block_over_ui")));
+      if(bu=="auto")def.blockOverUi=EiemPointerInteract::BlockOverUi::Auto;
+      else if(bu=="true"||bu=="1"||bu=="yes"||bu=="on")def.blockOverUi=EiemPointerInteract::BlockOverUi::True;
+      else if(bu=="false"||bu=="0"||bu=="no"||bu=="off")def.blockOverUi=EiemPointerInteract::BlockOverUi::False;
+      else Check(false,"Interact block_over_ui must be false, true, or auto: "+fields.at("block_over_ui"));
+    }
     if(fields.count("capture")){
       const auto cap=EiemRigProfile::NormalizeKey(Trim(fields.at("capture")));
       if(cap=="none")def.capture=EiemPointerInteract::CaptureMode::None;
@@ -3138,6 +3234,16 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
       Check(md>=0.01&&md<=5.0,"Interact max_distance must be in [0.01, 5.0]");
       def.maxDistance=float(md);
     }
+    if(fields.count("max_hit_distance")){
+      const double mhd=Number(fields.at("max_hit_distance"));
+      Check(mhd>=0.2&&mhd<=100.0,"Interact max_hit_distance must be in [0.2, 100.0]");
+      def.maxHitDistance=float(mhd);
+    }
+    if(fields.count("drag_sensitivity")){
+      const double sens=Number(fields.at("drag_sensitivity"));
+      Check(sens>=0.1&&sens<=5.0,"Interact drag_sensitivity must be in [0.1, 5.0]");
+      def.dragSensitivity=float(sens);
+    }
     if(fields.count("spring_stiffness")){
       const double k=Number(fields.at("spring_stiffness"));
       Check(k>=0.0&&k<=2000.0,"Interact spring_stiffness must be in [0, 2000]");
@@ -3154,14 +3260,34 @@ template<class Section>void Compile(Program& p,const std::vector<Section>& secti
       def.strokeDecay=float(sd);
     }
     def.priority=EiemControlRenderRules::Priority(Field(fields,"priority","0"));
-    if(fields.count("enabled")&&!Trim(fields.at("enabled")).empty()){
-      auto enText=Trim(fields.at("enabled"));
-      std::replace(enText.begin(),enText.end(),'\n',' ');
-      def.enabled=Expression(enText,defaults,section.id+".enabled",true);
-    }
+    auto parseInteractCond=[&](const char* fieldName)->Expr{
+      if(!fields.count(fieldName)||Trim(fields.at(fieldName)).empty())return {};
+      auto condText=Trim(fields.at(fieldName));
+      std::replace(condText.begin(),condText.end(),'\n',' ');
+      auto condVars=defaults;
+      for(const char* mf:EiemPointerInteract::kMouseFieldNames)condVars.emplace(mf,0.0);
+      for(const char* gs:EiemPointerInteract::kInteractGameStateTokens)condVars.emplace(gs,0.0);
+      for(const auto& nm:declaredInteractNames){
+        for(const char* suf:EiemPointerInteract::kInteractFieldSuffixes)
+          condVars.emplace("interact."+nm+"."+suf,0.0);
+      }
+      InjectPointerSymbols(condVars,condText,p.scriptVersion,p);
+      auto expr=Expression(condText,condVars,section.id+"."+fieldName,true);
+      const auto deps=Dependencies(expr);
+      if(deps.count("mouse.over_ui"))def.usesOverUi=true;
+      if(deps.count("mouse.wheel"))def.usesMouseWheel=true;
+      for(const auto& dep:deps){
+        if(!dep.empty()&&dep[0]=='$')def.condUsesVars=true;
+      }
+      return expr;
+    };
+    def.enabled=parseInteractCond("enabled");
+    def.when=parseInteractCond("when");
+    if(def.blockOverUi!=EiemPointerInteract::BlockOverUi::False)def.usesOverUi=true;
     Check(p.interacts.emplace(def.id,std::move(def)).second,"duplicate Interact section: "+section.id);
     p.usesPointer=true;
   }catch(const std::exception& e){throw std::runtime_error("["+section.id+"] line "+std::to_string(section.line)+": "+e.what());}
+  for(const auto& [hid,_def]:p.interacts)p.externalInteracts.erase(hid);
   for(const auto& section:sections)if(Starts(section.id,"Spring"))try{
     Check(p.scriptVersion>=3&&section.id.size()>6,"Spring requires script_version=3 and a named section");
     Check(p.springs.size()<64,"too many Spring sections");

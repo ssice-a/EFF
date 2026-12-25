@@ -759,7 +759,10 @@ void ApplyBonePoses(int frame,bool postPass) noexcept {
         if(!rule.parameters.empty()){
           const EiemVariables* cachedVals=nullptr;
           const uint64_t pkgRev=lookupPkgRev(bone->package,cachedVals);
-          const uint64_t ptrRev=RuntimePointer::Revision();
+          const uint64_t ptrRev=(rule.pointerTokenMask==0u)?0u
+                                :(rule.pointerTokenMask==1u)?RuntimePointer::MouseRevision()
+                                :(rule.pointerTokenMask==2u)?RuntimePointer::InteractRevision()
+                                                            :RuntimePointer::Revision();
           if(live.checkedRevision!=pkgRev||live.checkedPointerRev!=ptrRev){
             const auto& values=cachedVals?*cachedVals:getEffective(bone->package);
             const auto offset=rule.InputCount();
@@ -912,7 +915,10 @@ void ApplyLiveToDisplay(const std::function<void*(void*)>& resolveTarget,
       auto& inputs = live.inputs;
       if (!rule.parameters.empty()) {
         const uint64_t pkgRev = RuntimeControls::StateRevision(bonePtr->package);
-        const uint64_t ptrRev = RuntimePointer::Revision();
+        const uint64_t ptrRev = (rule.pointerTokenMask == 0u) ? 0u
+                              : (rule.pointerTokenMask == 1u) ? RuntimePointer::MouseRevision()
+                              : (rule.pointerTokenMask == 2u) ? RuntimePointer::InteractRevision()
+                                                              : RuntimePointer::Revision();
         if (live.checkedRevision != pkgRev || live.checkedPointerRev != ptrRev) {
           const auto& values = RuntimeControls::EffectiveValues(bonePtr->package);
           const auto offset = rule.InputCount();

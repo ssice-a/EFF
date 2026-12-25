@@ -135,6 +135,12 @@ struct RendererRule {
     for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesMouseWheel) return true;
     return false;
   }
+  bool UsesMouseOverUi() const noexcept {
+    if ((whereExpr && whereExpr->usesMouseOverUi) || (whenExpr && whenExpr->usesMouseOverUi) ||
+        (valueExpr && valueExpr->usesMouseOverUi)) return true;
+    for (const auto& a : actions) if (a.valueExpr && a.valueExpr->usesMouseOverUi) return true;
+    return false;
+  }
   bool UsesInteract() const noexcept {
     if ((whereExpr && whereExpr->usesInteract) || (whenExpr && whenExpr->usesInteract) ||
         (valueExpr && valueExpr->usesInteract)) return true;

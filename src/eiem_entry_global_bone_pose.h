@@ -2233,7 +2233,10 @@ bool ComputePose(Binding& b, void* srcTr, void* src2Tr,
   const auto& rule = *b.rule;
   auto& inputs = b.inputs;
   if (!rule.parameters.empty()) {
-    const uint64_t curPtrRev = RuntimePointer::Revision();
+    const uint64_t curPtrRev = (rule.pointerTokenMask == 0u) ? 0u
+                             : (rule.pointerTokenMask == 1u) ? RuntimePointer::MouseRevision()
+                             : (rule.pointerTokenMask == 2u) ? RuntimePointer::InteractRevision()
+                                                             : RuntimePointer::Revision();
     if (b.checkedGlobalRevision != RuntimeControls::globalBonePoseRevision || b.checkedPointerRev != curPtrRev) {
       const uint64_t pkgRev = RuntimeControls::StateRevision(b.package);
       const bool refreshVars = (b.checkedRevision != pkgRev);
@@ -2476,7 +2479,10 @@ void ApplyChainRules(RootCache& cache, bool baseEnabled, bool stageActive,
     auto& inputs = cr.inputs;
     bool paramsChanged = false;
     if (!rule.parameters.empty()) {
-      const uint64_t curPtrRev = RuntimePointer::Revision();
+      const uint64_t curPtrRev = (rule.pointerTokenMask == 0u) ? 0u
+                               : (rule.pointerTokenMask == 1u) ? RuntimePointer::MouseRevision()
+                               : (rule.pointerTokenMask == 2u) ? RuntimePointer::InteractRevision()
+                                                               : RuntimePointer::Revision();
       if (cr.checkedGlobalRevision != RuntimeControls::globalBonePoseRevision || cr.checkedPointerRev != curPtrRev) {
         const uint64_t pkgRev = RuntimeControls::StateRevision(cr.package);
         const bool refreshVars = (cr.checkedRevision != pkgRev);
@@ -3327,7 +3333,9 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
 
   const uint64_t curBoneOwnerRev = RuntimeBones::ownershipRevision;
   const bool hasAnyAuthorLocalBones = !RuntimeBones::ownedTransforms.empty();
-  const uint64_t curPtrRev = RuntimePointer::Revision();
+  const uint64_t curMousePtrRev = RuntimePointer::MouseRevision();
+  const uint64_t curInteractPtrRev = RuntimePointer::InteractRevision();
+  const uint64_t curAllPtrRev = RuntimePointer::Revision();
   const bool anyInteractActive = RuntimeControls::anyPointerConsumer && RuntimePointer::AnyInteractActive();
   const bool cursorRayActive = RuntimeControls::anyPointerConsumer && RuntimePointer::CursorVisibleAndOverViewport();
   const bool mouseRayMatchesRoot = cursorRayActive && (cache.isUiModel == RuntimePointer::IsRayForUiCamera());
@@ -3423,8 +3431,12 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
     }
 
     auto& inputs = ib.inputs;
+    const uint64_t ibPtrRev = (rule.pointerTokenMask == 0u) ? 0u
+                            : (rule.pointerTokenMask == 1u) ? curMousePtrRev
+                            : (rule.pointerTokenMask == 2u) ? curInteractPtrRev
+                                                            : curAllPtrRev;
     if (!rule.parameters.empty() &&
-        (ib.checkedGlobalRevision != RuntimeControls::globalBonePoseRevision || ib.checkedPointerRev != curPtrRev)) {
+        (ib.checkedGlobalRevision != RuntimeControls::globalBonePoseRevision || ib.checkedPointerRev != ibPtrRev)) {
       const uint64_t pkgRev = RuntimeControls::StateRevision(ib.package);
       const bool refreshVars = (ib.checkedRevision != pkgRev);
       const auto* values = refreshVars ? &RuntimeControls::EffectiveValues(ib.package) : nullptr;
@@ -3439,7 +3451,7 @@ void ApplyInteractiveBindings(RootCache& cache, int frame, bool baseEnabled, boo
       }
       if (refreshVars) ib.checkedRevision = pkgRev;
       ib.checkedGlobalRevision = RuntimeControls::globalBonePoseRevision;
-      ib.checkedPointerRev = curPtrRev;
+      ib.checkedPointerRev = ibPtrRev;
     }
     if (ib.stageActiveSlot != SIZE_MAX) inputs[ib.stageActiveSlot] = stageActive ? 1.0 : 0.0;
     if (ib.customAnimSlot != SIZE_MAX) inputs[ib.customAnimSlot] = (stageActive || customAnimActive) ? 1.0 : 0.0;

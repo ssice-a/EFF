@@ -33,6 +33,70 @@ inline constexpr uint32_t kModCtrl = 0x0002u;
 inline constexpr uint32_t kModShift = 0x0004u;
 inline constexpr uint32_t kModWin = 0x0008u;
 
+// Portable Win32 mouse virtual-key codes (matches VK_* without pulling <windows.h>).
+inline constexpr uint32_t kVkLButton = 0x01u;
+inline constexpr uint32_t kVkRButton = 0x02u;
+inline constexpr uint32_t kVkMButton = 0x04u;
+inline constexpr uint32_t kVkXButton1 = 0x05u;
+inline constexpr uint32_t kVkXButton2 = 0x06u;
+
+inline constexpr bool IsMouseVk(uint32_t vk) noexcept {
+  return vk == kVkLButton || vk == kVkRButton || vk == kVkMButton ||
+         vk == kVkXButton1 || vk == kVkXButton2;
+}
+
+inline constexpr uint8_t MouseBitForVk(uint32_t vk) noexcept {
+  switch (vk) {
+    case kVkLButton: return 1u;
+    case kVkRButton: return 2u;
+    case kVkMButton: return 4u;
+    case kVkXButton1: return 8u;
+    case kVkXButton2: return 16u;
+    default: return 0u;
+  }
+}
+
+inline constexpr uint32_t SelfModifierForVk(uint32_t vk) noexcept {
+  switch (vk) {
+    case 0x10u:  // VK_SHIFT
+    case 0xA0u:  // VK_LSHIFT
+    case 0xA1u:  // VK_RSHIFT
+      return kModShift;
+    case 0x11u:  // VK_CONTROL
+    case 0xA2u:  // VK_LCONTROL
+    case 0xA3u:  // VK_RCONTROL
+      return kModCtrl;
+    case 0x12u:  // VK_MENU
+    case 0xA4u:  // VK_LMENU
+    case 0xA5u:  // VK_RMENU
+      return kModAlt;
+    case 0x5Bu:  // VK_LWIN
+    case 0x5Cu:  // VK_RWIN
+      return kModWin;
+    default:
+      return 0u;
+  }
+}
+
+inline constexpr std::array<const char*, 9> kInteractGameStateTokens{
+    "game.in_world",
+    "game.in_ui",
+    "game.in_combat",
+    "game.in_boss_fight",
+    "game.in_cutscene",
+    "game.weather.raining",
+    "game.weather.rain_intensity",
+    "game.weather.snowing",
+    "game.weather.snow_intensity",
+};
+
+inline bool IsInteractGameStateToken(std::string_view token) noexcept {
+  for (const char* name : kInteractGameStateTokens) {
+    if (token == name) return true;
+  }
+  return false;
+}
+
 enum class MouseField : uint8_t {
   U = 0,
   V,
@@ -44,8 +108,11 @@ enum class MouseField : uint8_t {
   Lmb,
   Rmb,
   Mmb,
+  Xmb1,
+  Xmb2,
   CursorVisible,
   OverViewport,
+  OverUi,
   Count
 };
 
@@ -60,8 +127,11 @@ inline constexpr std::array<const char*, static_cast<size_t>(MouseField::Count)>
     "mouse.lmb",
     "mouse.rmb",
     "mouse.mmb",
+    "mouse.xmb1",
+    "mouse.xmb2",
     "mouse.cursor_visible",
     "mouse.over_viewport",
+    "mouse.over_ui",
 };
 
 struct MouseState {
@@ -75,12 +145,15 @@ struct MouseState {
   bool lmb = false;
   bool rmb = false;
   bool mmb = false;
+  bool xmb1 = false;
+  bool xmb2 = false;
   bool cursorVisible = false;
   bool overViewport = false;
+  bool overUi = false;
   bool focused = false;
   int viewportW = 0;
   int viewportH = 0;
-  // Optional 3D camera ray for the current cursor position (valid when hasRay==true).
+  // Optional 3D camera ray for the current cursor/crosshair position (valid when hasRay==true).
   Vec3 rayOrigin{0.f, 0.f, 0.f};
   Vec3 rayDir{0.f, 0.f, 1.f};
   Vec3 camPos{0.f, 0.f, 0.f};
@@ -112,8 +185,11 @@ inline double ReadMouseField(const MouseState& s, MouseField f) noexcept {
     case MouseField::Lmb: return s.lmb ? 1.0 : 0.0;
     case MouseField::Rmb: return s.rmb ? 1.0 : 0.0;
     case MouseField::Mmb: return s.mmb ? 1.0 : 0.0;
+    case MouseField::Xmb1: return s.xmb1 ? 1.0 : 0.0;
+    case MouseField::Xmb2: return s.xmb2 ? 1.0 : 0.0;
     case MouseField::CursorVisible: return s.cursorVisible ? 1.0 : 0.0;
     case MouseField::OverViewport: return s.overViewport ? 1.0 : 0.0;
+    case MouseField::OverUi: return s.overUi ? 1.0 : 0.0;
     default: return 0.0;
   }
 }
@@ -199,10 +275,29 @@ inline bool IsPointerOrInteractToken(std::string_view token) noexcept {
   return ParseInteractField(rest.substr(dot + 1), inf);
 }
 
-enum class InteractButton : uint8_t { Left = 0, Right = 1, Middle = 2 };
+enum class InteractButton : uint8_t { Left = 0, Right = 1, Middle = 2, X1 = 3, X2 = 4, Key = 5 };
+enum class CursorMode : uint8_t { Cursor = 0, Crosshair = 1, Any = 2 };
+enum class ModifierMatch : uint8_t { Auto = 0, Exact = 1, Loose = 2 };
+enum class BlockOverUi : uint8_t { False = 0, True = 1, Auto = 2 };
 enum class CaptureMode : uint8_t { None = 0, Hover = 1, Drag = 2 };
 enum class DragSpace : uint8_t { Actor = 0, Bone = 1, Camera = 2, Screen = 3 };
 enum class InteractEventKind : uint8_t { Press = 0, Release = 1, Drag = 2, HoverEnter = 3, HoverExit = 4 };
+
+inline constexpr uint8_t kSceneWorld = 0x01u;
+inline constexpr uint8_t kSceneUi = 0x02u;
+inline constexpr uint8_t kSceneStory = 0x04u;
+inline constexpr uint8_t kSceneAll = kSceneWorld | kSceneUi | kSceneStory;
+
+inline constexpr InteractButton ButtonForVk(uint32_t vk) noexcept {
+  switch (vk) {
+    case kVkLButton: return InteractButton::Left;
+    case kVkRButton: return InteractButton::Right;
+    case kVkMButton: return InteractButton::Middle;
+    case kVkXButton1: return InteractButton::X1;
+    case kVkXButton2: return InteractButton::X2;
+    default: return InteractButton::Key;
+  }
+}
 
 struct InteractDef {
   std::string id;    // Full INI section name (e.g. "InteractHeadPat")
@@ -216,16 +311,62 @@ struct InteractDef {
   float radius = 0.14f;
   float radiusB = 0.14f;
   InteractButton button = InteractButton::Left;
+  uint32_t triggerVk = kVkLButton;
   uint32_t modifiers = 0;
   bool requireCursor = true;
+  CursorMode cursorMode = CursorMode::Cursor;
+  ModifierMatch modifierMatch = ModifierMatch::Auto;
+  uint8_t allowScenes = kSceneWorld | kSceneUi;
+  BlockOverUi blockOverUi = BlockOverUi::False;
   CaptureMode capture = CaptureMode::Drag;
   DragSpace dragSpace = DragSpace::Actor;
   float maxDistance = 0.30f;
+  float maxHitDistance = 12.0f;
+  float dragSensitivity = 1.0f;
   float springStiffness = 140.f;
   float springDamping = 16.f;
   float strokeDecay = 1.0f;
   int priority = 0;
   std::shared_ptr<EiemExpression> enabled;
+  std::shared_ptr<EiemExpression> when;
+  bool usesOverUi = false;
+  bool usesMouseWheel = false;
+  bool condUsesVars = false;
+
+  bool IsMouseTrigger() const noexcept { return IsMouseVk(triggerVk); }
+  uint8_t MouseCaptureBit() const noexcept { return MouseBitForVk(triggerVk); }
+  bool AllowsHiddenCursor() const noexcept { return cursorMode != CursorMode::Cursor; }
+
+  bool AllowsCursorState(bool cursorVisible) const noexcept {
+    switch (cursorMode) {
+      case CursorMode::Cursor: return cursorVisible;
+      case CursorMode::Crosshair: return !cursorVisible;
+      case CursorMode::Any: return true;
+    }
+    return cursorVisible;
+  }
+
+  bool AllowsScene(bool inUi, bool inStory) const noexcept {
+    if (inStory) return (allowScenes & kSceneStory) != 0u;
+    if (inUi) return (allowScenes & kSceneUi) != 0u;
+    return (allowScenes & kSceneWorld) != 0u;
+  }
+
+  bool MatchesModifiers(uint32_t curMods, bool cursorVisible, bool allowAltCursorReveal = true) const noexcept {
+    const uint32_t selfMod = SelfModifierForVk(triggerVk);
+    const uint32_t req = modifiers & ~selfMod;
+    const uint32_t actual = curMods & ~selfMod;
+    if ((actual & req) != req) return false;
+    if (modifierMatch == ModifierMatch::Loose) return true;
+    if (modifierMatch == ModifierMatch::Exact) return actual == req;
+    // ModifierMatch::Auto: strictly reject extraneous Ctrl/Shift/Win, while tolerating
+    // extra Alt when Endfield's Alt-to-reveal-cursor mode is active.
+    uint32_t allowedExtra = 0u;
+    if (cursorVisible && allowAltCursorReveal && !(req & kModAlt)) {
+      allowedExtra |= kModAlt;
+    }
+    return (actual & ~(req | allowedExtra)) == 0u;
+  }
 
   bool MatchesCharacter(const std::string& character) const noexcept {
     if (characters.empty()) return true;

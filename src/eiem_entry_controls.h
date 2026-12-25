@@ -432,6 +432,7 @@ bool hasInteractFaceRules=false;
 uint64_t faceRuleRevision=0;
 bool anyPointerConsumer=false;
 bool anyPointerUsesWheel=false;
+bool anyPointerUsesOverUi=false;
 bool anySpringConsumer=false;
 bool anyLookAtMouseConsumer=false;
 uint64_t lastMouseRevision=0;
@@ -583,6 +584,7 @@ struct State {
   bool hasInteractFaceRules=false;
   bool anyPointerConsumer=false;
   bool anyPointerUsesWheel=false;
+  bool anyPointerUsesOverUi=false;
   bool anySpringConsumer=false;
   bool anyLookAtMouseConsumer=false;
   std::string character;
@@ -664,6 +666,7 @@ void PreparePanel(State& state) {
   state.hasInteractFaceRules=false;
   state.anyPointerConsumer=false;
   state.anyPointerUsesWheel=false;
+  state.anyPointerUsesOverUi=false;
   state.anySpringConsumer=false;
   state.anyLookAtMouseConsumer=false;
   state.continuousChannels.clear();
@@ -677,6 +680,10 @@ void PreparePanel(State& state) {
       if(p.program->hasMouseFaceRules)state.hasMouseFaceRules=true;
       if(p.program->hasInteractFaceRules)state.hasInteractFaceRules=true;
       if(p.program->pointerInputs.count("mouse.wheel"))state.anyPointerUsesWheel=true;
+      if(p.program->pointerInputs.count("mouse.over_ui"))state.anyPointerUsesOverUi=true;
+      for(const auto& [_iid,idef]:p.program->interacts){
+        if(idef.usesMouseWheel)state.anyPointerUsesWheel=true;
+      }
       if(!p.program->springs.empty())state.anySpringConsumer=true;
       for(const auto& rule:p.program->surfaces){
         state.renderRules.surfaces.push_back({&p,&rule});
@@ -693,6 +700,7 @@ void PreparePanel(State& state) {
           if(rule.UsesInteract())state.renderRules.hasInteractRendererRules=true;
           state.anyPointerConsumer=true;
           if(rule.UsesMouseWheel())state.anyPointerUsesWheel=true;
+          if(rule.UsesMouseOverUi())state.anyPointerUsesOverUi=true;
         }
         if(rule.global)state.renderRules.hasGlobalRendererRules=true;
         else state.renderRules.hasModLocalRendererRules=true;
@@ -1388,6 +1396,7 @@ void Swap(State& state) noexcept {
   }
   anyPointerConsumer=state.anyPointerConsumer;
   anyPointerUsesWheel=state.anyPointerUsesWheel;
+  anyPointerUsesOverUi=state.anyPointerUsesOverUi;
   anySpringConsumer=state.anySpringConsumer;
   anyLookAtMouseConsumer=state.anyLookAtMouseConsumer;
   if(anyPointerUsesWheel)inputFeatures|=EiemShortcutInput::MouseWheel;

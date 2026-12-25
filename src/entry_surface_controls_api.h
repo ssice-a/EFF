@@ -117,6 +117,7 @@ struct State {
   bool hasInteractFaceRules = false;
   bool anyPointerConsumer = false;
   bool anyPointerUsesWheel = false;
+  bool anyPointerUsesOverUi = false;
   bool anySpringConsumer = false;
   bool anyLookAtMouseConsumer = false;
   std::string character;
@@ -170,6 +171,7 @@ extern bool hasMouseFaceRules;
 extern bool hasInteractFaceRules;
 extern uint64_t faceRuleRevision;
 extern bool anyPointerConsumer;
+extern bool anyPointerUsesOverUi;
 extern bool anySpringConsumer;
 extern bool anyLookAtMouseConsumer;
 extern RenderRules renderRules;

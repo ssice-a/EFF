@@ -1643,6 +1643,172 @@ do=target.shape.Fold = $fold * 1e37
              }
              Require(badLocalPhaseRejected, "Local BonePoseRule accepted invalid phase=");
            }
+
+           // Verify upgraded [Interact*] trigger rules: arbitrary key=/trigger= (MOUSE4/MOUSE5/keyboard),
+           // smart cursor_mode defaults, modifier_match (auto/exact/loose), allow_in (world/ui/story/all),
+           // block_over_ui (false/true/auto), max_hit_distance, drag_sensitivity, when= with game.*/mouse.*,
+           // plus mouse.xmb1/xmb2/over_ui and game.in_world in EiemRendererQuery.
+           {
+             const std::string interactTriggerIni =
+               "[Mod]\nformat=3\nid=InteractTriggerTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+               "[ParameterEnable]\nvariable=$en\ndefault=1\nmin=0\nmax=1\n"
+               "[InteractLegacyLmb]\nscope=global\nbone=Bip001_Head\n"
+               "[InteractLegacyRmb]\nscope=global\nbone=Bip001_Head\nbutton=right\n"
+               "[InteractLegacyMmb]\nscope=global\nbone=Bip001_Head\nbutton=middle\n"
+               "[InteractSide1Btn]\nscope=global\nbone=Bip001_Head\nbutton=side1\n"
+               "[InteractSide2Key]\nscope=global\nbone=Bip001_Head\nkey=Ctrl+MOUSE5\ncursor_mode=crosshair\n"
+               "modifier_match=exact\nallow_in=world, story\nblock_over_ui=auto\n"
+               "max_hit_distance=8.5\ndrag_sensitivity=1.75\n"
+               "enabled=$en\nwhen=game.in_world && !game.in_combat && !mouse.xmb1\n"
+               "[InteractKeyG]\nscope=global\nbone=Bip001_Head\ntrigger=Shift+G\nallow_in=all\n"
+               "when=!mouse.over_ui && !interact.Side2Key.dragging\n"
+               "[InteractSelfMod]\nscope=global\nbone=Bip001_Head\nkey=LEFTALT\nmodifier_match=exact\n"
+               "[InteractLoose]\nscope=global\nbone=Bip001_Head\nkey=SIDE1\nmodifier_match=loose\nblock_over_ui=true\n"
+               "[RuleWorldOverUi]\nscope=global\ntarget=game.renderers\nwhere=target.name == \"Body\"\n"
+               "when=game.in_world && !mouse.over_ui && (mouse.xmb1 || mouse.xmb2)\ndo=target.visible = false\n";
+             EiemVariables itVars;
+             const auto itProg = Build(interactTriggerIni, itVars);
+             Require(itProg->interacts.size() == 8, "InteractTriggerTest handle count mismatch");
+
+             const auto& lmb = itProg->interacts.at("InteractLegacyLmb");
+             Require(lmb.triggerVk == EiemPointerInteract::kVkLButton &&
+                     lmb.cursorMode == EiemPointerInteract::CursorMode::Cursor && lmb.requireCursor &&
+                     lmb.modifierMatch == EiemPointerInteract::ModifierMatch::Auto &&
+                     lmb.allowScenes == (EiemPointerInteract::kSceneWorld | EiemPointerInteract::kSceneUi) &&
+                     lmb.blockOverUi == EiemPointerInteract::BlockOverUi::False && !lmb.usesOverUi &&
+                     std::abs(lmb.maxHitDistance - 12.0f) < 1e-5f &&
+                     std::abs(lmb.dragSensitivity - 1.0f) < 1e-5f,
+                     "InteractLegacyLmb defaults mismatch");
+             Require(lmb.AllowsScene(false, false) && lmb.AllowsScene(true, false) && !lmb.AllowsScene(false, true),
+                     "InteractLegacyLmb default allowScenes mismatch");
+             Require(lmb.MatchesModifiers(0u, true, true) &&
+                     lmb.MatchesModifiers(EiemPointerInteract::kModAlt, true, true) &&
+                     !lmb.MatchesModifiers(EiemPointerInteract::kModAlt, false, true) &&
+                     !lmb.MatchesModifiers(EiemPointerInteract::kModCtrl, true, true) &&
+                     !lmb.MatchesModifiers(EiemPointerInteract::kModShift, true, true),
+                     "InteractLegacyLmb Auto modifier_match semantics failed");
+
+             const auto& rmb = itProg->interacts.at("InteractLegacyRmb");
+             Require(rmb.triggerVk == EiemPointerInteract::kVkRButton &&
+                     rmb.cursorMode == EiemPointerInteract::CursorMode::Cursor && rmb.requireCursor,
+                     "InteractLegacyRmb smart cursor_mode default mismatch");
+
+             const auto& mmb = itProg->interacts.at("InteractLegacyMmb");
+             Require(mmb.triggerVk == EiemPointerInteract::kVkMButton &&
+                     mmb.cursorMode == EiemPointerInteract::CursorMode::Any && !mmb.requireCursor,
+                     "InteractLegacyMmb smart cursor_mode default mismatch");
+
+             const auto& s1 = itProg->interacts.at("InteractSide1Btn");
+             Require(s1.triggerVk == EiemPointerInteract::kVkXButton1 &&
+                     s1.button == EiemPointerInteract::InteractButton::X1 &&
+                     s1.MouseCaptureBit() == 8u &&
+                     s1.cursorMode == EiemPointerInteract::CursorMode::Any && !s1.requireCursor,
+                     "InteractSide1Btn parsing failed");
+
+             const auto& s2 = itProg->interacts.at("InteractSide2Key");
+             Require(s2.triggerVk == EiemPointerInteract::kVkXButton2 &&
+                     s2.button == EiemPointerInteract::InteractButton::X2 &&
+                     s2.MouseCaptureBit() == 16u &&
+                     s2.modifiers == EiemPointerInteract::kModCtrl &&
+                     s2.cursorMode == EiemPointerInteract::CursorMode::Crosshair &&
+                     !s2.AllowsCursorState(true) && s2.AllowsCursorState(false) &&
+                     s2.modifierMatch == EiemPointerInteract::ModifierMatch::Exact &&
+                     s2.allowScenes == (EiemPointerInteract::kSceneWorld | EiemPointerInteract::kSceneStory) &&
+                     s2.AllowsScene(false, false) && !s2.AllowsScene(true, false) && s2.AllowsScene(false, true) &&
+                     s2.blockOverUi == EiemPointerInteract::BlockOverUi::Auto && s2.usesOverUi && s2.condUsesVars &&
+                     std::abs(s2.maxHitDistance - 8.5f) < 1e-5f &&
+                     std::abs(s2.dragSensitivity - 1.75f) < 1e-5f &&
+                     s2.enabled != nullptr && s2.when != nullptr,
+                     "InteractSide2Key parsing failed");
+             Require(s2.MatchesModifiers(EiemPointerInteract::kModCtrl, false, true) &&
+                     !s2.MatchesModifiers(EiemPointerInteract::kModCtrl | EiemPointerInteract::kModAlt, true, true),
+                     "Exact modifier_match allowed extraneous Alt");
+
+             const auto& kg = itProg->interacts.at("InteractKeyG");
+             Require(kg.triggerVk == uint32_t('G') && !kg.IsMouseTrigger() && kg.MouseCaptureBit() == 0u &&
+                     kg.modifiers == EiemPointerInteract::kModShift &&
+                     kg.cursorMode == EiemPointerInteract::CursorMode::Any &&
+                     kg.allowScenes == EiemPointerInteract::kSceneAll && kg.usesOverUi && !kg.condUsesVars &&
+                     kg.when != nullptr,
+                     "InteractKeyG parsing failed");
+
+             // Verify pointerTokenMask on GlobalBonePoseRule (0=none, 1=mouse, 2=interact, 3=both)
+             {
+               const std::string maskIni =
+                 "[Mod]\nformat=3\nid=BonePoseMaskTest\ntype=logic\ncontrols=ini\nscript_version=3\n"
+                 "[ParameterA]\nvariable=$a\ndefault=1\nmin=0\nmax=1\n"
+                 "[InteractH]\nscope=global\nbone=Bip001_Head\n"
+                 "[RuleVarOnly]\nscope=global\ntarget=game.character.bone_pose\nmatch.source=Bip001_Spine\nmatch.target=skirt\n"
+                 "when=$a > 0\nlimits=-30,30\ndo=target.rotation_offset = source.angle * $a\n"
+                 "[RuleMouseOnly]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\n"
+                 "do=look_at mouse weight=clamp(mouse.u, 0, 1)\n"
+                 "[RuleInteractOnly]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\n"
+                 "do=pull interact.H weight=clamp(interact.H.ratio, 0, 1)\n"
+                 "[RuleBothPtr]\nscope=global\ntarget=game.character.bone_pose\nmatch.target=Bip001_Head\n"
+                 "when=mouse.cursor_visible\ndo=pull interact.H weight=clamp(interact.H.ratio, 0, 1)\n";
+               EiemVariables mkVars;
+               const auto mkProg = Build(maskIni, mkVars);
+               Require(mkProg->globalBonePoses.size() == 4, "BonePoseMaskTest rule count mismatch");
+               for (const auto& r : mkProg->globalBonePoses) {
+                 if (r.id == "RuleVarOnly") Require(r.pointerTokenMask == 0u, "RuleVarOnly should have pointerTokenMask==0");
+                 else if (r.id == "RuleMouseOnly") Require(r.pointerTokenMask == 1u, "RuleMouseOnly should have pointerTokenMask==1");
+                 else if (r.id == "RuleInteractOnly") Require(r.pointerTokenMask == 2u, "RuleInteractOnly should have pointerTokenMask==2");
+                 else if (r.id == "RuleBothPtr") Require(r.pointerTokenMask == 3u, "RuleBothPtr should have pointerTokenMask==3");
+               }
+             }
+
+             const auto& sm = itProg->interacts.at("InteractSelfMod");
+             Require(sm.triggerVk == 0xA4u &&
+                     sm.MatchesModifiers(EiemPointerInteract::kModAlt, false, false) &&
+                     !sm.MatchesModifiers(EiemPointerInteract::kModAlt | EiemPointerInteract::kModCtrl, false, false),
+                     "Self-modifier stripping for LEFTALT failed");
+
+             const auto& ls = itProg->interacts.at("InteractLoose");
+             Require(ls.triggerVk == EiemPointerInteract::kVkXButton1 &&
+                     ls.modifierMatch == EiemPointerInteract::ModifierMatch::Loose &&
+                     ls.blockOverUi == EiemPointerInteract::BlockOverUi::True && ls.usesOverUi &&
+                     ls.MatchesModifiers(EiemPointerInteract::kModCtrl | EiemPointerInteract::kModShift, false, false),
+                     "InteractLoose parsing/matching failed");
+
+             Require(itProg->rendererRules.size() == 1 &&
+                     itProg->rendererRules[0].UsesMouseOverUi() &&
+                     itProg->rendererRules[0].UsesGameState() &&
+                     (itProg->rendererRules[0].whenExpr->gameStateMask &
+                      uint16_t(1u << int(EiemRendererQuery::GameStateKind::InWorld))) != 0u,
+                     "game.in_world / mouse.over_ui / mouse.xmb1/2 renderer query metadata failed");
+             {
+               EiemPointerInteract::MouseState ms{};
+               ms.xmb1 = true;
+               ms.xmb2 = false;
+               ms.overUi = false;
+               EiemRendererQuery::EvalContext ctx{};
+               ctx.vars = &itVars;
+               ctx.user = &ms;
+               ctx.readGameState = [](void*, EiemRendererQuery::GameStateKind k) -> double {
+                 return k == EiemRendererQuery::GameStateKind::InWorld ? 1.0 : 0.0;
+               };
+               ctx.readMouse = [](void* u, EiemPointerInteract::MouseField f) -> double {
+                 return EiemPointerInteract::ReadMouseField(*static_cast<const EiemPointerInteract::MouseState*>(u), f);
+               };
+               Require(itProg->rendererRules[0].whenExpr->EvalBool(ctx), "game.in_world && !mouse.over_ui && mouse.xmb1 eval failed");
+               ms.overUi = true;
+               Require(!itProg->rendererRules[0].whenExpr->EvalBool(ctx), "mouse.over_ui should evaluate to true");
+             }
+
+             // Reject invalid / conflicting trigger rule combinations
+             Reject(interactTriggerIni + "\n[InteractConflict1]\nscope=global\nbone=Bip001_Head\nkey=MOUSE4\nbutton=left\n");
+             Reject(interactTriggerIni + "\n[InteractConflict2]\nscope=global\nbone=Bip001_Head\nkey=MOUSE4\nmodifiers=ctrl\n");
+             Reject(interactTriggerIni + "\n[InteractConflict3]\nscope=global\nbone=Bip001_Head\nkey=G\ntrigger=H\n");
+             Reject(interactTriggerIni + "\n[InteractConflict4]\nscope=global\nbone=Bip001_Head\ncursor_mode=any\nrequire_cursor=true\n");
+             Reject(interactTriggerIni + "\n[InteractWheelBad]\nscope=global\nbone=Bip001_Head\nkey=WHEELUP\n");
+             Reject(interactTriggerIni + "\n[InteractPadBad]\nscope=global\nbone=Bip001_Head\nkey=PAD_A\n");
+             Reject(interactTriggerIni + "\n[InteractBadCursor]\nscope=global\nbone=Bip001_Head\ncursor_mode=free\n");
+             Reject(interactTriggerIni + "\n[InteractBadModMatch]\nscope=global\nbone=Bip001_Head\nmodifier_match=fuzzy\n");
+             Reject(interactTriggerIni + "\n[InteractBadScene]\nscope=global\nbone=Bip001_Head\nallow_in=dungeon\n");
+             Reject(interactTriggerIni + "\n[InteractBadOverUi]\nscope=global\nbone=Bip001_Head\nblock_over_ui=always\n");
+             Reject(interactTriggerIni + "\n[InteractBadHitDist]\nscope=global\nbone=Bip001_Head\nmax_hit_distance=0.05\n");
+             Reject(interactTriggerIni + "\n[InteractBadSens]\nscope=global\nbone=Bip001_Head\ndrag_sensitivity=9.0\n");
+           }
          }
        }
      }

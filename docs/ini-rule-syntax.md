@@ -517,7 +517,7 @@ do=target.playing = true; target.volume = 0.8
 
 在 `script_version=3` 下，EFF 提供完全由 INI 声明的**鼠标指针输入**、**3D 骨骼拖拽手柄（`[Interact*]`）**、**声明式二阶弹簧（`[Spring*]`）**，以及**骨骼拉动（`do=pull`）、视线追踪（`do=look_at`）和物理链吸引子（`chain.interact`）**。
 
-- **零空载开销**：当没有任何启用 Mod 使用 `mouse.*`、`[Interact*]` 或相关交互规则时，运行时完全跳过 Win32 指针采样、相机射线与窗口消息钩子（`0 ns` 开销）。
+- **零空载开销与大场景分帧裁剪**：当没有任何启用 Mod 使用 `mouse.*`、`[Interact*]` 或相关交互规则时，运行时完全跳过 Win32 指针采样、相机射线与窗口消息钩子（`0 ns` 开销）；大世界多模型复杂场景下采用**射线前早期剪枝**（如战斗 `when=!game.in_combat`、修饰键未按下、场景不匹配时直接跳过相机与骨骼查询）、**角色级包围球宽相裁剪**（背面/超距/偏离射线角色一次位置读取直接剔除）、**按需增量骨骼绑定（每帧最多扫描 2 个新近距根且仅缓存命中骨骼句柄）**与**单根骨骼变换帧内复用**，不随 NPC 数量与骨骼复杂度线性掉帧。
 - **防卡死仲裁**：F11 隐藏、切窗失焦、文本输入、预渲染 CG、场景加载或 3D 舞台 Gizmo 激活时，自动立即释放鼠标捕获并让所有拖拽偏移通过内置弹簧平滑回弹，绝不吞死游戏输入。
 - **GPU / Shader 联动**：拖拽与射线命中在 CPU 端完成（单角色约 0.01–0.05 ms，无 GPU 回读停顿）；可通过 `target.material.vector.*` 将 `interact.<Name>.world_x/y/z`、`ratio`、`mouse.u/v` 实时写入 Shader Uniform（经由零克隆 `MaterialPropertyBlock` 提交），驱动自定义 Shader 的局部按压、水波纹、光晕与微变形效果。
 
@@ -532,12 +532,20 @@ do=target.playing = true; target.volume = 0.8
 | `mouse.dx`, `mouse.dy` | 当帧像素位移增量 |
 | `mouse.wheel` | 当帧滚轮增量（格数，向上为正） |
 | `mouse.lmb`, `mouse.rmb`, `mouse.mmb` | 左/右/中键按下状态（`0` / `1`，自动适配系统左右手键位） |
+| `mouse.xmb1`, `mouse.xmb2` | 鼠标侧键 1（`MOUSE4`/后退）/ 侧键 2（`MOUSE5`/前进）按下状态（`0` / `1`） |
 | `mouse.cursor_visible` | 系统光标当前是否可见（`0` / `1`，大世界按住 `Alt` 呼出光标或处于 UI 预览界面时为 `1`） |
-| `mouse.over_viewport` | 光标位于游戏视口内且未被 EFF 面板或外部窗口遮挡（`0` / `1`） |
+| `mouse.over_viewport` | 指针/准星位于游戏视口内且未被 EFF 面板或外部窗口遮挡（`0` / `1`） |
+| `mouse.over_ui` | 光标当前是否悬停在游戏 2D UI（`EventSystem.IsPointerOverGameObject`）之上（`0` / `1`，仅在被规则或 `block_over_ui` 引用时惰性采样；注意大世界部分透明 HUD 层可能返回 `1`） |
+
+此外，`game.*` 新增 `game.in_world`（`!game.in_ui && !game.in_cutscene`，处于大世界时为 `1`），与 `game.in_ui`、`game.in_combat`、`game.in_boss_fight`、`game.in_cutscene`、`game.weather.*` 一并支持在 `[Rule*]` 和 `[Interact*]` 的 `when=` / `enabled=` 中直接读取。
 
 ### 2. 3D 角色交互手柄（`[Interact*]`）与事件（`on=interact.*`）
 
-`[Interact<Name>]` 在角色指定骨骼（球体或双骨胶囊）上声明可悬停/拖拽的 3D 热区，大世界、舞台与角色预览界面（含多相机回退）均生效：
+`[Interact<Name>]` 在角色指定骨骼（球体或双骨胶囊）上声明可悬停/拖拽的 3D 热区，**大世界、舞台、角色预览界面以及可选剧情场景均由 Mod INI 自行决定触发规则**，不再由插件硬编码一刀切屏蔽大世界交互：
+
+- **任意按键与侧键触发**：除传统的 `button=left/right/middle/x1/x2/side1/side2` 外，新增统一组合键字段 `key=`（别名 `trigger=`），支持 **鼠标五键（`MOUSE1`–`MOUSE5` / `SIDE1` / `SIDE2` / `X1` / `X2`）及任意键盘键位（`A`–`Z`、`0`–`9`、`F1`–`F24`、`SPACE`、`LEFTALT` 等）与修饰键组合（如 `Ctrl+MOUSE4`、`Shift+G`）**；侧键触发并拦截时自动阻止系统默认“浏览器后退/前进”行为。
+- **隐藏光标（准星）3D 拖拽与左键完全一致**：大世界未按 `Alt` 隐藏/锁定光标时，支持以屏幕中心准星发射 3D 射线命中骨骼；按下触发键拖拽期间自动冻结游戏视角并累加原始鼠标相对位移（`WM_INPUT`）驱动虚拟屏幕光标在 3D 拖拽平面上实时求解，产出的 `x/y/z`、`world_x/y/z`、`distance`、`ratio`、`stroke` 与可见光标左键拖拽完全一致。
+- **收紧的触发防误触与多键仲裁**：默认严格拒绝多余的 `Ctrl`/`Shift`/`Win` 修饰键，并支持在同一骨骼上同时绑定不同触发键的手柄（例如左键 + 侧键 + 键盘键共存时，按对应键直接命中各自手柄而互不遮挡）。
 
 ```ini
 [InteractHeadPat]
@@ -546,18 +554,34 @@ match.character=chen, pelica     ; 可选，限定角色代号（支持多行缩
 bone=Bip001_Head                 ; 或 bone_a / bone_b 构成双骨胶囊（支持通配符）
 offset=0, 0.08, 0                ; 局部偏移（胶囊另有 offset_a / offset_b）
 radius=0.14                      ; 命中半径（米，胶囊另有 radius_b）
-button=left                      ; left | right | middle
-modifiers=                       ; 可选 alt / ctrl / shift / win（省略时允许按住 Alt 显示光标直接拖）
-require_cursor=true              ; 默认 true：仅光标可见时可交互，防止 FPS/视角旋转误触
-capture=drag                     ; none | hover | drag（命中后拦截对应鼠标按键，避免同时触发游戏普攻/转视角）
+; 触发键（二选一：新版 key=/trigger= 完整组合键，或旧版 button=+modifiers=）
+key=MOUSE4                       ; 或 Alt+MOUSE1 / Ctrl+SIDE2 / Shift+G（与 button/modifiers 互斥）
+; button=left                    ; 兼容旧写法：left|right|middle|x1|x2|side1|side2|MOUSE1..MOUSE5
+; modifiers=                     ; 兼容旧写法：none | ALT | CTRL | SHIFT | WIN（可 + 组合）
+cursor_mode=any                  ; cursor（仅可见光标）| crosshair（仅隐藏光标准星）| any（两者皆可）
+                                 ; 省略时智能默认：MOUSE1/MOUSE2 默认 cursor 防战斗误触；侧键/中键/键盘默认 any
+; require_cursor=true            ; 兼容旧写法（与 cursor_mode 互斥）
+modifier_match=auto              ; auto（默认：严拒多余 Ctrl/Shift/Win，仅大世界 Alt 呼出光标时容忍 Alt）
+                                 ; exact/strict（完全精确匹配）| loose/subset（旧版子集匹配）
+allow_in=world, ui               ; 允许生效的场景：world | ui | story（或 cutscene）| all（默认 world, ui）
+block_over_ui=false              ; false（默认，不被大世界透明 HUD 误拦）| true | auto（仅无修饰左键避让 UI）
+max_hit_distance=12.0            ; 射线最大命中距离（米，范围 0.2..100，默认 12.0，防大世界远处误触）
+drag_sensitivity=1.0             ; 隐藏光标准星拖拽灵敏度（0.1..5.0，默认 1.0）
+capture=drag                     ; none | hover | drag（命中后拦截触发键/侧键/键盘与视角输入）
 drag_space=actor                 ; actor | bone | camera | screen
 max_distance=0.25                ; 最大拖拽位移（米；screen 空间为视口比例）
 spring_stiffness=140             ; 内置 3D 二阶弹簧刚度（释放后自动 Q 弹回弹）
 spring_damping=16                ; 内置 3D 弹簧阻尼
 stroke_decay=1.0                 ; 松手后累计抚摸里程每秒衰减速率
-priority=10                      ; 多个手柄重叠时高值优先
-enabled=$pat_enabled             ; 可选启用条件表达式
+priority=10                      ; 多个手柄重叠时高值优先（同优先级精确修饰键优先）
+enabled=$pat_enabled             ; 可选启用条件（支持 $var、game.*、mouse.*、interact.*）
+when=!game.in_combat             ; 可选动态触发条件（与 enabled 均需为真，如 !game.in_combat && !mouse.over_ui）
 ```
+
+> **大世界实战示例**：
+> - **鼠标侧键随时交互（战斗自动禁用）**：`key=MOUSE4`（自动 `cursor_mode=any`）+ `allow_in=world, ui` + `when=!game.in_combat` + `max_hit_distance=6.0`。大世界直接准星对准角色按住侧键拖拽即可，按住 `Alt` 呼出光标后按侧键同样生效，进战斗自动禁用、绝不误触普攻或触发浏览器后退。
+> - **仅大世界准星键盘触发**：`key=G` + `cursor_mode=crosshair` + `allow_in=world` + `when=!game.in_combat`。
+> - **兼容旧版左键交互**：保持 `button=left`（自动 `cursor_mode=cursor`），大世界按住 `Alt` 呼出光标即可直接左键拖拽，不再被游戏透明 HUD 层误拦截。
 
 声明 `[InteractHeadPat]`（短名 `<Name>` 仅允许字母、数字与下划线 `[A-Za-z0-9_]+`）后，自动暴露只读字段 `interact.HeadPat.<field>`（去掉 `Interact` 前缀的短名），命中胶囊与最大拖拽距离会自动按角色当前世界缩放比例自适应：
 

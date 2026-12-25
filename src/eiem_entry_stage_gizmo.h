@@ -247,17 +247,66 @@ struct GameInputInterceptor {
   std::atomic<bool> draggingLmb{false};
   std::atomic<bool> lmbSwallowed{false};
   std::atomic<bool> lmbEatNextWinUp{false};
-  // Owner channel 2: Generic [Interact*] pointer drag (bit 0=LMB, bit 1=RMB, bit 2=MMB)
+  // Owner channel 2: Generic [Interact*] pointer/key drag
+  // Mouse bitmask: bit 0=LMB, bit 1=RMB, bit 2=MMB, bit 3=XMB1 (MOUSE4), bit 4=XMB2 (MOUSE5)
   bool pointerWantsHook = false;
   std::atomic<uint8_t> pointerWantMask{0};
   std::atomic<uint8_t> pointerDragMask{0};
   std::atomic<uint8_t> pointerSwallowedMask{0};
   std::atomic<uint8_t> pointerEatNextWinUpMask{0};
+  // Keyboard VK 256-bit capture masks (for arbitrary key=/trigger= on [Interact*])
+  std::array<std::atomic<uint32_t>, 8> pointerWantVkBits{};
+  std::array<std::atomic<uint32_t>, 8> pointerDragVkBits{};
+  std::array<std::atomic<uint32_t>, 8> pointerSwallowedVkBits{};
+  std::array<std::atomic<uint32_t>, 8> pointerEatNextWinUpVkBits{};
+  std::atomic<bool> pointerHasWantVk{false};
+  std::atomic<bool> pointerDraggingAny{false};
+  std::atomic<int> rawDragDx{0};
+  std::atomic<int> rawDragDy{0};
   std::atomic<int> wheelDeltaAccum{0};
 
   static GameInputInterceptor& Instance() noexcept {
     static GameInputInterceptor inst;
     return inst;
+  }
+
+  static bool VkBitTest(const std::array<std::atomic<uint32_t>, 8>& bits, uint32_t vk) noexcept {
+    if (vk == 0u || vk >= 256u) return false;
+    return (bits[vk >> 5].load(std::memory_order_relaxed) & (1u << (vk & 31u))) != 0u;
+  }
+
+  static void VkBitSet(std::array<std::atomic<uint32_t>, 8>& bits, uint32_t vk) noexcept {
+    if (vk == 0u || vk >= 256u) return;
+    bits[vk >> 5].fetch_or(1u << (vk & 31u), std::memory_order_relaxed);
+  }
+
+  static bool VkBitClearTest(std::array<std::atomic<uint32_t>, 8>& bits, uint32_t vk) noexcept {
+    if (vk == 0u || vk >= 256u) return false;
+    const uint32_t mask = 1u << (vk & 31u);
+    return (bits[vk >> 5].fetch_and(~mask, std::memory_order_relaxed) & mask) != 0u;
+  }
+
+  static void VkBitClear(std::array<std::atomic<uint32_t>, 8>& bits, uint32_t vk) noexcept {
+    if (vk == 0u || vk >= 256u) return;
+    bits[vk >> 5].fetch_and(~(1u << (vk & 31u)), std::memory_order_relaxed);
+  }
+
+  static bool VkAnySet(const std::array<std::atomic<uint32_t>, 8>& bits) noexcept {
+    uint32_t acc = 0u;
+    for (size_t i = 0; i < 8; ++i) acc |= bits[i].load(std::memory_order_relaxed);
+    return acc != 0u;
+  }
+
+  static uint32_t ResolveExtendedKeyVk(uint32_t vk, UINT scanCode, bool isE0) noexcept {
+    if (vk == VK_SHIFT) {
+      const UINT mapped = MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK_EX);
+      if (mapped == VK_LSHIFT || mapped == VK_RSHIFT) return mapped;
+    } else if (vk == VK_CONTROL) {
+      return isE0 ? VK_RCONTROL : VK_LCONTROL;
+    } else if (vk == VK_MENU) {
+      return isE0 ? VK_RMENU : VK_LMENU;
+    }
+    return vk;
   }
 
   static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -287,10 +336,13 @@ struct GameInputInterceptor {
     const bool dragging = self.draggingLmb.load(std::memory_order_relaxed);
     const bool swallowed = self.lmbSwallowed.load(std::memory_order_relaxed);
 
-    // Channel 2: Pointer [Interact*] button capture (priority 2, bit 0=LMB, 1=RMB, 2=MMB)
+    // Channel 2: Pointer [Interact*] mouse (bits 0..4) + keyboard VK capture (priority 2)
     const uint8_t pWant = self.pointerWantMask.load(std::memory_order_relaxed);
     const uint8_t pDrag = self.pointerDragMask.load(std::memory_order_relaxed);
     const uint8_t pSwal = self.pointerSwallowedMask.load(std::memory_order_relaxed);
+    const bool pDragAny = self.pointerDraggingAny.load(std::memory_order_relaxed);
+    const bool pSwalVkAny = VkAnySet(self.pointerSwallowedVkBits);
+    const bool pointerDragging = (pSwal != 0u) || (pDrag != 0u) || pDragAny || pSwalVkAny;
 
     auto handleBtnDown = [&](uint8_t bit, bool gizmoOwns) -> bool {
       if (gizmoOwns) self.lmbEatNextWinUp.store(false, std::memory_order_relaxed);
@@ -313,6 +365,29 @@ struct GameInputInterceptor {
       if (self.pointerEatNextWinUpMask.fetch_and(uint8_t(~bit), std::memory_order_relaxed) & bit) ate = true;
       return ate;
     };
+    auto handleKeyDown = [&](uint32_t vk, uint32_t vkEx) -> bool {
+      VkBitClear(self.pointerEatNextWinUpVkBits, vk);
+      if (vkEx != vk) VkBitClear(self.pointerEatNextWinUpVkBits, vkEx);
+      const bool hitGeneric = VkBitTest(self.pointerWantVkBits, vk) ||
+                              VkBitTest(self.pointerDragVkBits, vk) ||
+                              VkBitTest(self.pointerSwallowedVkBits, vk);
+      const bool hitEx = (vkEx != vk) && (VkBitTest(self.pointerWantVkBits, vkEx) ||
+                                          VkBitTest(self.pointerDragVkBits, vkEx) ||
+                                          VkBitTest(self.pointerSwallowedVkBits, vkEx));
+      if (hitGeneric) VkBitSet(self.pointerSwallowedVkBits, vk);
+      if (hitEx) VkBitSet(self.pointerSwallowedVkBits, vkEx);
+      return hitGeneric || hitEx;
+    };
+    auto handleKeyUp = [&](uint32_t vk, uint32_t vkEx) -> bool {
+      bool ate = false;
+      if (VkBitClearTest(self.pointerSwallowedVkBits, vk)) ate = true;
+      if (VkBitClearTest(self.pointerEatNextWinUpVkBits, vk)) ate = true;
+      if (vkEx != vk) {
+        if (VkBitClearTest(self.pointerSwallowedVkBits, vkEx)) ate = true;
+        if (VkBitClearTest(self.pointerEatNextWinUpVkBits, vkEx)) ate = true;
+      }
+      return ate;
+    };
 
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
       if (handleBtnDown(1u, true)) return 0;
@@ -326,51 +401,117 @@ struct GameInputInterceptor {
       if (handleBtnDown(4u, false)) return 0;
     } else if (msg == WM_MBUTTONUP) {
       if (handleBtnUp(4u, false)) return 0;
+    } else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) {
+      const WORD xb = GET_XBUTTON_WPARAM(wp);
+      const uint8_t bit = (xb == XBUTTON1) ? 8u : ((xb == XBUTTON2) ? 16u : 0u);
+      // Returning TRUE tells Windows we handled the XBUTTON so DefWindowProc won't fire Browser Back/Forward.
+      if (bit != 0u && handleBtnDown(bit, false)) return TRUE;
+    } else if (msg == WM_XBUTTONUP) {
+      const WORD xb = GET_XBUTTON_WPARAM(wp);
+      const uint8_t bit = (xb == XBUTTON1) ? 8u : ((xb == XBUTTON2) ? 16u : 0u);
+      if (bit != 0u && handleBtnUp(bit, false)) return TRUE;
+    } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+      const uint32_t vk = static_cast<uint32_t>(wp) & 0xFFu;
+      const UINT scan = (static_cast<UINT>(lp) >> 16) & 0xFFu;
+      const bool isE0 = ((static_cast<UINT>(lp) >> 24) & 1u) != 0u;
+      const uint32_t vkEx = ResolveExtendedKeyVk(vk, scan, isE0);
+      if (handleKeyDown(vk, vkEx)) return 0;
+    } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+      const uint32_t vk = static_cast<uint32_t>(wp) & 0xFFu;
+      const UINT scan = (static_cast<UINT>(lp) >> 16) & 0xFFu;
+      const bool isE0 = ((static_cast<UINT>(lp) >> 24) & 1u) != 0u;
+      const uint32_t vkEx = ResolveExtendedKeyVk(vk, scan, isE0);
+      if (handleKeyUp(vk, vkEx)) return 0;
+    } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
+      if (pSwalVkAny || pDragAny) {
+        const UINT scan = (static_cast<UINT>(lp) >> 16) & 0xFFu;
+        const uint32_t vk = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK);
+        if (vk != 0u && (VkBitTest(self.pointerSwallowedVkBits, vk) || VkBitTest(self.pointerDragVkBits, vk))) {
+          return 0;
+        }
+      }
     } else if (msg == WM_MOUSEMOVE || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
-      if (swallowed || dragging || pSwal != 0 || pDrag != 0) {
+      if (swallowed || dragging || pointerDragging) {
         return 0;
       }
-    } else if (msg == WM_INPUT && (want || dragging || swallowed || pWant != 0 || pDrag != 0 || pSwal != 0)) {
-      RAWINPUTHEADER hdr{};
-      UINT hSize = sizeof(hdr);
-      if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_HEADER, &hdr, &hSize, sizeof(RAWINPUTHEADER)) == sizeof(hdr) &&
-          hdr.dwType == RIM_TYPEMOUSE) {
-        RAWINPUT ri{};
-        UINT rSize = sizeof(ri);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &ri, &rSize, sizeof(RAWINPUTHEADER)) != UINT(-1)) {
-          const USHORT bf = ri.data.mouse.usButtonFlags;
-          if (swallowed || dragging) {
-            if (bf & RI_MOUSE_LEFT_BUTTON_UP) {
-              self.lmbSwallowed.store(false, std::memory_order_relaxed);
-              self.lmbEatNextWinUp.store(true, std::memory_order_relaxed);
+    } else if (msg == WM_INPUT) {
+      const bool anyVkActive = self.pointerHasWantVk.load(std::memory_order_relaxed) ||
+                               pDragAny || pSwalVkAny || VkAnySet(self.pointerEatNextWinUpVkBits);
+      if (want || dragging || swallowed || pWant != 0 || pDrag != 0 || pSwal != 0 || anyVkActive) {
+        RAWINPUTHEADER hdr{};
+        UINT hSize = sizeof(hdr);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_HEADER, &hdr, &hSize, sizeof(RAWINPUTHEADER)) == sizeof(hdr)) {
+          if (hdr.dwType == RIM_TYPEMOUSE) {
+            RAWINPUT ri{};
+            UINT rSize = sizeof(ri);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &ri, &rSize, sizeof(RAWINPUTHEADER)) != UINT(-1)) {
+              const USHORT bf = ri.data.mouse.usButtonFlags;
+              if (swallowed || dragging) {
+                if (bf & RI_MOUSE_LEFT_BUTTON_UP) {
+                  self.lmbSwallowed.store(false, std::memory_order_relaxed);
+                  self.lmbEatNextWinUp.store(true, std::memory_order_relaxed);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+              }
+              if (want && (bf & RI_MOUSE_LEFT_BUTTON_DOWN)) {
+                self.lmbSwallowed.store(true, std::memory_order_relaxed);
+                self.lmbEatNextWinUp.store(false, std::memory_order_relaxed);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+              }
+              if (pointerDragging) {
+                if ((ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                  if (ri.data.mouse.lLastX != 0) self.rawDragDx.fetch_add(ri.data.mouse.lLastX, std::memory_order_relaxed);
+                  if (ri.data.mouse.lLastY != 0) self.rawDragDy.fetch_add(ri.data.mouse.lLastY, std::memory_order_relaxed);
+                }
+                uint8_t upMask = 0;
+                if (bf & RI_MOUSE_LEFT_BUTTON_UP) upMask |= 1u;
+                if (bf & RI_MOUSE_RIGHT_BUTTON_UP) upMask |= 2u;
+                if (bf & RI_MOUSE_MIDDLE_BUTTON_UP) upMask |= 4u;
+                if (bf & RI_MOUSE_BUTTON_4_UP) upMask |= 8u;
+                if (bf & RI_MOUSE_BUTTON_5_UP) upMask |= 16u;
+                if (upMask != 0u) {
+                  self.pointerSwallowedMask.fetch_and(uint8_t(~upMask), std::memory_order_relaxed);
+                  self.pointerEatNextWinUpMask.fetch_or(upMask, std::memory_order_relaxed);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+              }
+              uint8_t add = 0u;
+              if ((pWant & 1u) && (bf & RI_MOUSE_LEFT_BUTTON_DOWN)) add |= 1u;
+              if ((pWant & 2u) && (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)) add |= 2u;
+              if ((pWant & 4u) && (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN)) add |= 4u;
+              if ((pWant & 8u) && (bf & RI_MOUSE_BUTTON_4_DOWN)) add |= 8u;
+              if ((pWant & 16u) && (bf & RI_MOUSE_BUTTON_5_DOWN)) add |= 16u;
+              if (add != 0u) {
+                self.pointerSwallowedMask.fetch_or(add, std::memory_order_relaxed);
+                self.pointerEatNextWinUpMask.fetch_and(uint8_t(~add), std::memory_order_relaxed);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+              }
             }
-            return DefWindowProcW(hwnd, msg, wp, lp);
-          }
-          if (want && (bf & RI_MOUSE_LEFT_BUTTON_DOWN)) {
-            self.lmbSwallowed.store(true, std::memory_order_relaxed);
-            self.lmbEatNextWinUp.store(false, std::memory_order_relaxed);
-            return DefWindowProcW(hwnd, msg, wp, lp);
-          }
-          if (pSwal != 0 || pDrag != 0) {
-            uint8_t upMask = 0;
-            if (bf & RI_MOUSE_LEFT_BUTTON_UP) upMask |= 1u;
-            if (bf & RI_MOUSE_RIGHT_BUTTON_UP) upMask |= 2u;
-            if (bf & RI_MOUSE_MIDDLE_BUTTON_UP) upMask |= 4u;
-            if (upMask != 0) {
-              self.pointerSwallowedMask.fetch_and(uint8_t(~upMask), std::memory_order_relaxed);
-              self.pointerEatNextWinUpMask.fetch_or(upMask, std::memory_order_relaxed);
+          } else if (hdr.dwType == RIM_TYPEKEYBOARD && anyVkActive) {
+            RAWINPUT ri{};
+            UINT rSize = sizeof(ri);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &ri, &rSize, sizeof(RAWINPUTHEADER)) != UINT(-1)) {
+              const uint32_t vk = ri.data.keyboard.VKey;
+              if (vk >= 1u && vk < 256u) {
+                const bool isBreak = (ri.data.keyboard.Flags & RI_KEY_BREAK) != 0;
+                const bool isE0 = (ri.data.keyboard.Flags & RI_KEY_E0) != 0;
+                const uint32_t vkEx = ResolveExtendedKeyVk(vk, ri.data.keyboard.MakeCode, isE0);
+                if (!isBreak) {
+                  if (handleKeyDown(vk, vkEx)) return DefWindowProcW(hwnd, msg, wp, lp);
+                } else {
+                  bool cleared = false;
+                  if (VkBitClearTest(self.pointerSwallowedVkBits, vk)) {
+                    VkBitSet(self.pointerEatNextWinUpVkBits, vk);
+                    cleared = true;
+                  }
+                  if (vkEx != vk && VkBitClearTest(self.pointerSwallowedVkBits, vkEx)) {
+                    VkBitSet(self.pointerEatNextWinUpVkBits, vkEx);
+                    cleared = true;
+                  }
+                  if (cleared) return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+              }
             }
-            return DefWindowProcW(hwnd, msg, wp, lp);
-          }
-          if (((pWant & 1u) && (bf & RI_MOUSE_LEFT_BUTTON_DOWN)) ||
-              ((pWant & 2u) && (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)) ||
-              ((pWant & 4u) && (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN))) {
-            uint8_t add = 0;
-            if ((pWant & 1u) && (bf & RI_MOUSE_LEFT_BUTTON_DOWN)) add |= 1u;
-            if ((pWant & 2u) && (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)) add |= 2u;
-            if ((pWant & 4u) && (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN)) add |= 4u;
-            self.pointerSwallowedMask.fetch_or(add, std::memory_order_relaxed);
-            return DefWindowProcW(hwnd, msg, wp, lp);
           }
         }
       }
@@ -406,15 +547,40 @@ struct GameInputInterceptor {
     EnsureHookedInternal(gameHwnd);
   }
 
-  void SetPointerCapture(HWND gameHwnd, bool activeHook, uint8_t wantMask, uint8_t dragMask) noexcept {
+  void SetPointerCapture(HWND gameHwnd, bool activeHook, uint8_t wantMask, uint8_t dragMask,
+                         const std::array<uint32_t, 8>* wantVkBits = nullptr,
+                         const std::array<uint32_t, 8>* dragVkBits = nullptr,
+                         bool draggingAny = false) noexcept {
     pointerWantMask.store(activeHook ? wantMask : 0u, std::memory_order_relaxed);
     pointerDragMask.store(activeHook ? dragMask : 0u, std::memory_order_relaxed);
-    if (!activeHook || dragMask == 0u) {
-      if (!activeHook) pointerSwallowedMask.store(0u, std::memory_order_relaxed);
+    bool hasWantVk = false;
+    for (size_t i = 0; i < 8; ++i) {
+      const uint32_t w = (activeHook && wantVkBits) ? (*wantVkBits)[i] : 0u;
+      const uint32_t d = (activeHook && dragVkBits) ? (*dragVkBits)[i] : 0u;
+      pointerWantVkBits[i].store(w, std::memory_order_relaxed);
+      pointerDragVkBits[i].store(d, std::memory_order_relaxed);
+      if ((w | d) != 0u) hasWantVk = true;
+    }
+    pointerHasWantVk.store(hasWantVk, std::memory_order_relaxed);
+    pointerDraggingAny.store(activeHook && (draggingAny || dragMask != 0u), std::memory_order_relaxed);
+    if (!activeHook) {
+      pointerSwallowedMask.store(0u, std::memory_order_relaxed);
+      pointerEatNextWinUpMask.store(0u, std::memory_order_relaxed);
+      for (size_t i = 0; i < 8; ++i) {
+        pointerSwallowedVkBits[i].store(0u, std::memory_order_relaxed);
+        pointerEatNextWinUpVkBits[i].store(0u, std::memory_order_relaxed);
+      }
+      rawDragDx.store(0, std::memory_order_relaxed);
+      rawDragDy.store(0, std::memory_order_relaxed);
     }
     pointerWantsHook = activeHook;
     if (activeHook) EnsureHookedInternal(gameHwnd);
     else MaybeUnhook();
+  }
+
+  void DrainRawMouseDelta(int& outDx, int& outDy) noexcept {
+    outDx = rawDragDx.exchange(0, std::memory_order_relaxed);
+    outDy = rawDragDy.exchange(0, std::memory_order_relaxed);
   }
 
   int DrainWheelDelta() noexcept {
@@ -433,6 +599,16 @@ struct GameInputInterceptor {
     pointerDragMask.store(0u, std::memory_order_relaxed);
     pointerSwallowedMask.store(0u, std::memory_order_relaxed);
     pointerEatNextWinUpMask.store(0u, std::memory_order_relaxed);
+    for (size_t i = 0; i < 8; ++i) {
+      pointerWantVkBits[i].store(0u, std::memory_order_relaxed);
+      pointerDragVkBits[i].store(0u, std::memory_order_relaxed);
+      pointerSwallowedVkBits[i].store(0u, std::memory_order_relaxed);
+      pointerEatNextWinUpVkBits[i].store(0u, std::memory_order_relaxed);
+    }
+    pointerHasWantVk.store(false, std::memory_order_relaxed);
+    pointerDraggingAny.store(false, std::memory_order_relaxed);
+    rawDragDx.store(0, std::memory_order_relaxed);
+    rawDragDy.store(0, std::memory_order_relaxed);
   }
 
   void ClearAllCapture() noexcept {

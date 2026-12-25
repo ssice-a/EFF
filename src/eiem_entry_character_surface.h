@@ -555,13 +555,14 @@ void SampleGameState(int frame, double dt, uint16_t extraMask = 0) noexcept {
   constexpr uint16_t kInCombat = 1u << int(EiemRendererQuery::GameStateKind::InCombat);
   constexpr uint16_t kInBoss = 1u << int(EiemRendererQuery::GameStateKind::InBossFight);
   constexpr uint16_t kInUi = 1u << int(EiemRendererQuery::GameStateKind::InUi);
+  constexpr uint16_t kInWorld = 1u << int(EiemRendererQuery::GameStateKind::InWorld);
   constexpr uint16_t kInCutscene = 1u << int(EiemRendererQuery::GameStateKind::InCutscene);
   constexpr uint16_t kRain = 1u << int(EiemRendererQuery::GameStateKind::WeatherRaining);
   constexpr uint16_t kRainI = 1u << int(EiemRendererQuery::GameStateKind::WeatherRainIntensity);
   constexpr uint16_t kSnow = 1u << int(EiemRendererQuery::GameStateKind::WeatherSnowing);
   constexpr uint16_t kSnowI = 1u << int(EiemRendererQuery::GameStateKind::WeatherSnowIntensity);
-  if (mask & kInCutscene) gameState.inCutscene = RuntimeControls::storyOwnsAnimation;
-  if (mask & kInUi) gameState.inUi = RuntimeStage::HasActiveUIModel();
+  if (mask & (kInCutscene | kInWorld)) gameState.inCutscene = RuntimeControls::storyOwnsAnimation;
+  if (mask & (kInUi | kInWorld)) gameState.inUi = RuntimeStage::HasActiveUIModel();
   const uint16_t battleBits = mask & (kInCombat | kInBoss);
   const uint16_t waterBits = mask & (kRain | kRainI | kSnow | kSnowI);
   const uint16_t managedBits = battleBits | waterBits;
@@ -840,6 +841,7 @@ double CbReadGameState(void*, EiemRendererQuery::GameStateKind kind) {
     case K::InCombat: return gameState.inCombat ? 1.0 : 0.0;
     case K::InBossFight: return gameState.inBossFight ? 1.0 : 0.0;
     case K::InUi: return gameState.inUi ? 1.0 : 0.0;
+    case K::InWorld: return (!gameState.inUi && !gameState.inCutscene) ? 1.0 : 0.0;
     case K::InCutscene: return gameState.inCutscene ? 1.0 : 0.0;
     case K::WeatherRaining: return gameState.raining ? 1.0 : 0.0;
     case K::WeatherRainIntensity: return gameState.rainIntensity;
