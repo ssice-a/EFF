@@ -1,3 +1,16 @@
+# EFF v2.0.39
+
+- **INI-Driven 3D Character Interaction Triggers & Open-World Support**:
+  - Removes hardcoded open-world `EventSystem.IsPointerOverGameObject()` ray-blocking and hardcoded story blocking in `RuntimePointer`, handing scene and UI gating back to Mod INI rules via `allow_in=world|ui|story|all` (default `world, ui`), `block_over_ui=false|true|auto` (default `false`), and `when=` / `enabled=` expressions that can read `$var`, `game.in_world` / `game.in_ui` / `game.in_combat` / `game.in_boss_fight` / `game.in_cutscene` / `game.weather.*`, `mouse.*`, and `interact.*` ([INI rule syntax](https://github.com/ssice-a/EFF/blob/v2.0.39/docs/ini-rule-syntax.md)).
+  - Adds unified `key=` / `trigger=` chord triggers on `[Interact*]` supporting all 5 mouse buttons (`MOUSE1`–`MOUSE5` / `SIDE1` / `SIDE2` / `X1` / `X2` / `XBUTTON1` / `XBUTTON2`) and arbitrary keyboard VKs (`A`–`Z`, `F1`–`F24`, etc., with `Ctrl`/`Shift`/`Alt`/`Win` modifiers), plus expanded `button=` side-button aliases and read-only `mouse.xmb1`, `mouse.xmb2`, `mouse.over_ui`, and `game.in_world` queries.
+  - Extends `GameInputInterceptor` to 5-button mouse + 256-bit keyboard VK capture (`WM_XBUTTON*` returning `TRUE` to suppress browser Back/Forward, `RI_MOUSE_BUTTON_4/5_*`, `WM_KEYDOWN/SYSKEYDOWN/CHAR/KEYUP`, and `RIM_TYPEKEYBOARD`), and adds hidden-cursor crosshair 3D raycasting + `WM_INPUT` relative-delta virtual-cursor dragging (`cursor_mode=cursor|crosshair|any`, `drag_sensitivity=`) so side-button and keyboard triggers produce exact 3D drag positions in open world while cleanly freezing camera orbit.
+  - Tightens trigger matching with `modifier_match=auto|exact|loose` (default `auto` strictly rejecting extraneous `Ctrl`/`Shift`/`Win` while tolerating Endfield's `Alt`-to-reveal-cursor), `max_hit_distance=`, and multi-key overlapping handle arbitration (`bestHover` + `bestPress` + per-VK capture).
+- **Large-Scene 3D Interaction & Bone-Pose Performance Optimization**:
+  - Replaces full per-revision hierarchy rescans and whole-skeleton GCHandle caching with an incremental persistent `rootCache`, lazy per-root bone binding budgeted to at most 2 scans/frame (using direct `Transform::get_childCount` / `GetChild` icalls and storing only matched bone weak refs), root-first ray-vs-sphere broad-phase culling using moving torso/pelvis probes, per-root frame bone-transform memoization, and pre-raycast handle/combat/modifier early-outs that skip Unity camera/ray/UI queries completely when no handle can fire.
+  - Adds compile-time `pointerTokenMask` tracking to `BonePoseRule` and `GlobalBonePoseRule` so non-mouse bone-pose and cloth-chain rules are no longer woken up on routine cursor movement.
+
+Download `EFF_v2.0.39_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.38
 
 - **Lazy-Loaded Material Parameter & Animation Track Registration ([#31](https://github.com/ssice-a/EFF/pull/31))**:
