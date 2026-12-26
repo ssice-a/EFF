@@ -119,6 +119,7 @@ bool InstallAddress(void* address, const char* name, void* detour, void** origin
 bool Install(void* klass, const char* name, std::initializer_list<const char*> args,
              const char* result, bool isStatic, void* detour, void** original);
 void CommitPendingReload();
+std::vector<std::filesystem::path> DiscoverModRoots(bool allowModJunctions);
 std::vector<std::filesystem::path> DiscoverModRoots();
 
 template <class F>

@@ -40,6 +40,8 @@ plugin/
 
 正式 DLL 与代理静态链接自身的 C/C++ 运行实现，不依赖游戏目录中较旧的 MSVCP/VCRUNTIME；无需修改游戏运行库。DLL 包不包含编译器、AnimeStudio 运行库或来源工具。已有安装的 `plugin/tools/eff_resource_pack.exe` 和 `plugin/tools/static-sources/` 可删除；新版 DLL 不调用它们。若已有同名代理加载器，请先确认使用的图形后端与插件加载方式。
 
+使用外部管理器时，可在 `plugin/eff.ini` 的 `[Compatibility]` 中设置 `allow_mod_junctions=true`（默认关闭），然后按 F10。仅对可信库开启。支持 `plugin/mods/` 下直接指向本地固定磁盘上单个 Mod 目录的 Windows 目录联接（Junction），可跨盘。目标必须直接包含 `mod.ini`。不会递归发现联接目标下的子 Mod。设置会写回目标目录的 `state.ini`。
+
 把包含 `mod.ini` 的完整 Mod 文件夹直接放入 `plugin/mods/`。Format 3 资源文件必须随 mod.ini 一起分发，不再使用 compiled.bin 或 source-inputs.bin。文件夹可移动到其他安装，来源路径相对游戏目录。游戏更新后，玩家可使用 EFF Mod Manager 中的 Mod 修复功能；修复前会匹配当前游戏资源并备份原包，不要求 Blender 或手动解包。
 
 作者也可用 AnimeStudio 更新原解包资源，再从原 Blender 工程重新导出。修复使用当前游戏的来源和消费者；资产删除、来源歧义或不受支持的结构会报告失败，保留原包。
