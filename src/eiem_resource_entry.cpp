@@ -698,11 +698,14 @@ void ApplyEntryHookBatch(){
   Log("[ENTRY-HOOK-BATCH] queued=%zu enabled=1 lookupMs=%.3f patchMs=%.3f applyMs=%.3f names=%s",queuedEntryHooks,
     entryHookLookupMs,entryHookPatchMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),names.c_str());
 }
+std::vector<std::filesystem::path> DiscoverModRoots(bool allowModJunctions) {
+  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true,allowModJunctions);
+}
 std::vector<std::filesystem::path> DiscoverModRoots() {
-  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true);
+  return DiscoverModRoots(settings.Get().allowModJunctions);
 }
 bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
- return EiemComposedPackage::Matches(gameDirectory/"plugin/mods",graph);
+ return EiemComposedPackage::Matches(gameDirectory/"plugin/mods",graph,settings.Get().allowModJunctions);
 }
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory);
