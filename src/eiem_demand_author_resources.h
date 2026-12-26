@@ -901,6 +901,46 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);return GetTextureLocked(id,resolve);
   }
   size_t OpenTextures(){std::lock_guard<std::mutex> lock(mutex_);return textures_.size();}
+  // Zero-disk-I/O, non-blocking snapshot of Format 3 Mod loaded textures & meshes
+  // for the Performance Attribution Center (uses try_to_lock so Unity main thread never stalls).
+  bool CollectTelemetry(uint32_t& declaredTextures, uint32_t& loadedTextures,
+                        uint32_t& maxDim, uint32_t& k4, uint32_t& k8,
+                        uint32_t& nonStream, uint64_t& loadedVramBytes,
+                        uint64_t& meshVerts, uint32_t& blendShapes) const noexcept {
+    declaredTextures = uint32_t(directory_.textures.size());
+    loadedTextures = maxDim = k4 = k8 = nonStream = blendShapes = 0;
+    loadedVramBytes = meshVerts = 0;
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& [k, tex] : textures_) {
+      (void)k;
+      if (!tex || tex->GameOwned()) continue;
+      const auto& d = tex->replacement;
+      if (d.width == 0 || d.height == 0) continue;
+      ++loadedTextures;
+      const uint32_t dim = std::max(d.width, d.height);
+      if (dim > maxDim) maxDim = dim;
+      if (dim >= 8192) ++k8;
+      else if (dim >= 4096) ++k4;
+      if (!tex->nativeMipStreaming && d.mips <= 1) ++nonStream;
+      if (d.bytes > 0) loadedVramBytes += uint64_t(d.bytes);
+      else if (d.mips > 0) {
+        try { loadedVramBytes += uint64_t(EiemDdsTexture::MipBytes(d.width, d.height, d.mips, d.format)); }
+        catch (...) { loadedVramBytes += uint64_t(d.width) * uint64_t(d.height) * 4ULL / 3ULL; }
+      }
+    }
+    std::set<std::string> countedMeshFiles;
+    auto addMesh = [&](const D::MeshAsset& m) {
+      if (!m.file.empty() && !countedMeshFiles.insert(m.file).second) return;
+      meshVerts += uint64_t(m.vertices);
+      blendShapes += uint32_t(m.shapes.size());
+    };
+    for (const auto& [file, mesh] : meshInputs_) if (mesh) addMesh(mesh->declaration);
+    for (const auto& [part, mesh] : meshes_) if (mesh) addMesh(mesh->declaration);
+    for (const auto& [file, snap] : meshSnapshots_) addMesh(snap.declaration);
+    for (const auto& m : directory_.meshes) if (m.vertices > 0 || !m.shapes.empty()) addMesh(m);
+    return true;
+  }
   std::shared_ptr<const Material> GetMaterial(const std::string& id,const TextureResolver& resolve={}) {
     std::lock_guard<std::mutex> lock(mutex_);auto found=materials_.find(id);
     if(found!=materials_.end()&&(!resolve||found->second->textures.size()==found->second->textureAssets.size()))return found->second;

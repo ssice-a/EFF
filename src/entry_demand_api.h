@@ -263,6 +263,11 @@ bool MayBeTrackedClearKey(uint64_t hash) noexcept;
 void RecordObservedPrefab(uint64_t pathHash, uint64_t bundle, const std::string& path) noexcept;
 bool ResolveTargetsForLogicalPathHashes(const std::vector<uint64_t>& pathHashes,
                                         std::set<EiemDirectory::Identity>& outTargets) noexcept;
+bool SampleTextureStreamingMemory(uint64_t& curBytes, uint64_t& desiredBytes,
+                                  uint64_t& targetBytes, uint64_t& nonStreamBytes,
+                                  bool& hasNonStream, float& budgetMb,
+                                  bool& streamingActive) noexcept;
+bool CollectAuthorTelemetry(const std::string& modId, EiemPerf::AuthorTelemetry& out) noexcept;
 }
 
 namespace DemandGenerationReload {

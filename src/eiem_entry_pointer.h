@@ -2044,6 +2044,7 @@ void Release() noexcept {
 uint64_t Revision() noexcept { return state.revision; }
 uint64_t MouseRevision() noexcept { return state.mouseRevision; }
 uint64_t InteractRevision() noexcept { return state.interactRevision; }
+size_t RootCacheCount() noexcept { return state.rootCache.size(); }
 bool ActiveThisFrame() noexcept { return state.activeThisFrame; }
 bool AnyInteractActive() noexcept { return state.anyInteractActive; }
 bool CursorVisibleAndOverViewport() noexcept {

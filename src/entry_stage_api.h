@@ -30,6 +30,7 @@ void Release() noexcept;
 uint64_t Revision() noexcept;
 uint64_t MouseRevision() noexcept;
 uint64_t InteractRevision() noexcept;
+size_t RootCacheCount() noexcept;
 bool ActiveThisFrame() noexcept;
 bool AnyInteractActive() noexcept;
 bool CursorVisibleAndOverViewport() noexcept;

@@ -2777,6 +2777,14 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
   bool publish=false;std::set<std::string> changed;
   for(const auto& command:panel.Drain()) {
     using EiemControlPanel::Action;
+    if(command.action==Action::PerfAbStart||command.action==Action::PerfAbCancel||
+       command.action==Action::PerfCaptureBaseline||command.action==Action::PerfClearBaseline||
+       command.action==Action::PerfClearHitches||command.action==Action::PerfExportReport||
+       command.action==Action::PerfResetCounters||command.action==Action::TriggerReload||
+       command.action==Action::TriggerToggleMods){
+      RuntimePerf::HandleCommand(command.action);
+      continue;
+    }
     const bool scripted=command.action==Action::GuiRequests;
     const bool external=command.action==Action::ExternalInvoke||command.action==Action::ExternalValue;
     const bool uiInit=command.isInit;

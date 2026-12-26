@@ -1,3 +1,17 @@
+# EFF v2.0.40
+
+- **Frameless Glass Control Panel UI Refactor**:
+  - Refactors the `Ins` control panel with a frameless glass layout (`eiem_panel_theme.h`, `eiem_panel_widgets.h`), pinned non-scrolling header bar, responsive two-column sidebar (`width >= 940`, default `980x680`) with compact fallback, Obsidian Dark and Frosted Light glass themes, adjustable panel opacity and font scaling (`12–28px` with dynamic toolbar folding), hardware-first D3D11 rendering with 2-strike WARP fallback, and a 60 FPS frame-paced event-driven UI loop.
+- **Performance & Stutter Attribution Center + Mini Perf HUD**:
+  - Adds a zero-idle-cost Level 0/1/2 `RuntimePerf` monitor (`eiem_entry_perf_monitor.h`, `eiem_panel_perf_view.h`, `eiem_perf_types.h`) inside the `Ins` panel along with an optional translucent, click-through Mini Perf HUD (auto-hides on Alt-Tab and persists across restarts).
+  - Tracks total frame time vs. `effMs` with 8-bucket QPC timing (`Anim`, `Controls`, `Shapes`, `Bones`, `Cloth`, `Stage`, `DemandIo`, `Surface`), 240-frame dual curves, 4-quadrant automatic stutter attribution (`Healthy`, `EffCpuHotspot`, `ModGpuVramHeavy`, `GameOrExternalBottleneck`), DXGI VRAM and process memory (`K32GetProcessMemoryInfo`), Unity Texture Streaming (`current` / `target` / `budget` plus `Texture.nonStreamingTextureMemory` starvation detection so normal 95%–100% open-world streaming cache fill never triggers false warnings), and zero-disk-I/O Format 3 `Catalog` post-cap Mod VRAM, texture, 4K/8K/1-Mip, and loaded mesh vertex telemetry.
+  - Includes a 3-second automated `F11` Mod hide/restore A/B causal stutter test (with cancel and scene-loading parity protection), 3-phase on-demand load breakdown, collapsible leak baseline diff and hitch snapshots, and off-main-thread TXT & JSON diagnostic report export.
+- **Combat Micro-Stutter Fixes**:
+  - Filters transient combat skill and VFX entities (`att_widget_*`, `abilityentity_*`, `/effects/`, `/fx/`, `p_fx`, `projectile`) in `RuntimeGlobalCloth::IsExcludedTransientPath` before `performance` registration or `ownerRevision` bumps, eliminating spurious `BeyondBoneCloth` builds during combat skills.
+  - Adds a bounded LRU ref-counted immutable afterimage `snapshotPool` (max 12 entries total / 2 per source, generation-evicted on `F10`/`F11`) to `RuntimeShapes`, eliminating repeated per-dash CPU mesh clones and destroys during dash afterimages.
+
+Download `EFF_v2.0.40_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.39
 
 - **INI-Driven 3D Character Interaction Triggers & Open-World Support**:

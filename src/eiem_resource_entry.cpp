@@ -1293,6 +1293,20 @@ bool IsSpawningStandIn() noexcept;
 bool IsInLoadingOrTransition() noexcept;
 uint64_t SceneTransitionRevision() noexcept;
 }
+#if !defined(EIEM_SPLIT_TU_BUILD)
+namespace RuntimePerf {
+bool IsSampling() noexcept;
+void ResetIfActive() noexcept;
+void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
+void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
+void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool videoCg) noexcept;
+void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, double prepareMs,
+                      size_t openedHeaders, size_t preparedInputs, size_t materials,
+                      double headerReadMs = 0.0, double materialBuildMs = 0.0,
+                      double texturePrepMs = 0.0) noexcept;
+void HandleCommand(EiemControlPanel::Action action) noexcept;
+}
+#endif
 #ifndef EIEM_ENTRY_RELEASE_KIND_DEFINED
 enum class ReleaseKind : uint8_t {
   PartRelease,       // BaseModelViewPart / ComplexModelViewPart.ReleaseModel
@@ -1369,6 +1383,7 @@ namespace Entry {
 #include "eiem_entry_global_bone_pose.h"
 #include "eiem_entry_story.h"
 #include "eiem_entry_character_surface.h"
+#include "eiem_entry_perf_monitor.h"
 #endif
 namespace Entry {
 size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept {
@@ -1992,6 +2007,7 @@ DWORD StartImpl() {
       // Keep the request on disk before the worker can enter Win32 or D3D.
       Log("[CONTROL-PANEL-REQUEST] requestedOpen=%d vk=%u modifiers=%u",int(open),gui.vk,gui.modifiers);
       RuntimeControls::panel.open=open;
+      RuntimeControls::panel.WakeUi();
     }
     if(!active) RuntimeControls::panel.Close();
     auto shortcut=config.reload;
@@ -2195,6 +2211,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     EiemAudioEngine::processDetaching.store(true, std::memory_order_release);
     Entry::RuntimeShapes::managedAlive = false;
     Entry::RuntimeControls::panel.stopping = true;
+    Entry::RuntimeControls::panel.WakeUi();
   }
   if (reason == DLL_PROCESS_ATTACH) {
     // Refuse attachment into sibling non-game helper processes (PlatformProcess.exe,

@@ -476,6 +476,7 @@ struct TextureMemoryApi {
   void* current=nullptr;
   void* desired=nullptr;
   void* target=nullptr;
+  void* nonStreaming=nullptr;
   void* texture2dClass=nullptr;
   void* streaming=nullptr;
   void* loadedMip=nullptr;
@@ -1629,6 +1630,40 @@ void ReportGameTextureMemory(int frame) noexcept {
     Log("[GAME-TEXTURE-MEMORY] disabled=1 reason=%s",error.what());
   }
 }
+bool SampleTextureStreamingMemory(uint64_t& curBytes,uint64_t& desiredBytes,
+                                  uint64_t& targetBytes,uint64_t& nonStreamBytes,
+                                  bool& hasNonStream,float& budgetMb,
+                                  bool& streamingActive) noexcept {
+  if(!textureMemoryApi.current||!RuntimeShapes::Main())return false;
+  try{
+    using RuntimeShapes::Scalar;
+    curBytes=Scalar<uint64_t>(textureMemoryApi.current);
+    desiredBytes=textureMemoryApi.desired?Scalar<uint64_t>(textureMemoryApi.desired):0ULL;
+    targetBytes=textureMemoryApi.target?Scalar<uint64_t>(textureMemoryApi.target):0ULL;
+    hasNonStream=(textureMemoryApi.nonStreaming!=nullptr);
+    nonStreamBytes=hasNonStream?Scalar<uint64_t>(textureMemoryApi.nonStreaming):0ULL;
+    streamingActive=textureMemoryApi.active&&(Scalar<uint8_t>(textureMemoryApi.active)!=0);
+    budgetMb=textureMemoryApi.budget?Scalar<float>(textureMemoryApi.budget):0.f;
+    return true;
+  }catch(...){
+    textureMemoryApi.current=nullptr;
+    return false;
+  }
+}
+bool CollectAuthorTelemetry(const std::string& modId, EiemPerf::AuthorTelemetry& out) noexcept {
+  try{
+    auto gen=CurrentInstalledGeneration();
+    if(!gen)return false;
+    auto it=gen->authors.find(modId);
+    if(it==gen->authors.end()||!it->second||!it->second->catalog)return false;
+    return it->second->catalog->CollectTelemetry(
+        out.declaredTextures,out.loadedTextures,out.maxTextureDim,
+        out.textures4K,out.textures8K,out.nonStreamTextures,
+        out.loadedVramBytes,out.loadedMeshVertices,out.loadedBlendShapes);
+  }catch(...){
+    return false;
+  }
+}
 void ReportBoundTextureMips(int frame) noexcept {
   if(!textureMemoryApi.streaming||
      !FullResourceReload::api.textureIds||!FullResourceReload::api.textureById||
@@ -1941,6 +1976,7 @@ struct DependencyGroup {
   std::map<std::string,uint64_t> materialSourceBundles;
   std::set<Identity> usedLogicalDependencies;
   size_t headerReads=0,materials=0;
+  double headerReadMs=0.0,materialBuildMs=0.0,texturePrepMs=0.0;
   std::optional<uint64_t> metadataLeaf;
   bool useHeapList=false;
   void Stage(const char* value,uint64_t key=0){phase=value;if(shared){shared->activePhase.store(value,std::memory_order_relaxed);if(key)shared->activeKey.store(key,std::memory_order_relaxed);}}
@@ -2003,6 +2039,7 @@ struct DependencyGroup {
       planner.inspectedBundleDirectories.insert(key);
       sources.emplace(key,pooled);return pooled;
     }
+    const auto openBegin=std::chrono::steady_clock::now();
     auto source=std::make_shared<GroupSource>();source->key=key;
     NativeMeshRoutes::CachedVfsEntry sharedVfs{};
     if(auto vfsIt=planner.vfsEntries.find(key);vfsIt!=planner.vfsEntries.end()){
@@ -2065,7 +2102,9 @@ struct DependencyGroup {
       manifest->meshRoutes->RememberBundleCabs(key,memberCabs,&pendingCabHints);
     }
     planner.inspectedBundleDirectories.insert(key);
-    Stage("cache-vfs-input");sources.emplace(key,source);++headerReads;return source;
+    Stage("cache-vfs-input");sources.emplace(key,source);++headerReads;
+    headerReadMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-openBegin).count();
+    return source;
   }
   std::pair<std::shared_ptr<GroupSource>,size_t> DependencySource(const std::string& cab,uint64_t sourceBundle=0){Stage("resolve-native-dependency-source");
     auto local=cabs.find(cab);if(local!=cabs.end()){Native(local->second.first->key);return local->second;}
@@ -2519,11 +2558,29 @@ struct DependencyGroup {
       std::vector<std::shared_ptr<const EiemDemandAuthorResources::Texture>> ddsTextures;
       for(const auto& use:uses)if(uniqueMaterials.insert(use.material).second)
         author.CollectUnresolvedDdsTextures(use.material,ddsTextures);
-      if(ddsTextures.size()>=2)EiemDemandTextureBuild::PrewarmDigestsParallel(ddsTextures);
+      if(ddsTextures.size()>=2){
+        const auto preT0=std::chrono::steady_clock::now();
+        EiemDemandTextureBuild::PrewarmDigestsParallel(ddsTextures);
+        texturePrepMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-preT0).count();
+      }
     }
     auto result=M::PrepareShared(author,uses,
-      [&](const auto& material,const auto& use){return MaterialInput(material,use.legacyShadowSlot,use.scoped);},
-      [&](const auto& texture){return TextureInput(texture);});
+      [&](const auto& material,const auto& use){
+        const double hdrBefore=headerReadMs;
+        const auto mT0=std::chrono::steady_clock::now();
+        auto out=MaterialInput(material,use.legacyShadowSlot,use.scoped);
+        const double mDt=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-mT0).count();
+        materialBuildMs+=std::max(0.0,mDt-(headerReadMs-hdrBefore));
+        return out;
+      },
+      [&](const auto& texture){
+        const double hdrBefore=headerReadMs;
+        const auto tT0=std::chrono::steady_clock::now();
+        auto out=TextureInput(texture);
+        const double tDt=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tT0).count();
+        texturePrepMs+=std::max(0.0,tDt-(headerReadMs-hdrBefore));
+        return out;
+      });
     Stage("prepare-materials-for-matched-prefab");AddResourceInputs(result);return result;
   }
   bool ReusePrepared(const Q::Record& record,Q::Candidate verdict){
@@ -3268,8 +3325,15 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
         shared->FastEraseMiss(row.first);
     }
     if(root.token)shared->FastSetPrepared(hash,root.token);
+    const double prepMs = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     Log("[DEMAND-SHARED-GROUP] scope=%llu bundle=%016llX nativeDependencies=%zu openedHeaders=%zu preparedInputs=%zu sharedInputs=%zu completeMaterials=%zu prepareMs=%.3f wholeGameScan=0 nativeObjectsCreatedByEff=0",
-      manifest->serial,hash,native.size(),group.headerReads,group.prepared.size(),shared->graph.Size(),group.materials,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
+      manifest->serial,hash,native.size(),group.headerReads,group.prepared.size(),shared->graph.Size(),group.materials,prepMs);
+    {
+      std::string modsSummary;
+      for(const auto& m:group.usedMods){if(!modsSummary.empty())modsSummary+=", ";modsSummary+=m;}
+      RuntimePerf::RecordDemandLoad(hash,modsSummary,prepMs,group.headerReads,group.prepared.size(),group.materials,
+                                    group.headerReadMs,group.materialBuildMs,group.texturePrepMs);
+    }
     sample.Outcome("prepared");
     return true;
   }catch(...){
@@ -3293,6 +3357,7 @@ void InstallSharedInputs(void** assemblies,size_t count){
     textureMemoryApi.current=Exact(texture,"get_currentTextureMemory",{},"System.UInt64",true);
     textureMemoryApi.desired=Exact(texture,"get_desiredTextureMemory",{},"System.UInt64",true);
     textureMemoryApi.target=Exact(texture,"get_targetTextureMemory",{},"System.UInt64",true);
+    textureMemoryApi.nonStreaming=Exact(texture,"get_nonStreamingTextureMemory",{},"System.UInt64",true);
   }
   if(auto quality=FindClass("UnityEngine","QualitySettings",assemblies,count)){
     textureMemoryApi.active=Exact(quality,"get_streamingMipmapsActive",{},"System.Boolean",true);

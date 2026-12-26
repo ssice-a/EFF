@@ -216,7 +216,21 @@ struct Bound {
   std::shared_ptr<LazyMaterial> lazyMaterial;
 };
 #endif
-struct Snapshot { Ref mesh; };
+struct CachedSnapshotEntry {
+  void* sourceKey = nullptr;
+  Ref source;
+  Ref mesh;
+  std::vector<int32_t> weightKey;
+  uint32_t vertices = 0;
+  unsigned generation = 0;
+  size_t activeHolders = 0;
+  int lastUsedFrame = 0;
+  bool evictOnRelease = false;
+};
+struct Snapshot {
+  Ref mesh;
+  std::shared_ptr<CachedSnapshotEntry> cached;
+};
 struct CaptureScope {
   CaptureScope* previous = nullptr;
   std::map<void*,bool> ready;
@@ -286,6 +300,8 @@ bool anyLazyInFlight = false;
 bool anySwitchInFlight = false;
 uint64_t companionVisibilityRevision=0;
 std::map<void*,Cached> cached;
+std::vector<std::shared_ptr<CachedSnapshotEntry>> snapshotPool;
+unsigned snapshotPoolGeneration = 0;
 std::vector<Group> groups;
 thread_local CaptureScope* scope = nullptr;
 thread_local bool building = false;
@@ -574,7 +590,57 @@ void RetireRenderer(void* renderer, bool keepRetiredVisIntent) {
   boundCount.store(unsigned(bound.size()));
   boundRevision.fetch_add(1,std::memory_order_release);
 }
-void RetireAllRenderers() {while(!bound.empty())RetireRenderer(bound.begin()->first);}
+void DestroySnapshotMesh(void* mesh) {
+  if (Alive(mesh) && api.destroy) { void* args[] = {mesh}; Call(api.destroy,nullptr,args); }
+}
+void PruneSnapshotPool(bool evictAllUnheld = false) {
+  constexpr size_t kMaxSnapshotPool = 12;
+  constexpr size_t kMaxSnapshotsPerSource = 2;
+  for (auto it = snapshotPool.begin(); it != snapshotPool.end();) {
+    auto& e = *it;
+    if (evictAllUnheld || e->generation != packageGeneration) e->evictOnRelease = true;
+    const bool sourceDead = !Alive(e->source.Get()) || e->source.Get() != e->sourceKey;
+    const bool meshDead = !Alive(e->mesh.Get());
+    if (e->activeHolders == 0 && (e->evictOnRelease || sourceDead || meshDead)) {
+      if (!meshDead) DestroySnapshotMesh(e->mesh.Get());
+      it = snapshotPool.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (evictAllUnheld) return;
+  // Cap per-source cached snapshots to avoid hoarding transient intermediate weights.
+  std::map<void*, size_t> perSource;
+  for (const auto& e : snapshotPool) ++perSource[e->sourceKey];
+  for (const auto& [srcKey, count] : perSource) {
+    size_t cur = count;
+    while (cur > kMaxSnapshotsPerSource) {
+      auto oldest = snapshotPool.end();
+      for (auto it = snapshotPool.begin(); it != snapshotPool.end(); ++it) {
+        if ((*it)->sourceKey != srcKey || (*it)->activeHolders > 0) continue;
+        if (oldest == snapshotPool.end() || (*it)->lastUsedFrame < (*oldest)->lastUsedFrame) oldest = it;
+      }
+      if (oldest == snapshotPool.end()) break;
+      DestroySnapshotMesh((*oldest)->mesh.Get());
+      snapshotPool.erase(oldest);
+      --cur;
+    }
+  }
+  while (snapshotPool.size() > kMaxSnapshotPool) {
+    auto oldest = snapshotPool.end();
+    for (auto it = snapshotPool.begin(); it != snapshotPool.end(); ++it) {
+      if ((*it)->activeHolders > 0) continue;
+      if (oldest == snapshotPool.end() || (*it)->lastUsedFrame < (*oldest)->lastUsedFrame) oldest = it;
+    }
+    if (oldest == snapshotPool.end()) break;
+    DestroySnapshotMesh((*oldest)->mesh.Get());
+    snapshotPool.erase(oldest);
+  }
+}
+void RetireAllRenderers() {
+  while(!bound.empty())RetireRenderer(bound.begin()->first);
+  try { PruneSnapshotPool(true); } catch (...) {}
+}
 void TelemetryCounts(size_t& outCached, size_t& outGroups, size_t& outLiveSnapshots) noexcept {
   outCached = cached.size();
   outGroups = groups.size();
@@ -604,6 +670,7 @@ void PruneCached(void* protectMesh){
     totalBytes=totalBytes>=oldest->second.approxBytes?totalBytes-oldest->second.approxBytes:0;
     cached.erase(oldest);
   }
+  PruneSnapshotPool(false);
 }
 void SweepDeadRuntimeState() noexcept;
 #ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
@@ -624,8 +691,18 @@ void* VectorArray(size_t count) {
 void Retire(std::vector<Snapshot>& snapshots) {
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::CaptureRetire);performance.hit=!snapshots.empty();
   for (auto& snapshot : snapshots) {
-    auto mesh = snapshot.mesh.Get();
-    if (Alive(mesh)) { void* args[] = {mesh}; Call(api.destroy,nullptr,args); }
+    if (snapshot.cached) {
+      auto& entry = *snapshot.cached;
+      if (entry.activeHolders > 0) --entry.activeHolders;
+      if (entry.activeHolders == 0 && (entry.evictOnRelease || !Alive(entry.source.Get()) || entry.source.Get() != entry.sourceKey)) {
+        DestroySnapshotMesh(entry.mesh.Get());
+        auto it = std::find(snapshotPool.begin(), snapshotPool.end(), snapshot.cached);
+        if (it != snapshotPool.end()) snapshotPool.erase(it);
+      }
+      snapshot.cached.reset();
+    } else {
+      DestroySnapshotMesh(snapshot.mesh.Get());
+    }
     if (liveSnapshots) --liveSnapshots;
   }
   snapshots.clear();
@@ -1038,11 +1115,44 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
   performance.hit=true;
   Bind(renderer,source,spec);
   Require(bound.at(renderer).shapeCompatible,"runtime shape provenance/layout mismatch");
-  auto& data = Read(source,spec);
   std::map<std::string,float> weights;
-  for (const auto& item : bound.at(renderer).indices) {
-    weights[item.first] = ReadBlendShapeWeight(renderer, item.second);
+  std::vector<int32_t> weightKey;
+  const auto& indices = bound.at(renderer).indices;
+  weightKey.reserve(indices.size());
+  for (const auto& item : indices) {
+    const float w = ReadBlendShapeWeight(renderer, item.second);
+    weights[item.first] = w;
+    if (!std::isfinite(w)) {
+      weightKey.push_back(INT32_MIN);
+    } else {
+      const double scaled = std::clamp(double(w) * 1000.0, double(INT32_MIN + 1), double(INT32_MAX));
+      weightKey.push_back(int32_t(std::llround(scaled)));
+    }
   }
+  if (snapshotPoolGeneration != packageGeneration) {
+    PruneSnapshotPool(true);
+    snapshotPoolGeneration = packageGeneration;
+  }
+  // Immutable local-space snapshot reuse: avoids instantiating/copying/destroying
+  // tens of thousands of vertices on every dash afterimage when blendshape weights
+  // have not changed (especially the common all-zero weight state).
+  for (auto& entry : snapshotPool) {
+    if (entry->evictOnRelease || entry->generation != packageGeneration ||
+        entry->sourceKey != source || entry->vertices != spec.vertices) continue;
+    if (entry->weightKey != weightKey) continue;
+    if (entry->source.Get() != source || !Alive(source)) continue;
+    void* cachedMesh = entry->mesh.Get();
+    if (!Alive(cachedMesh)) continue;
+    auto palette = CapturePaletteFor(renderer, source);
+    scope->snapshots.push_back({entry->mesh, entry});
+    ++entry->activeHolders;
+    ++liveSnapshots;
+    entry->lastUsedFrame = lastFrame;
+    scope->capturePalettes.emplace(renderer, std::move(palette));
+    scope->supplied.emplace(renderer, cachedMesh);
+    return cachedMesh;
+  }
+  auto& data = Read(source,spec);
   auto geometry = Evaluate(data.base,data.channels,weights);
   auto palette=CapturePaletteFor(renderer,source);
 #if defined(EIEM_DIAGNOSTICS)
@@ -1053,7 +1163,7 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
   Require(mesh && mesh != source, "runtime shape snapshot allocation");
   // Attach ownership immediately: any later failure retires this copy.
   auto rooted = Ref::Make(mesh,false);
-  scope->snapshots.push_back({rooted}); ++liveSnapshots;
+  scope->snapshots.push_back({rooted, {}}); ++liveSnapshots;
 #if defined(EIEM_DIAGNOSTICS)
   ObserveLayout(mesh,"clone");
 #endif
@@ -1091,9 +1201,22 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
           Array<Vec3>(Call(api.vertices,source),spec.vertices)==data.base.positions,
           "runtime snapshot changed its source Mesh");
 #endif
+  auto poolEntry = std::make_shared<CachedSnapshotEntry>();
+  poolEntry->sourceKey = source;
+  poolEntry->source = Ref::Make(source, true);
+  poolEntry->mesh = rooted;
+  poolEntry->weightKey = std::move(weightKey);
+  poolEntry->vertices = spec.vertices;
+  poolEntry->generation = packageGeneration;
+  poolEntry->activeHolders = 1;
+  poolEntry->lastUsedFrame = lastFrame;
+  snapshotPool.push_back(poolEntry);
+  snapshotPoolGeneration = packageGeneration;
+  scope->snapshots.back().cached = std::move(poolEntry);
+  PruneSnapshotPool(false);
   scope->capturePalettes.emplace(renderer,std::move(palette));
   scope->supplied.emplace(renderer,mesh);
-  Log("[SHAPE-CAPTURE-SNAPSHOT] seq=%u renderer=%p source=%p snapshot=%p vertices=%u sourceShapes=%zu snapshotShapes=0 localSpace=1 immutable=1 live=%zu",
+  Log("[SHAPE-CAPTURE-SNAPSHOT] seq=%u renderer=%p source=%p snapshot=%p vertices=%u sourceShapes=%zu snapshotShapes=0 localSpace=1 immutable=1 pooled=1 live=%zu",
       ++snapshotSequence,renderer,source,mesh,spec.vertices,data.channels.size(),liveSnapshots);
   for (const auto& w : weights) Log("[SHAPE-CAPTURE-WEIGHT] seq=%u channel=%s weight=%.6g",snapshotSequence,w.first.c_str(),w.second);
   return mesh;
@@ -1757,6 +1880,7 @@ bool CurrentGeneration() {
     if(!same)Log("[CONTROL-RUNTIME-GENERATION] generation=%u committedGraphMismatch=1 activeControlsRetained=1 registrationContinues=1",current);
   }
   packageGeneration=current;
+  try { PruneSnapshotPool(true); } catch (...) {}
   Log("[CONTROL-RUNTIME-GENERATION] generation=%u activeControlGraph=1 registrationContinues=1",current);
   return true;
 }
@@ -2026,6 +2150,14 @@ void Update() {
   framePerf.EnsureInit();
   const int64_t t0 = FramePerfState::Now();
   const bool modsHiddenNow = RuntimeControls::panel.modsHidden;
+  const bool perfSampling = RuntimePerf::IsSampling();
+  if (perfSampling) {
+    RuntimePerf::EndFrame(frame - 1, t0, modsHiddenNow, RuntimeStage::IsInLoadingOrTransition(),
+                          RuntimeControls::videoCgActive);
+    RuntimePerf::BeginFrame(frame, t0, framePerf.freq);
+  } else {
+    RuntimePerf::ResetIfActive();
+  }
   if (framePerf.lastModsHidden >= 0 && framePerf.lastModsHidden != int(modsHiddenNow)) {
     framePerf.Flush(frame, modsHiddenNow);
   }
@@ -2055,13 +2187,19 @@ void Update() {
   if(CurrentGeneration())RuntimeStory::Refresh();
   RuntimeStage::UpdateSceneTransitionState();
   CommitPendingReload();
+  if (snapshotPoolGeneration != packageGeneration) {
+    try { PruneSnapshotPool(true); } catch (...) {}
+    snapshotPoolGeneration = packageGeneration;
+  }
   const int64_t t1 = FramePerfState::Now();
   framePerf.reloadTicks += double(t1 - t0);
+  if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::Reload, t1 - t0);
   EiemLoadPerformance::Scope controls(EiemLoadPerformance::Controls);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::AdvancePending();
 #endif
   if (!CurrentGeneration()) {
+    RuntimePerf::ResetIfActive();
     RuntimeCharacterSurface::RestoreAllOutputs();
     return;
   }
@@ -2086,6 +2224,7 @@ void Update() {
     PollControls(focused,elapsed);}
   const int64_t t2 = FramePerfState::Now();
   framePerf.inputTicks += double(t2 - t1);
+  if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::InputInteract, t2 - t1);
   RuntimeAnimations::Frame(elapsed,frame,focused);
   const int64_t t3 = FramePerfState::Now();
   framePerf.animTicks += double(t3 - t2);
@@ -2093,6 +2232,7 @@ void Update() {
   RuntimeCharacterSurface::Frame(frame, elapsed);
   const int64_t t4 = FramePerfState::Now();
   framePerf.surfaceTicks += double(t4 - t3);
+  if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::SurfaceMaterial, t4 - t3);
   ++framePerf.frames;
   if (double(t4 - framePerf.windowStartQpc) >= double(framePerf.freq) * 30.0) {
     framePerf.Flush(frame, modsHiddenNow);
@@ -2421,6 +2561,7 @@ void SweepDeadRuntimeState() noexcept {
         it = groups.erase(it);
       }
     }
+    PruneSnapshotPool(false);
     RendererCompositor::SweepDeadRecords();
   } catch (...) {}
 }
@@ -2440,15 +2581,25 @@ void FrameTick(void* self,void* info) {
   try {
     Update();
     const int64_t postT0 = FramePerfState::Now();
+    const bool perfSampling = RuntimePerf::IsSampling();
     RuntimeGameBones::Tail();
+    const int64_t postT1 = perfSampling ? FramePerfState::Now() : postT0;
     RuntimeStage::PinStagePlacement();
+    const int64_t postT2 = perfSampling ? FramePerfState::Now() : postT0;
     if(Main()&&lastFrame>=0){
       RuntimeBones::ApplyBonePoses(lastFrame, true);
       RuntimeGlobalBonePoses::Apply(lastFrame, true);
     }
     RuntimeBones::FrameRetargets(true);
+    const int64_t postT3 = perfSampling ? FramePerfState::Now() : postT0;
     RuntimeGlobalCloth::Frame();
-    framePerf.postAnimTicks += double(FramePerfState::Now() - postT0);
+    const int64_t postT4 = FramePerfState::Now();
+    framePerf.postAnimTicks += double(postT4 - postT0);
+    if (perfSampling) {
+      RuntimePerf::AddBucketTicks(EiemPerf::Bucket::Animation, (postT1 - postT0) + (postT3 - postT2));
+      RuntimePerf::AddBucketTicks(EiemPerf::Bucket::StageAudio, postT2 - postT1);
+      RuntimePerf::AddBucketTicks(EiemPerf::Bucket::ClothPhysics, postT4 - postT3);
+    }
 #if defined(EIEM_GAME_ANIMATION_ORDER_PROBE)
     GameAnimationOrderProbe::Frame();
 #endif

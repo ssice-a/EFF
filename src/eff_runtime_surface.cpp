@@ -16,4 +16,5 @@
 #include "eiem_entry_audio.h"
 #include "eiem_entry_story.h"
 #include "eiem_entry_character_surface.h"
+#include "eiem_entry_perf_monitor.h"
 #include "eiem_entry_animation_frame.h"

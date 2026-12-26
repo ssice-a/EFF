@@ -516,4 +516,17 @@ namespace RuntimeAnimations {
 void Frame(double elapsed, int frame, bool focused);
 }
 
+namespace RuntimePerf {
+bool IsSampling() noexcept;
+void ResetIfActive() noexcept;
+void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
+void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
+void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool videoCg) noexcept;
+void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, double prepareMs,
+                      size_t openedHeaders, size_t preparedInputs, size_t materials,
+                      double headerReadMs = 0.0, double materialBuildMs = 0.0,
+                      double texturePrepMs = 0.0) noexcept;
+void HandleCommand(EiemControlPanel::Action action) noexcept;
+}  // namespace RuntimePerf
+
 }  // namespace Entry

@@ -1143,6 +1143,17 @@ void GlobalClothRegression() {
   frame();
   Require(binding.forceNormalMode&&!binding.ready&&clothFixture.destroys==5,
           "mismatched team did not retire and fall back to Normal mode");
+  // Transient combat skill/widget postmodels must be rejected so repeated attacks do not churn BeyondBoneCloth teams.
+  Require(RuntimeGlobalCloth::IsExcludedTransientPath("attachment/att_widget_lizhiyan_postmodel"),
+          "transient att_widget combat attachment was not excluded from GlobalCloth");
+  Require(RuntimeGlobalCloth::IsExcludedTransientPath("assets/beyond/dynamicassets/gameplay/actors/abilityentity_test.prefab"),
+          "abilityentity transient clone was not excluded from GlobalCloth");
+  Require(!RuntimeGlobalCloth::IsExcludedTransientPath("assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0032_lizhiyan_postmodel.prefab"),
+          "legitimate character postmodel was falsely excluded from GlobalCloth");
+  Require(!RuntimeGlobalCloth::IsExcludedTransientPath("assets/beyond/dynamicassets/gameplay/actors/postmodels/characters/chr_0030_zhuangfy_ult_postmodel.prefab"),
+          "legitimate ult postmodel was falsely excluded from GlobalCloth");
+  Require(!RuntimeGlobalCloth::IsExcludedTransientPath("attachment/att_cape_chr_0032.prefab"),
+          "legitimate wearable attachment was falsely excluded from GlobalCloth");
   TimelineClothRegression(logical);
 
   // Multi-link GlobalCloth behavior regression:

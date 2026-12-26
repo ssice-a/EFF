@@ -3,6 +3,7 @@
 #include "eiem_resource_directory.h"
 #include "eiem_character_mods.h"
 #include "eiem_shape_animation_player.h"
+#include "eiem_perf_types.h"
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -105,7 +106,11 @@ enum class Action {
   StageSessionAudioToggle, StageSessionAudioVolume, StageSessionTransformSet,
   StageFreeMoveToggle, StagePlacementConfirm,
   CameraToggle, CameraSessionLock, CameraDistanceScale, CameraHeightOffset, StageFollowToggle, StageModeSet,
-  AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageStandInClothToggle
+  AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageStandInClothToggle,
+  // Performance & Stutter Attribution + Quick Global Actions
+  PerfAbStart, PerfAbCancel, PerfCaptureBaseline, PerfClearBaseline,
+  PerfClearHitches, PerfExportReport, PerfResetCounters,
+  TriggerReload, TriggerToggleMods
 };
 enum class AppearanceStatus { Ready, Pending, Failed };
 struct Command {
@@ -133,6 +138,7 @@ class Store {
   std::shared_ptr<const Snapshot> snapshot;
   std::shared_ptr<const PlaybackUpdate> playback;
   std::shared_ptr<const EiemCharacterMods::Choices> appearance;
+  std::shared_ptr<const EiemPerf::PerfSnapshot> perfSnapshot;
   std::mutex mutex;
   std::atomic_bool hasCommands{false};
   std::deque<Command> commands;
@@ -140,12 +146,24 @@ class Store {
   std::atomic_bool anyCustomOpen{false};
   std::atomic<uint64_t> fullVersion{1};
   std::atomic<uint64_t> playbackVersion{0};
+  std::atomic<uint64_t> perfVersion{0};
+  std::atomic<ULONGLONG> lastPlaybackWakeTick{0};
   uint64_t nextOpen=0;
+  HANDLE wakeEvent=nullptr;
 public:
+  Store() noexcept : wakeEvent(CreateEventW(nullptr,FALSE,FALSE,nullptr)) {}
+  ~Store() noexcept { if(wakeEvent){CloseHandle(wakeEvent);wakeEvent=nullptr;} }
+  Store(const Store&)=delete;
+  Store& operator=(const Store&)=delete;
+  HANDLE WakeHandle() const noexcept { return wakeEvent; }
+  void WakeUi() const noexcept { if(wakeEvent)SetEvent(wakeEvent); }
   std::atomic_bool open{false}, stopping{false}, failed{false};
   std::atomic_bool editingText{false};
   std::atomic_bool modsHidden{false};
   std::atomic_bool videoCgActive{false};
+  std::atomic_bool miniHudEnabled{false};
+  // 0 = Off (zero idle cost), 1 = Mini HUD (frame/buckets/VRAM), 2 = Detailed (Perf tab + Mod ledger)
+  std::atomic<uint8_t> perfSampleLevel{0};
   std::atomic<AppearanceStatus> appearanceStatus{AppearanceStatus::Ready};
   std::function<bool(const std::string&,const std::string&,bool)> requestAppearance;
   std::function<bool(bool)> requestAllCharactersAppearance;
@@ -160,11 +178,19 @@ public:
   void Report(const std::string& message) const {if(diagnostic)diagnostic(message);}
   uint64_t FullVersion() const noexcept { return fullVersion.load(std::memory_order_acquire); }
   uint64_t PlaybackVersion() const noexcept { return playbackVersion.load(std::memory_order_acquire); }
+  uint64_t PerfVersion() const noexcept { return perfVersion.load(std::memory_order_acquire); }
+  std::shared_ptr<const EiemPerf::PerfSnapshot> ReadPerf() const { return std::atomic_load(&perfSnapshot); }
+  void PublishPerf(std::shared_ptr<const EiemPerf::PerfSnapshot> next) noexcept {
+    std::atomic_store(&perfSnapshot,std::move(next));
+    perfVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
+  }
   std::shared_ptr<const Snapshot> Read() const { return std::atomic_load(&snapshot); }
   void Publish(std::shared_ptr<const Snapshot> next) noexcept {
     std::atomic_store(&snapshot,std::move(next));
     std::atomic_store(&playback,std::shared_ptr<const PlaybackUpdate>{});
     fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
   }
   std::shared_ptr<const PlaybackUpdate> ReadPlayback(const std::shared_ptr<const Snapshot>& base) const {
     auto value=std::atomic_load(&playback);
@@ -180,26 +206,36 @@ public:
   void PublishPlayback(std::shared_ptr<const PlaybackUpdate> next) noexcept {
     std::atomic_store(&playback,std::move(next));
     playbackVersion.fetch_add(1,std::memory_order_release);
+    if(Visible()){
+      const ULONGLONG now=GetTickCount64();
+      ULONGLONG prev=lastPlaybackWakeTick.load(std::memory_order_relaxed);
+      if(now-prev>=80ULL&&lastPlaybackWakeTick.compare_exchange_strong(prev,now,std::memory_order_relaxed)){
+        WakeUi();
+      }
+    }
   }
   auto Appearance() const {return std::atomic_load(&appearance);}
   void PublishAppearance(std::shared_ptr<const EiemCharacterMods::Choices> choices) noexcept {
     std::atomic_store(&appearance,std::move(choices));
     fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
   }
   bool ToggleGui(const Snapshot& view,const std::string& id) {
     std::lock_guard<std::mutex> lock(mutex);
     auto current=Read();auto enabled=view.customGuiEnabled.find(id);
     if (!current || current->revision!=view.revision || enabled==view.customGuiEnabled.end() || !enabled->second ||
         !current->customGuiEnabled.count(id) || !current->customGuiEnabled.at(id)) return false;
-    if(customOpen.erase(id)){anyCustomOpen=!customOpen.empty();fullVersion.fetch_add(1,std::memory_order_release);return true;}
+    if(customOpen.erase(id)){anyCustomOpen=!customOpen.empty();fullVersion.fetch_add(1,std::memory_order_release);WakeUi();return true;}
     if(customOpen.size()>=maxOpenGuis)return false;
     customOpen.emplace(id,++nextOpen);anyCustomOpen=true;
     fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
     return true;
   }
   void CloseGui(const std::string& id) {
     std::lock_guard<std::mutex> lock(mutex);customOpen.erase(id);anyCustomOpen=!customOpen.empty();
     fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
   }
   uint64_t GuiSession(const std::string& id) {
     std::lock_guard<std::mutex> lock(mutex);
@@ -215,6 +251,7 @@ public:
   void Close() {
     open=false;
     fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
     if(!anyCustomOpen)return;
     std::lock_guard<std::mutex> lock(mutex);customOpen.clear();anyCustomOpen=false;
   }
