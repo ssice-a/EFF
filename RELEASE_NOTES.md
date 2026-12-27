@@ -1,3 +1,15 @@
+# EFF v2.0.42
+
+- **3D Interaction Software-Cursor & Virtual-Drag Regression Fix**:
+  - Queries `UnityEngine.Cursor::get_lockState()` and `get_visible()` via IL2CPP icall in `RuntimePointer` (`ClassifyPointerCursor`) so unlocked custom software cursors (where Win32 `CURSOR_SHOWING` is false while `CursorLockMode` is `None`/`Confined`) continue casting rays and dragging from actual pointer coordinates `(clientPt.x, clientPt.y)` instead of being misclassified as locked screen-center crosshairs — fixing `v2.0.39`–`v2.0.41` regressions on `require_cursor=false` / `cursor_mode=any` 3D interaction Mods (such as `do=pull` and `on=interact.drag` setups).
+  - Fixes virtual-cursor dragging in locked crosshair mode by removing the unreachable `cur.cursorVisible` guard on the `cur.dx/cur.dy` fallback and adding a passive `pointerObserveRawDrag` channel in `GameInputInterceptor` so `WM_INPUT` relative mouse deltas are collected even when `capture=none` or when a game manually re-centers an unlocked hidden cursor.
+  - Adds `interactive=%zu` count to `[GLOBAL-BONE-POSE-BIND]` and opt-in `detailed=1` `[POINTER-INTERACT]` state-transition diagnostics (`hover_enter` / `press` / `drag_first` / `release`).
+- **Strict On-Screen Visibility Gate for Appearance Mod Hotkeys**:
+  - Upgrades `RuntimeShapes::ShortcutModelRendered` with active-camera resolution (`ResolveActiveScreenCamera`) and near-plane-clipped 3D world-AABB viewport projection (`IsWorldAabbOnScreen` using `Renderer::get_bounds_Injected` with safe root-transform fallback for fully hidden outfits), isolating Character Overview (`UIModels`) from Open World squad members and eliminating off-screen shadow-cascade and `authorSuppressed` false positives.
+  - Extends `PollControls` so `[Animation*]` hotkeys (`animationKeys`) obey the same on-screen visibility gate for appearance Mods while leaving standalone logic/stage Mods unaffected, backed by new cursor-classification, viewport-projection, and animation-hotkey regression tests in `control_program_smoke` and `control_panel_smoke`.
+
+Download `EFF_v2.0.42_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.41
 
 - **Ins Control Panel Cross-GPU / AMD / Overlay Freeze Fix**:
