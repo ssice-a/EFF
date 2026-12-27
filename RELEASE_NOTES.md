@@ -1,3 +1,15 @@
+# EFF v2.0.41
+
+- **Ins Control Panel Cross-GPU / AMD / Overlay Freeze Fix**:
+  - Restores `D3D_DRIVER_TYPE_WARP` (pure-CPU SIMD offscreen D3D11 -> GDI readback) as the primary backend in `EiemControlPanel::Window::Run`, eliminating freezes and GPU driver deadlocks introduced in `v2.0.40` when opening the `Ins` panel on AMD GPUs (Adrenalin / AFMF / Anti-Lag), Vulkan backends, RTSS / ReShade overlays, dual-GPU laptops, and Proton, while retaining hardware D3D11 strictly as a fallback if WARP fails.
+  - Adds bounded `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback polling (`MapStagingRead`, 250 ms timeout + `GetDeviceRemovedReason` check) for both the main panel and Mini Perf HUD hardware fallback paths, adds `stage=device-created` diagnostics, and locks default `driver=warp` selection into `control_panel_smoke --graphics-recovery`.
+  - Moves `DxgiVramSampler` (`CreateDXGIFactory1` / `EnumAdapters1` / `QueryVideoMemoryInfo`) and `K32GetProcessMemoryInfo` off the Unity main thread onto the non-Unity Win32 poller thread (zero idle cost when sampling is off) and prefers the GPU adapter reporting active process `CurrentUsage` on hybrid-GPU systems.
+- **Opt-In Top-Level NTFS Junction Support for External Mod Libraries ([#33](https://github.com/ssice-a/EFF/pull/33))**:
+  - Adds `[Compatibility] allow_mod_junctions=false` (opt-in, off by default) in `plugin/eff.ini` allowing direct top-level NTFS directory junctions under `plugin/mods/` to point to single Mod roots on local fixed drives (including across drives), while rejecting symlinks, volume mounts, non-fixed drives, chained reparse points, recursive child discovery, and reparse points inside Mod resources, deduplicating by volume/file ID with preference for ordinary folders.
+  - Hardens `JunctionTarget` to accept trailing-backslash substitute names emitted by external Mod managers (while keeping hidden-target and bare-drive-root rejection intact), emits `[MOD-JUNCTION-SKIP]` diagnostics for rejected top-level links when enabled, and wires `build_mod_junction_smoke.cmd` into the release regression suite. Thanks to [io445636597](https://github.com/io445636597) for PR #33.
+
+Download `EFF_v2.0.41_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.40
 
 - **Frameless Glass Control Panel UI Refactor**:

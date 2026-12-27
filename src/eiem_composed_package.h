@@ -37,8 +37,9 @@ inline bool IsEffectRoot(const std::filesystem::path& root) {
     if(section.id=="Mod")return section.values.count("type")&&section.values.at("type")=="effect";
   return false;
 }
-inline std::vector<std::filesystem::path> Roots(const std::filesystem::path& directory,bool includeEffects=false,bool allowModJunctions=false) {
-  auto result=EiemModDirectory::Roots(directory,allowModJunctions);
+inline std::vector<std::filesystem::path> Roots(const std::filesystem::path& directory,bool includeEffects=false,bool allowModJunctions=false,
+    const std::function<void(const std::filesystem::path&,const char*)>& onJunctionSkip={}) {
+  auto result=EiemModDirectory::Roots(directory,allowModJunctions,onJunctionSkip);
   if(!includeEffects)result.erase(std::remove_if(result.begin(),result.end(),[](const auto& root){return IsEffectRoot(root);}),result.end());
   return result;
 }
@@ -163,8 +164,8 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
   }
   result.iniHash=Sha(reinterpret_cast<const unsigned char*>(identity.data()),identity.size());return result;
 }
-inline std::vector<Package> LoadSet(const std::filesystem::path& directory) {
-  std::vector<Package> result;for(const auto& root:Roots(directory)) result.push_back(Load(root));
+inline std::vector<Package> LoadSet(const std::filesystem::path& directory,bool allowModJunctions=false) {
+  std::vector<Package> result;for(const auto& root:Roots(directory,false,allowModJunctions)) result.push_back(Load(root));
   return result;
 }
 inline bool Matches(const std::filesystem::path& directory,const std::vector<Package>& authors,bool allowModJunctions=false) {

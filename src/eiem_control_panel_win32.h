@@ -550,6 +550,27 @@ class Window {
   void Graphics(D3D_DRIVER_TYPE driver) {
     store.Report(std::string("stage=device-create backend=gdi driver=")+DriverName(driver));
     Check(D3D11CreateDevice(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"device-create");
+    store.Report(std::string("stage=device-created backend=gdi driver=")+DriverName(driver));
+  }
+  HRESULT MapStagingRead(ID3D11Texture2D* staging,D3D11_MAPPED_SUBRESOURCE& mapped,ULONGLONG timeoutMs=250ULL) noexcept {
+    if(!context||!staging)return E_POINTER;
+    // WARP runs in-process on CPU RAM with zero GPU queue wait; HARDWARE uses bounded
+    // DO_NOT_WAIT polling so a stalled GPU driver or overlay hook can never hang forever.
+    if(graphicsDriver==D3D_DRIVER_TYPE_WARP){
+      return context->Map(staging,0,D3D11_MAP_READ,0,&mapped);
+    }
+    context->Flush();
+    const ULONGLONG deadline=GetTickCount64()+timeoutMs;
+    for(;;){
+      const HRESULT hr=context->Map(staging,0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped);
+      if(hr!=DXGI_ERROR_WAS_STILL_DRAWING)return hr;
+      if(device){
+        const HRESULT removed=device->GetDeviceRemovedReason();
+        if(FAILED(removed))return removed;
+      }
+      if(GetTickCount64()>=deadline)return DXGI_ERROR_WAS_STILL_DRAWING;
+      Sleep(1);
+    }
   }
   void ReleaseMiniHudGraphics() noexcept {
     if(hudGui){
@@ -685,7 +706,7 @@ class Window {
       context->OMSetRenderTargets(0,nullptr,nullptr);
       context->CopyResource(hudReadback.Get(),hudSurface.Get());
       D3D11_MAPPED_SUBRESOURCE mapped{};
-      const HRESULT mapHr=context->Map(hudReadback.Get(),0,D3D11_MAP_READ,0,&mapped);
+      const HRESULT mapHr=MapStagingRead(hudReadback.Get(),mapped);
       if(FAILED(mapHr)){
         if(FAILED(device->GetDeviceRemovedReason()))
           throw std::runtime_error("stage=hud-readback-device-removed");
@@ -780,7 +801,7 @@ class Window {
     context->OMSetRenderTargets(0,nullptr,nullptr);
     context->CopyResource(readback.Get(),surface.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const auto result=context->Map(readback.Get(),0,D3D11_MAP_READ,0,&mapped);
+    const auto result=MapStagingRead(readback.Get(),mapped);
     struct Unmap {
       ID3D11DeviceContext* context;
       ID3D11Texture2D* texture;
@@ -4219,7 +4240,10 @@ public:
     if(!store.miniHudEnabled.load(std::memory_order_relaxed)&&PeekSavedMiniHudEnabled(store.guiSettingsPath)){
       store.miniHudEnabled.store(true,std::memory_order_relaxed);
     }
-    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;auto preferred=D3D_DRIVER_TYPE_HARDWARE;
+    // Default to WARP (pure-CPU SIMD D3D11 -> GDI readback) so opening the panel never
+    // creates a second hardware GPU device inside DX11/DX12/Vulkan games or deadlocks
+    // with AMD Adrenalin / AFMF / RTSS / ReShade / hybrid-GPU / Proton drivers.
+    std::unique_ptr<Window> panel;MSG message{};ULONGLONG retryAt=0;auto preferred=D3D_DRIVER_TYPE_WARP;
     uint64_t lastFullVer=0,lastPlaybackVer=0,lastPerfVer=0;
     ULONGLONG lastPlaybackRenderAt=0;
     ULONGLONG lastRenderTick=0;

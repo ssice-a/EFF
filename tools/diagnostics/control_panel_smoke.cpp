@@ -1583,18 +1583,23 @@ void GraphicsRecoveryChecks(){
     Require(firstPaints==1,"first-paint diagnostics did not match the panel's visible transition");
   }
   EiemControlPanel::Store store;store.gameWindow=owner;store.Publish(panel.Read());store.open=true;
-  std::atomic_bool failReadback{true},repainted{false};
+  std::atomic_bool failReadback{true},repainted{false},firstDriverWasWarp{false},sawInitialReady{false};
   store.diagnostic=[&](const std::string& message){
+    if(!sawInitialReady&&message.rfind("stage=ready backend=gdi driver=",0)==0){
+      sawInitialReady=true;
+      firstDriverWasWarp=(message=="stage=ready backend=gdi driver=warp");
+    }
     if(message=="stage=first-paint-returned")repainted=true;
   };
   store.graphicsFailure=[&](const char* stage){return std::string(stage)=="frame-readback"&&failReadback.exchange(false)?DXGI_ERROR_DEVICE_REMOVED:S_OK;};
   std::thread worker([&]{EiemControlPanel::Window::Run(&store);});
   auto until=GetTickCount64()+15000;
   while(GetTickCount64()<until&&!repainted){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
-  bool recovered=repainted&&!failReadback&&!store.failed&&store.window&&store.open;
+  bool recovered=repainted&&!failReadback&&!store.failed&&store.window&&store.open&&firstDriverWasWarp;
   store.stopping=true;worker.join();DestroyWindow(owner);
+  Require(firstDriverWasWarp,"Window::Run must default to WARP for cross-GPU/AMD/Vulkan/overlay compatibility");
   Require(recovered,"device loss did not recreate the panel through compatible presentation");
-  std::cout<<"PASS Ins opens without a DXGI swap chain, WARP failure selects offscreen hardware, readback device loss recreates the open panel\n";
+  std::cout<<"PASS Ins opens without a DXGI swap chain, Window::Run defaults to WARP, WARP failure selects offscreen hardware, readback device loss recreates the open panel\n";
 }
 const unsigned char guiTestPng[]={
   0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,0x49,0x48,0x44,0x52,

@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <cmath>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include "../../src/eiem_global_settings.h"
 #include "../../src/eiem_mod_directory.h"
@@ -23,8 +24,9 @@ struct Fixture {
     std::error_code ec;
     fs::remove_all(base,ec);
   }
-  void Junction(const fs::path& path,const fs::path& target){
-    const std::wstring name=L"\\??\\"+target.wstring();
+  void Junction(const fs::path& path,const fs::path& target,bool trailingSlash=false){
+    std::wstring name=L"\\??\\"+target.wstring();
+    if(trailingSlash&&!name.empty()&&name.back()!=L'\\')name.push_back(L'\\');
     struct Buffer {
       DWORD tag=IO_REPARSE_TAG_MOUNT_POINT;
       WORD length=0,reserved=0,offset=0,bytes=0,printOffset=0,printBytes=0;
@@ -69,24 +71,36 @@ int main()try{
   const auto base=fs::temp_directory_path()/("EFF-junction-"+std::to_string(GetCurrentProcessId()));
   Check(fs::create_directory(base),"test directory exists");
   Fixture fixture{base,{}};
-  const auto mods=base/"mods",target=base/fs::u8path(u8"外部 Mod"),other=base/"other";
-  for(const auto& dir:{target,other,target/"child",mods/"normal"}){
+  const auto mods=base/"mods",target=base/fs::u8path(u8"外部 Mod"),other=base/"other",
+      trailing=base/"trailing_mod",hiddenTrailing=base/".hidden_trailing";
+  for(const auto& dir:{target,other,target/"child",mods/"normal",trailing,hiddenTrailing}){
     fs::create_directories(dir);
     std::ofstream(dir/"mod.ini")<<"[Mod]\nformat=3\n";
   }
   fixture.Junction(mods/"linked",target);
   fixture.Junction(mods/"duplicate",target);
   fixture.Junction(mods/"alias",mods/"normal");
+  fixture.Junction(mods/"trailing",trailing,true);
+  fixture.Junction(mods/"hidden_trailing_link",hiddenTrailing,true);
   fixture.Junction(mods/"group"/"nested",other);
   fixture.Junction(mods/".hidden",other);
   fixture.Junction(mods/"missing",base/"absent");
   fixture.Junction(mods/"chain",mods/".hidden");
   fixture.Junction(mods/"loop",mods/"loop");
   Check(Roots(mods).size()==1,"default must skip links");
-  auto expected=std::vector<fs::path>{fs::canonical(target),fs::canonical(mods/"normal")};
+  auto expected=std::vector<fs::path>{fs::canonical(target),fs::canonical(mods/"normal"),fs::canonical(trailing)};
   std::sort(expected.begin(),expected.end());
-  Check(Roots(mods,true)==expected,"discovery, alias or scope");
-  Check(RemoveDirectoryW((mods/"linked").c_str())&&RemoveDirectoryW((mods/"duplicate").c_str()),"unlink");
+  std::map<std::string,std::string> skipped;
+  auto discovered=Roots(mods,true,[&](const fs::path& entry,const char* reason){
+    skipped[entry.filename().u8string()]=reason?reason:"";
+  });
+  Check(discovered==expected,"discovery, trailing slash, alias or scope");
+  Check(skipped["hidden_trailing_link"]=="hidden-target","hidden trailing target must be skipped");
+  Check(skipped["missing"]=="target-missing","missing target skip reason");
+  Check(skipped["chain"]=="chained-reparse","chained reparse skip reason");
+  Check(skipped["alias"]=="duplicate-target","duplicate target skip reason");
+  Check(RemoveDirectoryW((mods/"linked").c_str())&&RemoveDirectoryW((mods/"duplicate").c_str())&&
+        RemoveDirectoryW((mods/"trailing").c_str()),"unlink");
   Check(Roots(mods,true).size()==1&&fs::exists(target/"mod.ini"),"removal changed library");
   fixture.Junction(mods/"linked",other);
   std::ofstream(other/"state.ini")<<"[Values]\n";

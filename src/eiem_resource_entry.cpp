@@ -699,7 +699,11 @@ void ApplyEntryHookBatch(){
     entryHookLookupMs,entryHookPatchMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),names.c_str());
 }
 std::vector<std::filesystem::path> DiscoverModRoots(bool allowModJunctions) {
-  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true,allowModJunctions);
+  auto onSkip=[](const std::filesystem::path& entry,const char* reason){
+    Log("[MOD-JUNCTION-SKIP] entry=%s reason=%s",entry.filename().u8string().c_str(),reason?reason:"rejected");
+  };
+  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true,allowModJunctions,
+      allowModJunctions?std::function<void(const std::filesystem::path&,const char*)>(onSkip):nullptr);
 }
 std::vector<std::filesystem::path> DiscoverModRoots() {
   return DiscoverModRoots(settings.Get().allowModJunctions);
@@ -1308,6 +1312,7 @@ void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, doubl
                       double headerReadMs = 0.0, double materialBuildMs = 0.0,
                       double texturePrepMs = 0.0) noexcept;
 void HandleCommand(EiemControlPanel::Action action) noexcept;
+void PollSystemMemoryOffMainThread(bool force = false) noexcept;
 }
 #endif
 #ifndef EIEM_ENTRY_RELEASE_KIND_DEFINED
@@ -2051,6 +2056,7 @@ DWORD StartImpl() {
       Observe([&]{LoadingObservation::Counters();});
     }
 #endif
+    RuntimePerf::PollSystemMemoryOffMainThread();
     RuntimeControls::preferences.Flush(Log);
     EiemLoadPerformance::Flush();
     if (runtimeLogging.load(std::memory_order_relaxed)) WriteLogBatch();

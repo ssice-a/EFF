@@ -527,6 +527,7 @@ void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, doubl
                       double headerReadMs = 0.0, double materialBuildMs = 0.0,
                       double texturePrepMs = 0.0) noexcept;
 void HandleCommand(EiemControlPanel::Action action) noexcept;
+void PollSystemMemoryOffMainThread(bool force = false) noexcept;
 }  // namespace RuntimePerf
 
 }  // namespace Entry

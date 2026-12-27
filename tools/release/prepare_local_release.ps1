@@ -197,6 +197,7 @@ try {
     Invoke-BuiltSmoke 'tools\diagnostics\build_compiled_mod_set_smoke.cmd' 'bin/compiled-mod-set/compiled_mod_set_smoke.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_ui_page_bind_smoke.cmd') 'Game UI page binding regression build'
     Invoke-BuiltSmoke 'tools\diagnostics\build_control_panel_smoke.cmd' 'bin/resource-directory-entry/control_panel_smoke.exe'
+    Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_mod_junction_smoke.cmd') 'Mod directory junction discovery regression build and run'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_static_mesh_assembly_smoke.cmd') 'Static Mesh assembly regression build and run'
 
     $nativeArchive = Join-Path $assets "EFF_Shared_Native_Tools_$Tag.zip"
