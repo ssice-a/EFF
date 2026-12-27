@@ -1,3 +1,18 @@
+# EFF v2.0.43
+
+- **Open-World Zero-Intercept 3D Pointer & Input Capture Hardening**:
+  - Restricts `GameInputInterceptor` game-input swallowing strictly to UI Preview (`AllowsGameInputCapture`) and prevents unmodified `LMB`/`RMB` triggers from firing in locked open-world crosshair mode (`AllowsOpenWorldCrosshairTrigger`), eliminating open-world jump/attack input loss while preserving full UI Preview drag capture and side-button/modifier open-world interaction.
+  - Hardens `WM_INPUT` button-up masking (only eating Win32 UP packets for actually swallowed buttons, leaving mouse inputs untouched during keyboard drags), clears stale capture bits on scene/loading transitions and owner release, adds a stationary software-cursor center latch (`prevSoftwareCursor`) eliminating 9x9 viewport-center flicker, improves UI Preview camera framing & miss-cache invalidation (`HasAnyActiveUIModel`, origin + torso probes, `uiSig`/`mainCam` keys), and fixes bone-B liveness rescans and multi-character spring root priority.
+- **Demand Loading, Composition & Lazy/Compositor Stability ([#35](https://github.com/ssice-a/EFF/issues/35), [#26](https://github.com/ssice-a/EFF/issues/26))**:
+  - Preserves `materialTracks`, `material.*` program bindings, `effects`, and ternary expression (`clamp`/`lerp`/`smoothstep`) third-operand variable prefixes/visibility across `EiemComposedPackage::Compose` and `RuntimeVisibility`, preventing animated hidden parts from being misclassified as lazy parts (fixing [#35](https://github.com/ssice-a/EFF/issues/35)), and fixes `__EFF_LAZY_<scope>` attachment child path stripping.
+  - Keeps cross-Mod borrowed shared textures alive across `TrimUnusedAssetCaches()` via `RootUsage::usedTextures`, resets author catalogs via `PrepareForReuse()` before publishing new generations, restores lazy manifest retention for native dependency trees and unresolved-target tracking, and prevents `carrierOnly` bundles from poisoning `fastPreparedGroups`.
+  - Fixes `UnwrappedBaseMaterial` empty-slot dash vanish handling, different-shader `_VFXInstance` override yielding, `pureBlockAnim` guards for `animFloats`/`animVecs`, synchronous lazy-load failure retry backoff, deferred initial reveal during active dash overrides, `ApplyOutputs` deferred-LOD and cross-package blendshape starvation, whole-model visibility registration, mesh-less `animationAnchor` hotkey gating, and `GlobalBonePose` `story_active`/`stage_active` idle gating.
+- **Performance Monitor Telemetry, A/B F11 Parity & MiniHUD Recovery ([#36](https://github.com/ssice-a/EFF/issues/36))**:
+  - Persists Format 3 mesh vertex/blendshape telemetry across `TrimUnusedAssetCaches()`, skips unbuilt pre-warm DDS textures, deduplicates cross-Mod VRAM by `CAB#PathID` before `contentHash`, and upgrades `CollectAuthorTelemetry` to tri-state `AuthorTelemetryStatus` (`Ok`/`NotFound`/`LockBusy`) so disabled Mods properly clear to zero while transient lock contention preserves deduplicated totals (fixing [#36](https://github.com/ssice-a/EFF/issues/36)).
+  - Fixes companion-animation `visibleRenderers` and `faceRules`/`springs` `activeInScene` counters, blocks physical `F10`/`F11` during 3-second A/B tests with exact `WaitingHide` cancel parity, stops off-main-thread memory/DXGI polling on shutdown, and triggers device recovery/WARP fallback on MiniHUD staging readback failures or timeouts.
+
+Download `EFF_v2.0.43_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.42
 
 - **3D Interaction Software-Cursor & Virtual-Drag Regression Fix**:
