@@ -267,7 +267,10 @@ bool SampleTextureStreamingMemory(uint64_t& curBytes, uint64_t& desiredBytes,
                                   uint64_t& targetBytes, uint64_t& nonStreamBytes,
                                   bool& hasNonStream, float& budgetMb,
                                   bool& streamingActive) noexcept;
-bool CollectAuthorTelemetry(const std::string& modId, EiemPerf::AuthorTelemetry& out) noexcept;
+EiemPerf::AuthorTelemetryStatus CollectAuthorTelemetry(
+    const std::string& modId, EiemPerf::AuthorTelemetry& out,
+    std::unordered_set<std::string>* seenInstalledTexKeys = nullptr,
+    std::unordered_set<std::string>* seenActiveTexKeys = nullptr) noexcept;
 }
 
 namespace DemandGenerationReload {

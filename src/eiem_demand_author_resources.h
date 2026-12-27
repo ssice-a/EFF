@@ -11,6 +11,7 @@
 #include "eiem_native_standalone_input.h"
 #include "eiem_physics_input_builder.h"
 #include "eiem_author_bone_animation.h"
+#include <unordered_set>
 
 // Immutable authored inputs. Opening a catalog reads its small declaration;
 // native assets are opened on the first actual demand and held by that
@@ -49,6 +50,7 @@ struct Texture {
   std::string contentHash;
   bool nativeMipStreaming=false;
   bool borrowedInput=false;
+  uint64_t borrowedScopeSerial=0;
   bool GameOwned()const{return declaration.file.empty()&&declaration.ddsFile.empty();}
 };
 using TextureResolver=std::function<std::shared_ptr<const Texture>(const Texture&)>;
@@ -380,6 +382,11 @@ class Catalog {
   std::map<std::string,MeshSnapshot> meshSnapshots_;
   std::map<std::string,D::MeshAsset> meshResources_;
   std::map<std::string,std::shared_ptr<const Mesh>> meshInputs_;
+  struct ObservedMeshMeta {
+    uint32_t vertices = 0;
+    uint32_t blendShapes = 0;
+  };
+  std::map<std::string,ObservedMeshMeta> observedMeshMeta_;
   std::map<std::string,size_t> textureIds_;
   std::map<std::string,size_t> materialIds_;
   std::map<std::string,size_t> skeletonIds_;
@@ -403,6 +410,11 @@ class Catalog {
     const auto& declaration=declared->second;auto prior=meshInputs_.find(declaration.file);if(prior!=meshInputs_.end())return prior->second;
     CheckAssetFile(declaration.file);auto snapshot=meshSnapshots_.find(declaration.file);
     auto asset=OpenMesh(root_,declaration,snapshot==meshSnapshots_.end()?nullptr:&snapshot->second);
+    if(asset){
+      observedMeshMeta_[declaration.file]={
+          uint32_t(asset->declaration.vertices),
+          uint32_t(asset->declaration.shapes.size())};
+    }
     meshInputs_.emplace(declaration.file,asset);return asset;
   }
 public:
@@ -581,6 +593,9 @@ public:
       mesh->second.indices=described.indices;
       mesh->second.bones=std::move(described.bones);
       mesh->second.shapes=std::move(described.shapes);
+      observedMeshMeta_[mesh->second.file]={
+          uint32_t(mesh->second.vertices),
+          uint32_t(mesh->second.shapes.size())};
       Require(meshSnapshots_.emplace(mesh->second.file,std::move(snapshot)).second,
               "control-dependent Mesh resource file is duplicated");
     }
@@ -837,7 +852,11 @@ public:
     auto snapshot=meshSnapshots_.find(declaration.file);
     if(snapshot!=meshSnapshots_.end())return snapshot->second.declaration.bones;
     CheckAssetFile(declaration.file);
-    return ReadMeshMetadata(root_,declaration,part).declaration.bones;
+    auto meta=ReadMeshMetadata(root_,declaration,part);
+    observedMeshMeta_[declaration.file]={
+        uint32_t(meta.declaration.vertices),
+        uint32_t(meta.declaration.shapes.size())};
+    return meta.declaration.bones;
   }
   size_t OpenMeshes(){std::lock_guard<std::mutex> lock(mutex_);return meshes_.size();}
   std::shared_ptr<const EiemAuthorBoneAnimation::Skeleton> GetSkeleton(const std::string& id) {
@@ -906,15 +925,20 @@ public:
   bool CollectTelemetry(uint32_t& declaredTextures, uint32_t& loadedTextures,
                         uint32_t& maxDim, uint32_t& k4, uint32_t& k8,
                         uint32_t& nonStream, uint64_t& loadedVramBytes,
-                        uint64_t& meshVerts, uint32_t& blendShapes) const noexcept {
+                        uint64_t& uniqueInstalledVramBytes, uint64_t& uniqueActiveVramBytes,
+                        uint64_t& meshVerts, uint32_t& blendShapes,
+                        uint32_t& uniqueMeshFiles,
+                        std::unordered_set<std::string>* seenInstalledTexKeys = nullptr,
+                        std::unordered_set<std::string>* seenActiveTexKeys = nullptr) const noexcept {
     declaredTextures = uint32_t(directory_.textures.size());
-    loadedTextures = maxDim = k4 = k8 = nonStream = blendShapes = 0;
-    loadedVramBytes = meshVerts = 0;
+    loadedTextures = maxDim = k4 = k8 = nonStream = blendShapes = uniqueMeshFiles = 0;
+    loadedVramBytes = uniqueInstalledVramBytes = uniqueActiveVramBytes = meshVerts = 0;
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock()) return false;
     for (const auto& [k, tex] : textures_) {
       (void)k;
-      if (!tex || tex->GameOwned()) continue;
+      // Skip game-owned placeholders and pre-warmed DDS descriptors whose native input was not built.
+      if (!tex || tex->GameOwned() || !tex->input) continue;
       const auto& d = tex->replacement;
       if (d.width == 0 || d.height == 0) continue;
       ++loadedTextures;
@@ -923,22 +947,51 @@ public:
       if (dim >= 8192) ++k8;
       else if (dim >= 4096) ++k4;
       if (!tex->nativeMipStreaming && d.mips <= 1) ++nonStream;
-      if (d.bytes > 0) loadedVramBytes += uint64_t(d.bytes);
+      uint64_t texBytes = 0;
+      if (d.bytes > 0) texBytes = uint64_t(d.bytes);
       else if (d.mips > 0) {
-        try { loadedVramBytes += uint64_t(EiemDdsTexture::MipBytes(d.width, d.height, d.mips, d.format)); }
-        catch (...) { loadedVramBytes += uint64_t(d.width) * uint64_t(d.height) * 4ULL / 3ULL; }
+        try { texBytes = uint64_t(EiemDdsTexture::MipBytes(d.width, d.height, d.mips, d.format)); }
+        catch (...) { texBytes = uint64_t(d.width) * uint64_t(d.height) * 4ULL / 3ULL; }
+      }
+      loadedVramBytes += texBytes;
+      // Cross-Mod GPU VRAM deduplication: prefer CAB+PathID first because Build() hashes
+      // sRGB/sampler/streaming/donor into distinct CAB/PathIDs for distinct GPU Texture2D objects;
+      // fall back to contentHash or input View pointer only when CAB/PathID is absent.
+      std::string dedupKey;
+      if (!tex->cab.empty() && tex->id != 0) {
+        dedupKey = "c:" + tex->cab + "#" + std::to_string(tex->id);
+      } else if (!tex->contentHash.empty()) {
+        dedupKey = "h:" + tex->contentHash;
+      } else {
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "p:%p", static_cast<const void*>(tex->input.get()));
+        dedupKey = pbuf;
+      }
+      if (!seenInstalledTexKeys || seenInstalledTexKeys->insert(dedupKey).second) {
+        uniqueInstalledVramBytes += texBytes;
+      }
+      if (seenActiveTexKeys && seenActiveTexKeys->insert(dedupKey).second) {
+        uniqueActiveVramBytes += texBytes;
       }
     }
+    std::set<std::string> uniqueDeclaredFiles;
+    for (const auto& [rid, m] : meshResources_) {
+      (void)rid;
+      if (!m.file.empty()) uniqueDeclaredFiles.insert(m.file);
+    }
+    uniqueMeshFiles = uint32_t(uniqueDeclaredFiles.size());
+
     std::set<std::string> countedMeshFiles;
-    auto addMesh = [&](const D::MeshAsset& m) {
-      if (!m.file.empty() && !countedMeshFiles.insert(m.file).second) return;
-      meshVerts += uint64_t(m.vertices);
-      blendShapes += uint32_t(m.shapes.size());
+    auto addMeshMeta = [&](const std::string& file, uint32_t verts, uint32_t shapes) {
+      if (!file.empty() && !countedMeshFiles.insert(file).second) return;
+      meshVerts += uint64_t(verts);
+      blendShapes += shapes;
     };
-    for (const auto& [file, mesh] : meshInputs_) if (mesh) addMesh(mesh->declaration);
-    for (const auto& [part, mesh] : meshes_) if (mesh) addMesh(mesh->declaration);
-    for (const auto& [file, snap] : meshSnapshots_) addMesh(snap.declaration);
-    for (const auto& m : directory_.meshes) if (m.vertices > 0 || !m.shapes.empty()) addMesh(m);
+    for (const auto& [file, meta] : observedMeshMeta_) addMeshMeta(file, meta.vertices, meta.blendShapes);
+    for (const auto& [file, mesh] : meshInputs_) if (mesh) addMeshMeta(mesh->declaration.file, mesh->declaration.vertices, uint32_t(mesh->declaration.shapes.size()));
+    for (const auto& [part, mesh] : meshes_) if (mesh) addMeshMeta(mesh->declaration.file, mesh->declaration.vertices, uint32_t(mesh->declaration.shapes.size()));
+    for (const auto& [file, snap] : meshSnapshots_) addMeshMeta(snap.declaration.file, snap.declaration.vertices, uint32_t(snap.declaration.shapes.size()));
+    for (const auto& m : directory_.meshes) if (m.vertices > 0 || !m.shapes.empty()) addMeshMeta(m.file, m.vertices, uint32_t(m.shapes.size()));
     return true;
   }
   std::shared_ptr<const Material> GetMaterial(const std::string& id,const TextureResolver& resolve={}) {

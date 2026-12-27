@@ -1842,10 +1842,17 @@ do=target.shape.Fold = $fold * 1e37
              Require(!cOverlay.cursorLocked && !cOverlay.overViewport && !cOverlay.crosshairActive,
                      "Overlay-occluded software cursor leaked into viewport");
 
-             // 5) Unlocked dead-center hidden cursor in open world (manual SetCursorPos fallback)
+             // 5) Unlocked dead-center hidden cursor in open world (manual SetCursorPos fallback),
+             //    and stationary software-cursor latch preventing 9x9 center dead-zone flicker.
              const auto cPin = ClassifyPointerCursor(false, 0, 0, true, true, true, false, false, 960, 540, 0, 0, 1920, 1080);
              Require(!cPin.cursorLocked && !cPin.cursorVisible && cPin.crosshairActive && cPin.overViewport && !cPin.useCenterRay,
                      "Center-pinned unlocked hidden cursor classification mismatch");
+             const auto cSwCenterHold = ClassifyPointerCursor(false, 0, 0, true, true, true, false, false, 960, 540, 0, 0, 1920, 1080, true);
+             Require(!cSwCenterHold.cursorLocked && cSwCenterHold.cursorVisible && !cSwCenterHold.crosshairActive && cSwCenterHold.overViewport,
+                     "Stationary software cursor paused at viewport center flickered to crosshair");
+             const auto cSwCenterLocked = ClassifyPointerCursor(false, 1, 0, true, true, false, false, false, 960, 540, 0, 0, 1920, 1080, true);
+             Require(cSwCenterLocked.cursorLocked && !cSwCenterLocked.cursorVisible && cSwCenterLocked.crosshairActive,
+                     "Locked cursor failed to override latched prevSoftwareCursor");
 
              // 6) Exact near-plane-clipped 3D AABB vs 2D screen viewport tests
              const Vec3 camPos{0.f, 1.5f, 0.f};
@@ -1880,6 +1887,42 @@ do=target.shape.Fold = $fold * 1e37
                      "Close-up character straddling near plane rejected");
              Require(!IsWorldAabbOnScreen({-0.4f, 0.f, 200.f}, {0.4f, 1.7f, 201.f}, vpW, vpH, 180.f, &camPos, project),
                      "Character beyond maxViewDist accepted");
+
+             // 7) Open-world zero-intercept & unmodified primary-mouse crosshair protection
+             {
+               EiemPointerInteract::InteractDef lmbDef{};
+               lmbDef.triggerVk = EiemPointerInteract::kVkLButton;
+               lmbDef.modifiers = 0u;
+               lmbDef.capture = EiemPointerInteract::CaptureMode::Drag;
+               Require(!lmbDef.AllowsOpenWorldCrosshairTrigger(),
+                       "Unmodified LMB must not trigger in locked open-world crosshair");
+               Require(!lmbDef.AllowsGameInputCapture(false, false) &&
+                       !lmbDef.AllowsGameInputCapture(false, true) &&
+                       lmbDef.AllowsGameInputCapture(true, false),
+                       "Game input capture must be restricted to UI Preview only");
+
+               EiemPointerInteract::InteractDef rmbDef = lmbDef;
+               rmbDef.triggerVk = EiemPointerInteract::kVkRButton;
+               Require(!rmbDef.AllowsOpenWorldCrosshairTrigger(),
+                       "Unmodified RMB must not trigger in locked open-world crosshair");
+
+               EiemPointerInteract::InteractDef ctrlLmbDef = lmbDef;
+               ctrlLmbDef.modifiers = EiemPointerInteract::kModCtrl;
+               Require(ctrlLmbDef.AllowsOpenWorldCrosshairTrigger() &&
+                       !ctrlLmbDef.AllowsGameInputCapture(false, false),
+                       "Ctrl+LMB should work in crosshair without swallowing open-world input");
+
+               EiemPointerInteract::InteractDef sideDef = lmbDef;
+               sideDef.triggerVk = EiemPointerInteract::kVkXButton1;
+               Require(sideDef.AllowsOpenWorldCrosshairTrigger() &&
+                       !sideDef.AllowsGameInputCapture(false, false),
+                       "MOUSE4 should work in crosshair without swallowing open-world input");
+
+               EiemPointerInteract::InteractDef noneCapDef = lmbDef;
+               noneCapDef.capture = EiemPointerInteract::CaptureMode::None;
+               Require(!noneCapDef.AllowsGameInputCapture(true, false),
+                       "capture=none must never capture even in UI Preview");
+             }
            }
          }
        }

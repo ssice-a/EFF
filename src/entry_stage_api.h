@@ -103,6 +103,7 @@ void OnStoryExit() noexcept;
 bool UpdateSceneTransitionState() noexcept;
 bool IsInLoadingOrTransition() noexcept;
 uint64_t SceneTransitionRevision() noexcept;
+bool HasAnyActiveUIModel() noexcept;
 bool HasActiveUIModel() noexcept;
 bool HasActiveUIPlayback(const std::string& packageId) noexcept;
 bool HasStagePackage(const std::string& packageId) noexcept;

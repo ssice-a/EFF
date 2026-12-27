@@ -184,6 +184,9 @@ struct RuntimeState {
   uint64_t allCamerasMissOwnerRev = ~uint64_t(0);
   uint64_t allCamerasMissSceneRev = ~uint64_t(0);
   size_t allCamerasMissUiCount = 0;
+  uint64_t allCamerasMissUiSig = 0;
+  void* allCamerasMissMainCam = nullptr;
+  bool prevSoftwareCursor = false;
   uint64_t revision = 0;
   uint64_t mouseRevision = 0;
   uint64_t interactRevision = 0;
@@ -547,7 +550,8 @@ inline bool CameraRendersToScreen(void* cam) noexcept {
   }
 }
 
-inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCamIsUi) noexcept {
+inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCamIsUi,
+                                 bool allowMissCache = true) noexcept {
   outCamIsUi = false;
   void* mainCam = nullptr;
   if (RuntimeStageGizmo::api.getMainCamera) {
@@ -555,15 +559,21 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
   }
   if (!Alive(mainCam) || !IsBehaviourActiveAndEnabled(mainCam) || !CameraRendersToScreen(mainCam)) mainCam = nullptr;
 
+  uint64_t uiSig = uint64_t(uiRoots.size()) * 0x9E3779B97F4A7C15ULL;
+  for (void* r : uiRoots) uiSig ^= (reinterpret_cast<uintptr_t>(r) * 0xBF58476D1CE4E5B9ULL);
+
   if (uiRoots.empty()) {
     if (mainCam || !RuntimeStageGizmo::api.getAllCameras) return mainCam;
     const int curFrame = RuntimeShapes::lastFrame;
     const uint64_t curOwnerRev = FullResourceReload::ownerRevision;
     const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
     const bool missValid =
+        allowMissCache &&
         state.allCamerasMissOwnerRev == curOwnerRev &&
         state.allCamerasMissSceneRev == curSceneRev &&
         state.allCamerasMissUiCount == 0 &&
+        state.allCamerasMissUiSig == 0 &&
+        state.allCamerasMissMainCam == nullptr &&
         curFrame >= state.allCamerasMissFrame &&
         (curFrame - state.allCamerasMissFrame) < 30;
     if (!missValid) {
@@ -577,6 +587,8 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
       state.allCamerasMissOwnerRev = curOwnerRev;
       state.allCamerasMissSceneRev = curSceneRev;
       state.allCamerasMissUiCount = 0;
+      state.allCamerasMissUiSig = 0;
+      state.allCamerasMissMainCam = nullptr;
     }
     return nullptr;
   }
@@ -591,17 +603,20 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
         if (w > 0 && h > 0) { pw = w; ph = h; }
       }
     } catch (...) {}
+    auto ptInView = [&](const std::array<float, 3>& pt) noexcept -> bool {
+      std::array<float, 3> sp{};
+      return RuntimeStageGizmo::TryWorldToScreen(cam, pt, sp) &&
+             sp[2] > 0.05f && sp[2] < 30.f &&
+             sp[0] >= -float(pw) * 0.25f && sp[0] <= float(pw) * 1.25f &&
+             sp[1] >= -float(ph) * 0.25f && sp[1] <= float(ph) * 1.25f;
+    };
     for (void* root : uiRoots) {
       if (!Alive(root) || !UnityApi::ActiveInHierarchy(root)) continue;
       void* tr = GetGoTransform(root);
       Vec3 wp{};
       if (!ReadWorldPos(tr, wp)) continue;
-      // Probe torso height (+1.0m) in case root is at feet near bottom edge of preview frustum.
-      std::array<float, 3> sp{};
-      if (RuntimeStageGizmo::TryWorldToScreen(cam, {wp[0], wp[1] + 1.0f, wp[2]}, sp) &&
-          sp[2] > 0.05f && sp[2] < 30.f &&
-          sp[0] >= -float(pw) * 0.25f && sp[0] <= float(pw) * 1.25f &&
-          sp[1] >= -float(ph) * 0.25f && sp[1] <= float(ph) * 1.25f) {
+      // Probe torso height (+1.0m) for characters AND root origin for close-up weapons/items/small UI previews.
+      if (ptInView({wp[0], wp[1] + 1.0f, wp[2]}) || ptInView({wp[0], wp[1], wp[2]})) {
         return true;
       }
     }
@@ -627,9 +642,12 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
     const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
     const size_t curUiCount = FullResourceReload::liveUIModels.size();
     const bool missValid =
+        allowMissCache &&
         state.allCamerasMissOwnerRev == curOwnerRev &&
         state.allCamerasMissSceneRev == curSceneRev &&
         state.allCamerasMissUiCount == curUiCount &&
+        state.allCamerasMissUiSig == uiSig &&
+        state.allCamerasMissMainCam == mainCam &&
         curFrame >= state.allCamerasMissFrame &&
         (curFrame - state.allCamerasMissFrame) < 30;
     if (!missValid) {
@@ -649,6 +667,8 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
       state.allCamerasMissOwnerRev = curOwnerRev;
       state.allCamerasMissSceneRev = curSceneRev;
       state.allCamerasMissUiCount = curUiCount;
+      state.allCamerasMissUiSig = uiSig;
+      state.allCamerasMissMainCam = mainCam;
     }
   }
   // No enabled camera actually frames the pooled UI model: we are in Open World, NOT UI Preview!
@@ -891,7 +911,8 @@ inline void SyncRootsIfNeeded() noexcept {
       existing.syncStamp = stamp;
       if (isUI) existing.isUI = true;
       if (!isNpcSource) existing.isNpc = false;
-      if (existing.character.empty() && !lowerChar.empty()) {
+      if (!lowerChar.empty() &&
+          (existing.character.empty() || !SameCharacterCode(existing.character, lowerChar))) {
         existing.character = lowerChar;
         existing.bonesResolved = false;
         existing.potentialDirty = true;
@@ -1026,6 +1047,7 @@ inline void SyncRootsIfNeeded() noexcept {
       }
     }
     if (!rc.hasAnyPotentialHandle) continue;
+    if (boundChanged && rc.boundHandles.empty()) rc.bonesResolved = false;
     if (rc.isUI) state.activeUiRoots.push_back(&rc);
     else state.activeWorldRoots.push_back(&rc);
   }
@@ -1188,7 +1210,8 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       state.hoveredHandleId.clear();
       state.hoveredPackageId.clear();
     }
-    if (hadCapture) {
+    {
+      (void)hadCapture;
       HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
       RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
     }
@@ -1199,6 +1222,10 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     if (sceneChanged) {
       for (auto& [k, s] : state.states) s.Reset();
       state.cachedUiCamera = {};
+      state.allCamerasMissFrame = -1000;
+      state.allCamerasMissUiSig = 0;
+      state.allCamerasMissMainCam = nullptr;
+      state.prevSoftwareCursor = false;
       state.rootCache.clear();
       state.activeWorldRoots.clear();
       state.activeUiRoots.clear();
@@ -1300,9 +1327,10 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             win32CursorVisible, unityLockState, unityCursorVisible,
             gotCursor, cursorInClientRect, windowHitGame,
             panelForegroundOrCaptured, inUiPreviewForCursor,
-            cur.x, cur.y, cur.dx, cur.dy, cw, ch);
+            cur.x, cur.y, cur.dx, cur.dy, cw, ch, state.prevSoftwareCursor);
         cursorLocked = cursorClass.cursorLocked;
         cur.cursorVisible = cursorClass.cursorVisible;
+        state.prevSoftwareCursor = !cursorLocked && !win32CursorVisible && cur.cursorVisible;
         overViewport = cursorClass.overViewport;
         crosshairActive = cursorClass.crosshairActive;
         useCenterRay = cursorClass.useCenterRay;
@@ -1314,6 +1342,8 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
         }
       }
     }
+  } else {
+    state.prevSoftwareCursor = false;
   }
   cur.overViewport = overViewport;
 
@@ -1380,6 +1410,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     for (size_t hi = 0; hi < state.handles.size(); ++hi) {
       const auto& def = *state.handles[hi].def;
       if (!def.AllowsCursorState(cur.cursorVisible)) continue;
+      if (!fastInUi && !cur.cursorVisible && !def.AllowsOpenWorldCrosshairTrigger()) continue;
       if (inLiveStory) {
         if ((def.allowScenes & EiemPointerInteract::kSceneStory) == 0u) continue;
       } else if (!fastInUi) {
@@ -1593,6 +1624,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       const bool stillValid = def && hEntry && hEntry->def == def && Alive(rootGo) && Alive(boneATr) &&
                               UnityApi::ActiveInHierarchy(rootGo) &&
                               def->AllowsScene(hasActiveUiModel, inLiveStory) &&
+                              (hasActiveUiModel || cur.cursorVisible || def->AllowsOpenWorldCrosshairTrigger()) &&
                               IsVkDown(def->triggerVk) &&
                               CheckHandleEnabled(*hEntry, cur, hasActiveUiModel, inLiveStory);
       if (!stillValid) {
@@ -1643,7 +1675,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             anyInteractChanged = true;
           }
         }
-        if (def->capture != CaptureMode::None) {
+        if (def->AllowsGameInputCapture(hasActiveUiModel, inLiveStory)) {
           addCaptureBit(def->triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
           draggingCaptureAny = true;
         }
@@ -1701,6 +1733,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           const auto& h = state.handles[hi];
           const auto& def = *h.def;
           if (!def.AllowsScene(hasActiveUiModel, inLiveStory)) continue;
+          if (!hasActiveUiModel && !cur.cursorVisible && !def.AllowsOpenWorldCrosshairTrigger()) continue;
           const bool allowAltReveal = !hasActiveUiModel || def.IsMouseTrigger();
           if (!def.MatchesModifiers(curMods, cur.cursorVisible, allowAltReveal)) continue;
           if (isBlockedByOverUi(def)) continue;
@@ -1773,7 +1806,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
               const auto& bh = root.boundHandles[bi];
               if (bh.handleIdx >= state.eligibleFlagScratch.size() || !state.eligibleFlagScratch[bh.handleIdx]) continue;
               void* boneATr = bh.boneATr.Get();
-              if (!Alive(boneATr)) {
+              if (!Alive(boneATr) || (bh.boneBTr.handle != 0 && !Alive(bh.boneBTr.Get()))) {
                 needRescanRoot = true;
                 continue;
               }
@@ -1832,8 +1865,9 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
         }
       }
 
+      const bool allowUiCapture = hasActiveUiModel && !inLiveStory;
       for (size_t vi = 0; vi < bestPerVkCount; ++vi) {
-        if (bestPerVkInline[vi].capture != CaptureMode::None) {
+        if (allowUiCapture && bestPerVkInline[vi].capture != CaptureMode::None) {
           addCaptureBit(bestPerVkInline[vi].vk, wantCaptureMask, wantVkBits, anyWantVk);
         }
       }
@@ -1933,7 +1967,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
                 int(cur.cursorVisible), int(useVirt), int(hasActiveUiModel));
           }
           EmitEvent(outEvents, h.packageId, def.id, def.name, def.global, InteractEventKind::Press, st);
-          if (def.capture != CaptureMode::None) {
+          if (def.AllowsGameInputCapture(hasActiveUiModel, inLiveStory)) {
             addCaptureBit(def.triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
             draggingCaptureAny = true;
           }
@@ -1947,7 +1981,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
 
   // ---- 4. 2nd-Order 3D Spring-Damper & Stroke Decay (runs even during release/hardBlocked!) ----
   bool anyNonSettled = false;
-  void* foundActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
+  void* foundSettlingRoot = nullptr;
   for (auto& [name, st] : state.states) {
     const HandleEntry* hEntry = nullptr;
     if (auto akIt = state.activeHandleKeys.find(name); akIt != state.activeHandleKeys.end()) {
@@ -1987,11 +2021,13 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       state.activeHandleKeys.erase(name);
     } else {
       anyNonSettled = true;
-      if (!foundActiveRoot && st.activeRoot) foundActiveRoot = st.activeRoot;
+      if (!foundSettlingRoot && st.activeRoot) foundSettlingRoot = st.activeRoot;
     }
     anyInteractChanged = true;
   }
-  if (!foundActiveRoot) foundActiveRoot = state.hoveredRootKey;
+  void* foundActiveRoot = state.grab.active
+                              ? state.grab.rootKey
+                              : (state.hoveredRootKey ? state.hoveredRootKey : foundSettlingRoot);
   state.anyInteractActive = state.grab.active || !state.hoveredHandleName.empty() || anyNonSettled;
   state.activeInteractRoot = foundActiveRoot;
 
@@ -2060,10 +2096,14 @@ void OwnerReleasing(void* rootGo) noexcept {
       state.hoveredPackageId.clear();
     }
     state.hoveredRootKey = nullptr;
+    if (!state.grab.active) {
+      HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
+      RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
+    }
     changed = true;
   }
   bool anyOtherNonSettled = false;
-  void* nextActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
+  void* nextSettlingRoot = nullptr;
   for (auto& [k, s] : state.states) {
     if (s.activeRoot == rootGo) {
       s.Reset();
@@ -2071,10 +2111,12 @@ void OwnerReleasing(void* rootGo) noexcept {
       changed = true;
     } else if (!s.IsSettled()) {
       anyOtherNonSettled = true;
-      if (!nextActiveRoot && s.activeRoot) nextActiveRoot = s.activeRoot;
+      if (!nextSettlingRoot && s.activeRoot) nextSettlingRoot = s.activeRoot;
     }
   }
-  if (!nextActiveRoot) nextActiveRoot = state.hoveredRootKey;
+  void* nextActiveRoot = state.grab.active
+                             ? state.grab.rootKey
+                             : (state.hoveredRootKey ? state.hoveredRootKey : nextSettlingRoot);
   if (state.activeInteractRoot == rootGo) state.activeInteractRoot = nextActiveRoot;
   state.cachedOwnerRev = ~uint64_t(0);
   if (changed) {
@@ -2094,6 +2136,10 @@ void ClearForHide() noexcept {
   state.hoveredPackageId.clear();
   for (auto& [k, s] : state.states) s.Reset();
   state.cachedUiCamera = {};
+  state.allCamerasMissFrame = -1000;
+  state.allCamerasMissUiSig = 0;
+  state.allCamerasMissMainCam = nullptr;
+  state.prevSoftwareCursor = false;
   state.handles.clear();
   state.watchedVks.clear();
   state.handleByName.clear();
@@ -2223,7 +2269,7 @@ bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept {
   if (!RuntimeStageGizmo::api.worldToScreenPoint) return false;
 
   std::vector<void*> uiRoots;
-  if (!FullResourceReload::liveUIModels.empty() && RuntimeStage::HasActiveUIModel()) {
+  if (!FullResourceReload::liveUIModels.empty() && RuntimeStage::HasAnyActiveUIModel()) {
     for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
       if (void* r = ui.root.Get(); Alive(r) && UnityApi::ActiveInHierarchy(r)) {
         uiRoots.push_back(r);
@@ -2231,7 +2277,7 @@ bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept {
     }
   }
   bool camIsUi = false;
-  void* cam = ResolveActiveCamera(uiRoots, camIsUi);
+  void* cam = ResolveActiveCamera(uiRoots, camIsUi, false);
   if (!Alive(cam)) return false;
 
   int camW = 0, camH = 0;

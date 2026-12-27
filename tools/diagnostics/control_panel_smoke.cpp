@@ -1189,6 +1189,7 @@ void IniRenderRulesChecks(){
   physicsPack.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/physicsPack.id;
   auto model=Make("IniRenderTarget");
   std::string error;
+  model.parts["PartOutfit"].mesh="MeshOutfit";
   model.parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
   const std::string source=R"ini([Mod]
 controls=ini
@@ -1229,22 +1230,29 @@ do=
   globalShortcut.targetIndex.clear();
   globalShortcut.defaults["$speed"]=1;
   globalShortcut.shapeAnimations.emplace(keyedClip.id,keyedClip);
+  auto anchorOnly=Make("AnchorOnlyMod");
+  anchorOnly.parts["PartAnchor"].gameSkeleton="GameSkel";
+  anchorOnly.defaults["$speed"]=1;
+  anchorOnly.shapeAnimations.emplace(keyedClip.id,keyedClip);
   panel.modsHidden=false;panel.open=false;physical=0;
-  Install({model,offscreen,globalShortcut,functions,physicsPack});
+  Install({model,offscreen,globalShortcut,anchorOnly,functions,physicsPack});
   shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
   physical=VK_NUMPAD1;Frame(true,0);
-  Require(variables.at(offscreen.id).at("$switch")==0&&variables.at(globalShortcut.id).at("$switch")==1,
-          "a shared shortcut changed an offscreen outfit or suppressed a standalone shortcut");
+  Require(variables.at(offscreen.id).at("$switch")==0&&
+          variables.at(globalShortcut.id).at("$switch")==1&&
+          variables.at(anchorOnly.id).at("$switch")==1,
+          "a shared shortcut changed an offscreen outfit or suppressed a standalone/anchor-only shortcut");
   shortcutModelRendered=[](const std::string&){return true;};
   Frame(true,0);
   Require(variables.at(offscreen.id).at("$switch")==0,"a model entering view replayed an already-held cycle key");
-  // Animation hotkeys must also obey on-screen visibility for appearance Mods while allowing standalone Mods.
+  // Animation hotkeys must also obey on-screen visibility for appearance Mods while allowing standalone & anchor-only Mods.
   shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
   physical=VK_F8;Frame(true,0);
   Require(animations.at(model.id).clips.at("PoseKey").playing &&
           !animations.at(offscreen.id).clips.at("PoseKey").playing &&
-          animations.at(globalShortcut.id).clips.at("PoseKey").playing,
-          "an animation hotkey fired on an offscreen outfit or blocked a standalone mod");
+          animations.at(globalShortcut.id).clips.at("PoseKey").playing &&
+          animations.at(anchorOnly.id).clips.at("PoseKey").playing,
+          "an animation hotkey fired on an offscreen outfit or blocked a standalone/anchor-only mod");
   shortcutModelRendered=nullptr;
   const auto& transition=partTransitions.at({model.id,"PartOutfit"});
   Require(transition.visible&&transition.profiles->size()==4,"first native key did not use the global dissolve");

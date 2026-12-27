@@ -26,7 +26,7 @@ inline std::string LegacyRuntimeShapeName(const Package& package,const std::stri
 // Dynamic visibility needs the same provenance even for shape-free Meshes.
 inline bool RuntimeVisibility(const EiemExpression& expression) {
   return expression.op==EiemExpression::Variable || (expression.left && RuntimeVisibility(*expression.left)) ||
-      (expression.right && RuntimeVisibility(*expression.right));
+      (expression.right && RuntimeVisibility(*expression.right)) || (expression.third && RuntimeVisibility(*expression.third));
 }
 inline bool RuntimeControlled(const Part& part) { return !part.shapes.empty() || RuntimeVisibility(*part.visible); }
 inline std::string RuntimePartMarker(const Package& package,const std::string& partId,std::string name) {

@@ -1580,7 +1580,15 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
       binding.authorVisible=false;
       return;
     }
+    if(lm.requested&&lm.requested->status==SwitchMaterial::Failed){
+      if(lm.failedStateRev==~uint64_t(0)){
+        lm.failedStateRev=curStateRev;
+        lm.failedControlsRev=RuntimeControls::revision;
+      }
+      if(!lm.failedAt)lm.failedAt=now;
+    }
     const bool slotChanged=std::exchange(lm.slotChanged,false);
+    const bool hadDisplayed=static_cast<bool>(lm.displayed);
     bool materialReady=false;
     if(lm.requested&&lm.requested->status==SwitchMaterial::Ready){
       void* mat=lm.requested->object.Get();
@@ -1603,7 +1611,19 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
           if(current!=mat){
             RendererCompositor::SetSwitchMaterial(renderer,lm.original,lm.requested->object);
           }
+          if(!hadDisplayed&&(RendererCompositor::HasExternalMaterialOverride(renderer)||
+                             RendererCompositor::IsGameReplacingSlot0(renderer))){
+            // Defer initial reveal while a dash/vanish/VFX override holds slot 0 so we never
+            // flash the spawn-time vanilla placeholder material; LazyActive retries next frame.
+            binding.authorVisible=false;
+            return;
+          }
           lm.displayed=lm.requested;
+        }
+        if(!hadDisplayed&&(RendererCompositor::HasExternalMaterialOverride(renderer)||
+                           RendererCompositor::IsGameReplacingSlot0(renderer))){
+          binding.authorVisible=false;
+          return;
         }
         BindLazySource(renderer,binding,spec);
         materialReady=true;
@@ -1890,7 +1910,7 @@ void RegisterModelVisibility(const std::vector<void*>& renderers,bool replace,vo
   std::vector<Bound*> consumers;
   for(auto renderer:renderers) {
     auto found=bound.find(renderer);
-    if(found!=bound.end()&&found->second.tracksNativeEnabled&&(replace||!found->second.modelVisibility))
+    if(found!=bound.end()&&(replace||!found->second.modelVisibility))
       consumers.push_back(&found->second);
   }
   if(consumers.empty())return;
@@ -1966,7 +1986,7 @@ bool ShortcutModelRendered(const std::string& package) {
         if(isModelOnScreen(binding,renderer)){
           visiblePackages.insert(spec->package);
         }
-      }else if(binding.authorSuppressed||(binding.lazyMaterial&&binding.lazyMaterial->waiting)){
+      }else if(binding.authorSuppressed||RendererCompositor::IsSuppressed(renderer)||(binding.lazyMaterial&&binding.lazyMaterial->waiting)){
         // If all parts of a mod are currently hidden/author-suppressed (or waiting on lazy load),
         // allow toggling it back ON only when the character is active AND inside the active screen
         // camera viewport (rejects off-screen squad members and background world models behind UI).
@@ -2421,6 +2441,40 @@ void ApplyOutputs(int frame) {
     }
   };
 
+  // Wake deferred LazyMaterial / MaterialSwitch renderers if Unity C++ (LODGroup or native
+  // prefab activation) enabled them without calling managed Renderer.set_enabled(true).
+  // Hoisted above all ApplyOutputs branches so continuous shape animation never starves LOD wake-up.
+  if (!deferredInactiveRenderers.empty() && (frame & 7) == 0) {
+    static thread_local std::vector<void*> defSnap;
+    defSnap.clear();
+    defSnap.reserve(deferredInactiveRenderers.size());
+    for (void* key : deferredInactiveRenderers) defSnap.push_back(key);
+    for (void* key : defSnap) {
+      auto it = bound.find(key);
+      if (it == bound.end()) { deferredInactiveRenderers.erase(key); continue; }
+      auto& b = it->second;
+      const bool isDefLazy = b.lazyMaterial && b.lazyMaterial->deferredForInactive;
+      const bool isDefSw = b.materialSwitch && b.materialSwitch->deferredForInactive;
+      if (!isDefLazy && !isDefSw) { deferredInactiveRenderers.erase(key); continue; }
+      if (b.renderer.Get() != key || !Alive(key)) { RetireRenderer(key); continue; }
+      if (RendererCompositor::RefreshNativeEnabledFromHardware(key)) {
+        b.nativeEnabled = true;
+        deferredInactiveRenderers.erase(key);
+        if (isDefLazy) {
+          b.lazyMaterial->deferredForInactive = false;
+          b.visibilityRevision = ~uint64_t(0);
+          lazyActiveRenderers.insert(key);
+        }
+        if (isDefSw) {
+          b.materialSwitch->deferredForInactive = false;
+          b.materialSwitch->revision = ~uint64_t(0);
+          b.visibilityRevision = ~uint64_t(0);
+          switchActiveRenderers.insert(key);
+        }
+      }
+    }
+  }
+
   if (needFullScan) {
     bool nextLazy = false, nextSwitch = false;
     lazyActiveRenderers.clear();
@@ -2477,46 +2531,33 @@ void ApplyOutputs(int frame) {
     for (void* key : pkgSnap) {
       processOne(key, true, nextLazy, nextSwitch);
     }
+    if (!shapeControlKeys.empty()) {
+      // Other packages' blendshapes can still be overwritten by Unity's Animator every frame;
+      // refresh any shapeControlKeys not already processed in pkgSnap.
+      static thread_local std::vector<void*> shapeSnap;
+      shapeSnap.clear();
+      shapeSnap.reserve(shapeControlKeys.size());
+      const bool checkDisabledHw = ((frame & 7) == 0);
+      for (void* key : shapeControlKeys) {
+        if (std::binary_search(pkgSnap.begin(), pkgSnap.end(), key)) continue;
+        auto it = bound.find(key);
+        if (it == bound.end()) continue;
+        if (it->second.tracksNativeEnabled && !it->second.nativeEnabled) {
+          if (!checkDisabledHw) continue;
+          if (!Alive(key) || !RendererCompositor::RefreshNativeEnabledFromHardware(key)) continue;
+          it->second.nativeEnabled = true;
+        }
+        shapeSnap.push_back(key);
+      }
+      for (void* key : shapeSnap) processOne(key, false, nextLazy, nextSwitch);
+    }
     anyLazyInFlight = !lazyActiveRenderers.empty() || nextLazy;
     anySwitchInFlight = !switchActiveRenderers.empty() || nextSwitch;
     lastApplyValueRev = curValRev;
   } else {
-    // Steady-state O(deferredInactive + inFlightLazySwitch + shapedRenderers) fast path:
+    // Steady-state O(inFlightLazySwitch + shapedRenderers) fast path:
     // ZERO full scan of bound renderers!
     bool dummyL = false, dummyS = false;
-    // Wake deferred LazyMaterial / MaterialSwitch renderers if Unity C++ (LODGroup or native
-    // prefab activation) enabled them without calling managed Renderer.set_enabled(true).
-    // Managed set_enabled(true) wakes immediately via OnNativeEnabledChanged; poll hardware every 8 frames.
-    if (!deferredInactiveRenderers.empty() && (frame & 7) == 0) {
-      static thread_local std::vector<void*> defSnap;
-      defSnap.clear();
-      defSnap.reserve(deferredInactiveRenderers.size());
-      for (void* key : deferredInactiveRenderers) defSnap.push_back(key);
-      for (void* key : defSnap) {
-        auto it = bound.find(key);
-        if (it == bound.end()) { deferredInactiveRenderers.erase(key); continue; }
-        auto& b = it->second;
-        const bool isDefLazy = b.lazyMaterial && b.lazyMaterial->deferredForInactive;
-        const bool isDefSw = b.materialSwitch && b.materialSwitch->deferredForInactive;
-        if (!isDefLazy && !isDefSw) { deferredInactiveRenderers.erase(key); continue; }
-        if (b.renderer.Get() != key || !Alive(key)) { RetireRenderer(key); continue; }
-        if (RendererCompositor::RefreshNativeEnabledFromHardware(key)) {
-          b.nativeEnabled = true;
-          deferredInactiveRenderers.erase(key);
-          if (isDefLazy) {
-            b.lazyMaterial->deferredForInactive = false;
-            b.visibilityRevision = ~uint64_t(0);
-            lazyActiveRenderers.insert(key);
-          }
-          if (isDefSw) {
-            b.materialSwitch->deferredForInactive = false;
-            b.materialSwitch->revision = ~uint64_t(0);
-            b.visibilityRevision = ~uint64_t(0);
-            switchActiveRenderers.insert(key);
-          }
-        }
-      }
-    }
     if (!lazyActiveRenderers.empty() || !switchActiveRenderers.empty()) {
       static thread_local std::vector<void*> activeSnap;
       activeSnap.clear();

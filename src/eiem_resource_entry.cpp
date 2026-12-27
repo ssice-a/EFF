@@ -1303,6 +1303,7 @@ uint64_t SceneTransitionRevision() noexcept;
 #if !defined(EIEM_SPLIT_TU_BUILD)
 namespace RuntimePerf {
 bool IsSampling() noexcept;
+bool IsAbTestRunning() noexcept;
 void ResetIfActive() noexcept;
 void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
 void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
@@ -2022,13 +2023,14 @@ DWORD StartImpl() {
     bool physical=RuntimeControls::ShortcutDown(shortcut);
     customGuiKeys.Poll(RuntimeControls::panel,gui,shortcut,
       allowHotkeys && !RuntimeControls::panel.editingText,RuntimeControls::ShortcutDown,config.toggleMods);
+    const bool abRunning=RuntimePerf::IsAbTestRunning();
     if(toggleModsKey.Press(config.toggleMods,RuntimeControls::ShortcutDown(config.toggleMods),
-        allowHotkeys && !RuntimeControls::panel.editingText)) {
+        allowHotkeys && !RuntimeControls::panel.editingText && !abRunning)) {
       ++toggleModsRequests;
       SetEvent(queueEvent);
       Log("[ENTRY-MOD-VISIBILITY] transaction=queued");
     }
-    if (reloadKey.Press(shortcut,physical,allowHotkeys)) {
+    if (reloadKey.Press(shortcut,physical,allowHotkeys && !abRunning)) {
       reloadClock.store(NativeBundle::Clock());
       reload.store(true);
       SetEvent(queueEvent);

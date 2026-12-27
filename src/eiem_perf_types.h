@@ -87,6 +87,12 @@ struct DemandLoadEvent {
   uint32_t materials = 0;
 };
 
+enum class AuthorTelemetryStatus : uint8_t {
+  Ok = 0,
+  NotFound = 1,
+  LockBusy = 2,
+};
+
 struct AuthorTelemetry {
   uint32_t declaredTextures = 0;
   uint32_t loadedTextures = 0;
@@ -95,8 +101,11 @@ struct AuthorTelemetry {
   uint32_t textures8K = 0;
   uint32_t nonStreamTextures = 0;
   uint64_t loadedVramBytes = 0;
+  uint64_t uniqueInstalledVramBytes = 0;
+  uint64_t uniqueActiveVramBytes = 0;
   uint64_t loadedMeshVertices = 0;
   uint32_t loadedBlendShapes = 0;
+  uint32_t uniqueMeshFiles = 0;
 };
 
 struct ModPerfRow {
@@ -106,8 +115,10 @@ struct ModPerfRow {
   bool activeInScene = false;
   bool disabledAppearance = false;
   uint32_t boundRenderers = 0;
+  uint32_t visibleRenderers = 0;
   uint32_t lazyRenderers = 0;
   uint32_t partCount = 0;
+  uint32_t uniqueMeshCount = 0;
   uint32_t textureCount = 0;
   uint32_t loadedTextures = 0;
   uint32_t nonStreamTextures = 0;
@@ -591,10 +602,11 @@ inline std::string FormatReportText(const PerfSnapshot& s, const std::string& ef
     for (size_t i = 0; i < limit; ++i) {
       const auto& m = s.mods[i];
       std::snprintf(buf, sizeof(buf),
-          "  #%02zu %-32s | %s | VRAM ~%5.1f MB (max %upx, 8K:%u 4K:%u) | verts %llu | shapes %u | ren %u | rules(cloth:%u pose:%u ren:%u int:%u) | prep %.1fms\n",
+          "  #%02zu %-32s | %s | VRAM ~%5.1f MB (max %upx, 8K:%u 4K:%u) | verts %llu | shapes %u | meshes %u | ren %u (vis %u lazy %u) | rules(cloth:%u pose:%u ren:%u int:%u) | prep %.1fms\n",
           i + 1, m.label.c_str(), m.activeInScene ? "IN-SCENE" : "idle    ",
           double(m.estimatedVramBytes) / (1024.0 * 1024.0), m.maxTextureDim, m.textures8K, m.textures4K,
-          static_cast<unsigned long long>(m.totalMeshVertices), m.totalBlendShapes, m.boundRenderers,
+          static_cast<unsigned long long>(m.totalMeshVertices), m.totalBlendShapes, m.uniqueMeshCount,
+          m.boundRenderers, m.visibleRenderers, m.lazyRenderers,
           m.activeClothRules, m.activeBonePoseRules, m.activeRendererRules, m.activeInteracts, m.recentPrepMs);
       o << buf;
     }
@@ -673,7 +685,10 @@ inline std::string FormatReportJson(const PerfSnapshot& s, const std::string& ef
       << ", \"maxTextureDim\": " << m.maxTextureDim
       << ", \"totalMeshVertices\": " << m.totalMeshVertices
       << ", \"totalBlendShapes\": " << m.totalBlendShapes
+      << ", \"uniqueMeshCount\": " << m.uniqueMeshCount
       << ", \"boundRenderers\": " << m.boundRenderers
+      << ", \"visibleRenderers\": " << m.visibleRenderers
+      << ", \"lazyRenderers\": " << m.lazyRenderers
       << ", \"recentPrepMs\": " << jf(m.recentPrepMs)
       << ", \"recentHeaderMs\": " << jf(m.recentHeaderMs)
       << ", \"recentMaterialMs\": " << jf(m.recentMaterialMs)

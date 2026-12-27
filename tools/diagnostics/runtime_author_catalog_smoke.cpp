@@ -843,6 +843,236 @@ int main(int argc,char** argv){
       Require(Fails([&]{auto ini=Read(gameRoot/"mod.ini");std::string text(ini.begin(),ini.end());text+="filter=2\n";SaveText(gameRoot/"mod.ini",text);A::Catalog invalid(gameRoot);}),"game Texture declaration accepted author sampling edits without DDS");
       std::cout<<"PASS independent Material game Texture binding: logical identity only, no DDS/scaffold/carrier, shared native reference and oversized single-mip fallback\n";
     }
+    // Issue #35 regression: EiemComposedPackage::Compose preserves materialTracks and material.* program bindings
+    // so conditional hidden parts with explicit material tracks are not classified as lazyParts.
+    {
+      auto makeAuthor = [](const std::string& id, bool useProgramBinding) {
+        Package p;
+        p.id = id;
+        p.root = std::filesystem::u8path("mods/" + id);
+        auto res = std::make_shared<Resource>();
+        res->bytes = Bytes{'m', 'a', 't'};
+        p.resources.emplace("materials/matx.effmat", res);
+        p.resources.emplace("materials/lazy.effmat", res);
+        p.resources.emplace("meshes/body.effres", res);
+        Mesh m; m.resource = "meshes/body.effres"; m.vertices = 1234;
+        p.meshes.emplace("MeshBody", m);
+        Material mx; mx.resource = "materials/matx.effmat"; mx.source = {"assets/body.mat", "MatX"};
+        Material ml; ml.resource = "materials/lazy.effmat"; ml.source = {"assets/lazy.mat", "MatLazy"};
+        p.materials.emplace("MaterialX", mx);
+        p.materials.emplace("MaterialLazy", ml);
+        p.defaults["$flag"] = 0.0;
+        p.defaults["$warm"] = 0.0;
+        std::string parseErr;
+        auto hiddenExpr = EiemExpressionParser("$flag == 1", parseErr).Parse();
+        Require(hiddenExpr && parseErr.empty(), "Issue #35 test expression parse failed");
+        Part trackedPart; trackedPart.mesh = "MeshBody"; trackedPart.material = "MaterialX"; trackedPart.visible = hiddenExpr;
+        Part lazyPart; lazyPart.mesh = "MeshBody"; lazyPart.material = "MaterialLazy"; lazyPart.visible = hiddenExpr;
+        p.parts.emplace("PartTracked", trackedPart);
+        p.parts.emplace("PartLazy", lazyPart);
+        Rule rule; rule.targets.emplace(0, Identity{"assets/" + id + "/body.asset", "body"});
+        rule.parts = {"PartTracked", "PartLazy"};
+        p.rules.emplace("RuleBody", rule);
+        if (!useProgramBinding) {
+          MaterialTrack tr;
+          tr.material = "MaterialX";
+          tr.property = "_UseEmission";
+          tr.kind = "FLOAT";
+          tr.component = 0;
+          tr.part = "PartTracked";
+          tr.sampleVariable = "$sample_in";
+          tr.dependencies = {"$dep_a", "$flag"};
+          p.materialTracks.emplace("$warm", tr);
+        } else {
+          auto prog = std::make_shared<EiemControlProgram::Program>();
+          EiemControlProgram::Binding b;
+          b.id = "BindMat";
+          b.target = "material.float._Glow";
+          b.material = "MaterialX";
+          b.part = "PartTracked";
+          b.variable = "$warm";
+          prog->bindings.push_back(b);
+          p.program = prog;
+        }
+        return p;
+      };
+      const auto pkgA = makeAuthor("ModTrackA", false);
+      const auto pkgB = makeAuthor("ModTrackB", true);
+      const auto composed = EiemComposedPackage::Compose({pkgA, pkgB}, true, false);
+      const auto prefA = EiemComposedPackage::Prefix(pkgA.id);
+      const auto prefB = EiemComposedPackage::Prefix(pkgB.id);
+      const std::string warmKeyA = "$" + prefA + "warm";
+      Require(composed.materialTracks.count(warmKeyA) == 1,
+              "Compose dropped MaterialTrack entry (Issue #35)");
+      const auto& trA = composed.materialTracks.at(warmKeyA);
+      const std::string trackedPartA = prefA + "PartTracked";
+      const std::string lazyPartA = prefA + "PartLazy";
+      Require(trA.material == composed.parts.at(trackedPartA).material &&
+              trA.part == trackedPartA &&
+              trA.sampleVariable == "$" + prefA + "sample_in" &&
+              trA.dependencies.count("$" + prefA + "dep_a") == 1 &&
+              trA.dependencies.count("$" + prefA + "flag") == 1,
+              "Compose mis-mapped MaterialTrack material/part/variables");
+      Require(!EiemMaterialSwitch::IsLazyMaterialPart(composed, trackedPartA, composed.parts.at(trackedPartA)),
+              "Tracked conditional hidden part was still classified as lazy");
+      Require(EiemMaterialSwitch::IsLazyMaterialPart(composed, lazyPartA, composed.parts.at(lazyPartA)),
+              "Untracked conditional hidden part lost lazy classification");
+      const std::string trackedPartB = prefB + "PartTracked";
+      const std::string lazyPartB = prefB + "PartLazy";
+      Require(!EiemMaterialSwitch::IsLazyMaterialPart(composed, trackedPartB, composed.parts.at(trackedPartB)),
+              "Program material.* binding did not exempt conditional hidden part in composed package");
+      Require(EiemMaterialSwitch::IsLazyMaterialPart(composed, lazyPartB, composed.parts.at(lazyPartB)),
+              "Untracked conditional hidden part in Mod B lost lazy classification");
+      // Also verify ternary expression third-child rewriting (clamp/lerp/smoothstep),
+      // RuntimeVisibility on ternary third operand, and p.effects preservation in Compose().
+      {
+        Package pkgFx = pkgA;
+        pkgFx.id = "ModTernaryFx";
+        std::string err3;
+        auto clampExpr = EiemExpressionParser("clamp(0.5, 0, $flag) > 0", err3, nullptr, true).Parse();
+        Require(clampExpr && err3.empty(), "Ternary clamp expression parse failed");
+        Require(RuntimeVisibility(*clampExpr),
+                "RuntimeVisibility missed variable in ternary expression third child");
+        pkgFx.parts.at("PartLazy").visible = clampExpr;
+        EffectAttachment eff{};
+        eff.id = "FxAura";
+        eff.part = "PartLazy";
+        eff.variable = "$flag";
+        eff.audioLoop = "AudioAura";
+        eff.autoplay = true;
+        pkgFx.effects.emplace("FxAura", eff);
+        const auto compFx = EiemComposedPackage::Compose({pkgFx, pkgB}, true, false);
+        const auto prefFx = EiemComposedPackage::Prefix(pkgFx.id);
+        const std::string compPart = prefFx + "PartLazy";
+        Require(RuntimeVisibility(*compFx.parts.at(compPart).visible),
+                "Composed ternary visibility expression lost RuntimeVisibility");
+        EiemVariables evOn{{"$" + prefFx + "flag", 1.0}};
+        EiemVariables evOff{{"$" + prefFx + "flag", 0.0}};
+        Require(compFx.parts.at(compPart).visible->Evaluate(evOn) != 0.0 &&
+                compFx.parts.at(compPart).visible->Evaluate(evOff) == 0.0,
+                "Composed ternary visibility expression did not rewrite third-child variable prefix");
+        const std::string compFxKey = prefFx + "FxAura";
+        Require(compFx.effects.count(compFxKey) == 1 &&
+                compFx.effects.at(compFxKey).id == compFxKey &&
+                compFx.effects.at(compFxKey).part == compPart &&
+                compFx.effects.at(compFxKey).variable == "$" + prefFx + "flag" &&
+                compFx.effects.at(compFxKey).audioLoop == "AudioAura",
+                "Compose dropped or mis-prefixed package effects");
+      }
+      std::cout << "PASS Issue #35: Compose preserves materialTracks, material.* bindings, ternary expr third child, and effects\n";
+    }
+    // Issue #36 regression: Catalog::CollectTelemetry retains vertex/shape counts after TrimUnusedAssetCaches(),
+    // ignores unbuilt pre-warm textures (!input), and deduplicates shared texture VRAM across Mods.
+    {
+      A::Catalog cat1(root);
+      A::Catalog cat2(root);
+      // 1) Pre-warm unbuilt DDS texture (input == nullptr) must NOT be counted as loaded VRAM.
+      auto prewarm = cat1.GetTexture("TextureBody");
+      Require(prewarm && !prewarm->input, "DDS pre-warm texture unexpectedly had native input");
+      uint32_t declTex = 0, loadedTex = 0, maxDim = 0, k4 = 0, k8 = 0, nonStream = 0, shapes = 0, uniqueMeshes = 0;
+      uint64_t loadedVram = 0, uniqInstVram = 0, uniqActVram = 0, verts = 0;
+      Require(cat1.CollectTelemetry(declTex, loadedTex, maxDim, k4, k8, nonStream,
+                                    loadedVram, uniqInstVram, uniqActVram, verts, shapes, uniqueMeshes),
+              "CollectTelemetry failed on uncontended catalog");
+      Require(loadedTex == 0 && loadedVram == 0,
+              "Unbuilt pre-warm DDS texture was counted as loaded VRAM (Issue #36)");
+      prewarm.reset();
+      cat1.TrimUnusedAssetCaches();
+
+      // 2) Vertex & shape counts for non-shape-controlled plain meshes survive TrimUnusedAssetCaches().
+      {
+        auto plainRoot = root / "telemetry-plain";
+        D::MeshAsset plainMesh = mesh;
+        plainMesh.part = "PartPlain";
+        plainMesh.file = "meshes/plain.effres";
+        plainMesh.vertices = 4567;
+        plainMesh.indices = 9000;
+        plainMesh.shapes = {"Blink"};
+        Bytes plainNative{1, 2, 3};
+        Bytes plainAuthor{'E', 'F', 'F', 'M', 'E', 'S', 'H', 0, 6, 0, 0, 0};
+        plainMesh.nativeBytes = plainNative.size();
+        plainMesh.authorBytes = plainAuthor.size();
+        auto plainAuthHash = Sha(plainAuthor.data(), plainAuthor.size());
+        plainMesh.authorHash = Hex(plainAuthHash.data(), plainAuthHash.size());
+        plainNative.insert(plainNative.end(), plainAuthor.begin(), plainAuthor.end());
+        Save(plainRoot / plainMesh.file, F::Encode(1, M::EncodeMesh(plainMesh), plainNative));
+        Save(plainRoot / "materials/body.author", F::Encode(2, M::EncodeMaterial(material), authorMaterial));
+        Save(plainRoot / "artist/albedo-final.dds", dds);
+        SaveText(plainRoot / "mod.ini",
+                 "[Mod]\nformat=3\nid=PlainTelemetry\ncontrols=ini\n"
+                 "[MeshPlain]\npath=meshes/plain.effres\n"
+                 "[MaterialBody]\npath=materials/body.author\nsource.path=assets/edited/body.mat\nsource.asset=EditedMaterial\n"
+                 "[PartPlain]\nmesh=MeshPlain\nmaterial=MaterialBody\nvisible=1\n"
+                 "[ReplacePlain]\ntarget.path=assets/base/plain.mesh\ntarget.asset=Plain\nparts=PartPlain\n");
+        A::Catalog plainCat(plainRoot);
+        uint32_t pDecl = 0, pLoad = 0, pMax = 0, p4k = 0, p8k = 0, pNs = 0, pShapes = 0, pUniq = 0;
+        uint64_t pVram = 0, pUi = 0, pUa = 0, pVerts = 0;
+        Require(plainCat.CollectTelemetry(pDecl, pLoad, pMax, p4k, p8k, pNs, pVram, pUi, pUa, pVerts, pShapes, pUniq),
+                "Plain catalog CollectTelemetry failed");
+        Require(pVerts == 0 && pUniq == 1, "Unopened plain mesh should start at 0 verts with 1 unique mesh file");
+        auto bones = plainCat.BonePalette("PartPlain");
+        Require(bones.empty(), "Plain mesh BonePalette unexpected bones");
+        plainCat.TrimUnusedAssetCaches();
+        Require(plainCat.OpenMeshes() == 0, "TrimUnusedAssetCaches did not release mesh cache");
+        Require(plainCat.CollectTelemetry(pDecl, pLoad, pMax, p4k, p8k, pNs, pVram, pUi, pUa, pVerts, pShapes, pUniq),
+                "Plain catalog CollectTelemetry failed after trim");
+        Require(pVerts == 4567 && pShapes == 1 && pUniq == 1,
+                "CollectTelemetry zeroed vertex/shape count after TrimUnusedAssetCaches (Issue #36)");
+      }
+
+      // 3) Cross-Mod shared texture VRAM deduplication by contentHash.
+      auto buildSharedTex = [&](const A::Texture& tex) -> std::shared_ptr<const A::Texture> {
+        auto built = std::make_shared<A::Texture>(tex);
+        built->cab = "CAB-shared-vram-test";
+        built->id = 42;
+        built->contentHash = "shared_content_hash_abcdef";
+        auto size = tex.dds ? tex.dds->Size() : size_t(16);
+        built->input = std::make_shared<const EiemInputSpanView::View>(
+            std::vector<EiemInputSpanView::Span>{{0, 0, size, {}}}, std::vector<size_t>{size},
+            [](size_t, size_t, unsigned char*, size_t) {});
+        return built;
+      };
+      auto t1 = cat1.GetTexture("TextureBody", buildSharedTex);
+      auto t2 = cat2.GetTexture("TextureBody", buildSharedTex);
+      Require(t1 && t1->input && t2 && t2->input, "Shared texture fixtures failed to build");
+      std::unordered_set<std::string> seenInst, seenAct;
+      uint64_t lv1 = 0, ui1 = 0, ua1 = 0, lv2 = 0, ui2 = 0, ua2 = 0;
+      // Mod 1 idle (not active in scene), Mod 2 active in scene:
+      // Installed total must count shared texture ONCE (on Mod 1); Active total must STILL count it on Mod 2!
+      Require(cat1.CollectTelemetry(declTex, loadedTex, maxDim, k4, k8, nonStream,
+                                    lv1, ui1, ua1, verts, shapes, uniqueMeshes, &seenInst, nullptr),
+              "CollectTelemetry failed on cat1");
+      Require(cat2.CollectTelemetry(declTex, loadedTex, maxDim, k4, k8, nonStream,
+                                    lv2, ui2, ua2, verts, shapes, uniqueMeshes, &seenInst, &seenAct),
+              "CollectTelemetry failed on cat2");
+      Require(lv1 > 0 && lv2 == lv1 && ui1 == lv1 && ui2 == 0 && ua1 == 0 && ua2 == lv2,
+              "Cross-Mod texture VRAM deduplication mismatch (Issue #36)");
+      // 4) Distinct native CAB/PathID textures sharing identical contentHash (e.g. different sRGB/sampler)
+      //    must NOT be over-deduplicated in VRAM totals.
+      {
+        A::Catalog cat3(root);
+        auto buildDistinctCabTex = [&](const A::Texture& tex) -> std::shared_ptr<const A::Texture> {
+          auto built = std::make_shared<A::Texture>(tex);
+          built->cab = "CAB-distinct-sampler-build";
+          built->id = 99;
+          built->contentHash = "shared_content_hash_abcdef";
+          auto size = tex.dds ? tex.dds->Size() : size_t(16);
+          built->input = std::make_shared<const EiemInputSpanView::View>(
+              std::vector<EiemInputSpanView::Span>{{0, 0, size, {}}}, std::vector<size_t>{size},
+              [](size_t, size_t, unsigned char*, size_t) {});
+          return built;
+        };
+        auto t3 = cat3.GetTexture("TextureBody", buildDistinctCabTex);
+        Require(t3 && t3->input, "Distinct CAB texture fixture failed to build");
+        uint64_t lv3 = 0, ui3 = 0, ua3 = 0;
+        Require(cat3.CollectTelemetry(declTex, loadedTex, maxDim, k4, k8, nonStream,
+                                      lv3, ui3, ua3, verts, shapes, uniqueMeshes, &seenInst, &seenAct),
+                "CollectTelemetry failed on cat3");
+        Require(lv3 == lv1 && ui3 == lv3 && ua3 == lv3,
+                "Distinct CAB/PathID texture with matching contentHash was over-deduplicated");
+      }
+      std::cout << "PASS Issue #36: persistent mesh vertex telemetry across Trim, unbuilt texture filter, and CAB-first cross-Mod VRAM dedup\n";
+    }
     std::filesystem::remove_all(root);
     std::cout<<"PASS format 3 Catalog defers missing unhit Mesh/Material/Texture/Physics files and reads mod.ini without assets.bin\n";
     return 0;

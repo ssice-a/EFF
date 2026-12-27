@@ -708,9 +708,12 @@ class Window {
       D3D11_MAPPED_SUBRESOURCE mapped{};
       const HRESULT mapHr=MapStagingRead(hudReadback.Get(),mapped);
       if(FAILED(mapHr)){
+        if(gui)ImGui::SetCurrentContext(gui);
         if(FAILED(device->GetDeviceRemovedReason()))
           throw std::runtime_error("stage=hud-readback-device-removed");
-        return;
+        if(mapHr==DXGI_ERROR_WAS_STILL_DRAWING)
+          throw std::runtime_error("stage=hud-readback-timeout");
+        throw std::runtime_error("stage=hud-readback-map");
       }
       if(mapped.pData&&mapped.RowPitch>=kHudWidth*4){
         // ImGui_ImplDX11 outputs already-premultiplied BGRA on a (0,0,0,0) cleared RT;

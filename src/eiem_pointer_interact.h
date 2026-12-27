@@ -346,6 +346,24 @@ struct InteractDef {
     return cursorVisible;
   }
 
+  // Open-world locked crosshair mode (no visible pointer) must never silently hijack
+  // unmodified primary attack/dodge mouse buttons (LMB/RMB) when the character crosses
+  // screen center (e.g. during jumps or combat). Side buttons, keyboard triggers, and
+  // modifier chords remain eligible; unmodified LMB/RMB still works with a visible cursor
+  // (UI Preview or Alt-revealed cursor in open world).
+  bool AllowsOpenWorldCrosshairTrigger() const noexcept {
+    const bool unmodifiedPrimaryMouse =
+        (triggerVk == kVkLButton || triggerVk == kVkRButton) && modifiers == 0u;
+    return !unmodifiedPrimaryMouse;
+  }
+
+  // Only UI Preview (Character Overview) is permitted to intercept/swallow game window
+  // mouse/keyboard messages (so dragging a UI model handle does not spin the preview).
+  // Open world and story scenes MUST NEVER swallow game inputs.
+  bool AllowsGameInputCapture(bool inUi, bool inStory) const noexcept {
+    return inUi && !inStory && capture != CaptureMode::None;
+  }
+
   bool AllowsScene(bool inUi, bool inStory) const noexcept {
     if (inStory) return (allowScenes & kSceneStory) != 0u;
     if (inUi) return (allowScenes & kSceneUi) != 0u;
@@ -686,7 +704,8 @@ inline PointerCursorClassification ClassifyPointerCursor(
     double dx,
     double dy,
     int cw,
-    int ch) noexcept {
+    int ch,
+    bool prevSoftwareCursor = false) noexcept {
   PointerCursorClassification out{};
   if (cw <= 0 || ch <= 0) return out;
   out.cursorLocked = (unityLockState >= 0) ? (unityLockState == 1) : !win32CursorVisible;
@@ -704,7 +723,8 @@ inline PointerCursorClassification ClassifyPointerCursor(
   const bool pointerMoved = std::abs(dx) > 0.5 || std::abs(dy) > 0.5;
   const bool softwareCursor =
       !win32CursorVisible &&
-      (unityCursorVisible == 1 || pointerOffCenter || pointerMoved || inUiPreview);
+      (unityCursorVisible == 1 || pointerOffCenter || pointerMoved || inUiPreview ||
+       (prevSoftwareCursor && cursorInClientRect));
   out.cursorVisible = win32CursorVisible || softwareCursor;
   out.overViewport = windowHitGame;
   out.crosshairActive = !out.cursorVisible && windowHitGame;

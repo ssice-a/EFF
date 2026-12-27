@@ -1739,10 +1739,11 @@ inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switch
     rec.native.gameReplacingSlot0 = false;
   } else if (deadMaterialSlot ||
       isReplacingCur ||
-      MatchesMaterialFamily(curUnwrapped, originalMat.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
-      MatchesMaterialFamily(curUnwrapped, rec.native.slot0Material.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
-      (prevSwitch && MatchesMaterialFamily(curUnwrapped, prevSwitch, prevSwitchShader.Get(), prevSwitchBase)) ||
-      (switchTargetAlive && MatchesMaterialFamily(curUnwrapped, switchMat.Get(), rec.layer0.switchShader.Get(), rec.layer0.switchBaseName))) {
+      (!IsGameReplacingMaterial(r, curUnwrapped) &&
+       (MatchesMaterialFamily(curUnwrapped, originalMat.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
+        MatchesMaterialFamily(curUnwrapped, rec.native.slot0Material.Get(), rec.native.slot0Shader.Get(), rec.native.slot0BaseName) ||
+        (prevSwitch && MatchesMaterialFamily(curUnwrapped, prevSwitch, prevSwitchShader.Get(), prevSwitchBase)) ||
+        (switchTargetAlive && MatchesMaterialFamily(curUnwrapped, switchMat.Get(), rec.layer0.switchShader.Get(), rec.layer0.switchBaseName))))) {
     rec.native.externalMaterialOverride = false;
     rec.native.gameReplacingSlot0 = isReplacingCur;
   } else {
@@ -1757,6 +1758,11 @@ inline void SetSwitchMaterial(void* r, const Ref& originalMat, const Ref& switch
 inline bool HasExternalMaterialOverride(void* r) noexcept {
   auto* rec = FindRecord(r);
   return rec && rec->native.externalMaterialOverride;
+}
+
+inline bool IsSuppressed(void* r) noexcept {
+  auto* rec = FindRecord(r);
+  return rec && rec->hw.suppressed;
 }
 
 inline void* CurrentLayer2BaseMaterial(void* r) noexcept {
@@ -2061,7 +2067,8 @@ inline void SetMaterialAnimLayer(void* r, const MaterialAnimLayer& layer) {
   const bool wasActive = rec.layer2.active;
   const bool pureBlockAnim = wasActive && !hadDissolve && !nowDissolve && !rec.hw.layer2PropSetShrank &&
                              !rec.hw.usingPooledClone && !rec.hw.clonedMaterial.Get() && !rec.layer1.HasCloneNeed() &&
-                             !rec.native.gameReplacingSlot0;
+                             !rec.native.gameReplacingSlot0 &&
+                             layer.animFloats.empty() && layer.animVecs.empty();
   Ref prevAdoptedMat = rec.layer2.expectedSourceMaterial;
   Ref prevAdoptedShader = rec.layer2.expectedSourceShader;
   std::string prevAdoptedBase = rec.layer2.expectedSourceBaseName;
@@ -2140,7 +2147,7 @@ inline void* UnwrappedBaseMaterial(void* r, void* current = nullptr) noexcept {
     if (void* base = rec->hw.baseMaterial.Get(); UnityApi::Alive(base)) return base;
     if (void* nat = rec->native.slot0Material.Get(); UnityApi::Alive(nat)) return nat;
   }
-  if (!UnityApi::Alive(cur)) {
+  if (cur != nullptr && !UnityApi::Alive(cur)) {
     if (void* base = rec->hw.baseMaterial.Get(); UnityApi::Alive(base)) return base;
     if (void* nat = rec->native.slot0Material.Get(); UnityApi::Alive(nat)) return nat;
   }

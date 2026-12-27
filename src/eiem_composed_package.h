@@ -69,7 +69,7 @@ inline std::shared_ptr<EiemExpression> Expression(const std::shared_ptr<EiemExpr
     auto slot=pending.back();pending.pop_back();if(!slot.first)continue;
     auto next=EiemExpression::Make();next->op=slot.first->op;next->number=slot.first->number;next->variable=slot.first->variable;
     if(next->op==EiemExpression::Variable)next->variable="$"+prefix+next->variable.substr(1);
-    *slot.second=next;pending.push_back({slot.first->right.get(),&next->right});pending.push_back({slot.first->left.get(),&next->left});
+    *slot.second=next;pending.push_back({slot.first->third.get(),&next->third});pending.push_back({slot.first->right.get(),&next->right});pending.push_back({slot.first->left.get(),&next->left});
   }
   return result;
 }
@@ -94,6 +94,7 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
   std::string identity="EFF_COMPOSED_AUTHOR_1\n";
   std::map<std::string,std::string> textureAliases;
   std::map<std::pair<Identity,std::string>,std::string> materialCopies;
+  std::shared_ptr<EiemControlProgram::Program> composedProgram;
   for(const auto& instance:ordered) {
     const auto& p=*instance.package;const auto& modId=instance.id;const auto prefix=Prefix(modId);
     identity+=modId+":"+p.root.filename().u8string()+":"+PackageDigest(p)+"\n";
@@ -117,12 +118,50 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
       materials[m.first]=alias.first->second;
       if(alias.second) result.materials.emplace(candidate,std::move(copy));
     }
+    auto prefixVar=[&](const std::string& name){
+      return (!name.empty()&&name.front()=='$')?("$"+prefix+name.substr(1)):(prefix+name);
+    };
+    for(const auto& row:p.materialTracks) {
+      auto copy=row.second;
+      if(auto mapped=materials.find(copy.material);mapped!=materials.end()) copy.material=mapped->second;
+      if(!copy.part.empty()) copy.part=prefix+copy.part;
+      if(!copy.sampleVariable.empty()) copy.sampleVariable=prefixVar(copy.sampleVariable);
+      if(!copy.dependencies.empty()) {
+        std::set<std::string> deps;
+        for(const auto& dep:copy.dependencies) deps.insert(prefixVar(dep));
+        copy.dependencies=std::move(deps);
+      }
+      Require(result.materialTracks.emplace(prefixVar(row.first),std::move(copy)).second,
+              "composed material track collision");
+    }
+    if(p.program&&!p.program->bindings.empty()) {
+      for(const auto& binding:p.program->bindings) {
+        if(binding.target.rfind("material.",0)!=0) continue;
+        if(!composedProgram) composedProgram=std::make_shared<EiemControlProgram::Program>();
+        auto copy=binding;
+        if(!copy.id.empty()) copy.id=prefix+copy.id;
+        if(!copy.part.empty()) copy.part=prefix+copy.part;
+        if(!copy.material.empty()) {
+          if(auto mapped=materials.find(copy.material);mapped!=materials.end()) copy.material=mapped->second;
+        }
+        if(!copy.variable.empty()) copy.variable=prefixVar(copy.variable);
+        composedProgram->bindings.push_back(std::move(copy));
+      }
+    }
     for(const auto& part:p.parts) {
       auto copy=part.second;if(!copy.mesh.empty())copy.mesh=prefix+copy.mesh;
       if(!copy.material.empty())copy.material=materials.at(copy.material);
       copy.visible=Expression(copy.visible,prefix);
       for(auto& shape:copy.shapes) shape.second="$"+prefix+shape.second.substr(1);
       result.parts.emplace(prefix+part.first,std::move(copy));result.partOwners.emplace(prefix+part.first,std::make_pair(modId,part.first));
+    }
+    for(const auto& row:p.effects) {
+      auto copy=row.second;
+      copy.id=prefix+copy.id;
+      if(!copy.part.empty()) copy.part=prefix+copy.part;
+      if(!copy.variable.empty()) copy.variable=prefixVar(copy.variable);
+      Require(result.effects.emplace(prefix+row.first,std::move(copy)).second,
+              "composed effect attachment collision");
     }
     for(const auto& rule:p.rules) {
       auto copy=rule.second;for(auto& part:copy.parts) part=prefix+part;
@@ -162,6 +201,7 @@ inline Package Compose(const std::vector<Package>& authors,bool forceSet=false,b
     combined.targets.emplace(0,Identity{key.first,key.second});Require(result.rules.emplace(ruleId,std::move(combined)).second,"composed overlapping target rule id collision");
     result.targetIndex.emplace(Identity{key.first,key.second},std::move(ruleId));
   }
+  if(composedProgram) result.program=std::move(composedProgram);
   result.iniHash=Sha(reinterpret_cast<const unsigned char*>(identity.data()),identity.size());return result;
 }
 inline std::vector<Package> LoadSet(const std::filesystem::path& directory,bool allowModJunctions=false) {

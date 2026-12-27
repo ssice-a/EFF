@@ -237,6 +237,10 @@ bool IsSampling() noexcept {
   return ActiveLevel() != SampleLevel::Off;
 }
 
+bool IsAbTestRunning() noexcept {
+  return State().abRunning.load(std::memory_order_acquire);
+}
+
 void ResetIfActive() noexcept {
   auto& st = State();
   if (!st.frameActive && st.prevFrameQpc == 0) return;
@@ -328,6 +332,7 @@ void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, doubl
 // EnumAdapters1 / QueryVideoMemoryInfo and overlay DXGI hooks never run on the Unity
 // main thread or ImGui UI thread. Zero idle cost when perf sampling is Off.
 void PollSystemMemoryOffMainThread(bool force) noexcept {
+  if (RuntimeControls::panel.stopping.load(std::memory_order_acquire)) return;
   auto& st = State();
   const bool forced = force || st.forceMemPoll.exchange(false, std::memory_order_acq_rel);
   if (!forced && !IsSampling()) return;
@@ -411,6 +416,8 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
   st.lastLedgerTick = nowTick;
 
   CollectLeakCounters(st);
+  const uint64_t prevInstalledVram = st.totalInstalledModVramBytes;
+  const uint64_t prevActiveVram = st.totalActiveModVramBytes;
   std::unordered_map<std::string, ModPerfRow> prevById;
   prevById.reserve(st.cachedMods.size());
   for (auto& oldRow : st.cachedMods) prevById.emplace(oldRow.id, std::move(oldRow));
@@ -421,8 +428,8 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
   const auto graph = RuntimeControls::controlGraph;
   if (!graph || graph->empty()) return;
 
-  // Count live bound & lazy renderers per package from RuntimeShapes::bound
-  struct BoundStat { uint32_t total = 0; uint32_t lazy = 0; };
+  // Count live bound, actively visible, & lazy renderers per package from RuntimeShapes::bound
+  struct BoundStat { uint32_t total = 0; uint32_t visible = 0; uint32_t lazy = 0; };
   std::unordered_map<std::string, BoundStat> byPkg;
   byPkg.reserve(graph->size());
   for (const auto& [rPtr, b] : RuntimeShapes::bound) {
@@ -434,6 +441,11 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
     auto& s = byPkg[sp->package];
     ++s.total;
     if (b.lazyMaterial) ++s.lazy;
+    const bool lazyUnloaded = b.lazyMaterial && !b.lazyMaterial->displayed;
+    if (!b.authorSuppressed && b.authorVisible && b.nativeEnabled && !lazyUnloaded &&
+        (!b.animationCompanion || b.animationVisible)) {
+      ++s.visible;
+    }
   }
 
   // Snapshot recent demand load events (last 60s) for per-Mod prep time attribution
@@ -454,6 +466,9 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
     if (!sess.package.empty()) activeStagePkgs.insert(sess.package);
   }
 
+  std::unordered_set<std::string> seenInstalledTexKeys;
+  std::unordered_set<std::string> seenActiveTexKeys;
+  bool anyCatalogLockBusy = false;
   st.cachedMods.reserve(graph->size());
   for (const auto& pkg : *graph) {
     ModPerfRow row{};
@@ -464,6 +479,7 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
 
     if (auto it = byPkg.find(pkg.id); it != byPkg.end()) {
       row.boundRenderers = it->second.total;
+      row.visibleRenderers = it->second.visible;
       row.lazyRenderers = it->second.lazy;
     }
 
@@ -477,8 +493,28 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
       }
     }
 
+    // Active logic / physics / interaction rules
+    if (pkg.program) {
+      row.activeClothRules = uint32_t(pkg.program->globalCloths.size());
+      row.activeBonePoseRules = uint32_t(pkg.program->globalBonePoses.size());
+      row.activeRendererRules = uint32_t(pkg.program->rendererRules.size());
+      row.activeFaceRules = uint32_t(pkg.program->faceRules.size());
+      row.activeInteracts = uint32_t(pkg.program->interacts.size());
+      row.activeSprings = uint32_t(pkg.program->springs.size());
+    }
+
+    // Active-in-scene strictly reflects live bound renderers, active stage sessions,
+    // or standalone logic Mods — never residual cached textures from retired characters.
+    row.activeInScene = (row.boundRenderers > 0) ||
+                        (activeStagePkgs.count(pkg.id) != 0) ||
+                        (!row.disabledAppearance && (row.activeClothRules > 0 || row.activeRendererRules > 0 ||
+                         row.activeInteracts > 0 || row.activeBonePoseRules > 0 ||
+                         row.activeFaceRules > 0 || row.activeSprings > 0) && pkg.parts.empty());
+
     // Exact GPU VRAM & texture tier estimate from in-memory headers (zero disk I/O!).
     // Format 3 Mods store loaded post-cap textures & meshes inside Catalog (pkg.textures is empty).
+    uint64_t uniqueInstalledVram = 0;
+    uint64_t uniqueActiveVram = 0;
     if (!pkg.textures.empty()) {
       for (const auto& [texId, tex] : pkg.textures) {
         (void)texId;
@@ -497,15 +533,23 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
           }
         }
       }
+      uniqueInstalledVram = row.estimatedVramBytes;
+      if (row.activeInScene) uniqueActiveVram = row.estimatedVramBytes;
+      std::set<std::string> uniqueMeshRes;
       for (const auto& [meshId, mesh] : pkg.meshes) {
         (void)meshId;
+        if (!mesh.resource.empty()) uniqueMeshRes.insert(mesh.resource);
         row.totalMeshVertices += uint64_t(mesh.vertices);
         row.totalBlendShapes += uint32_t(mesh.shapes.size());
       }
+      row.uniqueMeshCount = uint32_t(uniqueMeshRes.empty() ? pkg.meshes.size() : uniqueMeshRes.size());
     } else {
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
       EiemPerf::AuthorTelemetry tel{};
-      if (DemandLoadingProbe::CollectAuthorTelemetry(pkg.id, tel)) {
+      const auto telStatus = DemandLoadingProbe::CollectAuthorTelemetry(
+          pkg.id, tel, &seenInstalledTexKeys,
+          row.activeInScene ? &seenActiveTexKeys : nullptr);
+      if (telStatus == EiemPerf::AuthorTelemetryStatus::Ok) {
         row.textureCount = tel.declaredTextures;
         row.loadedTextures = tel.loadedTextures;
         row.nonStreamTextures = tel.nonStreamTextures;
@@ -515,17 +559,24 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
         row.estimatedVramBytes = tel.loadedVramBytes;
         row.totalMeshVertices = tel.loadedMeshVertices;
         row.totalBlendShapes = tel.loadedBlendShapes;
-      } else if (auto prev = prevById.find(pkg.id); prev != prevById.end()) {
-        // Catalog mutex momentarily busy on worker thread; retain last known stats cleanly.
-        row.textureCount = prev->second.textureCount;
-        row.loadedTextures = prev->second.loadedTextures;
-        row.nonStreamTextures = prev->second.nonStreamTextures;
-        row.maxTextureDim = prev->second.maxTextureDim;
-        row.textures4K = prev->second.textures4K;
-        row.textures8K = prev->second.textures8K;
-        row.estimatedVramBytes = prev->second.estimatedVramBytes;
-        row.totalMeshVertices = prev->second.totalMeshVertices;
-        row.totalBlendShapes = prev->second.totalBlendShapes;
+        row.uniqueMeshCount = tel.uniqueMeshFiles;
+        uniqueInstalledVram = tel.uniqueInstalledVramBytes;
+        uniqueActiveVram = tel.uniqueActiveVramBytes;
+      } else if (telStatus == EiemPerf::AuthorTelemetryStatus::LockBusy) {
+        anyCatalogLockBusy = true;
+        if (auto prev = prevById.find(pkg.id); prev != prevById.end()) {
+          // Catalog mutex momentarily busy on worker thread; retain last known per-row stats cleanly.
+          row.textureCount = prev->second.textureCount;
+          row.loadedTextures = prev->second.loadedTextures;
+          row.nonStreamTextures = prev->second.nonStreamTextures;
+          row.maxTextureDim = prev->second.maxTextureDim;
+          row.textures4K = prev->second.textures4K;
+          row.textures8K = prev->second.textures8K;
+          row.estimatedVramBytes = prev->second.estimatedVramBytes;
+          row.totalMeshVertices = prev->second.totalMeshVertices;
+          row.totalBlendShapes = prev->second.totalBlendShapes;
+          row.uniqueMeshCount = prev->second.uniqueMeshCount;
+        }
       }
 #endif
       if (row.totalMeshVertices == 0) {
@@ -535,16 +586,9 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
           row.totalBlendShapes += uint32_t(mesh.shapes.size());
         }
       }
-    }
-
-    // Active logic / physics / interaction rules
-    if (pkg.program) {
-      row.activeClothRules = uint32_t(pkg.program->globalCloths.size());
-      row.activeBonePoseRules = uint32_t(pkg.program->globalBonePoses.size());
-      row.activeRendererRules = uint32_t(pkg.program->rendererRules.size());
-      row.activeFaceRules = uint32_t(pkg.program->faceRules.size());
-      row.activeInteracts = uint32_t(pkg.program->interacts.size());
-      row.activeSprings = uint32_t(pkg.program->springs.size());
+      if (row.uniqueMeshCount == 0 && !pkg.meshes.empty()) {
+        row.uniqueMeshCount = uint32_t(pkg.meshes.size());
+      }
     }
 
     // Attribute recent demand-load preparation time (exact Mod ID token match, no substring collision)
@@ -559,12 +603,6 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
       }
     }
 
-    row.activeInScene = (row.boundRenderers > 0) ||
-                        (row.loadedTextures > 0) ||
-                        (activeStagePkgs.count(pkg.id) != 0) ||
-                        (!row.disabledAppearance && (row.activeClothRules > 0 || row.activeRendererRules > 0 ||
-                         row.activeInteracts > 0 || row.activeBonePoseRules > 0) && pkg.parts.empty());
-
     const double vramMb = double(row.estimatedVramBytes) / (1024.0 * 1024.0);
     row.impactScore = float(
         (row.activeInScene ? 100.0 : 0.0) +
@@ -578,9 +616,15 @@ inline void CollectModLedger(MonitorState& st, ULONGLONG nowTick) {
         double(row.activeInteracts) * 6.0 +
         double(row.recentPrepMs) * 0.25);
 
-    st.totalInstalledModVramBytes += row.estimatedVramBytes;
-    if (row.activeInScene) st.totalActiveModVramBytes += row.estimatedVramBytes;
+    st.totalInstalledModVramBytes += uniqueInstalledVram;
+    if (row.activeInScene) st.totalActiveModVramBytes += uniqueActiveVram;
     st.cachedMods.push_back(std::move(row));
+  }
+
+  if (anyCatalogLockBusy) {
+    // Preserve previous fully deduplicated totals when a worker briefly held a catalog mutex.
+    st.totalInstalledModVramBytes = prevInstalledVram;
+    st.totalActiveModVramBytes = prevActiveVram;
   }
 
   std::stable_sort(st.cachedMods.begin(), st.cachedMods.end(), [](const ModPerfRow& a, const ModPerfRow& b) {
@@ -611,7 +655,10 @@ inline void CancelAbTest(MonitorState& st, const char* zh, const char* en,
   // - WaitingRestore: restore toggle is ALREADY in flight (even parity); never double-toggle!
   // - SamplingOn / SamplingOff: toggle only if current state differs from original.
   if (prevPhase == AbPhase::WaitingHide) {
-    TriggerModsToggle();
+    const bool pendingQueued = (Entry::toggleModsRequests.load(std::memory_order_acquire) & 1u) != 0u;
+    if (pendingQueued || DemandGenerationReload::IsReloadInFlight() || modsHiddenNow != st.ab.originalModsHidden) {
+      TriggerModsToggle();
+    }
   } else if (prevPhase == AbPhase::WaitingRestore) {
     // Restore is already queued/in-flight; do not send a second toggle.
   } else if (modsHiddenNow != st.ab.originalModsHidden) {

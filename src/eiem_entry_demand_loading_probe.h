@@ -1794,7 +1794,13 @@ void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration> next)
   if(!next)return;
   bool anyModPhysics=false;
   for(const auto& row:next->authors){
-    if(row.second&&row.second->catalog&&row.second->catalog->HasPhysicsResources()){anyModPhysics=true;break;}
+    if(row.second&&row.second->catalog){
+      // Evict cross-Mod borrowedInput handles at publication time so neither the F10
+      // Prepare->Commit window nor Appearance Switch reuse can retain a donor Mod's
+      // stale DDS file handle across generations.
+      row.second->catalog->PrepareForReuse();
+      if(row.second->catalog->HasPhysicsResources())anyModPhysics=true;
+    }
   }
   PhysicsRuntime::SetHasModPhysicsGroups(anyModPhysics);
   EiemDemandTextureBuild::ClearVolatileDigests();

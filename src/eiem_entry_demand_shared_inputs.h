@@ -88,6 +88,7 @@ struct SharedScope {
     std::set<std::string> mods,materials;
     std::set<Identity> logicalDependencies;
     std::map<std::string,std::shared_ptr<EiemAnimationSamples::Owner>> animationOwners;
+    std::vector<std::shared_ptr<const EiemDemandAuthorResources::Texture>> usedTextures;
   };
   uint64_t serial=0;
   std::shared_ptr<Manifest> manifest;
@@ -778,13 +779,27 @@ struct SharedDependencyRetainScope {
   std::map<void*,std::vector<Child>> observed;
   std::map<uint64_t,uint64_t> routedSources;
   std::shared_ptr<const SharedDependencySelection> bound;
-  void* manifest;
+  void* manager=nullptr;
+  void* manifest=nullptr;
   bool track=false;
   bool restrictAliases=false;
   std::set<uint64_t> allowedAliases;
-  SharedDependencyRetainScope(void* proxy,const std::shared_ptr<SharedScope>& state,uint64_t hash,void* manifest=nullptr)
-    :parent(proxy),owner(state),key(hash),manifest(owner?owner->manifest->object.Get():manifest){
-    if(!parent||!key||(!owner&&(!manifest||!sharedInputsEnabled)))return;
+  void* EnsureManifest() noexcept {
+    if(!manifest&&manager&&StartupDependencies::api.managerManifest){
+      try{manifest=Call(StartupDependencies::api.managerManifest,manager);}catch(...){}
+    }
+    return manifest;
+  }
+  SharedDependencyRetainScope(void* proxy,const std::shared_ptr<SharedScope>& state,uint64_t hash,void* manifestVal=nullptr,void* managerVal=nullptr)
+    :parent(proxy),owner(state),key(hash),manager(managerVal),manifest(owner?owner->manifest->object.Get():manifestVal){
+    if(!parent||!key)return;
+    if(!owner){
+      if(!sharedInputsEnabled.load(std::memory_order_acquire))return;
+      const bool mayBindOrAlias=manifest!=nullptr||
+          aliasSourceFilter.HasAny()||
+          hasNativeDependencyBindings.load(std::memory_order_acquire);
+      if(!mayBindOrAlias)return;
+    }
     bound=owner?Read(owner,key):NativeDependencySelection(parent,key,true);
     if(owner){
       EiemDemandSharedGraph::Input ownInput;
@@ -793,7 +808,7 @@ struct SharedDependencyRetainScope {
         allowedAliases=ownInput.isolatedNativeSources;
       }
     }
-    track=owner||bound||(previous&&previous->track&&previous->manifest==this->manifest);
+    track=owner||bound||(previous&&previous->track&&(!this->manifest||!previous->manifest||previous->manifest==this->manifest));
     current=this;
   }
   ~SharedDependencyRetainScope(){current=previous;}
@@ -814,6 +829,8 @@ struct SharedDependencyRetainScope {
   void Publish() noexcept {
     if(bound||!observed.count(parent))return;
     try{
+      void* liveManifest=EnsureManifest();
+      if(!owner&&!liveManifest)return;
       auto selection=std::make_shared<SharedDependencySelection>();
       std::set<void*> visited{parent};
       std::set<uint64_t> directKeys;
@@ -888,9 +905,10 @@ void SharedRetainBundleRef(void* dependency,void* parent,void* info){
     }
     // A cached native child can already own a remapped descendant. It may
     // return from its tree call without selecting or retaining any child again.
+    void* topManifest=top->EnsureManifest();
     if(key&&!top->track&&mayNativeDep&&NativeDependencySelection(dependency,key))
-      for(auto scope=top;scope&&scope->manifest==top->manifest;scope=scope->previous)scope->track=true;
-    for(auto scope=top;scope&&scope->manifest==top->manifest;scope=scope->previous){
+      for(auto scope=top;scope&&scope->EnsureManifest()==topManifest;scope=scope->previous)scope->track=true;
+    for(auto scope=top;scope&&scope->EnsureManifest()==topManifest;scope=scope->previous){
       if(scope->track&&!scope->bound&&key){
         auto routed=scope->routedSources.find(key);
         scope->observed[parent].push_back({dependency,key,routed==scope->routedSources.end()?key:routed->second});
@@ -1137,8 +1155,10 @@ void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
 }
 void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* info){
   if(!sharedInputsEnabled.load(std::memory_order_acquire))return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
+  const uint64_t safeDepGen=fastSafeDependenciesGen.load(std::memory_order_acquire);
+  const bool mayHaveUnresolved=(safeDepGen==0||safeDepGen!=publishedGenerationSerial.load(std::memory_order_acquire));
   if(!(SharedDependencyRetainScope::current&&SharedDependencyRetainScope::current->bound)&&!aliasSourceFilter.MayContain(hash)&&
-     !sharedKeyFilter.MayContain(hash)&&(!sharedRequestDepth||!candidateOrTargetFilter.MayContain(hash))){
+     !sharedKeyFilter.MayContain(hash)&&(!sharedRequestDepth||(!mayHaveUnresolved&&!candidateOrTargetFilter.MayContain(hash)))){
     return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
   }
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandProxySelect);
@@ -1148,9 +1168,9 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   bool inNativeTree=false;
   try{manifest=Call(StartupDependencies::api.managerManifest,manager);
     if(manifest)StartupDependencies::RecordManifestManagerPair(manager,manifest);
-    if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->manifest==manifest){
+    if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->EnsureManifest()==manifest){
       pinned=tree->Select(hash,selected);
-      for(auto scope=tree;scope&&scope->manifest==manifest;scope=scope->previous){
+      for(auto scope=tree;scope&&scope->EnsureManifest()==manifest;scope=scope->previous){
         if(scope->owner){treeOwner=scope->owner;ownerScope=scope;break;}
       }
       inNativeTree=!treeOwner;
@@ -1159,9 +1179,9 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
     const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
     EiemDemandSharedGraph::Input published;
     if(!pinned&&!aliasDisallowed&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&
-       candidateOrTargetFilter.MayContain(hash)&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
+       (mayHaveUnresolved||candidateOrTargetFilter.MayContain(hash))&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
       auto verdict=CachedCandidate(state,hash);
-      if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target){
+      if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target||state->HasUnresolvedTargets()){
         PrepareDependencyGroup(state,hash,nullptr);
       }
     }
@@ -1196,8 +1216,8 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   try{EiemDemandSharedGraph::Input input;
     if(aliased){
       if(result){
-        if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->manifest==manifest)
-          for(auto scope=tree;scope&&scope->manifest==manifest;scope=scope->previous){
+        if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->EnsureManifest()==manifest)
+          for(auto scope=tree;scope&&scope->EnsureManifest()==manifest;scope=scope->previous){
             scope->track=true;
             if(!scope->bound)scope->routedSources.try_emplace(selected,hash);
           }
@@ -1537,7 +1557,7 @@ void SharedProxyLoadImmediate(void* proxy,void* info){
 void TreeSync(void* self,void* pack,void* main,int32_t depth,void* info){SharedRequestScope scope(EiemDemandDependencyScope::Boundary::BundleTree);ObserveTreeEntry("sync",self,main);uint64_t key=0;void* manifest=nullptr;std::shared_ptr<SharedScope> owner;EiemDemandSharedGraph::Input input;
   bool shared=SharedTreeInput(self,main,key,input,&owner,&manifest);auto ordinal=shared?++sharedLoadTreeMatches:0;if(shared&&ordinal<=128)
     Log("[DEMAND-SHARED-TREE-BEGIN] key=%016llX name=%s async=0 depth=%d",key,input.name.c_str(),depth);
-  SharedDependencyRetainScope retains(main,owner,key,manifest);
+  SharedDependencyRetainScope retains(main,owner,key,manifest,self);
   SharedTreeMetadataScope metadata(manifest,main,owner,input);
   originalTreeSync(self,pack,main,depth,info);
   retains.Publish();
@@ -1586,7 +1606,7 @@ void QueueSharedAsyncDependencies(void* manager,void* pack,void* parent,int32_t 
 void Tree(void* self,void* pack,void* main,int32_t group,int32_t depth,bool asynchronous,int32_t priority,void* info){SharedRequestScope scope(EiemDemandDependencyScope::Boundary::BundleTree);ObserveTreeEntry("async",self,main);uint64_t key=0;void* manifest=nullptr;std::shared_ptr<SharedScope> owner;EiemDemandSharedGraph::Input input;
   bool shared=SharedTreeInput(self,main,key,input,&owner,&manifest);auto ordinal=shared?++sharedLoadTreeMatches:0;if(shared&&ordinal<=128)
     Log("[DEMAND-SHARED-TREE-BEGIN] key=%016llX name=%s async=%d group=%d depth=%d",key,input.name.c_str(),int(asynchronous),group,depth);
-  SharedDependencyRetainScope retains(main,owner,key,manifest);
+  SharedDependencyRetainScope retains(main,owner,key,manifest,self);
   if(shared&&owner)try{QueueSharedAsyncDependencies(self,pack,main,group,depth,asynchronous,priority,manifest,*owner,input,info);}
   catch(const std::exception& error){++gaps;Log("[DEMAND-SHARED-GAP] phase=async-tree-edges key=%016llX reason=%s",key,error.what());}
   SharedTreeMetadataScope metadata(manifest,main,owner,input);
@@ -1650,18 +1670,33 @@ bool SampleTextureStreamingMemory(uint64_t& curBytes,uint64_t& desiredBytes,
     return false;
   }
 }
-bool CollectAuthorTelemetry(const std::string& modId, EiemPerf::AuthorTelemetry& out) noexcept {
+EiemPerf::AuthorTelemetryStatus CollectAuthorTelemetry(
+    const std::string& modId, EiemPerf::AuthorTelemetry& out,
+    std::unordered_set<std::string>* seenInstalledTexKeys
+#if !defined(EIEM_SPLIT_TU_BUILD)
+    = nullptr
+#endif
+    ,
+    std::unordered_set<std::string>* seenActiveTexKeys
+#if !defined(EIEM_SPLIT_TU_BUILD)
+    = nullptr
+#endif
+) noexcept {
   try{
     auto gen=CurrentInstalledGeneration();
-    if(!gen)return false;
+    if(!gen)return EiemPerf::AuthorTelemetryStatus::NotFound;
     auto it=gen->authors.find(modId);
-    if(it==gen->authors.end()||!it->second||!it->second->catalog)return false;
-    return it->second->catalog->CollectTelemetry(
+    if(it==gen->authors.end()||!it->second||!it->second->catalog)
+      return EiemPerf::AuthorTelemetryStatus::NotFound;
+    const bool ok=it->second->catalog->CollectTelemetry(
         out.declaredTextures,out.loadedTextures,out.maxTextureDim,
         out.textures4K,out.textures8K,out.nonStreamTextures,
-        out.loadedVramBytes,out.loadedMeshVertices,out.loadedBlendShapes);
+        out.loadedVramBytes,out.uniqueInstalledVramBytes,out.uniqueActiveVramBytes,
+        out.loadedMeshVertices,out.loadedBlendShapes,out.uniqueMeshFiles,
+        seenInstalledTexKeys,seenActiveTexKeys);
+    return ok ? EiemPerf::AuthorTelemetryStatus::Ok : EiemPerf::AuthorTelemetryStatus::LockBusy;
   }catch(...){
-    return false;
+    return EiemPerf::AuthorTelemetryStatus::NotFound;
   }
 }
 void ReportBoundTextureMips(int frame) noexcept {
@@ -1972,6 +2007,7 @@ struct DependencyGroup {
   EiemDemandSharedGraph::PreparedRootViews prepared;
   std::set<uint64_t> pendingTokens;
   std::set<std::string> usedMods,usedMaterials;
+  std::vector<std::shared_ptr<const EiemDemandAuthorResources::Texture>> usedTextures;
   std::map<std::string,EiemNativeStandaloneInput::Input> newMaterialVariants;
   std::map<std::string,uint64_t> materialSourceBundles;
   std::set<Identity> usedLogicalDependencies;
@@ -2320,6 +2356,7 @@ struct DependencyGroup {
         sharedTex->contentHash=prior.texture->contentHash;
         sharedTex->nativeMipStreaming=prior.texture->nativeMipStreaming;
         sharedTex->borrowedInput=true;
+        sharedTex->borrowedScopeSerial=shared->serial;
         sharedTex->metadataReadBytes=built->metadataReadBytes;
         sharedTex->dds.reset();
         return sharedTex;
@@ -2499,6 +2536,7 @@ struct DependencyGroup {
   EiemDemandSharedGraph::Input TextureDependency(const std::shared_ptr<const EiemDemandAuthorResources::Texture>& texture){
     auto input=Input(texture->cab,texture->input);
     input.texture=texture;
+    if(texture&&texture->input)usedTextures.push_back(texture);
     return input;
   }
   EiemDemandSharedGraph::Input VersionedRoot(uint64_t source,const Q::Record& record){
@@ -2961,7 +2999,8 @@ EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
    auto owner=shared->effectRoots.find(root);stagedOwners.emplace(root,owner==shared->effectRoots.end()?1:owner->second+1);
    auto prior=shared->rootUsage.find(root);auto& usage=stagedUsage[root];if(prior!=shared->rootUsage.end())usage=prior->second;
    usage.mods.insert(group.usedMods.begin(),group.usedMods.end());usage.materials.insert(group.usedMaterials.begin(),group.usedMaterials.end());
-   usage.logicalDependencies.insert(group.usedLogicalDependencies.begin(),group.usedLogicalDependencies.end());}}
+   usage.logicalDependencies.insert(group.usedLogicalDependencies.begin(),group.usedLogicalDependencies.end());
+   usage.usedTextures.insert(usage.usedTextures.end(),group.usedTextures.begin(),group.usedTextures.end());}}
  lease->roots=bundleKeys;lease->proxies.reserve(bundleKeys.size());
  CommitDependencyInputs(group);
  {std::lock_guard<std::mutex> usageLock(shared->usageMutex);
@@ -3018,8 +3057,9 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     // concurrently from a background MaterialSwitch worker.
     uint64_t fastAlias=0;
     const bool hasPublishedAlias=PublishedRootAlias(*shared,hash,fastAlias);
-    if(hasPublishedAlias&&(!fastToken||registry.Get(fastToken).token)&&
-       shared->activeRetires.load(std::memory_order_acquire)==0){
+    if(fastToken!=0&&hasPublishedAlias&&registry.Get(fastToken).token&&
+       shared->activeRetires.load(std::memory_order_acquire)==0&&
+       (!shared->graph.Find(fastAlias,published)||!published.carrierOnly)){
       std::lock_guard<std::mutex> lock(shared->lifetimeMutex);
       if(shared->activeRetires.load(std::memory_order_acquire)==0&&
          !shared->pendingRetires.count(hash)&&!shared->pendingRetires.count(fastAlias)){
@@ -3060,7 +3100,8 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
   struct Activity {std::shared_ptr<SharedScope> scope;~Activity(){scope->activePreparations=0;scope->activePhase=nullptr;scope->activeRoot=0;scope->activeKey=0;scope->preparationStarted=0;totalActivePreparations.fetch_sub(1,std::memory_order_relaxed);}} activity{shared};
   auto prior=shared->preparedGroups.find(hash);if(prior!=shared->preparedGroups.end()&&registry.Get(prior->second).token)return true;
   uint64_t alias=0;
-  if(shared->bundleNamespace.Alias(hash,alias)&&shared->graph.Find(alias,published))return true;
+  if(shared->bundleNamespace.Alias(hash,alias)&&shared->graph.Find(alias,published)&&
+     !published.carrierOnly&&prior!=shared->preparedGroups.end())return true;
   auto& planner=shared->Planner();
   if(planner.targetDiscoveryMisses.count(hash)||planner.preparationFailures.count(hash))return false;
   auto begin=std::chrono::steady_clock::now();DependencyGroup group;group.manifest=manifest;group.shared=shared;group.prototype=prototype;group.root=hash;
@@ -3309,6 +3350,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
       std::lock_guard<std::mutex> lock(shared->usageMutex);auto oldUsage=shared->rootUsage.find(hash);
       if(oldUsage!=shared->rootUsage.end()){hadRootUsage=true;previousRootUsage=oldUsage->second;}
       SharedScope::RootUsage usage{group.usedMods,group.usedMaterials,group.usedLogicalDependencies};
+      usage.usedTextures=group.usedTextures;
       for(const auto& mod:group.usedMods){auto author=manifest->catalog->authors.find(mod);
         if(author!=manifest->catalog->authors.end())usage.animationOwners.emplace(mod,author->second->catalog->AcquireAnimationOwner());}
       shared->rootUsage.insert_or_assign(hash,std::move(usage));}
@@ -3319,10 +3361,17 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     group.Stage("publish-prepared-inputs");
     for(auto& row:group.prepared)if(group.pendingTokens.count(row.first))PublishPreparedShared(row.first,row.second);
     for(const auto& row:rootAliases){
-      if(auto vr=versionedRoots.find(row.first);vr!=versionedRoots.end()&&vr->second.token)
-        shared->FastSetPrepared(row.first,vr->second.token);
-      else
+      if(row.first==hash){
+        if(auto vr=versionedRoots.find(row.first);vr!=versionedRoots.end()&&vr->second.token)
+          shared->FastSetPrepared(row.first,vr->second.token);
+        else
+          shared->FastEraseMiss(row.first);
+      }else{
+        // Carrier-only aliases must NOT enter fastPreparedGroups so a direct root
+        // request for this bundle still promotes carrierOnly -> false and registers
+        // preparedGroups ownership.
         shared->FastEraseMiss(row.first);
+      }
     }
     if(root.token)shared->FastSetPrepared(hash,root.token);
     const double prepMs = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();

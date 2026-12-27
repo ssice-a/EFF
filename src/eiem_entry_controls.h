@@ -352,10 +352,12 @@ inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
   }
   try{
     std::vector<double> inputs(rule.InputCount()+rule.parameters.size(),0.0);
-    size_t authoredSlot=SIZE_MAX,clothSlot=SIZE_MAX,slotCursor=0;
+    size_t stageSlot=SIZE_MAX,authoredSlot=SIZE_MAX,storySlot=SIZE_MAX,clothSlot=SIZE_MAX,slotCursor=0;
     for(size_t bit=0;bit<EiemControlProgram::GlobalBoneInputs.size();++bit){
       if(!(rule.reads&(1u<<bit)))continue;
-      if(bit==10)authoredSlot=slotCursor;
+      if(bit==8)stageSlot=slotCursor;
+      else if(bit==10)authoredSlot=slotCursor;
+      else if(bit==11)storySlot=slotCursor;
       else if(bit==12)clothSlot=slotCursor;
       ++slotCursor;
     }
@@ -363,13 +365,21 @@ inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
     for(size_t i=0;i<rule.parameters.size();++i){
       if(auto it=values.find(rule.parameters[i]);it!=values.end())inputs[paramOffset+i]=it->second;
     }
+    const int stMax=(stageSlot!=SIZE_MAX)?1:0;
     const int aMax=(authoredSlot!=SIZE_MAX)?1:0;
+    const int sMax=(storySlot!=SIZE_MAX)?1:0;
     const int cMax=(clothSlot!=SIZE_MAX)?1:0;
-    for(int a=0;a<=aMax;++a){
-      if(authoredSlot!=SIZE_MAX)inputs[authoredSlot]=double(a);
-      for(int c=0;c<=cMax;++c){
-        if(clothSlot!=SIZE_MAX)inputs[clothSlot]=double(c);
-        if(rule.condition->EvaluateSlots(inputs)!=0)return true;
+    for(int st=0;st<=stMax;++st){
+      if(stageSlot!=SIZE_MAX)inputs[stageSlot]=double(st);
+      for(int a=0;a<=aMax;++a){
+        if(authoredSlot!=SIZE_MAX)inputs[authoredSlot]=double(a);
+        for(int s=0;s<=sMax;++s){
+          if(storySlot!=SIZE_MAX)inputs[storySlot]=double(s);
+          for(int c=0;c<=cMax;++c){
+            if(clothSlot!=SIZE_MAX)inputs[clothSlot]=double(c);
+            if(rule.condition->EvaluateSlots(inputs)!=0)return true;
+          }
+        }
       }
     }
     return false;
@@ -3427,7 +3437,9 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   const auto toggleChord=settings.ToggleModsChord();
   const auto reserved=[&](const EiemKeyChord& chord){return chord==toggleChord;};
   const auto rendered=[](const Package& package){
-    return package.parts.empty()||!shortcutModelRendered||shortcutModelRendered(package.id);
+    const bool hasMeshPart=std::any_of(package.parts.begin(),package.parts.end(),
+      [](const auto& row){return !row.second.mesh.empty();});
+    return !hasMeshPart||!shortcutModelRendered||shortcutModelRendered(package.id);
   };
   // Deduplicate real Win32 Down() calls per unique (vk, modifiers) within a frame;
   // custom test sample callbacks remain uncached so call-count tests stay exact.

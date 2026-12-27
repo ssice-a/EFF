@@ -435,7 +435,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
           std::snprintf(rightTxt, sizeof(rightTxt), L(u8"准备 %.0fms (%u次)", "Prep %.0fms (%ux)"),
                         m.recentPrepMs, m.recentPrepCount);
         } else {
-          std::snprintf(rightTxt, sizeof(rightTxt), L(u8"~%.0f MB · %.1f万顶 · %u网格", "~%.0f MB · %.1fk v · %u ren"),
+          std::snprintf(rightTxt, sizeof(rightTxt), L(u8"~%.0f MB · %.1f万顶 · %u渲染", "~%.0f MB · %.1fk v · %u ren"),
                         vramMb, double(m.totalMeshVertices) / (english ? 1000.0 : 10000.0), m.boundRenderers);
         }
 
@@ -457,9 +457,9 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         if (ImGui::IsItemHovered()) {
           ImGui::BeginTooltip();
           ImGui::TextColored(p.accent, "%s", m.label.c_str());
-          ImGui::Text(L(u8"在场渲染器: %u（惰性材质: %u） | 部件: %u",
-                        "Bound Renderers: %u (Lazy: %u) | Parts: %u"),
-                      m.boundRenderers, m.lazyRenderers, m.partCount);
+          ImGui::Text(L(u8"绑定渲染器: %u（可见 %u · 惰性槽 %u） | 部件: %u · 唯一网格: %u",
+                        "Bound Renderers: %u (Visible %u · Lazy %u) | Parts: %u · Unique Meshes: %u"),
+                      m.boundRenderers, m.visibleRenderers, m.lazyRenderers, m.partCount, m.uniqueMeshCount);
           ImGui::Text(L(u8"已加载显存: %.1f MB | 贴图: 已载 %u / 声明 %u 张（最大 %upx，8K:%u，4K:%u，无Mip:%u）",
                         "Loaded VRAM: %.1f MB | Textures: %u / %u loaded (max %upx, 8K:%u, 4K:%u, 1-Mip:%u)"),
                       vramMb, m.loadedTextures, m.textureCount, m.maxTextureDim, m.textures8K, m.textures4K, m.nonStreamTextures);

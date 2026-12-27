@@ -236,11 +236,13 @@ void PrepareSwitchLoad(SwitchLoad& load) {
     SharedScope::RootUsage usage;
     usage.materials=group.usedMaterials;
     usage.logicalDependencies=group.usedLogicalDependencies;
+    usage.usedTextures=group.usedTextures;
     CommitDependencyInputs(group);
     std::lock_guard<std::mutex> lock(shared->usageMutex);
     auto& stored=shared->rootUsage[key];
     stored.materials.merge(usage.materials);
     stored.logicalDependencies.merge(usage.logicalDependencies);
+    stored.usedTextures.insert(stored.usedTextures.end(),usage.usedTextures.begin(),usage.usedTextures.end());
   }catch(...){
     if(inserted)shared->effectRoots.erase(owner);
     if(inserted)RetireSharedLocked(shared,key,false);

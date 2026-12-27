@@ -519,6 +519,7 @@ void Frame(double elapsed, int frame, bool focused);
 
 namespace RuntimePerf {
 bool IsSampling() noexcept;
+bool IsAbTestRunning() noexcept;
 void ResetIfActive() noexcept;
 void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
 void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;

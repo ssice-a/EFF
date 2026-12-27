@@ -472,10 +472,15 @@ struct GameInputInterceptor {
                 if (bf & RI_MOUSE_BUTTON_4_UP) upMask |= 8u;
                 if (bf & RI_MOUSE_BUTTON_5_UP) upMask |= 16u;
                 if (upMask != 0u) {
-                  self.pointerSwallowedMask.fetch_and(uint8_t(~upMask), std::memory_order_relaxed);
-                  self.pointerEatNextWinUpMask.fetch_or(upMask, std::memory_order_relaxed);
+                  const uint8_t swalUp = upMask & pSwal;
+                  if (swalUp != 0u) {
+                    self.pointerSwallowedMask.fetch_and(uint8_t(~swalUp), std::memory_order_relaxed);
+                    self.pointerEatNextWinUpMask.fetch_or(swalUp, std::memory_order_relaxed);
+                  }
                 }
-                return DefWindowProcW(hwnd, msg, wp, lp);
+                if (pDrag != 0u || pSwal != 0u) {
+                  return DefWindowProcW(hwnd, msg, wp, lp);
+                }
               }
               if (pObserveRaw && (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
                 if (ri.data.mouse.lLastX != 0) self.rawDragDx.fetch_add(ri.data.mouse.lLastX, std::memory_order_relaxed);
@@ -571,13 +576,16 @@ struct GameInputInterceptor {
     pointerHasWantVk.store(hasWantVk, std::memory_order_relaxed);
     pointerDraggingAny.store(activeHook && (draggingAny || dragMask != 0u), std::memory_order_relaxed);
     pointerObserveRawDrag.store(activeHook && observeRawDrag, std::memory_order_relaxed);
-    if (!activeHook) {
+    const bool anyActiveCapture = activeHook && (wantMask != 0u || dragMask != 0u || draggingAny || hasWantVk);
+    if (!anyActiveCapture) {
       pointerSwallowedMask.store(0u, std::memory_order_relaxed);
       pointerEatNextWinUpMask.store(0u, std::memory_order_relaxed);
       for (size_t i = 0; i < 8; ++i) {
         pointerSwallowedVkBits[i].store(0u, std::memory_order_relaxed);
         pointerEatNextWinUpVkBits[i].store(0u, std::memory_order_relaxed);
       }
+    }
+    if (!activeHook) {
       rawDragDx.store(0, std::memory_order_relaxed);
       rawDragDy.store(0, std::memory_order_relaxed);
     }
