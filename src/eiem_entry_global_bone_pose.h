@@ -2010,8 +2010,8 @@ void BindRoot(void* rootGo, const std::string& character,
           for (const auto& lk : st.links) if (lk.inClothChain) ++chainInCloth;
         }
       }
-      Log("[GLOBAL-BONE-POSE-BIND] root=%p char=%s bindings=%zu authoredPhys=%zu chainStrands=%zu chainLinks=%zu chainInCloth=%zu bindSmrs=%zu",
-          rootGo, character.c_str(), cache.bindings.size(), authoredCount,
+      Log("[GLOBAL-BONE-POSE-BIND] root=%p char=%s bindings=%zu interactive=%zu authoredPhys=%zu chainStrands=%zu chainLinks=%zu chainInCloth=%zu bindSmrs=%zu",
+          rootGo, character.c_str(), cache.bindings.size(), cache.interactiveBindings.size(), authoredCount,
           chainStrands, chainLinks, chainInCloth, bindMats.size());
     }
   } catch (const std::exception& error) {

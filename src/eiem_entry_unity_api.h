@@ -183,6 +183,7 @@ inline void* rendererRenderingLayerMaskGet = nullptr;
 inline void* rendererRenderingLayerMaskSet = nullptr;
 inline bool (*rendererIsVisibleIcall)(void*) = nullptr;
 inline int (*rendererShadowModeIcall)(void*) = nullptr;
+inline void (*rendererBoundsIcall)(void*, std::array<float, 6>*) = nullptr;
 
 // ---- 6. UnityEngine.SkinnedMeshRenderer & MeshFilter ----
 inline void* smrSharedMeshGet = nullptr;
@@ -469,6 +470,23 @@ inline void* GetSharedMaterial(void* renderer) {
   }
   if (!rendererSharedMaterial) return nullptr;
   return Call(rendererSharedMaterial, renderer);
+}
+
+inline bool GetRendererWorldBounds(void* renderer, std::array<float, 6>& out) noexcept {
+  if (!Alive(renderer)) return false;
+  try {
+    if (rendererBoundsIcall) {
+      rendererBoundsIcall(renderer, &out);
+    } else if (rendererBounds) {
+      out = Scalar<std::array<float, 6>>(rendererBounds, renderer);
+    } else {
+      return false;
+    }
+    for (float v : out) if (!std::isfinite(v)) return false;
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 inline bool CanSetSmrLocalBounds() noexcept {
@@ -776,6 +794,7 @@ inline void Bind(void** assemblies, size_t count) noexcept {
       rendererRenderingLayerMaskSet = Exact(rendererClass, "set_renderingLayerMask", {"System.UInt32"}, "System.Void", false);
       rendererIsVisibleIcall       = ResolveIcall<decltype(rendererIsVisibleIcall)>("UnityEngine.Renderer::get_isVisible()", "UnityEngine.Renderer::get_isVisible");
       rendererShadowModeIcall      = ResolveIcall<decltype(rendererShadowModeIcall)>("UnityEngine.Renderer::get_shadowCastingMode()", "UnityEngine.Renderer::get_shadowCastingMode");
+      rendererBoundsIcall          = ResolveIcall<decltype(rendererBoundsIcall)>("UnityEngine.Renderer::get_bounds_Injected(UnityEngine.Bounds&)", "UnityEngine.Renderer::get_bounds_Injected");
     }
 
     // 6. UnityEngine.SkinnedMeshRenderer & MeshFilter

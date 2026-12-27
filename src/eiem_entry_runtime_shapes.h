@@ -157,6 +157,7 @@ struct Cached {
 };
 #ifndef EIEM_RUNTIME_SHAPES_TYPES_DEFINED
 struct ModelVisibility {
+  Ref root;
   std::vector<Ref> renderers;
   int sampledFrame = -2;
   bool visible = false;
@@ -1884,7 +1885,7 @@ bool CurrentGeneration() {
   Log("[CONTROL-RUNTIME-GENERATION] generation=%u activeControlGraph=1 registrationContinues=1",current);
   return true;
 }
-void RegisterModelVisibility(const std::vector<void*>& renderers,bool replace) {
+void RegisterModelVisibility(const std::vector<void*>& renderers,bool replace,void* root=nullptr) {
   if(!api.rendererVisible&&!api.rendererVisibleIcall)return;
   std::vector<Bound*> consumers;
   for(auto renderer:renderers) {
@@ -1894,6 +1895,7 @@ void RegisterModelVisibility(const std::vector<void*>& renderers,bool replace) {
   }
   if(consumers.empty())return;
   auto visibility=std::make_shared<ModelVisibility>();
+  if(Alive(root))visibility->root=Ref::Make(root,true);
   visibility->renderers.reserve(renderers.size());
   for(auto renderer:renderers) {
     auto found=bound.find(renderer);
@@ -1919,8 +1921,8 @@ bool ModelRendered(void* renderer) {
 }
 bool ShortcutModelRendered(const std::string& package) {
   if(!api.rendererVisible&&!api.rendererVisibleIcall)return true;
-  // Build a visible Mod set only when consuming a physical shortcut. Separate
-  // LODs and model copies still resolve to the same installed Mod state.
+  // Build a strictly on-screen visible Mod set only when consuming a physical shortcut.
+  // Separate LODs and model copies still resolve to the same installed Mod state.
   // Invalidate whenever boundRevision changes (e.g. mid-frame RegisterModel/RetireRenderer).
   static int sampledFrame=-2;
   static uint64_t sampledBoundRev=~uint64_t(0);
@@ -1928,23 +1930,54 @@ bool ShortcutModelRendered(const std::string& package) {
   const uint64_t curBoundRev=boundRevision.load(std::memory_order_acquire);
   if(sampledFrame!=lastFrame||sampledBoundRev!=curBoundRev){
     visiblePackages.clear();
-    std::map<std::string,bool> hasActiveHidden;
+    RuntimePointer::ScreenViewportCamera screenCam{};
+    const bool hasScreenCam=RuntimePointer::ResolveActiveScreenCamera(screenCam);
+    std::unordered_map<const ModelVisibility*,bool> modelOnScreenCache;
+    std::unordered_map<void*,bool> standaloneOnScreenCache;
+    std::vector<void*> liveRenderersScratch;
+    auto isModelOnScreen=[&](const Bound& binding,void* renderer)->bool{
+      if(!hasScreenCam)return true;
+      if(binding.modelVisibility){
+        const auto* key=binding.modelVisibility.get();
+        if(auto it=modelOnScreenCache.find(key);it!=modelOnScreenCache.end())return it->second;
+        liveRenderersScratch.clear();
+        liveRenderersScratch.reserve(key->renderers.size());
+        for(const auto& ref:key->renderers){
+          if(void* r=ref.Get();Alive(r))liveRenderersScratch.push_back(r);
+        }
+        const bool ok=RuntimePointer::IsModelVisibleOnScreen(
+            screenCam,key->root.Get(),
+            liveRenderersScratch.empty()?nullptr:liveRenderersScratch.data(),
+            liveRenderersScratch.size(),renderer);
+        modelOnScreenCache.emplace(key,ok);
+        return ok;
+      }
+      if(auto it=standaloneOnScreenCache.find(renderer);it!=standaloneOnScreenCache.end())return it->second;
+      const bool ok=RuntimePointer::IsModelVisibleOnScreen(screenCam,nullptr,nullptr,0,renderer);
+      standaloneOnScreenCache.emplace(renderer,ok);
+      return ok;
+    };
     for(const auto& [renderer,binding]:bound){
       if(!binding.modelReady||binding.renderer.Get()!=renderer)continue;
       const auto* spec=SpecFor(const_cast<Bound&>(binding));
       if(!spec||visiblePackages.count(spec->package))continue;
-      if(binding.modelVisibility?ModelRendered(renderer):RendererRendered(renderer)){
-        visiblePackages.insert(spec->package);
+      const bool unityRendered=binding.modelVisibility?ModelRendered(renderer):RendererRendered(renderer);
+      if(unityRendered){
+        if(isModelOnScreen(binding,renderer)){
+          visiblePackages.insert(spec->package);
+        }
       }else if(binding.authorSuppressed||(binding.lazyMaterial&&binding.lazyMaterial->waiting)){
-        // If all parts of a mod are currently hidden/author-suppressed (no visible sibling renderer),
-        // fall back to ActiveInHierarchy so the user can still toggle the outfit back ON!
-        if(!hasActiveHidden.count(spec->package)&&api.rendererGameObject){
+        // If all parts of a mod are currently hidden/author-suppressed (or waiting on lazy load),
+        // allow toggling it back ON only when the character is active AND inside the active screen
+        // camera viewport (rejects off-screen squad members and background world models behind UI).
+        if(api.rendererGameObject){
           auto go=Call(api.rendererGameObject,renderer);
-          if(Alive(go)&&ActiveInHierarchy(go))hasActiveHidden[spec->package]=true;
+          if(Alive(go)&&ActiveInHierarchy(go)&&isModelOnScreen(binding,renderer)){
+            visiblePackages.insert(spec->package);
+          }
         }
       }
     }
-    for(const auto& [pkg,ok]:hasActiveHidden)if(ok)visiblePackages.insert(pkg);
     sampledFrame=lastFrame;
     sampledBoundRev=curBoundRev;
   }
@@ -1982,11 +2015,11 @@ size_t RegisterModel(void* root) {
   }
   if(ready){
     UnityApi::MarkEngagedObject(root);
-    RegisterModelVisibility(renderers,true);
+    RegisterModelVisibility(renderers,true,root);
   }
   RuntimeAttachments::ModelReady(root);performance.hit=ready!=0;return ready;
 }
-size_t RegisterRendererList(void* renderers,bool modelReady) {
+size_t RegisterRendererList(void* renderers,bool modelReady,void* root=nullptr) {
   if (RuntimeControls::specs.empty() && primaryMeshNames.empty() && bound.empty()) return 0;
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::ModelRegister);
   auto klass=il2cpp_object_get_class(renderers);
@@ -2024,7 +2057,7 @@ size_t RegisterRendererList(void* renderers,bool modelReady) {
     auto binding=bound.find(renderer);
     if(binding!=bound.end()&&binding->second.renderer.Get()==renderer&&binding->second.modelReady)++ready;
   }
-  if(ready)RegisterModelVisibility(modelRenderers,false);
+  if(ready)RegisterModelVisibility(modelRenderers,false,root);
   performance.hit=ready!=0;return ready;
 }
 void HelperInitialized(void* self,void* info) {
@@ -2045,7 +2078,9 @@ void HelperInitialized(void* self,void* info) {
     if(!enabled||registrationPaused||!helperRenderersField||!Main()||!CurrentGeneration())return;
     void* list=nullptr;il2cpp_field_get_value(self,helperRenderersField,&list);
     if(!list)return;
-    auto renderers=Ref::Make(list,false);auto ready=RegisterRendererList(renderers.Get(),true);
+    auto renderers=Ref::Make(list,false);
+    void* helperRoot=UnityApi::ComponentGo(self);
+    auto ready=RegisterRendererList(renderers.Get(),true,helperRoot);
     FullResourceReload::HelperReady(self,ready>0);
     if(helperMatCtrlField&&(ready>0||!RendererCompositor::Empty())){
       void* matCtrl=nullptr;

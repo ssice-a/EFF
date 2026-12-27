@@ -660,4 +660,139 @@ inline void StepSpring3D(Vec3& pos, Vec3& vel, const Vec3& target,
   }
 }
 
+// Pure C++ cursor/crosshair classification for [Interact*] and mouse.*.
+// Distinguishes true Unity CursorLockMode.Locked crosshair mode from unlocked
+// custom software cursors (where Win32 CURSOR_SHOWING may be false while the
+// pointer moves freely over the game viewport).
+struct PointerCursorClassification {
+  bool cursorLocked = false;
+  bool cursorVisible = false;
+  bool overViewport = false;
+  bool crosshairActive = false;
+  bool useCenterRay = false;
+};
+
+inline PointerCursorClassification ClassifyPointerCursor(
+    bool win32CursorVisible,
+    int unityLockState,       // -1=unavailable, 0=None, 1=Locked, 2=Confined
+    int unityCursorVisible,   // -1=unavailable, 0=false, 1=true
+    bool gotCursor,
+    bool cursorInClientRect,
+    bool windowHitGame,
+    bool panelForegroundOrCaptured,
+    bool inUiPreview,
+    double clientX,
+    double clientY,
+    double dx,
+    double dy,
+    int cw,
+    int ch) noexcept {
+  PointerCursorClassification out{};
+  if (cw <= 0 || ch <= 0) return out;
+  out.cursorLocked = (unityLockState >= 0) ? (unityLockState == 1) : !win32CursorVisible;
+  if (out.cursorLocked) {
+    out.cursorVisible = false;
+    out.crosshairActive = !panelForegroundOrCaptured;
+    out.overViewport = out.crosshairActive;
+    out.useCenterRay = true;
+    return out;
+  }
+  const bool pointerOffCenter =
+      cursorInClientRect &&
+      (std::abs(clientX - double(cw) * 0.5) > 4.0 ||
+       std::abs(clientY - double(ch) * 0.5) > 4.0);
+  const bool pointerMoved = std::abs(dx) > 0.5 || std::abs(dy) > 0.5;
+  const bool softwareCursor =
+      !win32CursorVisible &&
+      (unityCursorVisible == 1 || pointerOffCenter || pointerMoved || inUiPreview);
+  out.cursorVisible = win32CursorVisible || softwareCursor;
+  out.overViewport = windowHitGame;
+  out.crosshairActive = !out.cursorVisible && windowHitGame;
+  out.useCenterRay = !gotCursor;
+  return out;
+}
+
+// Exact near-plane-clipped 3D AABB vs 2D screen viewport intersection test.
+// `projectWorldToScreen(worldPos, outScreen)` follows Unity Camera.WorldToScreenPoint:
+// outScreen = {screenX in [0, viewportW], screenY in [0, viewportH], linear depthZ}.
+template <class ProjectFn>
+inline bool IsWorldAabbOnScreen(const Vec3& aabbMin, const Vec3& aabbMax,
+                                int viewportW, int viewportH,
+                                float maxViewDist,
+                                const Vec3* camPos,
+                                ProjectFn&& projectWorldToScreen) noexcept {
+  if (viewportW <= 0 || viewportH <= 0) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(aabbMin[i]) || !std::isfinite(aabbMax[i]) || aabbMin[i] > aabbMax[i]) {
+      return false;
+    }
+  }
+  constexpr float kNearZ = 0.05f;
+  constexpr float kCamPad = 0.20f;
+  if (camPos &&
+      (*camPos)[0] >= aabbMin[0] - kCamPad && (*camPos)[0] <= aabbMax[0] + kCamPad &&
+      (*camPos)[1] >= aabbMin[1] - kCamPad && (*camPos)[1] <= aabbMax[1] + kCamPad &&
+      (*camPos)[2] >= aabbMin[2] - kCamPad && (*camPos)[2] <= aabbMax[2] + kCamPad) {
+    return true;
+  }
+
+  Vec3 corners[8]{};
+  Vec3 projected[8]{};
+  bool ok[8]{};
+  bool anyInFront = false;
+  float minPosZ = (std::numeric_limits<float>::max)();
+  float minX = (std::numeric_limits<float>::max)();
+  float maxX = -(std::numeric_limits<float>::max)();
+  float minY = (std::numeric_limits<float>::max)();
+  float maxY = -(std::numeric_limits<float>::max)();
+
+  auto accumPoint = [&](const Vec3& sp) noexcept {
+    if (sp[2] < minPosZ) minPosZ = sp[2];
+    if (sp[0] < minX) minX = sp[0];
+    if (sp[0] > maxX) maxX = sp[0];
+    if (sp[1] < minY) minY = sp[1];
+    if (sp[1] > maxY) maxY = sp[1];
+    anyInFront = true;
+  };
+
+  for (int i = 0; i < 8; ++i) {
+    corners[i] = {
+        (i & 1) ? aabbMax[0] : aabbMin[0],
+        (i & 2) ? aabbMax[1] : aabbMin[1],
+        (i & 4) ? aabbMax[2] : aabbMin[2],
+    };
+    ok[i] = projectWorldToScreen(corners[i], projected[i]);
+    if (ok[i] && projected[i][2] > kNearZ) {
+      accumPoint(projected[i]);
+    }
+  }
+
+  static constexpr int kEdges[12][2] = {
+      {0, 1}, {2, 3}, {4, 5}, {6, 7},
+      {0, 2}, {1, 3}, {4, 6}, {5, 7},
+      {0, 4}, {1, 5}, {2, 6}, {3, 7},
+  };
+  for (const auto& e : kEdges) {
+    const int a = e[0];
+    const int b = e[1];
+    if (!ok[a] || !ok[b]) continue;
+    const float za = projected[a][2];
+    const float zb = projected[b][2];
+    if ((za <= kNearZ && zb > kNearZ) || (zb <= kNearZ && za > kNearZ)) {
+      const float dz = zb - za;
+      if (std::fabs(dz) < 1e-6f) continue;
+      const float t = std::clamp((kNearZ + 0.01f - za) / dz, 0.f, 1.f);
+      const Vec3 clippedWorld = Add(corners[a], Scale(Sub(corners[b], corners[a]), t));
+      Vec3 clippedSp{};
+      if (projectWorldToScreen(clippedWorld, clippedSp) && clippedSp[2] > kNearZ * 0.5f) {
+        accumPoint(clippedSp);
+      }
+    }
+  }
+
+  if (!anyInFront) return false;
+  if (maxViewDist > 0.f && minPosZ > maxViewDist) return false;
+  return maxX >= 0.f && minX <= float(viewportW) && maxY >= 0.f && minY <= float(viewportH);
+}
+
 }  // namespace EiemPointerInteract

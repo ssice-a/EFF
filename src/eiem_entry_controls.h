@@ -25,6 +25,14 @@ struct FiredEvent {
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
 };
+struct ScreenViewportCamera {
+  void* camera = nullptr;
+  int width = 0;
+  int height = 0;
+  std::array<float, 3> camPos{0.f, 0.f, 0.f};
+  bool hasCamPos = false;
+  bool isUiCamera = false;
+};
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 #endif
 void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& outEvents) noexcept;
@@ -42,6 +50,12 @@ double ReadMouseField(EiemPointerInteract::MouseField field) noexcept;
 double ReadInteractField(const std::string& handleName, EiemPointerInteract::InteractField field) noexcept;
 double ReadToken(const std::string& token) noexcept;
 double LookupCallback(void* user, const std::string& token) noexcept;
+bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept;
+bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
+                            void* rootGo,
+                            void* const* renderers,
+                            size_t rendererCount,
+                            void* fallbackRenderer) noexcept;
 }
 #endif
 namespace RuntimeStage {
@@ -3462,9 +3476,10 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     binding.held=physical;
     if(!pressed)continue;
     const bool enabled=keySwitchEnabled.at(p.id);
-    Log("[CONTROL-ANIMATION-KEY] mod=%s vk=%u focused=%d enabled=%d editing=%d story=%d cg=%d",
-      p.id.c_str(),binding.chord.vk,int(focused),int(enabled),int(editingText),int(storyOwnsAnimation),int(cgBlocked));
-    if(!focused||editingText||cgBlocked||!enabled)continue;
+    const bool isRendered=rendered(p);
+    Log("[CONTROL-ANIMATION-KEY] mod=%s vk=%u focused=%d enabled=%d rendered=%d editing=%d story=%d cg=%d",
+      p.id.c_str(),binding.chord.vk,int(focused),int(enabled),int(isRendered),int(editingText),int(storyOwnsAnimation),int(cgBlocked));
+    if(!focused||editingText||cgBlocked||!enabled||!isRendered)continue;
     const auto& player=animations.at(p.id);
     if(binding.groups.size()==1){
       const auto& id=binding.groups.front();

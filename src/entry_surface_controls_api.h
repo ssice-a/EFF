@@ -300,6 +300,7 @@ using RequestSwitchMaterial = SwitchMaterialLease (*)(const MaterialSwitchOwner&
 using IsSwitchMaterialWarmFn = bool (*)(const MaterialSwitchOwner&, const std::string&,
                                         const std::string&, bool, bool) noexcept;
 struct ModelVisibility {
+  Ref root;
   std::vector<Ref> renderers;
   int sampledFrame = -2;
   bool visible = false;

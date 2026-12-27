@@ -1215,13 +1215,20 @@ do=
   model.defaults["$speed"]=1;
   ShapeAnimation clip;clip.id="Entry";clip.duration=1;clip.speedVariable="$speed";
   model.shapeAnimations.emplace(clip.id,clip);
+  ShapeAnimation keyedClip;keyedClip.id="PoseKey";keyedClip.duration=1;keyedClip.speedVariable="$speed";
+  keyedClip.key={VK_F8,0};
+  model.shapeAnimations.emplace(keyedClip.id,keyedClip);
   auto program=EiemControlProgram::Declare(sections,model.defaults,model.persistent);
-  EiemControlProgram::Compile(*program,sections,model.defaults,{"Entry"});
+  EiemControlProgram::Compile(*program,sections,model.defaults,{"Entry","PoseKey"});
   model.program=std::move(program);
   auto offscreen=Make("OffscreenRuleTarget");
   offscreen.parts=model.parts;
+  offscreen.defaults["$speed"]=1;
+  offscreen.shapeAnimations.emplace(keyedClip.id,keyedClip);
   auto globalShortcut=Make("GlobalShortcut");
   globalShortcut.targetIndex.clear();
+  globalShortcut.defaults["$speed"]=1;
+  globalShortcut.shapeAnimations.emplace(keyedClip.id,keyedClip);
   panel.modsHidden=false;panel.open=false;physical=0;
   Install({model,offscreen,globalShortcut,functions,physicsPack});
   shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
@@ -1231,6 +1238,13 @@ do=
   shortcutModelRendered=[](const std::string&){return true;};
   Frame(true,0);
   Require(variables.at(offscreen.id).at("$switch")==0,"a model entering view replayed an already-held cycle key");
+  // Animation hotkeys must also obey on-screen visibility for appearance Mods while allowing standalone Mods.
+  shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
+  physical=VK_F8;Frame(true,0);
+  Require(animations.at(model.id).clips.at("PoseKey").playing &&
+          !animations.at(offscreen.id).clips.at("PoseKey").playing &&
+          animations.at(globalShortcut.id).clips.at("PoseKey").playing,
+          "an animation hotkey fired on an offscreen outfit or blocked a standalone mod");
   shortcutModelRendered=nullptr;
   const auto& transition=partTransitions.at({model.id,"PartOutfit"});
   Require(transition.visible&&transition.profiles->size()==4,"first native key did not use the global dissolve");
