@@ -37,8 +37,8 @@ inline bool IsEffectRoot(const std::filesystem::path& root) {
     if(section.id=="Mod")return section.values.count("type")&&section.values.at("type")=="effect";
   return false;
 }
-inline std::vector<std::filesystem::path> Roots(const std::filesystem::path& directory,bool includeEffects=false) {
-  auto result=EiemModDirectory::Roots(directory);
+inline std::vector<std::filesystem::path> Roots(const std::filesystem::path& directory,bool includeEffects=false,bool allowModJunctions=false) {
+  auto result=EiemModDirectory::Roots(directory,allowModJunctions);
   if(!includeEffects)result.erase(std::remove_if(result.begin(),result.end(),[](const auto& root){return IsEffectRoot(root);}),result.end());
   return result;
 }
@@ -167,8 +167,8 @@ inline std::vector<Package> LoadSet(const std::filesystem::path& directory) {
   std::vector<Package> result;for(const auto& root:Roots(directory)) result.push_back(Load(root));
   return result;
 }
-inline bool Matches(const std::filesystem::path& directory,const std::vector<Package>& authors) {
-  auto roots=Roots(directory);if(roots.size()!=authors.size()) return false;
+inline bool Matches(const std::filesystem::path& directory,const std::vector<Package>& authors,bool allowModJunctions=false) {
+  auto roots=Roots(directory,false,allowModJunctions);if(roots.size()!=authors.size()) return false;
   std::set<std::string> expected;
   for(const auto& p:authors) expected.insert(InputPath(std::filesystem::weakly_canonical(p.root).u8string()));
   for(const auto& r:roots) if(!expected.count(InputPath(r.u8string()))) return false;

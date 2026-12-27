@@ -16,6 +16,7 @@ struct EiemGlobalConfig {
   bool detailedDiagnostics = false;
   unsigned modTextureMaxSize = 0;
   bool legacyLuaPanels = false;
+  bool allowModJunctions = false;
   float audioVolume = 1.0f;
   bool audioMuteUnfocused = true;
   int stageAudioMixMode = 1;       // 0=mix, 1=distance, 2=solo
@@ -56,6 +57,8 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "\n[Compatibility]\n"
     "; Enable scripted author panels from older Mods.\n"
     "legacy_lua_panels=false\n"
+    "; Allow direct local Mod junctions under plugin/mods. Only enable for trusted libraries.\n"
+    "allow_mod_junctions=false\n"
     "\n[Diagnostics]\n"
     "; Enable extra loading and particle traces for a targeted reproduction.\n"
     "; Startup, reload, resource failures and panel diagnostics are always recorded.\n"
@@ -95,10 +98,13 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
     std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     if (!seen.insert(section + "." + key).second) return fail("Duplicate key: " + key);
     if (section == "compatibility") {
-      if (key != "legacy_lua_panels") return fail("Unknown setting: " + key);
-      if (!_stricmp(value.c_str(), "true")) next.legacyLuaPanels = true;
-      else if (!_stricmp(value.c_str(), "false")) next.legacyLuaPanels = false;
-      else return fail("legacy_lua_panels expects true or false");
+      bool* option = nullptr;
+      if (key == "legacy_lua_panels") option = &next.legacyLuaPanels;
+      else if (key == "allow_mod_junctions") option = &next.allowModJunctions;
+      else return fail("Unknown setting: " + key);
+      if (!_stricmp(value.c_str(), "true")) *option = true;
+      else if (!_stricmp(value.c_str(), "false")) *option = false;
+      else return fail(key + " expects true or false");
       continue;
     }
     if (section == "diagnostics") {

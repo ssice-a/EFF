@@ -27,6 +27,8 @@ plugin/
       textures/
 ```
 
+For a trusted external library, set `allow_mod_junctions=true` under `[Compatibility]` in `plugin/eff.ini` and press F10. This is off by default. A Windows directory junction directly under `plugin/mods/` can point to one Mod on a local fixed drive, including another drive. The target must contain `mod.ini`. Child Mods inside the target are not discovered through the junction. Preferences are written to the target's `state.ini`.
+
 The production DLL and proxies statically link their own C/C++ runtime implementation and do not depend on the game's older MSVCP/VCRUNTIME files. Do not replace the game's runtime files. The DLL distribution has no compiler, source tools or AnimeStudio libraries. Previous `plugin/tools/eff_resource_pack.exe` and `plugin/tools/static-sources/` are unused and can be removed. Move complete Mod folders directly into `plugin/mods/`. Migrate legacy Mods with Mod Manager or re-export with the paired Blender add-on. Format 3 ships independent .effres and DDS resources without compiled.bin or source-inputs.bin. Relative game source paths make the output portable. After game updates, players can use the Mod repair feature in EFF Mod Manager; it matches current game resources and backs up the original package without Blender or manual extraction. Authors can instead refresh extracted sources in AnimeStudio and export their original projects again.
 
 ## Features and controls
