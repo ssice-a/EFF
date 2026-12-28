@@ -1,3 +1,11 @@
+# EFF v2.0.44
+
+- **Character names ([#38](https://github.com/ssice-a/EFF/issues/38))**: The Ins panel now reads localized names from the game's character table even without Stage Mods. It retries while translations load, caches complete results, and corrects the fallback for Arcane (诀).
+- **Material recovery ([#37](https://github.com/ssice-a/EFF/issues/37), [#26](https://github.com/ssice-a/EFF/issues/26))**: Reapply the selected material and opacity when the game restores a reused renderer after a temporary effect. Keep intentionally empty slots hidden. The Vulkan party-switch and photo-mode sequences still need in-game confirmation.
+- **Mesh loading**: Keep snapshots up to 512 KiB in memory within a 64 MiB budget to reduce temporary file I/O. Larger snapshots still use disk.
+
+Download `EFF_v2.0.44_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.43
 
 - **Open-World Zero-Intercept 3D Pointer & Input Capture Hardening**:
