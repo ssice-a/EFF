@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include "../../src/eiem_character_mods.h"
 #include "../../src/eiem_demand_author_resources.h"
 #include "../../src/eiem_demand_material_assembly.h"
 #include "../../src/eiem_demand_shared_graph.h"
@@ -502,6 +503,48 @@ static void CrossCharacterTextureDedupChecks(const std::filesystem::path& baseRo
 
   std::cout<<"PASS cross-character global content-hash DDS dedup: identical CAB/PathID/bytes/graph across distinct donors, isolated colorSpace/pixels\n";
 }
+// Character names are available to the ordinary Ins panel without a Stage or
+// a prefab lookup. Keep the short alias and full game ID on the same revision.
+static void OperatorNameChecks() {
+  namespace C = EiemCharacterMods;
+  using Names = std::map<std::string, std::string>;
+  Require(C::TargetDisplayLabel("lizhiyan", false) == u8"诀 (lizhiyan)" &&
+          C::TargetDisplayLabel("chr_0032_lizhiyan", true) == "Arcane (chr_0032_lizhiyan)",
+          "operator fallback differs from CharacterTable");
+  C::OperatorNameCatalog catalog;
+  Names labels{{"wpn_sword_0022",u8"宏愿"},{"npc_major_demo",u8"路人"}};
+  unsigned reads=0;
+  auto lookup=[&](auto& ids, auto& names) {
+    ++reads;
+    ids={"chr_0032_lizhiyan","chr_9999_future"};
+    if (reads>=2) names["chr_0032_lizhiyan"]=reads==2?u8"新译名":u8"更新译名";
+    if (reads>=3) names["chr_9999_future"]=u8"新干员";
+  };
+  Require(!catalog.Refresh(1,0,labels,lookup) && reads==1 && catalog.stems.size()==2,
+          "operator IDs must be available before translations");
+  Require(!catalog.Refresh(1,20,labels,lookup) && reads==1,"name lookup ran every frame");
+  Require(catalog.Refresh(1,1500,labels,lookup) &&
+          C::TargetDisplayLabel("lizhiyan",false,&labels)==u8"新译名 (lizhiyan)",
+          "first live translation must override the fallback");
+  Require(catalog.Refresh(1,7500,labels,lookup) &&
+          C::TargetDisplayLabel("CHR_0032_LIZHIYAN",false,&labels)==u8"更新译名 (CHR_0032_LIZHIYAN)" &&
+          C::TargetDisplayLabel("lizhiyan",false,&labels)==u8"更新译名 (lizhiyan)" &&
+          C::TargetDisplayLabel("future",false,&labels)==u8"新干员 (future)",
+          "partial table retry did not update both IDs and aliases");
+  Require(!catalog.Refresh(1,30000,labels,lookup) && reads==3,"ready table scanned again");
+  Require(!catalog.Refresh(2,31000,labels,lookup) && reads==4,"unchanged table republished");
+  auto conflict=[](auto& ids, auto& names) {
+    ids={"chr_9999_future","chr_9998_future"};
+    names={{"chr_9999_future",u8"甲"},{"chr_9998_future",u8"乙"}};
+  };
+  Require(catalog.Refresh(3,32000,labels,conflict) && !labels.count("future") &&
+          labels.at("chr_9999_future")==u8"甲" && labels.at("chr_9998_future")==u8"乙",
+          "ambiguous short name guessed a character");
+  Require(labels.at("wpn_sword_0022")==u8"宏愿" && labels.at("npc_major_demo")==u8"路人" &&
+          C::TargetDisplayLabel("endminf",false,&labels)==u8"管理员（女） (endminf)",
+          "operator refresh changed a different label category");
+  std::cout<<"PASS CharacterTable names: delayed translations, new IDs, rename, ambiguity, cache and fallback\n";
+}
 int main(int argc,char** argv){
   if(argc==3&&std::string(argv[1])=="--effect-resources"){
     try{return SmokeUnifiedEffectResources(std::filesystem::u8path(argv[2]));}
@@ -516,6 +559,7 @@ int main(int argc,char** argv){
     ("fixture-"+std::to_string(GetTickCount64()));
   R::snapshotDirectory=root/"snapshots";
   try{
+    OperatorNameChecks();
     CrossCharacterTextureDedupChecks(root);
     D::MeshAsset mesh;mesh.part="PartBody";mesh.file="meshes/body.mesh";mesh.path="assets/body.mesh";
     mesh.marker="Body";mesh.hash=std::string(64,'A');mesh.material="MaterialBody";

@@ -42,7 +42,13 @@ struct Dissolve {
   double maskWait = 0.0;
   bool WaitingForMask() const noexcept { return !profile->texture.empty() && !texture.Get(); }
 };
+struct PendingDefinition {
+  std::map<std::string, Property> properties;
+  std::string part;
+  bool scoped = false;
+};
 struct Bound {
+  std::unique_ptr<PendingDefinition> pendingDefinition;
   Ref renderer, rendererGo, mesh, sourceMaterial, visibilityOwner;
   std::string package, marker, material;
   std::vector<Property> properties;
@@ -301,15 +307,18 @@ void Observe(Bound& b) {
   if (!settings.Get().detailedDiagnostics) return;
   auto player = RuntimeControls::animations.find(b.package);
   void* r = b.renderer.Get();
-  Log("[MATERIAL-ANIMATION-STATE] package=%s renderer=%p installed=%d sampleOwners=%zu outputs=%zu",
+  const bool gameReplacing = RendererCompositor::IsGameReplacingSlot0(r);
+  Log("[MATERIAL-ANIMATION-STATE] package=%s renderer=%p installed=%d sampleOwners=%zu outputs=%zu "
+      "extOverride=%d gameReplacing=%d source=%p",
       b.package.c_str(), r, int(b.installed), b.sampleOwners.size(),
-      player == RuntimeControls::animations.end() ? 0 : player->second.output.size());
+      player == RuntimeControls::animations.end() ? 0 : player->second.output.size(),
+      int(RendererCompositor::HasExternalMaterialOverride(r)), int(gameReplacing), b.sourceMaterial.Get());
   if (!b.installed || !UnityApi::mpbGetVector || !UnityApi::Alive(r)) return;
   auto readback = UnityApi::NewPropertyBlock();
   RendererCompositor::ReadSlot0BlockRaw(r, readback.Get());
-  void* cloned = RendererCompositor::CurrentClonedMaterial(r);
+  void* cloned = gameReplacing ? UnityApi::GetSharedMaterial(r) : RendererCompositor::CurrentClonedMaterial(r);
   for (const auto& p : b.properties) {
-    if (p.kind != "VECTOR") continue;
+    if (p.kind != "VECTOR" && p.kind != "COLOR") continue;
     int pid = p.id;
     void* args[] = {&pid};
     auto actual = Scalar<std::array<float, 4>>(UnityApi::mpbGetVector, readback.Get(), args);
@@ -318,8 +327,9 @@ void Observe(Bound& b) {
       if (auto sample = b.lastValues.find(c.second.driver); sample != b.lastValues.end())
         wanted[c.first] = sample->second;
     }
-    auto material = (UnityApi::matGetVector && UnityApi::Alive(cloned))
-                        ? Scalar<std::array<float, 4>>(UnityApi::matGetVector, cloned, args)
+    void* getter = p.kind == "COLOR" ? UnityApi::matGetColor : UnityApi::matGetVector;
+    auto material = (getter && UnityApi::Alive(cloned))
+                        ? Scalar<std::array<float, 4>>(getter, cloned, args)
                         : std::array<float, 4>{};
     Log("[MATERIAL-ANIMATION-VECTOR] package=%s renderer=%p property=%s wanted=(%.6g,%.6g,%.6g,%.6g) "
         "native=(%.6g,%.6g,%.6g,%.6g) material=(%.6g,%.6g,%.6g,%.6g) instance=%p donor=%p",
@@ -332,6 +342,7 @@ void Observe(Bound& b) {
 }
 
 void ClearDefinition(Bound& b) {
+  b.pendingDefinition.reset();
   b.properties.clear();
   b.sampleOwners.clear();
   b.definitionRevision = RuntimeControls::revision;
@@ -348,8 +359,11 @@ void Forget(void* renderer) {
   dissolving.erase(renderer);
   auto it = bound.find(renderer);
   if (it == bound.end()) return;
-  it->second.dissolve.reset();
-  try { Stop(it->second); }
+  auto& b = it->second;
+  if (!b.transient && b.renderer.Get() == renderer)
+    RendererCompositor::RememberAnimationSource(renderer, b.mesh.Get(), b.sourceMaterial.Get(), b.definitionRevision);
+  b.dissolve.reset();
+  try { Stop(b); }
   catch (const std::exception& e) { Log("[MATERIAL-ANIMATION-GAP] forget=%s", e.what()); }
   bound.erase(it);
 }
@@ -431,6 +445,19 @@ bool HasScopedMaterialTag(void* source) {
   return String(Call(UnityApi::matGetTag, source, args)) == "1";
 }
 
+void BindProperties(Bound& b, const Package& owner, void* source,
+                    std::map<std::string, Property> properties, const std::string& part) {
+  b.sourceMaterial = Ref::Make(source, false);
+  auto definition = Describe(source, std::move(properties), part);
+  b.observed = definition.empty();
+  b.observeAt = definition.empty() ? 0 : (GetTickCount64() + 1000);
+  Define(b, owner, std::move(definition));
+  if (!b.properties.empty() && settings.Get().detailedDiagnostics) {
+    Log("[MATERIAL-ANIMATION-BIND] package=%s part=%s properties=%zu rendererSlot=0 sharedMaterialUnchanged=1 renderer=%p",
+        b.package.c_str(), part.c_str(), b.properties.size(), b.renderer.Get());
+  }
+}
+
 // False indicates a retryable registration failure. An untracked material is complete.
 bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try {
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::MaterialRegister);
@@ -440,11 +467,14 @@ bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
       RendererCompositor::IsGameReplacingSlot0(renderer);
   void* liveBase = externallyReplaced ? nullptr : RendererCompositor::UnwrappedBaseMaterial(renderer);
   auto prior = bound.find(renderer);
+  if (prior != bound.end() && prior->second.suspended && RendererCompositor::IsGameReplacingMaterial(renderer, liveBase))
+    liveBase = nullptr; // The suspended binding still owns its real source.
   if (prior != bound.end() && prior->second.renderer.Get() != renderer) { Forget(renderer); prior = bound.end(); }
   if (prior != bound.end()) {
     auto& b = prior->second;
     const bool sourceMismatch = !b.transient && UnityApi::Alive(liveBase) && b.sourceMaterial.Get() != liveBase;
-    if (b.mesh.Get() != mesh || b.marker != spec.marker || b.material != spec.material || sourceMismatch) {
+    if (b.mesh.Get() != mesh || b.marker != spec.marker || b.material != spec.material || sourceMismatch ||
+        (b.pendingDefinition && b.definitionRevision != RuntimeControls::revision)) {
       Forget(renderer);
       prior = bound.end();
     } else {
@@ -488,10 +518,8 @@ bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
   }
   if (properties.empty()) return true;
   performance.hit = true;
-  auto source = Ref::Make(RendererCompositor::UnwrappedBaseMaterial(renderer), false);
-  Require(UnityApi::Alive(source.Get()), "material animation requires a live material in the assembled slot");
-  if (spec.scopedMaterial && !HasScopedMaterialTag(source.Get())) return true;
-  auto definition = Describe(source.Get(), std::move(properties), spec.part);
+  void* source = RendererCompositor::AnimationSource(renderer, mesh, RuntimeControls::revision);
+  if (source && spec.scopedMaterial && !HasScopedMaterialTag(source)) return true;
   Bound b;
   b.renderer = Ref::Make(renderer, true);
   if (UnityApi::componentGo) {
@@ -504,13 +532,14 @@ bool Register(void* renderer, void* mesh, const RuntimeControls::Spec& spec) try
   b.package = spec.package;
   b.marker = spec.marker;
   b.material = spec.material;
-  b.sourceMaterial = std::move(source);
-  b.observed = definition.empty();
-  b.observeAt = definition.empty() ? 0 : (GetTickCount64() + 1000);
-  Define(b, *owner, std::move(definition));
-  if (!b.properties.empty() && settings.Get().detailedDiagnostics) {
-    Log("[MATERIAL-ANIMATION-BIND] package=%s part=%s properties=%zu rendererSlot=0 sharedMaterialUnchanged=1",
-        spec.package.c_str(), spec.part.c_str(), b.properties.size());
+  if (!source) {
+    // A renderer first seen during vanish/VFX has no trustworthy base yet.
+    // Keep only the authored channels, never a strong handle to the effect.
+    b.definitionRevision = RuntimeControls::revision;
+    b.pendingDefinition = std::make_unique<PendingDefinition>(
+        PendingDefinition{std::move(properties), spec.part, spec.scopedMaterial});
+  } else {
+    BindProperties(b, *owner, source, std::move(properties), spec.part);
   }
   bound.emplace(renderer, std::move(b));
   return true;
@@ -962,6 +991,19 @@ void Frame() {
       auto renderer = b.renderer.Get();
       if (!UnityApi::Alive(renderer)) { Forget(entry->first); continue; }
       if (b.definitionRevision != revision) { ClearDefinition(b); continue; }
+      if (b.pendingDefinition) {
+        if (b.suspended || b.dissolve || (curFrame >= 0 && (curFrame & 7))) continue;
+        if (!RuntimeShapes::OwnsMesh(renderer, RuntimeShapes::SourceMesh(renderer), b.mesh.Get())) continue;
+        void* source = RendererCompositor::AnimationSource(renderer, b.mesh.Get(), b.definitionRevision);
+        if (!source) continue;
+        auto pending = std::move(b.pendingDefinition);
+        if (pending->scoped && !HasScopedMaterialTag(source)) { Forget(renderer); continue; }
+        const auto graph = RuntimeControls::controlGraph;
+        if (!graph) { Forget(renderer); continue; }
+        auto owner = std::find_if(graph->begin(), graph->end(), [&](const Package& p) { return p.id == b.package; });
+        if (owner == graph->end()) { Forget(renderer); continue; }
+        BindProperties(b, *owner, source, std::move(pending->properties), pending->part);
+      }
       if ((b.dissolve && !b.dissolve->WaitingForMask()) || b.properties.empty() || b.suspended) continue;
       const uint64_t curStateRev = (uint64_t(active.load(std::memory_order_relaxed)) << 63) ^
                                    RuntimeControls::StateRevision(b.package);
@@ -993,20 +1035,16 @@ void Frame() {
         if (b.installed) Stop(b);
         continue;
       }
-      Observe(b);
-      if (extOverride && assigned) continue;
-      auto samples = Current(b);
-      if (samples.empty()) {
-        if (b.installed) Stop(b);
+      if (!extOverride || !assigned) {
+        auto samples = Current(b);
+        if (samples.empty()) {
+          if (b.installed) Stop(b);
+        } else if (!assigned || !b.installed || samples != b.lastValues) {
+          SubmitLayer2(b, std::move(samples));
+        }
         b.lastCheckedStateRev = curStateRev;
-        continue;
       }
-      if (b.installed && samples == b.lastValues && assigned) {
-        b.lastCheckedStateRev = curStateRev;
-        continue;
-      }
-      SubmitLayer2(b, std::move(samples));
-      b.lastCheckedStateRev = curStateRev;
+      Observe(b); // The one-shot diagnostic must reflect this frame's submission, not the previous frame.
     } catch (const std::exception& e) { Failed(b, "frame", e); }
   }
 }

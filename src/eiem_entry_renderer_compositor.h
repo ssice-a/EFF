@@ -243,6 +243,14 @@ struct GameMatCtrlApi {
 inline GameMatCtrlApi gameMatCtrl;
 inline std::unordered_map<void*, Ref> gameRendererInfos;  // Renderer* -> weak Ref<RendererInfo> (hit-only)
 
+// A pooled actor may return with the very same game clone still installed.
+// Never pin a retired actor, its mesh or its material across that handoff.
+struct AnimationHandoff {
+  Ref renderer, mesh, replacement, source;
+  uint64_t revision;
+};
+inline std::unordered_map<void*, AnimationHandoff> animationHandoffs;
+
 // State storage & O(1) relaxed atomic fast-path guards
 inline std::unordered_map<void*, RendererRecord> records;
 // Poll only while a temporary material owns a slot used by a switch,
@@ -796,6 +804,19 @@ inline bool MatchesMaterialFamily(void* candidate, void* expectedMat,
   }
 }
 
+// The same check applies on a setter event, a silent restore and the first
+// submission after rebind. A replacement must never validate against itself.
+inline bool CompatibleGameClone(const RendererRecord& rec, void* r, void* cur) noexcept {
+  void* selected = rec.layer0.switchMaterial.Get();
+  const bool useSwitch = UnityApi::Alive(selected);
+  void* source = useSwitch ? selected :
+      (rec.layer2.active ? rec.layer2.expectedSourceMaterial.Get() : rec.native.slot0Material.Get());
+  void* shader = useSwitch ? rec.layer0.switchShader.Get() :
+      (rec.layer2.active ? rec.layer2.expectedSourceShader.Get() : rec.native.slot0Shader.Get());
+  return cur != source && cur != rec.native.slot0Material.Get() && cur != rec.layer0.originalMaterial.Get() &&
+         IsGameReplacingMaterial(r, cur) && SameMaterialShader(cur, shader, source);
+}
+
 inline void CaptureNativeSlot0(RendererRecord& rec, void* mat) noexcept {
   if (!UnityApi::Alive(mat)) return;
   if (rec.native.slot0Material.Get() == mat) return;
@@ -1184,9 +1205,11 @@ inline void FlushRecord(RendererRecord& rec) {
         if (!curCheck) {
           rec.native.externalMaterialOverride = true;
           rec.native.gameReplacingSlot0 = false;
-        } else if (!UnityApi::Alive(curCheck) || curCheck == switchMat || curCheck == nativeMat ||
-                   !IsGameReplacingMaterial(r, curCheck)) {
+        } else if (!CompatibleGameClone(rec, r, curCheck)) {
+          // A silent swap can change the shader while retaining the VFX suffix.
           rec.native.gameReplacingSlot0 = false;
+          rec.native.externalMaterialOverride = curCheck != switchMat && curCheck != nativeMat &&
+                                                IsGameReplacingMaterial(r, curCheck);
         }
       }
       void* layer1Sh = rec.layer1.active ? rec.layer1.resolvedShader.Get() : nullptr;
@@ -1809,14 +1832,7 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
         rec->native.lastRejectedExternalOrigMat == origMat &&
         rec->native.lastRejectedExternalL2Mat == l2Mat &&
         rec->native.lastRejectedExternalL2 == rec->layer2.active;
-    void* activeRefSh = UnityApi::Alive(switchMat)
-                            ? rec->layer0.switchShader.Get()
-                            : (rec->layer2.active ? rec->layer2.expectedSourceShader.Get() : rec->native.slot0Shader.Get());
-    void* activeRefMat = UnityApi::Alive(switchMat)
-                             ? switchMat
-                             : (rec->layer2.active ? l2Mat : nativeMat);
-    const bool isGameRepl = cur != switchMat && IsGameReplacingMaterial(r, cur) &&
-                            SameMaterialShader(cur, activeRefSh, activeRefMat);
+    const bool isGameRepl = CompatibleGameClone(*rec, r, cur);
     if (isGameRepl && rec->native.gameReplacingSlot0) return false;
     if (!isGameRepl && cachedFamilyRejected) return false;
 
@@ -2094,6 +2110,15 @@ inline void SetMaterialAnimLayer(void* r, const MaterialAnimLayer& layer) {
   if (UnityApi::Alive(rec.layer2.expectedSourceMaterial.Get()) && !rec.native.slot0Material.Get()) {
     CaptureNativeSlot0(rec, rec.layer2.expectedSourceMaterial.Get());
   }
+  // Re-registering a pooled Renderer need not produce a SetMaterial event.
+  // Classify once on first submission, not on every slider/frame update.
+  if (!wasActive && UnityApi::rendererSharedMaterial) {
+    void* cur = UnityApi::GetSharedMaterial(r);
+    if (!cur || (cur != rec.hw.clonedMaterial.Get() && IsGameReplacingMaterial(r, cur))) {
+      rec.native.gameReplacingSlot0 = cur && CompatibleGameClone(rec, r, cur);
+      rec.native.externalMaterialOverride = !rec.native.gameReplacingSlot0;
+    }
+  }
   rec.dirty |= pureBlockAnim ? EiemRender::DirtyPropertyBlock
                              : (EiemRender::DirtyMaterialClone | EiemRender::DirtyPropertyBlock);
   if (visChanged) rec.dirty |= EiemRender::DirtyVisibility;
@@ -2152,6 +2177,47 @@ inline void* UnwrappedBaseMaterial(void* r, void* current = nullptr) noexcept {
     if (void* nat = rec->native.slot0Material.Get(); UnityApi::Alive(nat)) return nat;
   }
   return cur;
+}
+
+inline void RememberAnimationSource(void* r, void* mesh, void* source, uint64_t revision) noexcept {
+  if (!IsGameReplacingSlot0(r)) return;
+  try {
+    if (!UnityApi::Alive(r) || !UnityApi::Alive(mesh) || !UnityApi::Alive(source)) return;
+    void* cur = UnityApi::GetSharedMaterial(r);
+    if (cur == source || !IsGameReplacingMaterial(r, cur) || IsGameReplacingMaterial(r, source)) return;
+    animationHandoffs[r] = {Ref::Make(r, true), Ref::Make(mesh, true), Ref::Make(cur, true), Ref::Make(source, true), revision};
+  } catch (...) {} // No provenance is safer than adopting a temporary material.
+}
+
+// Resolve a source, not the material that happens to be visible right now.
+// A null result defers non-lazy tracks until the game supplies a usable base.
+inline void* AnimationSource(void* r, void* mesh, uint64_t revision) {
+  void* cur = UnwrappedBaseMaterial(r);
+  auto prior = animationHandoffs.extract(r);
+  if (!UnityApi::Alive(cur)) return nullptr;
+  if (!IsGameReplacingMaterial(r, cur)) {
+    if (!HasExternalMaterialOverride(r)) return cur;
+    if (SyncExternalOverrideIfRestored(r)) return UnwrappedBaseMaterial(r);
+  }
+  auto valid = [&](void* mat) {
+    return mat != cur && UnityApi::Alive(mat) && !IsGameReplacingMaterial(r, mat);
+  };
+  if (auto* rec = FindRecord(r)) {
+    if (auto* mat = rec->layer0.switchMaterial.Get(); valid(mat)) return mat;
+    if (auto* mat = rec->native.slot0Material.Get(); valid(mat)) return mat;
+  }
+  if (void* info = ResolveGameRendererInfo(r)) {
+    void* src = nullptr;
+    il2cpp_field_get_value(info, gameMatCtrl.infoSourceMatsField, &src);
+    if (auto* mat = ReadMaterialSlot0(src); valid(mat)) return mat;
+  }
+  if (prior) {
+    const auto& h = prior.mapped();
+    void* source = h.source.Get();
+    if (h.revision == revision && h.renderer.Get() == r && h.mesh.Get() == mesh &&
+        h.replacement.Get() == cur && valid(source)) return source;
+  }
+  return nullptr;
 }
 
 inline std::string UnwrappedBaseShaderName(void* r, void* mat) noexcept {
@@ -2353,6 +2419,14 @@ void SweepDeadRecords() noexcept {
       ++it;
     }
   }
+  for (auto it = animationHandoffs.begin(); it != animationHandoffs.end();) {
+    const auto& h = it->second;
+    if (h.renderer.Get() != it->first || !UnityApi::Alive(it->first) || !UnityApi::Alive(h.mesh.Get()) ||
+        !UnityApi::Alive(h.replacement.Get()) || !UnityApi::Alive(h.source.Get()))
+      it = animationHandoffs.erase(it);
+    else
+      ++it;
+  }
   if (!gameRendererInfos.empty() && gameMatCtrl.bound) {
     for (auto it = gameRendererInfos.begin(); it != gameRendererInfos.end();) {
       void* info = it->second.Get();
@@ -2503,7 +2577,7 @@ inline void RetireRenderer(void* r, bool suspendOnly, bool keepRetiredVisIntent 
           SyncGameRendererInfoSourceSlot0(r, nat);
         }
         void* cur = UnityApi::GetSharedMaterial(r);
-        if (!cur || cur == rec.hw.clonedMaterial.Get() || cur == rec.layer0.switchMaterial.Get()) {
+        if (cur && (cur == rec.hw.clonedMaterial.Get() || cur == rec.layer0.switchMaterial.Get())) {
           AssignSlot0MaterialRaw(r, nat);
         }
       }
@@ -2632,7 +2706,10 @@ struct HelperInitScope {
         void* cur = UnityApi::GetSharedMaterial(r);
         void* nat = rec->native.slot0Material.Get();
         void* base = rec->hw.baseMaterial.Get();
-        if (!UnityApi::Alive(cur) && UnityApi::Alive(nat)) {
+        if (!cur) {
+          rec->native.externalMaterialOverride = true;
+          rec->native.gameReplacingSlot0 = false;
+        } else if (!UnityApi::Alive(cur) && UnityApi::Alive(nat)) {
           AssignSlot0MaterialRaw(r, nat);
           Log("[MATERIAL-ANIMATION-REPAIR] phase=pre-helper-init renderer=%p restoredSource=%p", r, nat);
         } else if (rec->hw.clonedMaterial.Get() && cur == rec->hw.clonedMaterial.Get()) {
@@ -2806,7 +2883,8 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
     rec = FindRecord(r);
     if (rec && UnityApi::Alive(r)) {
       void* cur = UnityApi::GetSharedMaterial(r);
-      if (cur != rec->hw.clonedMaterial.Get()) {
+      // Two nulls mean an empty game slot, not a re-assignment of our clone.
+      if (!cur || cur != rec->hw.clonedMaterial.Get()) {
         if (void* oldCl = rec->hw.clonedMaterial.Get(); oldCl != nullptr) {
           void* scrubMat = UnityApi::Alive(cur)
                                ? cur
@@ -2834,7 +2912,6 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
           }
         }
         void* switchMat = rec->layer0.switchMaterial.Get();
-        const bool isSwitchExact = UnityApi::Alive(switchMat) && cur == switchMat;
         const bool isSwitchFamily = UnityApi::Alive(switchMat) &&
                                     MatchesMaterialFamily(cur, switchMat, rec->layer0.switchShader.Get(),
                                                           rec->layer0.switchBaseName);
@@ -2851,21 +2928,13 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
         const bool isNativeBase = hasNativeBase &&
                                   MatchesMaterialFamily(cur, rec->native.slot0Material.Get(),
                                                         rec->native.slot0Shader.Get(), rec->native.slot0BaseName);
-        void* activeRefSh = UnityApi::Alive(switchMat)
-                                ? rec->layer0.switchShader.Get()
-                                : (rec->layer2.active ? rec->layer2.expectedSourceShader.Get() : rec->native.slot0Shader.Get());
-        void* activeRefMat = UnityApi::Alive(switchMat)
-                                 ? switchMat
-                                 : (rec->layer2.active ? rec->layer2.expectedSourceMaterial.Get() : rec->native.slot0Material.Get());
-        const bool isGameRepl = UnityApi::Alive(cur) && !isSwitchExact &&
-                                IsGameReplacingMaterial(r, cur) &&
-                                SameMaterialShader(cur, activeRefSh, activeRefMat);
+        const bool isGameRepl = CompatibleGameClone(*rec, r, cur);
         bool extOverride = false;
         bool gameReplacing = false;
         // Yield immediately whenever the game swaps slot 0 to an incompatible combat/skill VFX
         // shader (or empty vanish array), while coexisting natively with MeshMaterialController's
         // same-shader clones (e.g. *_VFXInstance during dash dissolve) and same-family runtime clones.
-        if (!rec->helperInitDetached) {
+        if (!cur || !rec->helperInitDetached) {
           if (!UnityApi::Alive(cur)) {
             extOverride = true;
           } else if (isGameRepl) {

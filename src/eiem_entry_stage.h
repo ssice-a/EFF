@@ -3314,6 +3314,9 @@ void SyncSlotsAndProfiles() noexcept {
   // Always keep loading / scene / teleport state fresh BEFORE any idle/no-stage early returns!
   if (UpdateSceneTransitionState()) return;
 
+  // The ordinary Ins character list also needs live names, even with zero Stage Mods.
+  if (RuntimeControls::panel.open.load(std::memory_order_relaxed)) RefreshOperatorNames();
+
   const bool trackPerf = !slots.empty() && settings.DetailedDiagnostics();
   const uint64_t perfStart = trackPerf ? StagePerfTracker::Now() : 0;
   if (trackPerf) stagePerf.BeginFrame(RuntimeShapes::lastFrame);

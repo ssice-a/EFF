@@ -1165,6 +1165,42 @@ bool RegisterCanonicalPrefab(const std::string& canonicalBase, int variantNum, c
   return wasNew;
 }
 
+EiemCharacterMods::OperatorNameCatalog operatorNames;
+
+// Read only the localized names and keys. A plain character Mod has no
+// Stage or ActorSlot, and displaying its name must not probe model paths.
+void RefreshOperatorNames() noexcept {
+  if (!RuntimeShapes::managedAlive || RuntimeControls::nativeSceneLoading ||
+      (!api.characterTableField && !api.getCharacterTable)) return;
+  try {
+    const bool changed = operatorNames.Refresh(SceneTransitionRevision(), GetTickCount64(),
+        RuntimeControls::liveDisplayNames, [&](auto& keys, auto& names) {
+      void* table = ReadStaticTableObject(api.characterTableField, api.getCharacterTable);
+      if (!table) return;
+      // An unavailable I18n service can produce 16 consecutive misses while
+      // the game is starting. Don't let a negative accessor survive a retry.
+      for (auto& [type, accessor] : cachedNameAccessors) {
+        if (accessor.kind == CachedNameAccessor::Kind::None) accessor = {};
+      }
+      std::set<void*> visited;
+      std::string diag;
+      CollectTableStringKeys(table, keys, visited, 0, &names, "chr_", &diag);
+      if (operatorNames.attempts < 3 || settings.DetailedDiagnostics()) {
+        Log("[PANEL-CHARACTER-CATALOG] keys=%zu localizedNames=%zu%s%s",
+            keys.size(), names.size(), names.empty() && !diag.empty() ? " valShape=" : "",
+            names.empty() ? diag.c_str() : "");
+      }
+    });
+    if (changed) {
+      RuntimeControls::liveDisplayNamesDirty = true;
+      ++choicesRevision;
+      RuntimeControls::PublishPanel(false);
+    }
+  } catch (const std::exception& error) {
+    if (errorBudget++ < 8) Log("[STAGE-TABLE-CATALOG-GAP] reason=%s", error.what());
+  }
+}
+
 // Auto-discover ALL playable/preloaded operators, major actor NPCs, and localized names from live game tables:
 //   - Beyond.Cfg.Tables: characterTable, foresightCharGrowthTable, gachaCharInfoTable,
 //                        npcTable, npcInfoTable, npcPrefabCorrespondingCharTable, itemTable
@@ -1194,73 +1230,27 @@ void DiscoverTableOperators() noexcept {
     }
   };
 
-  // 1. Beyond.Cfg.Tables.characterTable (all released operators + official localized names)
+  // 1. Stage actors share the panel's CharacterTable snapshot. Only Stage
+  // discovery needs CheckExists and the separate model-path probes.
   if (!tableOperatorsDiscovered && api.checkExists && (api.characterTableField || api.getCharacterTable)) {
-    static int nullTableRetryCount = 0;
-    static int nextNullTableRetryFrame = -1;
-    static uint64_t nullTableSceneRev = ~uint64_t(0);
-    const uint64_t curSceneRev = SceneTransitionRevision();
-    if (nullTableSceneRev != curSceneRev) {
-      nullTableSceneRev = curSceneRev;
-      nullTableRetryCount = 0;
-      nextNullTableRetryFrame = -1;
-    }
-    const int curFrame = RuntimeShapes::lastFrame;
-    if (nextNullTableRetryFrame >= 0 && curFrame < nextNullTableRetryFrame) return;
+    RefreshOperatorNames();
+    if (operatorNames.stems.empty()) return;
     try {
-      if (void* tableObj = ReadStaticTableObject(api.characterTableField, api.getCharacterTable)) {
-        std::set<std::string> keys;
-        std::map<std::string, std::string> names;
-        std::set<void*> visited;
-        std::string valDiag;
-        CollectTableStringKeys(tableObj, keys, visited, 0, &names, "chr_", &valDiag);
-        if (!keys.empty()) {
-          nullTableRetryCount = 0;
-          nextNullTableRetryFrame = -1;
-          const size_t before = discoveredGamePrefabs.size();
-          std::string unverified;
-          for (const auto& rawKey : keys) {
-            const auto low = EiemRigProfile::NormalizeKey(rawKey);
-            if (low.rfind("chr_", 0) == 0) {
-              ProbeAndRegisterCharacterStem(low);
-              if (discoveredGamePrefabs.count(low)) {
-                discoveredBestVariant[low] = 0;
-              } else if (unverified.size() < 200) {
-                if (!unverified.empty()) unverified += ",";
-                unverified += low;
-              }
-            }
-          }
-          if (discoveredGamePrefabs.size() > before) catalogAdded = true;
-          for (const auto& [stem, displayName] : names) {
-            recordDisplayName(stem, displayName, true);
-            const auto shortCode = EiemRigProfile::ShortCharacter(stem);
-            if (!shortCode.empty() && shortCode != stem) recordDisplayName(shortCode, displayName, false);
-          }
-          static int tableRetryCount = 0;
-          if (!discoveredGamePrefabs.empty() || !names.empty() || ++tableRetryCount >= 8) {
-            tableOperatorsDiscovered = true;
-          }
-          const char* tblName = il2cpp_object_get_class(tableObj) ? il2cpp_class_get_name(il2cpp_object_get_class(tableObj)) : "?";
-          Log("[STAGE-TABLE-CATALOG] tableClass=%s keys=%zu localizedNames=%zu verifiedPostModels=%zu added=%zu%s%s%s%s",
-              tblName ? tblName : "?", keys.size(), names.size(), discoveredGamePrefabs.size(),
-              discoveredGamePrefabs.size() - before,
-              !unverified.empty() ? " unverified=" : "",
-              !unverified.empty() ? unverified.c_str() : "",
-              (names.empty() && !valDiag.empty()) ? " valShape=" : "",
-              (names.empty() && !valDiag.empty()) ? valDiag.c_str() : "");
-          finishStage();
-          return;
-        }
+      const size_t before = discoveredGamePrefabs.size();
+      for (const auto& stem : operatorNames.stems) {
+        ProbeAndRegisterCharacterStem(stem);
+        if (discoveredGamePrefabs.count(stem)) discoveredBestVariant[stem] = 0;
       }
+      catalogAdded = discoveredGamePrefabs.size() > before;
+      // A cold model registry can be empty even when the IDs are ready.
+      // Keep the existing bounded retries without re-reading translations.
+      static unsigned emptyProbes = 0;
+      tableOperatorsDiscovered = !discoveredGamePrefabs.empty() || ++emptyProbes >= 8;
+      Log("[STAGE-TABLE-CATALOG] keys=%zu verifiedPostModels=%zu added=%zu",
+          operatorNames.stems.size(), discoveredGamePrefabs.size(), discoveredGamePrefabs.size() - before);
+      finishStage();
     } catch (const std::exception& error) {
       if (errorBudget++ < 8) Log("[STAGE-TABLE-CATALOG-GAP] reason=%s", error.what());
-    }
-    ++nullTableRetryCount;
-    if (nullTableRetryCount >= 20) {
-      nextNullTableRetryFrame = curFrame + 600;
-    } else {
-      nextNullTableRetryFrame = curFrame + (nullTableRetryCount < 6 ? 15 : 60);
     }
     return;
   }

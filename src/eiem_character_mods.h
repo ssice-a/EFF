@@ -49,6 +49,68 @@ inline std::string LowerAscii(std::string_view text) {
 inline std::string ShortCharacterCode(std::string_view id) {
   return EiemStringUtil::ShortCharacterCode(id);
 }
+// Main-thread CharacterTable snapshot, independent of Stage/Prefab discovery.
+// IDs can be available before I18n. Retry only while requested, with backoff;
+// once complete, a scene change is the next opportunity to refresh names.
+struct OperatorNameCatalog {
+  std::set<std::string> stems;
+  uint64_t scene = ~uint64_t(0), retryAt = 0;
+  unsigned attempts = 0;
+  bool ready = false;
+
+  template<class ReadTable>
+  bool Refresh(uint64_t revision, uint64_t now, std::map<std::string,std::string>& labels, ReadTable read) {
+    if (revision != scene) {
+      scene = revision;
+      ready = false;
+      attempts = 0;
+      retryAt = 0;
+    }
+    if (ready || now < retryAt) return false;
+    if (attempts < 3) ++attempts;
+    retryAt = now + (attempts == 1 ? 1000 : attempts == 2 ? 5000 : 30000);
+    std::set<std::string> keys;
+    std::map<std::string,std::string> names;
+    read(keys, names);
+
+    std::set<std::string> next;
+    std::map<std::string,std::string> aliases;
+    for (const auto& raw : keys) {
+      auto id = LowerAscii(raw);
+      if (id.rfind("chr_", 0) != 0 || !next.insert(id).second) continue;
+      const auto code = ShortCharacterCode(id);
+      if (code == id || CategoryOf(code) != Category::Characters || code.rfind("chr_", 0) == 0) continue;
+      // A short code is usable only when it denotes a unique game ID.
+      if (!aliases.emplace(code, id).second) aliases[code].clear();
+    }
+    if (next.empty()) return false;
+    stems.swap(next);
+    bool changed = false;
+    auto publish = [&](const std::string& key, const std::string& name) {
+      auto it = labels.find(key);
+      if (it != labels.end() && it->second == name) return;
+      labels.insert_or_assign(key, name);
+      changed = true;
+    };
+    size_t localized = 0;
+    for (const auto& id : stems) {
+      auto it = names.find(id);
+      if (it == names.end() || it->second.empty() || it->second == id) continue;
+      publish(id, it->second);
+      ++localized;
+      const auto code = ShortCharacterCode(id);
+      auto alias = aliases.find(code);
+      if (alias != aliases.end() && alias->second == id) publish(code, it->second);
+    }
+    for (const auto& [code, id] : aliases)
+      if (id.empty() && labels.erase(code)) changed = true;
+    ready = localized == stems.size();
+    return changed;
+  }
+};
+
+// Last-resort offline labels only. New operators and translations come from
+// the game's CharacterTable; adding a row here is not required for updates.
 struct OperatorNameEntry { const char* code; const char* zh; const char* en; };
 inline constexpr OperatorNameEntry kKnownOperators[]={
   {"endminf", u8"管理员（女）", "Endministrator (F)"},
@@ -80,7 +142,7 @@ inline constexpr OperatorNameEntry kKnownOperators[]={
   {"pograni", u8"骏卫",        "Pogranichnik"},
   {"zhuangfy",u8"庄方宜",      "Zhuang Fangyi"},
   {"mifu",    u8"弭弗",        "Mi Fu"},
-  {"lizhiyan",u8"讵",          "Arcane"},
+  {"lizhiyan",u8"诀",          "Arcane"},
   {"camille", u8"卡缪",        "Camille"},
   {"typhoea", u8"提弗洛斯",    "Typhoeus"},
   {"liino",   u8"梨诺",        "Liino"},

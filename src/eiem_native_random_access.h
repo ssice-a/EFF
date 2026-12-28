@@ -8,6 +8,7 @@
 #include <cstring>
 #include <list>
 #include <optional>
+#include <new>
 #include <winioctl.h>
 
 // No game objects, author indexes or consumer lists. A source is only the
@@ -203,23 +204,73 @@ public:
     }
     return lease;
   }
-  std::shared_ptr<File> LeaseSnapshot(size_t start, size_t length) {
+  // Mesh inputs only need stable random reads, not a file handle. Keep small
+  // payloads in memory to avoid creating a temporary file for each Part.
+  class SnapshotLease {
+    friend class File;
+    static constexpr size_t maxPayload = 512 * 1024;
+    static constexpr size_t budget = 64 * 1024 * 1024;
+    inline static std::atomic<size_t> resident{0};
+    size_t length_;
+    std::unique_ptr<unsigned char[]> bytes_;
+    std::unique_ptr<File> disk_;
+
+    explicit SnapshotLease(size_t length) : length_(length) {}
+    bool TryReserve() {
+      if (!length_ || length_ > maxPayload) return false;
+      auto used = resident.load(std::memory_order_relaxed);
+      do {
+        if (used > budget - length_) return false;
+      } while (!resident.compare_exchange_weak(used, used + length_, std::memory_order_relaxed));
+      bytes_.reset(new (std::nothrow) unsigned char[length_]);
+      if (!bytes_) resident.fetch_sub(length_, std::memory_order_relaxed);
+      return bool(bytes_);
+    }
+  public:
+    ~SnapshotLease() {
+      if (bytes_) {
+        bytes_.reset();
+        resident.fetch_sub(length_, std::memory_order_relaxed);
+      }
+    }
+    size_t Size() const noexcept { return length_; }
+    void ReadAt(size_t at, unsigned char* output, size_t size) const {
+      if (disk_) return disk_->ReadAt(at, output, size);
+      Require(at <= length_ && size <= length_ - at, "native file read exceeds observed range");
+      if (size) std::memcpy(output, bytes_.get() + at, size);
+    }
+  };
+  std::shared_ptr<SnapshotLease> LeaseSnapshot(size_t start, size_t length) {
     std::lock_guard<std::mutex> lock(mutex_);
     Require(start <= available_ && length <= available_ - start, "author snapshot range exceeds source");
     auto source = ProtectSource();
     VerifyStable();
+    auto copy = [&] {
+      std::shared_ptr<SnapshotLease> lease(new SnapshotLease(length));
+      if (!lease->TryReserve()) {
+        lease->disk_ = CopyRangeFrom(source.value, start, length);
+      } else {
+        EiemLoadPerformance::Scope snapshot(EiemLoadPerformance::AuthorSnapshot);
+        snapshot.hit = true;
+        SeekSnapshotSource(source.value, start);
+        ReadSnapshotSource(source.value, lease->bytes_.get(), DWORD(length));
+        VerifyStable();
+        EiemLoadPerformance::Bytes(EiemLoadPerformance::AuthorSnapshot, length);
+      }
+      return lease;
+    };
     FILE_BASIC_INFO info{};
     if (!GetFileInformationByHandleEx(source.value, FileBasicInfo, &info, sizeof(info)) ||
         !info.ChangeTime.QuadPart || (!stamp_.nFileIndexHigh && !stamp_.nFileIndexLow))
-      return CopyRangeFrom(source.value, start, length);
+      return copy();
     const uint64_t usn = QueryUsn(source.value);
     const SnapshotKey key{stamp_.dwVolumeSerialNumber,
       (uint64_t(stamp_.nFileIndexHigh) << 32) | stamp_.nFileIndexLow,
       uint64_t(offset_ + available_), uint64_t(info.CreationTime.QuadPart),
       uint64_t(info.LastWriteTime.QuadPart), uint64_t(info.ChangeTime.QuadPart), offset_ + start, length, usn};
     static std::mutex indexMutex;
-    static std::map<SnapshotKey,std::weak_ptr<File>> snapshots;
-    std::shared_ptr<File> candidate;
+    static std::map<SnapshotKey,std::weak_ptr<SnapshotLease>> snapshots;
+    std::shared_ptr<SnapshotLease> candidate;
     {
       std::lock_guard<std::mutex> indexLock(indexMutex);
       auto found = snapshots.find(key);
@@ -234,9 +285,7 @@ public:
     if (candidate && candidate->Size() == length &&
         (usn != 0 || MatchesSnapshot(source.value, start, length, *candidate)))
       return candidate;
-    std::shared_ptr<File> snapshot = CopyRangeFrom(source.value, start, length);
-    snapshot->snapshotKey_ = key;
-    snapshot->hasSnapshotKey_ = true;
+    auto snapshot = copy();
     std::lock_guard<std::mutex> indexLock(indexMutex);
     constexpr size_t indexLimit = 4096;
     if (snapshots.size() >= indexLimit) {
@@ -271,7 +320,7 @@ private:
     Require(ReadFile(source, output, count, &read, nullptr) && read == count,
             "author snapshot source read truncated");
   }
-  bool MatchesSnapshot(HANDLE source, size_t start, size_t length, File& snapshot) const {
+  bool MatchesSnapshot(HANDLE source, size_t start, size_t length, const SnapshotLease& snapshot) const {
     if (!length) return true;
     SeekSnapshotSource(source, start);
     const auto chunk = std::min(length, snapshotChunkBytes);

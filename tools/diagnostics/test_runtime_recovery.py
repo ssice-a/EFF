@@ -1,5 +1,6 @@
 """Compile real EFF recovery paths with in-memory Unity doubles (Windows, MSVC)."""
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -16,6 +17,27 @@ def span(text, first, end):
     return text[start:text.index(end, start)]
 
 
+def check_pointer_contracts():
+    """These source checks must not prevent the compiled recovery suite from running."""
+    pointer = read("pointer")
+    frame = span(pointer, "void Frame(bool focused", "void Release() noexcept")
+    # Handles may be rebuilt early. Root enumeration and bone scans must remain lazy.
+    ray = re.search(r"if\s*\(\s*cur\.hasRay\s*&&\s*!state\.preEligibleScratch\.empty\(\)", frame)
+    sync = re.search(r"if\s*\(\s*eligibleCount\s*>\s*0\s*\)\s*\{\s*SyncRootsIfNeeded\(\)", frame)
+    assert ray and sync and ray.start() < sync.start() < frame.find("ResolveRootBones("), (
+        "RuntimePointer must gate root enumeration and bone resolution on a ray and eligible handles"
+    )
+    bones = span(pointer, "inline void ResolveRootBones(", "\n}")
+    for which in ("A", "B"):
+        assert re.search(rf"bone{which}Tr\s*=\s*Ref::Make\(\s*bone{which}\s*,\s*true\s*\)", bones), (
+            f"RuntimePointer cached bone {which} must use a weak handle"
+        )
+    transition = span(frame, "if (sceneChanged || loadingNow)", "\n  }")
+    assert re.search(r"SetPointerCapture\(\s*gameHwnd\s*,\s*false\s*,\s*0u\s*,\s*0u\s*\)", transition), (
+        "RuntimePointer must release capture on loading/scene transition"
+    )
+
+
 def program():
     physics = read("physics_runtime")
     game = read("game_animation_cloth")
@@ -30,7 +52,6 @@ def program():
     shared_inputs = read("demand_shared_inputs")
     story = read("story")
     full_reload = read("full_resource_reload")
-    pointer = read("pointer")
     registry = read("prefab_owner_registry")
     stage = read("stage")
     shapes = read("runtime_shapes")
@@ -78,10 +99,6 @@ def program():
     assert "RuntimeShapes::CurrentFrame()" in span(bone, "void UpdateCloth(", "void UpdateMagicaCloth(" if "void UpdateMagicaCloth(" in bone[bone.index("void UpdateCloth("):] else "void Tail("), (
         "UpdateCloth fast-path must use live RuntimeShapes::CurrentFrame(), never stale lastFrame"
     )
-    ptr_frame = span(pointer, "void Frame(bool focused", "void Release() noexcept")
-    assert ptr_frame.index("if (cur.overViewport && cur.hasRay && !blockedByGameMenuUi)") < ptr_frame.index("RebuildTargetsIfNeeded();"), (
-        "RuntimePointer::Frame must defer RebuildTargetsIfNeeded until cursor ray is active"
-    )
     assert "lastPruneTick" in physics and "IsAuthoredGroupImpl(" in physics, (
         "PhysicsRuntime must throttle 4096-entry pruning and coalesce authored weight lookup under one lock"
     )
@@ -119,9 +136,6 @@ def program():
     resource_get_fn = span(full_reload, "void* ResourceGet(", "void Install(")
     assert resource_get_fn.index("try{") < resource_get_fn.index("Call(api.handlePath,self)"), (
         "ResourceGet must keep Call(api.handlePath, self) inside try/catch"
-    )
-    assert "struct CachedBoneEntry" in pointer and "Ref tr;" in pointer and "SetPointerCapture(gameHwnd, false, 0u, 0u);" in span(pointer, "void Frame(", "RebuildTargetsIfNeeded();"), (
-        "RuntimePointer must store weak Ref per cached bone and release SetPointerCapture on loading/scene transition"
     )
     dual_replay = span(poses, "if (!postPose && preRanThisFrame) {", "void* activeInteractRoot =")
     assert dual_replay.count("BonePosePhase::PostCloth") >= 3, (
@@ -607,7 +621,7 @@ void FlushRecord(Record& rec){++flushes;UpdateRecordCounters(rec);rec.dirty=0;}
 Record& GetOrCreateRecord(void* r){record.rawPtr=r;return record;}
 void MaybeEraseRecord(void*){}
 ''' + span(renderer,'inline void SetSurfaceLayer(', 'inline void ClearSurfaceLayer(') + r'''
-''' + span(renderer,'inline bool SyncExternalOverrideIfRestored(', 'inline bool HasInstalledBlock(') + r'''
+''' + span(renderer,'inline bool CompatibleGameClone(', 'inline void CaptureNativeSlot0(') + span(renderer,'inline bool SyncExternalOverrideIfRestored(', 'inline bool HasInstalledBlock(') + r'''
 }
 namespace ClothRebuildModeTest {
 using RuntimeShapes::Ref;
@@ -1235,6 +1249,8 @@ const EiemVariables& EffectiveValues(const std::string&) { return vars; }
 }
 namespace RuntimePointer {
 uint64_t Revision() { return 1; }
+uint64_t MouseRevision() { return Revision(); }
+uint64_t InteractRevision() { return Revision(); }
 double ReadToken(const std::string&) { return 0.0; }
 }
 struct PoseSample {
@@ -1949,4 +1965,6 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    result = main()
+    check_pointer_contracts()
+    raise SystemExit(result)

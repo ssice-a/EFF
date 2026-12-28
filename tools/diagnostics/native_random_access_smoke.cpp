@@ -1092,7 +1092,60 @@ void NativeCatalogAssembly() {
   }
   std::cout<<"PASS native catalog/assembly: lazy file metadata, 0/1/N shared Meshes, two Prefab roots, original per-renderer Materials, LOD/helper/preload expansion and concurrent asset deduplication\n";
 }
+// Warm filesystem caches still pay for creating one temporary file per part.
+// Count backing files rather than relying on a wall-clock threshold.
+void SmallMeshLeases() {
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / ("eff-small-lease-" + std::to_string(GetCurrentProcessId()));
+  Require(fs::create_directory(root), "small lease fixture directory exists");
+  struct Cleanup {
+    fs::path root, previous;
+    ~Cleanup() {
+      R::snapshotDirectory = std::move(previous);
+      std::error_code error;
+      fs::remove(root / "input", error);
+      fs::remove(root / "cache", error);
+      fs::remove(root, error);
+    }
+  } cleanup{root, R::snapshotDirectory};
+  R::snapshotDirectory = root / "cache";
+  fs::create_directory(R::snapshotDirectory);
+  constexpr size_t chunk = 512 * 1024, count = 128;
+  Bytes input(chunk + count + 1);
+  for (size_t i=0; i<input.size(); ++i) input[i]=static_cast<unsigned char>(i * 17);
+  { std::ofstream out(root / "input", std::ios::binary);
+    out.write(reinterpret_cast<const char*>(input.data()), input.size());
+    Require(bool(out), "cannot write small lease fixture"); }
+  R::File source(root / "input", 0);
+  auto files=[] {return std::distance(fs::directory_iterator(R::snapshotDirectory), fs::directory_iterator{});};
+  auto first=source.LeaseSnapshot(0, chunk);
+  Require(files()==0, "small mesh leases create synchronous temporary files");
+  auto check=[&](const auto& lease, size_t start) {
+    Bytes actual(chunk);
+    lease->ReadAt(0,actual.data(),actual.size());
+    Require(std::equal(actual.begin(),actual.end(),input.begin()+start),"mesh lease bytes differ");
+    bool rejected=false;
+    try { lease->ReadAt(lease->Size(),actual.data(),1); } catch(const std::exception&) { rejected=true; }
+    Require(rejected,"mesh lease read past end accepted");
+  };
+  check(first,0);
+  { auto large=source.LeaseSnapshot(0,chunk+1);
+    Require(files()==1,"oversized mesh did not retain disk fallback");
+    check(large,0); }
+  std::vector<decltype(first)> leases;
+  for(size_t i=1;i<count;++i) leases.push_back(source.LeaseSnapshot(i,chunk));
+  Require(files()==0,"small mesh budget charged more than live payload");
+  auto overflow=source.LeaseSnapshot(count,chunk);
+  Require(files()==1,"mesh lease budget not enforced");
+  check(overflow,count);
+  first.reset();
+  auto reused=source.LeaseSnapshot(count+1,chunk);
+  Require(files()==1,"retired mesh did not return budget");
+  check(reused,count+1);
+  std::cout<<"PASS small mesh leases: bytes, bounds, size limit, aggregate cap, retirement\n";
+}
 void RetainedSourceLease() {
+  SmallMeshLeases();
   auto folder=std::filesystem::temp_directory_path()/("eff-demand-source-lease-"+std::to_string(GetCurrentProcessId()));Require(!std::filesystem::exists(folder),"source lease fixture directory exists");std::filesystem::create_directory(folder);
   struct RestoreSnapshotDirectory {
     std::filesystem::path prior;
@@ -1103,7 +1156,7 @@ void RetainedSourceLease() {
   auto input=Bundle(data,"lease");{std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(input.data()),input.size());}
   constexpr size_t fileOffset=17, rangeOffset=23, rangeBytes=101;
   std::unique_ptr<R::File> snapshot;
-  std::shared_ptr<R::File> shared,changed;
+  std::shared_ptr<R::File::SnapshotLease> shared,changed;
   {
     R::File file(path,fileOffset);
     Rejected([&]{file.SnapshotRange(file.Size()-1,2);});
