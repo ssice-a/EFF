@@ -2,6 +2,7 @@
 #include "eiem_shape_snapshot.h"
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_entry_controls.h"
+#include "eiem_entry_game_ui.h"
 namespace Entry {
 namespace RuntimeMaterials {
 bool Register(void*,void*,const RuntimeControls::Spec&);
@@ -33,6 +34,7 @@ namespace RuntimeGlobalCloth {void Frame() noexcept;}
 namespace RuntimeGlobalBonePoses {void Apply(int,bool=false,bool=false) noexcept;}
 namespace DemandLoadingProbe {struct Manifest;}
 namespace FullResourceReload {
+bool RootContains(void*,void*);
 void HelperReady(void*, bool hasModRenderers = false);
 const RuntimeControls::Spec* PrimaryRendererPart(void* owner,void* mesh,const std::string& meshName,
     uint64_t* materialScope=nullptr,void** outgoingRenderer=nullptr,bool* isLazyMaterial=nullptr);
@@ -1763,6 +1765,8 @@ bool WriteVisibility(void* renderer,Bound& binding) {
   return changed;
 }
 bool VisibilityDirty(Bound& binding,const Spec& spec) {
+  // A native wake invalidates the binding even if no control value changed.
+  if(binding.visibilityRevision==~uint64_t(0))return true;
   if(binding.visibilityCheckedRevision==RuntimeControls::shapeValueRevision)return false;
   if(binding.cachedPkgStateRevCtrlRev!=RuntimeControls::revision){
     auto it=RuntimeControls::shapeStateRevisions.find(spec.package);
@@ -1939,69 +1943,89 @@ bool ModelRendered(void* renderer) {
   }
   return model.visible;
 }
+// Unlike ModelRendered (used for transitions), a shortcut needs evidence
+// for this package, not just any renderer attached to the character.
 bool ShortcutModelRendered(const std::string& package) {
-  if(!api.rendererVisible&&!api.rendererVisibleIcall)return true;
-  // Build a strictly on-screen visible Mod set only when consuming a physical shortcut.
-  // Separate LODs and model copies still resolve to the same installed Mod state.
-  // Invalidate whenever boundRevision changes (e.g. mid-frame RegisterModel/RetireRenderer).
+  if(!api.rendererVisible&&!api.rendererVisibleIcall)return false;
+  const auto group=boundByPackage.find(package);
+  if(group==boundByPackage.end())return false;
   static int sampledFrame=-2;
-  static uint64_t sampledBoundRev=~uint64_t(0);
-  static std::set<std::string> visiblePackages;
-  const uint64_t curBoundRev=boundRevision.load(std::memory_order_acquire);
-  if(sampledFrame!=lastFrame||sampledBoundRev!=curBoundRev){
-    visiblePackages.clear();
-    RuntimePointer::ScreenViewportCamera screenCam{};
-    const bool hasScreenCam=RuntimePointer::ResolveActiveScreenCamera(screenCam);
-    std::unordered_map<const ModelVisibility*,bool> modelOnScreenCache;
-    std::unordered_map<void*,bool> standaloneOnScreenCache;
-    std::vector<void*> liveRenderersScratch;
-    auto isModelOnScreen=[&](const Bound& binding,void* renderer)->bool{
-      if(!hasScreenCam)return true;
-      if(binding.modelVisibility){
-        const auto* key=binding.modelVisibility.get();
-        if(auto it=modelOnScreenCache.find(key);it!=modelOnScreenCache.end())return it->second;
-        liveRenderersScratch.clear();
-        liveRenderersScratch.reserve(key->renderers.size());
-        for(const auto& ref:key->renderers){
-          if(void* r=ref.Get();Alive(r))liveRenderersScratch.push_back(r);
-        }
-        const bool ok=RuntimePointer::IsModelVisibleOnScreen(
-            screenCam,key->root.Get(),
-            liveRenderersScratch.empty()?nullptr:liveRenderersScratch.data(),
-            liveRenderersScratch.size(),renderer);
-        modelOnScreenCache.emplace(key,ok);
-        return ok;
-      }
-      if(auto it=standaloneOnScreenCache.find(renderer);it!=standaloneOnScreenCache.end())return it->second;
-      const bool ok=RuntimePointer::IsModelVisibleOnScreen(screenCam,nullptr,nullptr,0,renderer);
-      standaloneOnScreenCache.emplace(renderer,ok);
-      return ok;
-    };
-    for(const auto& [renderer,binding]:bound){
-      if(!binding.modelReady||binding.renderer.Get()!=renderer)continue;
-      const auto* spec=SpecFor(const_cast<Bound&>(binding));
-      if(!spec||visiblePackages.count(spec->package))continue;
-      const bool unityRendered=binding.modelVisibility?ModelRendered(renderer):RendererRendered(renderer);
-      if(unityRendered){
-        if(isModelOnScreen(binding,renderer)){
-          visiblePackages.insert(spec->package);
-        }
-      }else if(binding.authorSuppressed||RendererCompositor::IsSuppressed(renderer)||(binding.lazyMaterial&&binding.lazyMaterial->waiting)){
-        // If all parts of a mod are currently hidden/author-suppressed (or waiting on lazy load),
-        // allow toggling it back ON only when the character is active AND inside the active screen
-        // camera viewport (rejects off-screen squad members and background world models behind UI).
-        if(api.rendererGameObject){
-          auto go=Call(api.rendererGameObject,renderer);
-          if(Alive(go)&&ActiveInHierarchy(go)&&isModelOnScreen(binding,renderer)){
-            visiblePackages.insert(spec->package);
-          }
-        }
-      }
-    }
-    sampledFrame=lastFrame;
-    sampledBoundRev=curBoundRev;
+  static uint64_t sampledBound=0,sampledControls=0;
+  static RuntimePointer::ShortcutView view;
+  static bool valid=false;
+  static std::unordered_map<std::string,bool> decisions;
+  const auto revision=boundRevision.load(std::memory_order_acquire);
+  if(sampledFrame!=lastFrame||sampledBound!=revision||sampledControls!=RuntimeControls::revision){
+    decisions.clear();
+    valid=RuntimePointer::ResolveShortcutView(view);
+    sampledFrame=lastFrame;sampledBound=revision;sampledControls=RuntimeControls::revision;
   }
-  return visiblePackages.count(package)!=0;
+  if(!valid)return false;
+  if(auto cached=decisions.find(package);cached!=decisions.end())return cached->second;
+
+  auto eligible=[](void* r){
+    if(!Alive(r)||UnityApi::ShadowMode(r)==3||!api.forceRenderingOff||
+       Scalar<unsigned char>(api.forceRenderingOff,r))return false;
+    auto go=UnityApi::ComponentGo(r);
+    return Alive(go)&&ActiveInHierarchy(go);
+  };
+  auto drawn=[](void* r){
+    return ActualEnabled(r)&&RendererRendered(r)&&RuntimePointer::ShortcutOnScreen(view,r);
+  };
+  bool visible=false;
+  try {
+    std::unordered_set<const ModelVisibility*> checked;
+    for(void* renderer:group->second){
+      auto it=bound.find(renderer);if(it==bound.end())continue;
+      auto& b=it->second;
+      if(!b.modelReady||b.renderer.Get()!=renderer||!eligible(renderer))continue;
+      const auto* spec=SpecFor(b);
+      auto mesh=b.mesh.Get();
+      if(!spec||spec->package!=package||!Alive(mesh)||!OwnsMesh(renderer,SourceMeshFor(renderer,b),mesh))continue;
+      if(drawn(renderer)){visible=true;break;}
+
+      // Only an intentional EFF hide can be undone by another key. Native
+      // disables, loading placeholders and global hide rules don't qualify.
+      if(!b.modelVisibility||!b.nativeEnabled||!RendererCompositor::ReadNativeEnabled(renderer))continue;
+      const auto* rec=RendererCompositor::FindRecord(renderer);
+      if(rec&&rec->layer1.visible==false)continue;
+      const bool hidden=b.materialSwitch ? (!b.materialSwitch->waiting&&b.materialSwitch->selectedPart.empty()) :
+        b.lazyMaterial ? (b.lazyMaterial->settled&&!b.lazyMaterial->waiting&&!b.lazyMaterial->prevWantVisible) :
+        (spec->visible&&!b.authorVisible);
+      const bool dormant=b.animationCompanion&&!b.animationVisible;
+      if((!hidden&&!dormant)||ActualEnabled(renderer))continue;
+      const auto* model=b.modelVisibility.get();
+      if(!checked.insert(model).second)continue;
+      // The same live host must still be drawn. A second Mod or another
+      // copy of the character cannot serve as the native witness.
+      void* root=model->root.Get();
+      if(!Alive(root)||!ActiveInHierarchy(root)||
+         !FullResourceReload::RootContains(root,UnityApi::ComponentGo(renderer)))continue;
+      for(const auto& ref:model->renderers){
+        void* native=ref.Get();
+        if(!native||bound.count(native)||!eligible(native)||!drawn(native))continue;
+        if(FullResourceReload::RootContains(root,UnityApi::ComponentGo(native))){visible=true;break;}
+      }
+      if(visible)break;
+    }
+  }catch(...){visible=false;}
+  decisions.emplace(package,visible);
+  return visible;
+}
+// A missing native PPtr cannot be identified by mesh name. Observe the
+// existing registration pass, before controls touch the renderer.
+void ReportMissingEyeMesh(void* root,void* renderer) noexcept {
+  static unsigned reported=0; // RegisterModel runs on the main thread.
+  if(reported>=48)return;
+  try {
+    if(RendererKind(renderer)!=137)return;
+    const auto name=UnityApi::Name(renderer);
+    if(name.find("_iris_")==std::string::npos&&name.find("_eye")==std::string::npos&&name.find("_brow_")==std::string::npos)return;
+    const int id=UnityApi::objectInstanceId?Scalar<int>(UnityApi::objectInstanceId,root):0;
+    ++reported;
+    Log("[MODEL-EYE-MESH-MISSING] frame=%d rootId=%d root=%s renderer=%s sharedMesh=null phase=register",
+        lastFrame,id,UnityApi::Name(root).c_str(),name.c_str());
+  }catch(...){}
 }
 // The game's model completion callback supplies this exact instance root.
 // Include inactive children so later visibility/LOD changes need no scene scan.
@@ -2028,6 +2052,7 @@ size_t RegisterModel(void* root) {
     if (Alive(renderer)) {
       renderers.push_back(renderer);
       auto mesh=SourceMesh(renderer);
+      if(!mesh)ReportMissingEyeMesh(root,renderer);
       RegisterRenderer(renderer,mesh);
       auto binding=bound.find(renderer);
       if(binding!=bound.end()&&binding->second.renderer.Get()==renderer&&binding->second.modelReady)++ready;
@@ -2241,6 +2266,10 @@ void Update() {
 #endif
   if(CurrentGeneration())RuntimeStory::Refresh();
   RuntimeStage::UpdateSceneTransitionState();
+  auto& uiPanel=RuntimeControls::panel;
+  if(RuntimeGameUi::service.Tick(uiPanel.gameUi,uiPanel.open.load(),GetTickCount64(),
+         RuntimeStage::SceneTransitionRevision(),uiPanel.stopping.load()))
+    uiPanel.GameUiUpdated();
   CommitPendingReload();
   if (snapshotPoolGeneration != packageGeneration) {
     try { PruneSnapshotPool(true); } catch (...) {}
@@ -2720,6 +2749,7 @@ void Init(void* self, void* renderers, void* configs, void* custom, bool skip, v
   } catch(const std::exception& e) { Log("[SHAPE-RUNTIME-GAP] registration=%s",e.what()); }
 }
 void InstallOptional(void** assemblies,size_t count) {
+  RuntimeGameUi::Install(assemblies,count);
   // Format-2 controls are a normal feature. Diagnostic markers only govern
   // probes and GPU captures, not whether author keys work.
   auto graph=std::atomic_load(&published);

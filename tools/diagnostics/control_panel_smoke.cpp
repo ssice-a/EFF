@@ -1178,6 +1178,99 @@ void KeySettingsChecks(){
   Require(EiemDirectory::KeySwitchEnabled("TRUE")&&!EiemDirectory::KeySwitchEnabled("0"),"INI key boolean parsing differs");
   std::cout<<"PASS per-Mod checkbox state.ini [Settings] persistence (mod.ini strictly read-only), offline Rewrite BOM/CRLF preservation, restart defaults, no resource rewrite, removed Mod save refusal\n";
 }
+void GameUiChecks(){
+  ImGui::CreateContext();
+  struct Context {~Context(){ImGui::DestroyContext();}} context;
+  auto& io=ImGui::GetIO();io.IniFilename=nullptr;
+  unsigned char* pixels;int width,height;io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+  for(bool english:{false,true}){
+    EiemControlPanel::Store isolated;
+    EiemControlPanel::Window window(isolated);
+    auto& channel=isolated.gameUi;
+    auto data=std::make_shared<EiemGameUi::Report>();
+    data->ready=true;
+    data->uidFound=data->uidMasked=1;
+    data->layers={{11,"HUD / Status",3,false,false,false},{12,"Menu / Status",1,false,false,false}};
+    channel.Publish(data);
+    io.DisplaySize={english?980.f:520.f,600.f};
+    auto draw=[&]{
+      ImGui::NewFrame();
+      window.TestDrawGameUi(english);
+      ImGui::Render();
+      Require(ImGui::GetDrawData()->TotalVtxCount>0,"empty game UI frame");
+    };
+    draw();draw();
+    auto click=[&](const std::string& name,const std::string& part="game-ui"){
+      auto r=window.TestRect(Action::BrowseCharacter,part,name);
+      Require(r.left>=0&&r.top>=0&&r.right<=io.DisplaySize.x&&r.bottom<=io.DisplaySize.y&&r.right>r.left,"game UI control out of frame");
+      io.AddMousePosEvent((r.left+r.right)*.5f,(r.top+r.bottom)*.5f);
+      draw();io.AddMouseButtonEvent(0,true);draw();io.AddMouseButtonEvent(0,false);draw();draw();
+    };
+    click("");
+    Require(channel.inspecting&&channel.Read().hideUid&&!channel.Read().hideAll,"game UI default");
+    click("12","game-ui-layer");
+    Require(channel.Read().layers==std::set<uint64_t>{12},"game UI duplicate labels not isolated");
+    click("all");Require(channel.Read().hideAll,"game UI hide all");
+    click("all");Require(!channel.Read().hideAll&&channel.Read().layers.count(12),"game UI lost layer selection");
+    click("all");click("restore");
+    Require(!channel.Read().hideAll&&channel.Read().layers.empty()&&channel.Read().hideUid,"game UI restored UID by mistake");
+    click("uid");Require(!channel.Read().hideUid,"game UI UID toggle");
+    auto serial=channel.revision.load();
+    click("refresh");Require(channel.revision.load()>serial,"game UI refresh request");
+    click("");Require(!channel.inspecting,"game UI back");
+    std::cout<<"PASS game UI interactive widgets "<<(english?"EN":"ZH")<<", no Mod graph, UID, per-layer, all, restore, refresh and back\n";
+  }
+}
+void ShortcutVisibilityChecks(){
+  // No weather/dissolve fixtures: this verifies physical dispatch, not transitions.
+  auto make=[](const std::string& id){
+    auto p=Make(id);
+    p.parts["PartOutfit"].mesh="MeshOutfit";
+    p.defaults["$speed"]=1;
+    ShapeAnimation clip;clip.id="Pose";clip.duration=1;clip.speedVariable="$speed";clip.key={VK_F8,0};
+    p.shapeAnimations.emplace(clip.id,clip);
+    const std::string ini=R"ini([Mod]
+controls=ini
+script_version=2
+[RulePress]
+on=key.press(F7)
+do=$switch = 2
+[RuleRelease]
+on=key.release(F6)
+do=$shape = 0.75
+)ini";
+    auto sections=ParseIni(Bytes(ini.begin(),ini.end()));
+    auto program=EiemControlProgram::Declare(sections,p.defaults,p.persistent);
+    EiemControlProgram::Compile(*program,sections,p.defaults,{"Pose"});
+    p.program=std::move(program);
+    return p;
+  };
+  auto visible=make("Screen"),hidden=make("Background");
+  auto global=Make("Standalone");global.targetIndex.clear();
+  auto anchor=Make("Anchor");anchor.parts["PartAnchor"].gameSkeleton="Rig";
+  physical=0;panel.open=false;panel.modsHidden=false;Install({visible,hidden,global,anchor});
+  auto key=[](UINT vk){physical=vk;Frame(true,.1);physical=0;Frame(true,.1);};
+  shortcutModelRendered=nullptr;
+  key(VK_NUMPAD1);
+  Require(variables.at(visible.id).at("$switch")==0&&variables.at(global.id).at("$switch")==1&&
+          variables.at(anchor.id).at("$switch")==1,"missing view provider or global shortcut handling");
+  shortcutModelRendered=[](const std::string& id){return id=="Screen";};
+  key(VK_NUMPAD1);
+  Require(variables.at(visible.id).at("$switch")==1&&variables.at(hidden.id).at("$switch")==0,
+          "cycle changed a background Mod");
+  key(VK_F7);key(VK_F6);key(VK_F8);
+  Require(variables.at(visible.id).at("$switch")==2&&variables.at(hidden.id).at("$switch")==0&&
+          variables.at(visible.id).at("$shape")==.75&&variables.at(hidden.id).at("$shape")==0,
+          "script press/release did not respect current visibility");
+  Require(animations.at(visible.id).clips.at("Pose").playing&&!animations.at(hidden.id).clips.at("Pose").playing,
+          "animation hotkey did not respect current visibility");
+  physical=VK_NUMPAD1;Frame(true,0);
+  shortcutModelRendered=[](const std::string&){return true;};
+  Frame(true,0);Require(variables.at(hidden.id).at("$switch")==0,"entering view replayed a held cycle");
+  physical=0;Frame(true,0);
+  shortcutModelRendered=nullptr;Install({});
+  std::cout<<"PASS shortcut visibility: provider, cycle, script press/release, animation, anchor, standalone, no replay\n";
+}
 void IniRenderRulesChecks(){
   namespace R=EiemControlRenderRules;
   auto materialCatalog=std::make_shared<EiemDemandAuthorResources::Catalog>("examples/EFF-Functions/Material-Control");
@@ -1253,7 +1346,6 @@ do=
           animations.at(globalShortcut.id).clips.at("PoseKey").playing &&
           animations.at(anchorOnly.id).clips.at("PoseKey").playing,
           "an animation hotkey fired on an offscreen outfit or blocked a standalone/anchor-only mod");
-  shortcutModelRendered=nullptr;
   const auto& transition=partTransitions.at({model.id,"PartOutfit"});
   Require(transition.visible&&transition.profiles->size()==4,"first native key did not use the global dissolve");
   Require(variables.at(model.id).at("$shape")==.625,"legacy key failed to dispatch Rule cascade or Rule repeated itself");
@@ -1271,6 +1363,7 @@ do=
   Require(variables.at(model.id).at("$shape")==.25,"Ins input did not dispatch a parameter Rule");
   panel.open=false;physical=VK_F7;Frame(true,0);
   Require(animations.at(model.id).clips.at("Entry").playing,"conditional key Rule did not start the existing animation");
+  // Retain the on-screen model provider through the post-F10 keyboard assertions.
   Install({model,functions,physicsPack},true);
   Require(variables.at(model.id).at("$shape")==0,"F10 dispatched an input event during state migration");
   panel.open=true;physical=0;
@@ -1303,6 +1396,7 @@ do=
   physical=VK_NUMPAD1;panel.open=false;Frame(true,0);
   Require(variables.at(model.id).at("$switch")==2&&!partTransitions.at({model.id,"PartOutfit"}).visible,
           "reenabling dissolve did not restore the outfit transition");
+  shortcutModelRendered=nullptr;
   Install({model});RefreshCharacterSurface();RefreshDissolveRules();
   Require(characterSurface==0&&!DissolvesFor(EventSource::Keyboard),"removed INI rules retained shader outputs");
   panel.open=false;
@@ -2300,6 +2394,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");std::cout<<"PASS Python/C++ animation package\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}if(argc>1&&std::string(argv[1])=="--perf"){TestPanel::PerfDiagnosticsChecks();return 0;}TestPanel::PerfDiagnosticsChecks();TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::SavedPreferencesChecks();TestPanel::StageMultiGroupAudioAndDraftChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--game-ui"){TestPanel::GameUiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--shortcut-visibility"){TestPanel::ShortcutVisibilityChecks();return 0;}if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}if(argc>1&&std::string(argv[1])=="--perf"){TestPanel::PerfDiagnosticsChecks();return 0;}TestPanel::PerfDiagnosticsChecks();TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::GameUiChecks();TestPanel::ShortcutVisibilityChecks();TestPanel::SavedPreferencesChecks();TestPanel::StageMultiGroupAudioAndDraftChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

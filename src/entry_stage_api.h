@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_shortcut_view.h"
 // Cross-TU contract for TU8 (src/eff_runtime_stage.cpp).
 // Completely opaque to Stage internals (SlotInstance / SpawnedGamePrefab / slots
 // never cross TU boundaries).
@@ -20,14 +21,6 @@ struct FiredEvent {
   bool isGlobal = false;
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
-};
-struct ScreenViewportCamera {
-  void* camera = nullptr;
-  int width = 0;
-  int height = 0;
-  std::array<float, 3> camPos{0.f, 0.f, 0.f};
-  bool hasCamPos = false;
-  bool isUiCamera = false;
 };
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 
@@ -51,12 +44,6 @@ double LookupCallback(void* user, const std::string& token) noexcept;
 bool GetInteractState(const std::string& handleName, EiemPointerInteract::InteractState& out) noexcept;
 bool GetCursorRay(std::array<float, 3>& outOrigin, std::array<float, 3>& outDir,
                   std::array<float, 3>& outCamPos, bool& outCursorVisible, bool& outOverViewport) noexcept;
-bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept;
-bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
-                            void* rootGo,
-                            void* const* renderers,
-                            size_t rendererCount,
-                            void* fallbackRenderer) noexcept;
 }  // namespace RuntimePointer
 
 namespace RuntimeStage {

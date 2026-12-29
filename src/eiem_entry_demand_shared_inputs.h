@@ -1153,6 +1153,37 @@ void ObserveTreeEntry(const char* method,void* manager,void* main)noexcept{
   }catch(const std::exception& e){Log("[DEMAND-SHARED-TREE-RAW-GAP] method=%s call=%u reason=%s",method,sequence,e.what());}
    catch(...){Log("[DEMAND-SHARED-TREE-RAW-GAP] method=%s call=%u reason=unknown",method,sequence);}
 }
+struct SharedLookupRoute {
+  const SharedDependencyRetainScope* ownerScope=nullptr;
+  bool pinned=false;
+  void Capture(void* manifest,uint64_t source,uint64_t& selected){
+    auto* tree=SharedDependencyRetainScope::current;
+    if(!tree||tree->EnsureManifest()!=manifest)return;
+    // Reusing an already retained proxy must also reuse its release key.
+    pinned=tree->Select(source,selected);
+    for(auto* scope=tree;scope&&scope->EnsureManifest()==manifest;scope=scope->previous){
+      if(scope->owner){ownerScope=scope;break;}
+    }
+  }
+  bool Allows(uint64_t source)const{
+    return !ownerScope||!ownerScope->restrictAliases||ownerScope->allowedAliases.count(source);
+  }
+  bool Select(const std::shared_ptr<SharedScope>& shared,uint64_t source,uint64_t& selected,const char* phase)const{
+    if(pinned)return selected!=source;
+    uint64_t alias=0;
+    if(!shared||!shared->bundleNamespace.Alias(source,alias))return false;
+    // Before Tree/TreeSync there is no owner. A naked source lookup must
+    // keep the native CAB, just like a lookup in an unmodified native tree.
+    if(!Allows(source)||!shared->graph.CanRouteAlias(alias,ownerScope!=nullptr)){
+      static std::atomic<unsigned> observations{0};
+      if(observations.load(std::memory_order_relaxed)<64&&shared->graph.Contains(alias)&&++observations<=64)
+        Log("[DEMAND-SHARED-NATIVE-KEPT] phase=%s generation=%llu owner=%016llX source=%016llX skippedAlias=%016llX",
+          phase,(unsigned long long)shared->serial,ownerScope?ownerScope->key:uint64_t(0),source,alias);
+      return false;
+    }
+    selected=alias;return true;
+  }
+};
 void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* info){
   if(!sharedInputsEnabled.load(std::memory_order_acquire))return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
   const uint64_t safeDepGen=fastSafeDependenciesGen.load(std::memory_order_acquire);
@@ -1162,23 +1193,14 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
     return originalSharedProxyLookup(manager,hash,cancelRecycle,info);
   }
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandProxySelect);
-  void* manifest=nullptr;uint64_t selected=hash;bool pinned=false;
+  void* manifest=nullptr;uint64_t selected=hash;SharedLookupRoute route;
   std::shared_ptr<SharedScope> current,treeOwner;
-  const SharedDependencyRetainScope* ownerScope=nullptr;
-  bool inNativeTree=false;
   try{manifest=Call(StartupDependencies::api.managerManifest,manager);
     if(manifest)StartupDependencies::RecordManifestManagerPair(manager,manifest);
-    if(auto* tree=SharedDependencyRetainScope::current;tree&&tree->EnsureManifest()==manifest){
-      pinned=tree->Select(hash,selected);
-      for(auto scope=tree;scope&&scope->EnsureManifest()==manifest;scope=scope->previous){
-        if(scope->owner){treeOwner=scope->owner;ownerScope=scope;break;}
-      }
-      inNativeTree=!treeOwner;
-      if(treeOwner)current=ExistingShared(manifest);
-    }
-    const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
+    route.Capture(manifest,hash,selected);
+    if(route.ownerScope){treeOwner=route.ownerScope->owner;current=ExistingShared(manifest);}
     EiemDemandSharedGraph::Input published;
-    if(!pinned&&!aliasDisallowed&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&
+    if(!route.pinned&&route.Allows(hash)&&(!treeOwner||treeOwner==current)&&sharedRequestDepth&&manifest&&
        (mayHaveUnresolved||candidateOrTargetFilter.MayContain(hash))&&!SharedInput(manifest,hash,published)){auto state=Current(manifest);
       auto verdict=CachedCandidate(state,hash);
       if(state->bundles.count(hash)||verdict==Q::Candidate::Yes||verdict==Q::Candidate::Target||state->HasUnresolvedTargets()){
@@ -1194,16 +1216,9 @@ void* SharedGetOrCreate(void* manager,uint64_t hash,bool cancelRecycle,void* inf
   // committed generation alias even if another preparation attempt failed.
   bool aliased=false;
   try{
-    if(pinned)aliased=selected!=hash;
-    else if(aliasSourceFilter.MayContain(hash)){
-      current=treeOwner?treeOwner:ExistingShared(manifest);
-      const bool aliasDisallowed=ownerScope&&ownerScope->restrictAliases&&!ownerScope->allowedAliases.count(hash);
-      if(!aliasDisallowed&&current&&PublishedRootAlias(*current,hash,selected)){
-        EiemDemandSharedGraph::Input candidateInput;
-        if(inNativeTree&&current->graph.Find(selected,candidateInput)&&candidateInput.generationIsolated&&candidateInput.carrierOnly){
-          selected=hash;
-        }else aliased=true;
-      }
+    if(route.pinned||aliasSourceFilter.MayContain(hash)){
+      if(!route.pinned)current=treeOwner?treeOwner:ExistingShared(manifest);
+      aliased=route.Select(current,hash,selected,"lookup");
     }
   }
   catch(const std::exception& e){auto sequence=++sharedProxyObservations;if(sequence<=32)
@@ -1411,8 +1426,10 @@ void SharedOperationUpdate(void* manager,void* operation,void* info){
 void SharedForcePriorityAssetBundle(void* manager,void* assetProxy,int64_t bundleHashName,void* info){
   uint64_t selected=uint64_t(bundleHashName);bool aliased=false;
   if(sharedInputsEnabled.load(std::memory_order_acquire)&&aliasSourceFilter.MayContain(uint64_t(bundleHashName))){
-    try{auto manifest=Call(StartupDependencies::api.managerManifest,manager);auto shared=ExistingShared(manifest);
-      aliased=shared&&PublishedRootAlias(*shared,uint64_t(bundleHashName),selected);
+    try{auto manifest=Call(StartupDependencies::api.managerManifest,manager);
+      SharedLookupRoute route;route.Capture(manifest,uint64_t(bundleHashName),selected);
+      auto shared=route.ownerScope?route.ownerScope->owner:ExistingShared(manifest);
+      aliased=route.Select(shared,uint64_t(bundleHashName),selected,"priority");
     }catch(const std::exception& error){auto sequence=++sharedPriorityObservations;if(sequence<=16)
         Log("[DEMAND-SHARED-PRIORITY-GAP] phase=resolve key=%016llX reason=%s",uint64_t(bundleHashName),error.what());
     }catch(...){auto sequence=++sharedPriorityObservations;if(sequence<=16)

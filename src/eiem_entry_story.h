@@ -108,7 +108,9 @@ void RefreshTimelineCloth(void* world) noexcept {
   try {
     std::array<void*,3> live{};
     size_t count=0;
-    const bool wantTimelineActors = !RuntimeControls::globalCloths.empty() ||
+    // An appearance-only package also needs Timeline ownership for keyboard input.
+    const bool wantTimelineActors = (RuntimeControls::storyOwnsAnimation&&!RuntimeShapes::bound.empty()) ||
+                                    !RuntimeControls::globalCloths.empty() ||
                                     RuntimeControls::renderRules.hasGlobalRendererRules ||
                                     !RuntimeControls::globalBonePoses.empty() ||
                                     RuntimeControls::stageEngine.HasAnyStageSessions() ||

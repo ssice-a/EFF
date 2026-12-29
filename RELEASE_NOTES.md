@@ -1,3 +1,11 @@
+# EFF v2.0.45
+
+- **Game UI and UID**: Open **Ins > Game UI** to search active canvases and groups, hide individual layers, or hide all game UI. Restore layers keeps the UID setting. UID masking is on by default for each session. It only changes visuals, not game input. New or custom UI may still show a UID, so check the screen before sharing. [Layer controls](https://github.com/ssice-a/EFF/blob/v2.0.45/docs/game-ui-layers.md)
+- **Appearance shortcuts**: Keyboard switches, animation keys and scripted key events now check the visible model in the current world, preview or real-time story. Off-screen characters no longer qualify just because another Mod is drawn. Intentionally hidden outfits can still be switched back on when the same character is visible.
+- **Character rendering**: Keep native bundle lookups separate from replacement dependencies to address intermittent missing eye meshes in character previews. Recheck visibility when the game wakes a renderer even if the Mod's controls haven't changed. The intermittent preview issue still needs in-game confirmation.
+
+Download `EFF_v2.0.45_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.44
 
 - **Character names ([#38](https://github.com/ssice-a/EFF/issues/38))**: The Ins panel now reads localized names from the game's character table even without Stage Mods. It retries while translations load, caches complete results, and corrects the fallback for Arcane (诀).

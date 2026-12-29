@@ -434,6 +434,55 @@ void* InvokeSwitch(void* method,void* self,void** args,void** exception){
   default:return Invoke(method,self,args,exception);
   }
 }
+// The native renderer can wake without changing a single outfit variable.
+// Exercise both notification routes through the frame scheduler, not by
+// directly forcing a second ApplyVisibility call.
+void DeferredMaterialWakeRegression(Package mod,const Identity& target){
+  mod.id="deferred-wake";mod.defaults["$outfit"]=2;
+  RuntimeShapes::LoadControls(std::make_shared<const std::vector<Package>>(std::vector<Package>{mod}));
+  const auto marker=EiemMaterialSwitch::Marker(RuntimePartName(mod,"Part0",target));
+  const auto* merged=RuntimeControls::FindPartSpec(EiemMaterialSwitch::ScopedMarker(marker,42));
+  const auto* trim=RuntimeControls::FindPartSpec(RuntimePartName(mod,"PartTrim",target));
+  Require(merged&&merged->materialSwitch&&trim&&!trim->materialSwitch,"deferred wake fixture specs");
+  auto previousWarm=RuntimeShapes::isSwitchMaterialWarm;
+  RuntimeShapes::isSwitchMaterialWarm=[](const RuntimeShapes::MaterialSwitchOwner&,
+      const std::string&,const std::string&,bool,bool) noexcept {return false;};
+  void *mesh=(void*)0xBA0,*original=(void*)0xBA1,*ready=(void*)0xBA2;
+  int frame=0;
+  auto advance=[&]{for(int i=0;i<8;++i)RuntimeShapes::ApplyOutputs(++frame);};
+  for(bool lazy:{false,true})for(bool poll:{false,true}){
+    auto* renderer=reinterpret_cast<void*>(uintptr_t(0xBB0+2*lazy+poll));
+    const auto& spec=lazy?*trim:*merged;
+    const auto label=std::string(lazy?"lazy":"switch")+(poll?" poll":" setter");
+    renderEnabled[renderer]=0;renderMaterials[renderer]=original;
+    renderMeshes[renderer]=mesh;switchActive[renderer]=1;
+    RuntimeShapes::Bind(renderer,mesh,spec,0,nullptr,lazy);
+    auto& b=RuntimeShapes::bound.at(renderer);
+    b.modelReady=true;
+    RuntimeShapes::ApplyVisibility(renderer,b,spec);
+    const auto revision=RuntimeControls::shapeValueRevision;
+    advance();
+    Require(switchRequests.empty()&&!renderEnabled.at(renderer)&&
+      (lazy?b.lazyMaterial->deferredForInactive:b.materialSwitch->deferredForInactive),
+      label+": inactive renderer must defer a cold material");
+    if(poll)renderEnabled.at(renderer)=1;
+    else RendererCompositor::HookSetEnabled(renderer,true);
+    advance();
+    const char* material=lazy?"Trim":"Material2";
+    Require(switchRequests.count(material)==1,label+": no material request after native enable");
+    auto& request=*switchRequests.at(material);
+    request.object=RuntimeShapes::Ref::Make(ready,false);
+    request.status=RuntimeShapes::SwitchMaterial::Ready;
+    advance();
+    Require(RuntimeControls::shapeValueRevision==revision&&b.nativeEnabled&&b.authorVisible&&
+      renderEnabled.at(renderer)&&renderMaterials.at(renderer)==ready,
+      label+": deferred material did not become visible with unchanged controls");
+    RuntimeShapes::RetireRenderer(renderer,false);
+    switchRequests.clear();
+    std::cout<<"PASS deferred material wake: "<<label<<"\n";
+  }
+  RuntimeShapes::isSwitchMaterialWarm=previousWarm;
+}
 void MaterialSwitchRegression(){
   il2cpp_runtime_invoke=InvokeSwitch;il2cpp_object_unbox=Unbox;il2cpp_gchandle_new=NewHandle;
   il2cpp_gchandle_get_target=HandleTarget;il2cpp_gchandle_free=FreeHandle;RuntimeShapes::Ref::weakHandle=NewHandle;
@@ -616,6 +665,7 @@ void MaterialSwitchRegression(){
     renderMaterials.at(outgoing)==original&&!switchActive.at(outgoing)&&switchCopies.empty()&&RuntimeMaterials::dissolving.empty(),
     "retired renderer retained an authored material slot or transition");
   switchRequests.clear();RendererCompositor::records.clear();UnityApi::internedStrings.clear();
+  DeferredMaterialWakeRegression(mod,target);
 }
 // Run after MaterialSwitchRegression installs the Unity doubles. Drive the real
 // setter, retirement, registration, and frame paths rather than seeding flags.
@@ -1853,6 +1903,8 @@ void FaceOverrideRegression() {
 }
 int main(int argc,char** argv) {
   using namespace Entry;
+  // This fixture owns no game camera. Its simulated renderers are in view.
+  RuntimeControls::shortcutModelRendered=[](const std::string&){return true;};
   const char* stage="capture callbacks";
   try {
     struct ExitGuard { ~ExitGuard() { UnityApi::managedAlive.store(false, std::memory_order_release); } } exitGuard;

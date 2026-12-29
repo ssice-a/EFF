@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_shortcut_view.h"
 #include "eiem_entry_preferences.h"
 #include "eiem_shape_snapshot.h"
 #include "eiem_control_panel.h"
@@ -25,14 +26,6 @@ struct FiredEvent {
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
 };
-struct ScreenViewportCamera {
-  void* camera = nullptr;
-  int width = 0;
-  int height = 0;
-  std::array<float, 3> camPos{0.f, 0.f, 0.f};
-  bool hasCamPos = false;
-  bool isUiCamera = false;
-};
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 #endif
 void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& outEvents) noexcept;
@@ -50,12 +43,6 @@ double ReadMouseField(EiemPointerInteract::MouseField field) noexcept;
 double ReadInteractField(const std::string& handleName, EiemPointerInteract::InteractField field) noexcept;
 double ReadToken(const std::string& token) noexcept;
 double LookupCallback(void* user, const std::string& token) noexcept;
-bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept;
-bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
-                            void* rootGo,
-                            void* const* renderers,
-                            size_t rendererCount,
-                            void* fallbackRenderer) noexcept;
 }
 #endif
 namespace RuntimeStage {
@@ -3439,7 +3426,7 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   const auto rendered=[](const Package& package){
     const bool hasMeshPart=std::any_of(package.parts.begin(),package.parts.end(),
       [](const auto& row){return !row.second.mesh.empty();});
-    return !hasMeshPart||!shortcutModelRendered||shortcutModelRendered(package.id);
+    return !hasMeshPart||(shortcutModelRendered&&shortcutModelRendered(package.id));
   };
   // Deduplicate real Win32 Down() calls per unique (vk, modifiers) within a frame;
   // custom test sample callbacks remain uncached so call-count tests stay exact.

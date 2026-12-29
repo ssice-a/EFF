@@ -90,7 +90,8 @@ class Window {
   UINT width=980,height=680;
   std::exception_ptr pendingError;
   bool layoutsDrawn=false,regionApplied=false;
-  bool english=false,showSettings=false,showPerf=false;
+  bool english=false,showSettings=false,showPerf=false,showGameUi=false;
+  char gameUiFilter[160]{};
   EiemPanelTheme::Mode themeMode=EiemPanelTheme::Mode::Dark;
   float themeOpacity=0.96f;
   EiemPanelTheme::Palette palette=EiemPanelTheme::BuildPalette(EiemPanelTheme::Mode::Dark,0.96f);
@@ -3336,6 +3337,7 @@ class Window {
     const char* langLbl=english?"ZH":"EN";
     const char* themeLbl=(themeMode==EiemPanelTheme::Mode::Dark)?Localized(u8"浅","L"):Localized(u8"暗","D");
     const char* hudLbl="HUD";
+    const char* uiLbl=showGameUi?Localized(u8"返回###game_ui","Back###game_ui"):Localized(u8"游戏 UI###game_ui","Game UI###game_ui");
     const char* perfLbl=showPerf?Localized(u8"返回###perf","Back###perf"):Localized(u8"性能###perf","Perf###perf");
     const char* settingsLbl=showSettings?Localized(u8"返回###settings","Back###settings")
                                         :Localized(u8"设置###settings","Settings###settings");
@@ -3343,7 +3345,7 @@ class Window {
 
     const float sp=6.f;
     auto btnW=[&](const char* lbl){return ImGui::CalcTextSize(lbl,nullptr,true).x+2.f*style.FramePadding.x;};
-    const float coreRightW=btnW(perfLbl)+sp+btnW(settingsLbl)+sp+btnW(closeLbl);
+    const float coreRightW=btnW(uiLbl)+sp+btnW(perfLbl)+sp+btnW(settingsLbl)+sp+btnW(closeLbl);
     const float extrasW=btnW(layoutLbl)+sp+btnW(langLbl)+sp+btnW(themeLbl)+sp+btnW(hudLbl)+sp;
     const float fkeysW=btnW(f10Lbl)+sp+btnW(f11Lbl)+sp;
     const float brandMinW=ImGui::CalcTextSize(u8"◆ EFF").x+16.f;
@@ -3423,9 +3425,17 @@ class Window {
       ImGui::SameLine(0.f,sp);
     }
 
+    if(DrawNavPill(uiLbl,showGameUi,palette)){
+      showGameUi=!showGameUi;
+      if(showGameUi){showPerf=showSettings=false;store.gameUi.Refresh();}
+    }
+    Item(Action::BrowseCharacter,"game-ui");
+    if(TooltipHovered())WrappedTooltip(Localized(u8"隐藏 UID、选择游戏 UI 图层或隐藏全部","Mask UID, individual layers or all game UI"));
+    ImGui::SameLine(0.f,sp);
+
     if(DrawNavPill(perfLbl,showPerf,palette)){
       showPerf=!showPerf;
-      if(showPerf)showSettings=false;
+      if(showPerf)showSettings=showGameUi=false;
     }
     Item(Action::BrowseCharacter,"perf");
     if(TooltipHovered())WrappedTooltip(Localized(u8"性能与卡顿归因中心（帧时曲线 / 3秒F11对比 / Mod排行 / 泄漏检测）",
@@ -3434,7 +3444,7 @@ class Window {
 
     if(DrawNavPill(settingsLbl,showSettings,palette)){
       showSettings=!showSettings;
-      if(showSettings)showPerf=false;
+      if(showSettings)showPerf=showGameUi=false;
       saveLayoutAt=GetTickCount64()+500;
     }
     Item(Action::BrowseCharacter,"settings");
@@ -3469,6 +3479,94 @@ class Window {
     }catch(const std::exception& e){
       perfUi.lastExportPath.clear();
       perfUi.lastExportError=e.what();
+    }
+  }
+  void DrawGameUi() {
+    auto& channel=store.gameUi;
+    auto options=channel.Read();
+    auto report=channel.View();
+    ImGui::TextColored(palette.accent,"%s",Localized(u8"游戏 UI  ·  图层管理","Game UI  /  Layers"));
+    const char* refresh=Localized(u8"刷新图层","Refresh");
+    FlowSameLine(CalcButtonWidth(refresh));
+    if(ImGui::Button(refresh))channel.Refresh();
+    Item(Action::BrowseCharacter,"game-ui","refresh");
+    if(ImGui::Checkbox(Localized(u8"隐藏 UID","Hide UID"),&options.hideUid))channel.Write(options);
+    Item(Action::BrowseCharacter,"game-ui","uid");
+    if(report&&report->ready){
+      if(report->uidFound){
+        ImGui::SameLine();
+        ImGui::TextDisabled(Localized(u8"已遮挡 %zu / %zu","Masked %zu / %zu"),report->uidMasked,report->uidFound);
+      }else if(options.hideUid){
+        ImGui::TextWrapped("%s",Localized(u8"尚未识别 UID，请在截图前确认画面。","UID not detected. Check the screen before capture."));
+      }
+    }
+    if(ImGui::Checkbox(Localized(u8"隐藏全部游戏 UI","Hide all game UI"),&options.hideAll))channel.Write(options);
+    Item(Action::BrowseCharacter,"game-ui","all");
+    const char* reset=Localized(u8"恢复各层","Restore layers");
+    FlowSameLine(CalcButtonWidth(reset));
+    if(ImGui::Button(reset)){options.RestoreLayers();channel.Write(options);}
+    Item(Action::BrowseCharacter,"game-ui","restore");
+    ImGui::TextWrapped("%s",Localized(
+      u8"仅改变显示，不拦截游戏输入。恢复各层不会改变 UID 开关。关闭全部隐藏后，保留单层选择。",
+      "Visual only. Game input stays active. Restore layers keeps the UID setting. Turning off Hide all preserves your selection."));
+    ImGui::Separator();
+    if(!report){ImGui::TextDisabled("%s",Localized(u8"正在读取游戏图层...","Reading game layers..."));return;}
+    if(!report->ready){
+      ImGui::TextWrapped("%s",Localized(u8"此版本未找到所需的游戏 UI 接口，未应用隐藏。","Game UI access unavailable. No masks applied."));
+      return;
+    }
+    if(report->errors)
+      ImGui::TextWrapped(Localized(u8"%zu 项读取或隐藏失败，请刷新后确认。","%zu items could not be read or masked. Refresh to check."),report->errors);
+    ImGui::TextDisabled(Localized(u8"活动图层 %zu  /  单独隐藏 %zu","Active layers %zu  /  Selected %zu"),report->layers.size(),options.layers.size());
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::InputTextWithHint("##game_ui_filter",Localized(u8"搜索画布或层级路径...","Filter by canvas or path..."),gameUiFilter,sizeof(gameUiFilter));
+    const auto filter=EiemGameUi::Lower(gameUiFilter);
+    std::vector<const EiemGameUi::Layer*> visible;
+    for(const auto& row:report->layers)
+      if(filter.empty()||EiemGameUi::Lower(row.path).find(filter)!=std::string::npos)visible.push_back(&row);
+    if(visible.empty()){
+      ImGui::TextWrapped("%s",Localized(u8"没有匹配的活动图层。","No matching active layers."));
+      return;
+    }
+    const float h=std::max(ImGui::GetFrameHeight()*3.f,ImGui::GetContentRegionAvail().y);
+    if(ImGui::BeginTable("##game_ui_layers",3,ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH|
+                         ImGuiTableFlags_ScrollY|ImGuiTableFlags_SizingStretchProp,{0.f,h})){
+      ImGui::TableSetupScrollFreeze(0,1);
+      ImGui::TableSetupColumn(Localized(u8"隐藏","Hide"),ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*3.f);
+      ImGui::TableSetupColumn(Localized(u8"层级","Hierarchy"),ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn(Localized(u8"顺序","Order"),ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*3.7f);
+      ImGui::TableHeadersRow();
+      ImGuiListClipper clip;
+      clip.Begin(int(visible.size()));
+      while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i){
+        const auto& row=*visible[i];
+        const auto id=std::to_string(row.key);
+        ImGui::PushID(id.c_str());
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        bool checked=options.layers.count(row.key)!=0;
+        if(ImGui::Checkbox("##hide_layer",&checked)){
+          if(checked)options.layers.insert(row.key);else options.layers.erase(row.key);
+          channel.Write(options);
+        }
+        Item(Action::BrowseCharacter,"game-ui-layer",id);
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        const auto leaf=row.path.rfind(" / ");
+        auto name=leaf==std::string::npos?row.path:row.path.substr(leaf+3);
+        if(leaf!=std::string::npos){
+          const auto parent=row.path.substr(0,leaf);
+          const auto start=parent.rfind(" / ");
+          name+="  /  "+(start==std::string::npos?parent:parent.substr(start+3));
+        }
+        const char* type=row.uid?"UID":(row.canvas?Localized(u8"画布","Canvas"):Localized(u8"分组","Group"));
+        ImGui::TextColored(row.masked?palette.accent:palette.textMuted,"[%s] %s",type,name.c_str());
+        if(TooltipHovered())WrappedTooltip(row.path.c_str());
+        ImGui::TableNextColumn();
+        ImGui::Text("%d",row.order);
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
     }
   }
   void DrawPerfPage() {
@@ -3537,7 +3635,9 @@ class Window {
     ImGui::SetNextWindowBgAlpha(1.f);
     ImGui::Begin("EFF controls",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings);
     std::pair<std::string,std::string> nextHold;
-    if(showSettings)Settings();
+    store.gameUi.inspecting.store(showGameUi,std::memory_order_relaxed);
+    if(showGameUi)DrawGameUi();
+    else if(showSettings)Settings();
     else if(showPerf)DrawPerfPage();
     else if(view&&view->characters&&!view->characters->empty()){
       const auto& groups=*view->characters;
@@ -4056,6 +4156,11 @@ public:
   bool TestHasItem(Action action,const std::string& package,const std::string& name={})const{
     return testItems.count({action,package,name})!=0;
   }
+  void TestDrawGameUi(bool en) {
+    english=en;
+    width=UINT(ImGui::GetIO().DisplaySize.x);height=UINT(ImGui::GetIO().DisplaySize.y);
+    Draw();
+  }
   RECT TestRect(Action action,const std::string& package,const std::string& name={})const{
     auto item=testItems.find({action,package,name});
     if(item==testItems.end())throw std::runtime_error("panel fixture widget missing action="+std::to_string(int(action))+" package="+package+" name="+name);
@@ -4304,7 +4409,7 @@ public:
         const auto now=GetTickCount64();
         const bool noticeExpired=panel->insQueueNoticeUntil&&now>=panel->insQueueNoticeUntil;
         if(noticeExpired)panel->insQueueNoticeUntil=0;
-        const bool restoreDue=store.open&&!videoCg&&gameReady&&!panel->showSettings&&!panel->showPerf&&panel->restoreCharacter&&
+        const bool restoreDue=store.open&&!videoCg&&gameReady&&!panel->showSettings&&!panel->showPerf&&!panel->showGameUi&&panel->restoreCharacter&&
           panel->view&&panel->view->characters&&!panel->view->characters->empty()&&now>=panel->nextCharacterRestoreAt;
         const bool needsContinuous=(!videoCg&&store.HasOpenGuis())||store.editingText||panel->saveLayoutAt!=0||panel->pendingTooltip||
                                    (wantVisible&&gameReady)!=panel->shown||(!wantVisible&&(!panel->custom.empty()||bool(panel->view)));

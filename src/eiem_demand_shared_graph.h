@@ -178,6 +178,12 @@ public:
   bool Contains(uint64_t key)const {
     std::lock_guard<std::mutex> lock(mutex_);return inputs_.count(key)!=0;
   }
+  // A generation-scoped mesh carrier is not a replacement for its source
+  // bundle. Only a consuming tree can have rewritten its external CAB.
+  bool CanRouteAlias(uint64_t key,bool hasOwner)const {
+    std::lock_guard<std::mutex> lock(mutex_);auto found=inputs_.find(key);
+    return found!=inputs_.end()&&(hasOwner||!found->second.generationIsolated||!found->second.carrierOnly);
+  }
   bool IsReachableFrom(uint64_t target,const std::vector<uint64_t>& roots)const {
     std::lock_guard<std::mutex> lock(mutex_);
     if(!inputs_.count(target))return false;

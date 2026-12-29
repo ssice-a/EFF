@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_shortcut_view.h"
 namespace Entry {
 
 namespace RuntimeCharacterSurface {
@@ -23,14 +24,6 @@ struct FiredEvent {
   bool isGlobal = false;
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
-};
-struct ScreenViewportCamera {
-  void* camera = nullptr;
-  int width = 0;
-  int height = 0;
-  std::array<float, 3> camPos{0.f, 0.f, 0.f};
-  bool hasCamPos = false;
-  bool isUiCamera = false;
 };
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 #endif
@@ -2241,164 +2234,106 @@ bool GetCursorRay(std::array<float, 3>& outOrigin, std::array<float, 3>& outDir,
   return true;
 }
 
-inline bool IsObjectInLiveUiModels(void* rootGo, void* fallbackRenderer) noexcept {
-  if (FullResourceReload::liveUIModels.empty()) return false;
-  if (Alive(rootGo) && FullResourceReload::liveUIModels.count(rootGo)) return true;
-  void* tr = Alive(rootGo) ? GetGoTransform(rootGo)
-                           : (Alive(fallbackRenderer) ? GetCompTransform(fallbackRenderer) : nullptr);
-  for (int depth = 0; depth < 24 && Alive(tr); ++depth) {
-    if (void* go = UnityApi::ComponentGo(tr); Alive(go) && FullResourceReload::liveUIModels.count(go)) {
-      return true;
-    }
-    void* parent = nullptr;
-    try {
-      if (UnityApi::trGetParentIcall) parent = UnityApi::trGetParentIcall(tr);
-      else if (UnityApi::trGetParent) parent = UnityApi::Call(UnityApi::trGetParent, tr);
-    } catch (...) {
-      parent = nullptr;
-    }
-    if (parent == tr) break;
-    tr = parent;
-  }
+// An off-screen camera alone is not evidence of a displayed preview.
+// Only inspect active RawImages on a shortcut that actually projects into
+// a render target. Recheck the live CanvasRenderer, including for held keys.
+bool ShortcutTextureDisplayed(void* texture) {
+  const auto& api=RuntimeStageGizmo::api;
+  if(!Alive(texture)||!api.findImages||!api.rawImageClass||!api.imageTexture||
+     !api.graphicDepth||!api.canvasRenderer||!api.canvasCull||!api.canvasAlpha)return false;
+  auto displays=[&](void* image){
+    if(!IsBehaviourActiveAndEnabled(image)||UnityApi::Call(api.imageTexture,image)!=texture||
+       UnityApi::Scalar<int>(api.graphicDepth,image)<0)return false;
+    auto canvas=UnityApi::Call(api.canvasRenderer,image);
+    return Alive(canvas)&&!UnityApi::Scalar<unsigned char>(api.canvasCull,canvas)&&
+           UnityApi::Scalar<float>(api.canvasAlpha,canvas)>0.001f;
+  };
+  // Weak pool: never retain a page or trust a previous frame's presentation.
+  static std::vector<Ref> images;
+  static int lastScan=-1;
+  static uint64_t owners=~uint64_t(0);
+  for(auto& image:images)if(displays(image.Get()))return true;
+  const int frame=RuntimeShapes::lastFrame;
+  if(owners==FullResourceReload::ownerRevision&&frame>=lastScan&&frame-lastScan<12)return false;
+  lastScan=frame;owners=FullResourceReload::ownerRevision;images.clear();
+  auto type=UnityApi::MakeSystemType(api.rawImageClass);
+  if(!type.Get())return false;
+  void* args[]={type.Get()};
+  auto list=Ref::Make(UnityApi::Call(api.findImages,nullptr,args),false);
+  for(auto image:UnityApi::ReferenceArray(list.Get()))if(Alive(image))images.push_back(Ref::Make(image,true));
+  for(auto& image:images)if(displays(image.Get()))return true;
   return false;
 }
 
-bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept {
-  out = {};
-  if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return false;
-  if (!RuntimeStageGizmo::api.worldToScreenPoint) return false;
-
-  std::vector<void*> uiRoots;
-  if (!FullResourceReload::liveUIModels.empty() && RuntimeStage::HasAnyActiveUIModel()) {
-    for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
-      if (void* r = ui.root.Get(); Alive(r) && UnityApi::ActiveInHierarchy(r)) {
-        uiRoots.push_back(r);
-      }
-    }
-  }
-  bool camIsUi = false;
-  void* cam = ResolveActiveCamera(uiRoots, camIsUi, false);
-  if (!Alive(cam)) return false;
-
-  int camW = 0, camH = 0;
+bool ResolveShortcutView(ShortcutView& out) noexcept {
+  out={};
+  const auto& api=RuntimeStageGizmo::api;
+  if(!UnityApi::managedAlive.load(std::memory_order_relaxed)||RuntimeControls::videoCgActive||
+     RuntimeControls::nativeSceneLoading||RuntimeStage::IsInLoadingOrTransition()||
+     !api.worldToScreenPoint||!api.getPixelWidth||!api.getPixelHeight||
+     !api.getCullingMask||!api.getTargetTexture||!UnityApi::behaviourIsActiveAndEnabled||
+     (!UnityApi::goGetLayer&&!UnityApi::goGetLayerIcall))return false;
   try {
-    if (RuntimeStageGizmo::api.getPixelWidth && RuntimeStageGizmo::api.getPixelHeight) {
-      camW = UnityApi::Scalar<int>(RuntimeStageGizmo::api.getPixelWidth, cam);
-      camH = UnityApi::Scalar<int>(RuntimeStageGizmo::api.getPixelHeight, cam);
-    }
-  } catch (...) {}
-  if (camW <= 0 || camH <= 0) {
-    HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
-    if (gameHwnd && IsWindow(gameHwnd)) {
-      RECT cr{};
-      if (GetClientRect(gameHwnd, &cr)) {
-        camW = cr.right - cr.left;
-        camH = cr.bottom - cr.top;
+    if(RuntimeControls::storyOwnsAnimation){
+      out.domain=ShortcutView::Story;
+      std::vector<void*> actors;
+      RuntimeStory::CollectLiveStoryAnimators(actors);
+      for(void* actor:actors){
+        auto root=UnityApi::ComponentGo(actor);
+        if(Alive(root)&&UnityApi::ActiveInHierarchy(root))out.roots.push_back(root);
       }
+      if(out.roots.empty())return false; // Timeline is not bound yet. Never borrow the squad.
+    }else{
+      for(const auto& [key,ui]:FullResourceReload::liveUIModels){
+        auto root=ui.root.Get();
+        if(root==key&&Alive(root)&&UnityApi::ActiveInHierarchy(root))out.roots.push_back(root);
+      }
+      if(!out.roots.empty())out.domain=ShortcutView::UI;
     }
-  }
-  if (camW <= 0 || camH <= 0) return false;
-
-  out.camera = cam;
-  out.width = camW;
-  out.height = camH;
-  out.isUiCamera = camIsUi;
-  if (void* camTr = GetCompTransform(cam)) {
-    out.hasCamPos = ReadWorldPos(camTr, out.camPos);
-  }
-  return true;
+    auto add=[&](void* cam){
+      if(!IsBehaviourActiveAndEnabled(cam))return;
+      auto texture=UnityApi::Call(api.getTargetTexture,cam);
+      if(texture&&(!Alive(texture)||out.domain==ShortcutView::World))return;
+      auto mask=uint32_t(UnityApi::Scalar<int>(api.getCullingMask,cam));
+      int w=UnityApi::Scalar<int>(api.getPixelWidth,cam);
+      int h=UnityApi::Scalar<int>(api.getPixelHeight,cam);
+      if(mask&&w>0&&h>0)out.cameras.push_back({cam,w,h,mask,texture});
+    };
+    if(out.domain==ShortcutView::World){
+      if(api.getMainCamera)add(UnityApi::Call(api.getMainCamera,nullptr));
+    }else if(api.getAllCameras){
+      auto list=Ref::Make(UnityApi::Call(api.getAllCameras,nullptr),false);
+      for(void* cam:UnityApi::ReferenceArray(list.Get()))add(cam);
+    }else if(api.getMainCamera)add(UnityApi::Call(api.getMainCamera,nullptr));
+    return !out.cameras.empty();
+  }catch(...){return false;}
 }
 
-bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
-                            void* rootGo,
-                            void* const* renderers,
-                            size_t rendererCount,
-                            void* fallbackRenderer) noexcept {
-  if (!Alive(cam.camera) || cam.width <= 0 || cam.height <= 0) return true;
-  if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return false;
-
-  // 1. Strict UI Preview vs Open World domain isolation.
-  const bool isUiModel = IsObjectInLiveUiModels(rootGo, fallbackRenderer);
-  if (cam.isUiCamera != isUiModel) return false;
-
-  // 2. Model root (or fallback renderer GameObject) must be active in hierarchy.
-  if (Alive(rootGo)) {
-    if (!UnityApi::ActiveInHierarchy(rootGo)) return false;
-  } else if (Alive(fallbackRenderer)) {
-    if (void* go = UnityApi::ComponentGo(fallbackRenderer); Alive(go) && !UnityApi::ActiveInHierarchy(go)) {
-      return false;
-    }
-  } else {
-    return false;
+bool ShortcutOnScreen(const ShortcutView& view,void* renderer) {
+  auto go=UnityApi::ComponentGo(renderer);
+  if(!Alive(go)||!UnityApi::ActiveInHierarchy(go))return false;
+  if(view.domain!=ShortcutView::World&&std::none_of(view.roots.begin(),view.roots.end(),
+      [&](void* root){return FullResourceReload::RootContains(root,go);}))return false;
+  int layer=UnityApi::goGetLayerIcall?UnityApi::goGetLayerIcall(go):
+            UnityApi::Scalar<int>(UnityApi::goGetLayer,go);
+  if(layer<0||layer>=32)return false;
+  std::array<float,6> b{};
+  if(!UnityApi::GetRendererWorldBounds(renderer,b))return false;
+  Vec3 lo{},hi{};
+  for(int i=0;i<3;++i){
+    const float extent=std::fabs(b[3+i]);
+    if(!std::isfinite(extent)||extent>50.f)return false;
+    lo[i]=b[i]-extent;hi[i]=b[i]+extent;
   }
-
-  // 3. Gather a tight, valid world-space AABB for this character/model.
-  Vec3 rootPos{};
-  const bool hasRootPos = Alive(rootGo) && ReadWorldPos(GetGoTransform(rootGo), rootPos);
-  Vec3 aabbMin{(std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)()};
-  Vec3 aabbMax{-(std::numeric_limits<float>::max)(), -(std::numeric_limits<float>::max)(), -(std::numeric_limits<float>::max)()};
-  bool hasBounds = false;
-
-  auto tryAccumBounds = [&](void* r, bool requireVisible) noexcept {
-    if (!Alive(r)) return;
-    if (UnityApi::ShadowMode(r) == 3) return;  // ShadowsOnly proxy
-    if (requireVisible && !UnityApi::IsVisible(r)) return;
-    if (void* rgo = UnityApi::ComponentGo(r); Alive(rgo) && !UnityApi::ActiveInHierarchy(rgo)) return;
-    std::array<float, 6> b{};
-    if (!UnityApi::GetRendererWorldBounds(r, b)) return;
-    const float ex = std::fabs(b[3]), ey = std::fabs(b[4]), ez = std::fabs(b[5]);
-    if (ex + ey + ez <= 1e-3f || ex > 50.f || ey > 50.f || ez > 50.f) return;
-    // Guard against Unity's stale origin-(0,0,0) bounds on disabled SkinnedMeshRenderers.
-    if (!requireVisible && hasRootPos) {
-      const Vec3 delta{b[0] - rootPos[0], b[1] - rootPos[1], b[2] - rootPos[2]};
-      if (LengthSq(delta) > 15.f * 15.f) return;
-    }
-    aabbMin[0] = (std::min)(aabbMin[0], b[0] - ex);
-    aabbMin[1] = (std::min)(aabbMin[1], b[1] - ey);
-    aabbMin[2] = (std::min)(aabbMin[2], b[2] - ez);
-    aabbMax[0] = (std::max)(aabbMax[0], b[0] + ex);
-    aabbMax[1] = (std::max)(aabbMax[1], b[1] + ey);
-    aabbMax[2] = (std::max)(aabbMax[2], b[2] + ez);
-    hasBounds = true;
-  };
-
-  if (renderers && rendererCount > 0) {
-    for (size_t i = 0; i < rendererCount; ++i) tryAccumBounds(renderers[i], true);
-    if (!hasBounds) {
-      for (size_t i = 0; i < rendererCount; ++i) tryAccumBounds(renderers[i], false);
-    }
-  } else if (Alive(fallbackRenderer)) {
-    tryAccumBounds(fallbackRenderer, true);
-    if (!hasBounds) tryAccumBounds(fallbackRenderer, false);
+  if(lo==hi)return false;
+  for(const auto& cam:view.cameras){
+    if(!(cam.layers&(uint32_t(1)<<layer))||!Alive(cam.object))continue;
+    if(!EiemPointerInteract::IsWorldAabbOnScreen(lo,hi,cam.width,cam.height,
+        view.domain==ShortcutView::UI?35.f:180.f,nullptr,
+        [&](const Vec3& p,Vec3& s) noexcept{return RuntimeStageGizmo::TryWorldToScreen(cam.object,p,s);}))continue;
+    if(!cam.texture||ShortcutTextureDisplayed(cam.texture))return true;
   }
-
-  // Fallback when all meshes on the character are currently disabled/hidden:
-  // build a conservative human-sized world AABB from the live root/renderer Transform.
-  if (!hasBounds) {
-    if (hasRootPos) {
-      aabbMin = {rootPos[0] - 0.45f, rootPos[1] - 0.05f, rootPos[2] - 0.45f};
-      aabbMax = {rootPos[0] + 0.45f, rootPos[1] + 1.85f, rootPos[2] + 0.45f};
-      hasBounds = true;
-    } else if (Alive(fallbackRenderer)) {
-      Vec3 rPos{};
-      if (ReadWorldPos(GetCompTransform(fallbackRenderer), rPos)) {
-        aabbMin = {rPos[0] - 0.60f, rPos[1] - 1.00f, rPos[2] - 0.60f};
-        aabbMax = {rPos[0] + 0.60f, rPos[1] + 1.00f, rPos[2] + 0.60f};
-        hasBounds = true;
-      }
-    }
-  }
-  if (!hasBounds) return false;
-
-  // 4. Exact near-plane-clipped 3D AABB vs active screen viewport test.
-  const float maxDist = cam.isUiCamera ? 35.f : 180.f;
-  return EiemPointerInteract::IsWorldAabbOnScreen(
-      aabbMin, aabbMax, cam.width, cam.height, maxDist,
-      cam.hasCamPos ? &cam.camPos : nullptr,
-      [&](const Vec3& wp, Vec3& outSp) noexcept {
-        return RuntimeStageGizmo::TryWorldToScreen(cam.camera, wp, outSp);
-      });
+  return false;
 }
-
 }  // namespace RuntimePointer
 }  // namespace Entry

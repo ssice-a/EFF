@@ -21,6 +21,9 @@ struct Api {
   void* getMainCamera = nullptr;
   void* getAllCameras = nullptr;
   void* getTargetTexture = nullptr;
+  void* getCullingMask = nullptr;
+  void *rawImageClass=nullptr,*findImages=nullptr,*imageTexture=nullptr,*graphicDepth=nullptr;
+  void *canvasRenderer=nullptr,*canvasCull=nullptr,*canvasAlpha=nullptr;
   void* getPixelWidth = nullptr;
   void* getPixelHeight = nullptr;
   void* screenPointToRay = nullptr;
@@ -2251,11 +2254,24 @@ void Install(void** assemblies, size_t count) noexcept {
     if (auto cam = FindClass("UnityEngine", "Camera", assemblies, count)) {
       next.getMainCamera = Exact(cam, "get_main", {}, "UnityEngine.Camera", true);
       next.getAllCameras = Exact(cam, "get_allCameras", {}, "UnityEngine.Camera[]", true);
+      next.getCullingMask = Exact(cam, "get_cullingMask", {}, "System.Int32", false);
       next.getTargetTexture = Exact(cam, "get_targetTexture", {}, "UnityEngine.RenderTexture", false);
       next.getPixelWidth = Exact(cam, "get_pixelWidth", {}, "System.Int32", false);
       next.getPixelHeight = Exact(cam, "get_pixelHeight", {}, "System.Int32", false);
       next.screenPointToRay = Exact(cam, "ScreenPointToRay", {"UnityEngine.Vector3"}, "UnityEngine.Ray", false);
       next.worldToScreenPoint = Exact(cam, "WorldToScreenPoint", {"UnityEngine.Vector3"}, "UnityEngine.Vector3", false);
+    }
+    // Optional UGUI presentation proof. An unverified render texture is not on-screen.
+    next.rawImageClass=FindClass("UnityEngine.UI","RawImage",assemblies,count);
+    if(next.rawImageClass){
+      auto graphic=FindClass("UnityEngine.UI","Graphic",assemblies,count);
+      auto canvas=FindClass("UnityEngine","CanvasRenderer",assemblies,count);
+      next.findImages=Exact(FindClass("UnityEngine","Object",assemblies,count),"FindObjectsOfType",{"System.Type"},"UnityEngine.Object[]",true);
+      next.imageTexture=Exact(next.rawImageClass,"get_texture",{},"UnityEngine.Texture",false);
+      next.graphicDepth=Exact(graphic,"get_depth",{},"System.Int32",false);
+      next.canvasRenderer=Exact(graphic,"get_canvasRenderer",{},"UnityEngine.CanvasRenderer",false);
+      next.canvasCull=Exact(canvas,"get_cull",{},"System.Boolean",false);
+      next.canvasAlpha=Exact(canvas,"GetInheritedAlpha",{},"System.Single",false);
     }
     if (auto ray = FindClass("UnityEngine", "Ray", assemblies, count)) {
       next.rayOrigin = Exact(ray, "get_origin", {}, "UnityEngine.Vector3", false);

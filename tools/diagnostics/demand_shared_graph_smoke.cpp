@@ -142,12 +142,18 @@ int main(){try{
   sharedTexture.memberNames={{"CAB-lifetime-texture","CAB-scoped-texture"}};
   sharedMaterial.memberNames={{"CAB-lifetime-material","CAB-scoped-material"}};
   privateTexture.memberNames={{"CAB-lifetime-private","CAB-scoped-private"}};
-  privateTexture.carrierOnly=true;
+  privateTexture.carrierOnly=true;privateTexture.generationIsolated=true;
   lifetime.Commit({sharedTexture,sharedMaterial,privateTexture},{{801,{702,703}},{802,{702}}},{});
+  Require(!lifetime.CanRouteAlias(703,false)&&lifetime.CanRouteAlias(703,true)&&
+      lifetime.CanRouteAlias(701,false)&&!lifetime.CanRouteAlias(999,true),
+    "native lookup adopted an isolated LOD carrier or lost a real consumer");
   auto promoted=privateTexture;promoted.carrierOnly=false;
   lifetime.Commit({promoted},{},{});
   Require(lifetime.Find(703,output)&&!output.carrierOnly,"direct consumer commit did not promote a carrierOnly input");
+  Require(lifetime.CanRouteAlias(703,false),"promoted consumer cannot be selected outside a tree");
   auto firstRetire=lifetime.RetireUnreachable({802});
+  Require(!lifetime.CanRouteAlias(703,true),"retired carrier still routable");
+  std::cout<<"PASS native UI lookup excludes isolated carriers until consumer promotion\n";
   Require(firstRetire.inputs==1&&firstRetire.viewBytes==view->Size()&&lifetime.Size()==2&&
       lifetime.Find(701,output)&&lifetime.Find(702,output)&&!lifetime.Find(703,output)&&
       lifetime.Edges(801).empty()&&lifetime.Reverse(701)==std::vector<uint64_t>({702,802})&&
