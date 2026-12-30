@@ -991,10 +991,11 @@ inline void SyncRootsIfNeeded() noexcept {
     }
     std::unordered_map<RootCacheEntry*, std::unordered_set<std::string>> freshPkgs;
     for (const auto& [renderer, binding] : RuntimeShapes::bound) {
-      if (!Alive(renderer)) continue;
+      void* liveRenderer = binding.renderer.Get();
+      if (liveRenderer != renderer || !Alive(liveRenderer)) continue;
       const auto* spec = RuntimeControls::FindPartSpec(binding.marker);
       if (!spec || spec->package.empty()) continue;
-      void* tr = GetCompTransform(renderer);
+      void* tr = GetCompTransform(liveRenderer);
       for (int depth = 0; depth < 24 && Alive(tr); ++depth) {
         if (auto it = rootByTr.find(tr); it != rootByTr.end()) {
           freshPkgs[it->second].insert(spec->package);
