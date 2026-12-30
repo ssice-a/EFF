@@ -506,6 +506,12 @@ void InstallOptional(void** assemblies, size_t count);
 void Report();
 }
 
+namespace EntryForceLod {
+void InstallOptional(void** assemblies, size_t count) noexcept;
+bool Tick(EiemForceLod::Channel& channel, bool stopping) noexcept;
+void Report() noexcept;
+}
+
 namespace RuntimeStory {
 void Install(void** assemblies, size_t count);
 uint64_t ActorRevision() noexcept;

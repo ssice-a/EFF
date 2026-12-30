@@ -1,5 +1,6 @@
 #pragma once
 #include "eiem_anim_types.h"
+#include "eiem_force_lod.h"
 #include "eiem_game_ui.h"
 #include "eiem_resource_directory.h"
 #include "eiem_character_mods.h"
@@ -164,6 +165,11 @@ public:
   std::atomic_bool videoCgActive{false};
   EiemGameUi::Channel gameUi;
   void GameUiUpdated() noexcept {
+    fullVersion.fetch_add(1,std::memory_order_release);
+    WakeUi();
+  }
+  EiemForceLod::Channel forceLod;
+  void ForceLodUpdated() noexcept {
     fullVersion.fetch_add(1,std::memory_order_release);
     WakeUi();
   }
