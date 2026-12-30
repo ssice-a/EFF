@@ -548,9 +548,32 @@ class Window {
   static D3D_DRIVER_TYPE OtherDriver(D3D_DRIVER_TYPE driver){
     return driver==D3D_DRIVER_TYPE_WARP?D3D_DRIVER_TYPE_HARDWARE:D3D_DRIVER_TYPE_WARP;
   }
+  using CreateD3D11DeviceFn = decltype(&D3D11CreateDevice);
+  static CreateD3D11DeviceFn ResolveSystemD3D11CreateDevice() noexcept {
+    // Resolve D3D11CreateDevice directly from System32 so the offscreen WARP/GDI
+    // panel bypasses any game-local proxy d3d11.dll (e.g. 3DMigoto/EFMI/ReShade).
+    static CreateD3D11DeviceFn cached = []() noexcept -> CreateD3D11DeviceFn {
+      wchar_t path[MAX_PATH + 16]{};
+      const UINT len = GetSystemDirectoryW(path, MAX_PATH);
+      if (len > 0 && len < MAX_PATH) {
+        size_t pos = len;
+        if (path[pos - 1] != L'\\') path[pos++] = L'\\';
+        static constexpr wchar_t kDll[] = L"d3d11.dll";
+        std::memcpy(path + pos, kDll, sizeof(kDll));
+        if (HMODULE sys = LoadLibraryW(path)) {
+          if (auto fn = reinterpret_cast<CreateD3D11DeviceFn>(
+                  GetProcAddress(sys, "D3D11CreateDevice"))) {
+            return fn;
+          }
+        }
+      }
+      return &D3D11CreateDevice;
+    }();
+    return cached;
+  }
   void Graphics(D3D_DRIVER_TYPE driver) {
     store.Report(std::string("stage=device-create backend=gdi driver=")+DriverName(driver));
-    Check(D3D11CreateDevice(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"device-create");
+    Check(ResolveSystemD3D11CreateDevice()(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"device-create");
     store.Report(std::string("stage=device-created backend=gdi driver=")+DriverName(driver));
   }
   HRESULT MapStagingRead(ID3D11Texture2D* staging,D3D11_MAPPED_SUBRESOURCE& mapped,ULONGLONG timeoutMs=250ULL) noexcept {
