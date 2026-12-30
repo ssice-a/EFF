@@ -14,6 +14,9 @@ namespace Entry::EntryForceLod {
 
 using UnityApi::Ref;
 
+// Published by the frame context in the same runtime TU. Unknown is unsafe.
+bool CanAssistNpcUpdates() noexcept;
+
 constexpr float kForceLod0DistanceBias = 100000.0f;
 
 using FnStaticGetObj = void* (*)(const void* mi);
@@ -71,6 +74,11 @@ struct Ledger {
 };
 
 using Mode = EiemForceLod::Mode;
+struct QualityValues {
+  float bias = 1.0f;
+  int32_t maximum = 0;
+};
+
 struct RuntimeState {
   std::atomic<bool> hooksArmed{false};
   std::atomic<bool> skippedExternal{false};
@@ -84,8 +92,8 @@ struct RuntimeState {
   bool suspended = false;
   bool stopped = false;
   bool savedQualityValid = false;
-  float savedQualityLodBias = 1.0f;
-  int32_t savedQualityMaxLod = 0;
+  QualityValues savedQuality;
+  QualityValues appliedQuality;
   Ref pipeline;
   Mode pipelineMode = Mode::Off;
 
@@ -191,25 +199,16 @@ inline bool Forcing() noexcept {
   return state.appliedMode != Mode::Off && active.load(std::memory_order_relaxed);
 }
 
-// A quality snapshot is owned by precisely one All interval. Do not write half
-// a pair, or revert user settings on an unrelated Off/Shutdown notification.
-inline void Quality(bool enable) {
-  if (!enable) {
-    if (!state.savedQualityValid) return;
-    state.fnQualitySetMaxLod(state.savedQualityMaxLod, state.miQualitySetMaxLod);
-    state.fnQualitySetLodBias(state.savedQualityLodBias, state.miQualitySetLodBias);
-    state.savedQualityValid = false;
-    return;
-  }
-  if (!state.fnQualityGetLodBias || !state.fnQualityGetMaxLod ||
-      !state.fnQualitySetLodBias || !state.fnQualitySetMaxLod) return;
-  if (!state.savedQualityValid) {
-    state.savedQualityLodBias = state.fnQualityGetLodBias(state.miQualityGetLodBias);
-    state.savedQualityMaxLod = state.fnQualityGetMaxLod(state.miQualityGetMaxLod);
-    state.savedQualityValid = true;
-  }
-  state.fnQualitySetMaxLod(0, state.miQualitySetMaxLod);
-  state.fnQualitySetLodBias(10000.0f, state.miQualitySetLodBias);
+inline QualityValues ReadQuality() {
+  return {state.fnQualityGetLodBias(state.miQualityGetLodBias),
+          state.fnQualityGetMaxLod(state.miQualityGetMaxLod)};
+}
+
+inline void WriteQuality(const QualityValues& target) {
+  if (state.fnQualityGetMaxLod(state.miQualityGetMaxLod) != target.maximum)
+    state.fnQualitySetMaxLod(target.maximum, state.miQualitySetMaxLod);
+  if (state.fnQualityGetLodBias(state.miQualityGetLodBias) != target.bias)
+    state.fnQualitySetLodBias(target.bias, state.miQualitySetLodBias);
 }
 
 // A new render pipeline owns its own native state. Never invoke a disposed
@@ -251,13 +250,51 @@ inline void Pipeline(void* current, Mode mode, bool registered = false) {
   if (mode == Mode::Off) state.pipeline = {};
 }
 
+// Only sample at actual pipeline writes or mode boundaries, never on steady
+// frames. Each field can change independently while All is active. Capture
+// those changes BEFORE Enable/DisableForceLOD0 can reset them, and read back
+// our effective values afterwards (the engine may clamp the requested bias).
+inline void ApplyPipeline(void* current, Mode mode, bool registered = false) noexcept {
+  if ((mode == Mode::All || state.savedQualityValid) &&
+      state.fnQualityGetLodBias && state.fnQualityGetMaxLod &&
+      state.fnQualitySetLodBias && state.fnQualitySetMaxLod) {
+    try {
+      const auto now = ReadQuality();
+      if (!state.savedQualityValid || now.bias != state.appliedQuality.bias)
+        state.savedQuality.bias = now.bias;
+      if (!state.savedQualityValid || now.maximum != state.appliedQuality.maximum)
+        state.savedQuality.maximum = now.maximum;
+      state.savedQualityValid = true;
+    } catch (...) {
+      state.savedQualityValid = false;
+    }
+  } else {
+    state.savedQualityValid = false;
+  }
+
+  try { Pipeline(current, mode, registered); } catch (...) {}
+  if (!state.savedQualityValid) return;
+  try {
+    if (mode == Mode::All) {
+      WriteQuality({10000.0f, 0});
+      state.appliedQuality = ReadQuality();
+    } else {
+      state.savedQualityValid = false;
+      WriteQuality(state.savedQuality);
+    }
+  } catch (...) {
+    // Never restore a stale snapshot after an unverified write.
+    state.savedQualityValid = false;
+  }
+}
+
 inline void PipelineEvent(void* self, bool registered) noexcept {
   if (!CanObserve() || !Forcing() || !state.fnGetCurrentPipeline) return;
   InternalGuard guard;
   try {
     if (!registered && state.pipeline.Get() == self && state.pipelineMode == state.appliedMode) return;
     if (self == state.fnGetCurrentPipeline(state.miGetCurrentPipeline))
-      Pipeline(self, state.appliedMode, registered);
+      ApplyPipeline(self, state.appliedMode, registered);
   } catch (...) {}
 }
 
@@ -331,13 +368,11 @@ inline void Transition(Mode mode) {
   if (mode == old) return;
   InternalGuard guard;
   state.appliedMode = mode;
-  // Save before enabling the pipeline, restore after disabling it.
-  if (mode == Mode::All) Quality(true);
+  void* current = nullptr;
   try {
-    if (state.fnGetCurrentPipeline)
-      Pipeline(state.fnGetCurrentPipeline(state.miGetCurrentPipeline), mode);
+    if (state.fnGetCurrentPipeline) current = state.fnGetCurrentPipeline(state.miGetCurrentPipeline);
   } catch (...) {}
-  if (old == Mode::All) Quality(false);
+  ApplyPipeline(current, mode);
   if ((old == Mode::Off) == (mode == Mode::Off)) return;
   const bool enable = mode != Mode::Off;
   // Release lower-level overrides first. Stage and native NPC requests win last.
@@ -387,11 +422,17 @@ inline void HkCrowdCompForceSetLod(void* self, int32_t index, const void* mi) {
 }
 
 inline uint8_t CanUpdate(FnBoolInstance original, void* self, const void* mi) {
-  const uint8_t ret = original ? original(self, mi) : 0;
+  if (!original) return 0;
+  const uint8_t ret = original(self, mi);
   if (ret || !self || !CanObserve() || !Forcing() || !state.appliedClothFace ||
-      !state.fnNpcLodGetIsCulled || !state.fnNpcLodGetIsLoaded) return ret;
-  return !state.fnNpcLodGetIsCulled(self, state.miNpcLodGetIsCulled) &&
-         state.fnNpcLodGetIsLoaded(self, state.miNpcLodGetIsLoaded);
+      !state.fnNpcLodGetIsCulled || !state.fnNpcLodGetIsLoaded || !CanAssistNpcUpdates()) return ret;
+  InternalGuard guard;
+  try {
+    return state.fnNpcLodGetIsLoaded(self, state.miNpcLodGetIsLoaded) == 1 &&
+           state.fnNpcLodGetIsCulled(self, state.miNpcLodGetIsCulled) == 0;
+  } catch (...) {
+    return ret;
+  }
 }
 
 inline uint8_t HkCanUpdateCloth(void* self, const void* mi) {
@@ -632,7 +673,7 @@ bool Tick(EiemForceLod::Channel& channel, bool stopping) noexcept {
   const auto revision = channel.revision.load(std::memory_order_acquire);
   if (!stopping && state.revision == revision && state.suspended == suspended) return false;
   try {
-    const auto opts = channel.Read();
+    const auto opts = channel.Effective();
     const bool ready = state.hooksArmed.load(std::memory_order_acquire);
     Transition(ready && !suspended && !stopping ? opts.mode : Mode::Off);
     state.appliedClothFace = opts.keepFarClothFace;

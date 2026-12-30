@@ -301,7 +301,8 @@ inline void DrawStackedBucketBar(const char* id, const std::array<float, EiemPer
   dl->AddRect(pos, {pos.x + availW, pos.y + barH}, U32(p.borderSubtle), 6.f, 0, 1.f);
 
   // Compact multi-column legend sorted by value descending
-  std::array<size_t, EiemPerf::kBucketCount> order{0, 1, 2, 3, 4, 5, 6, 7};
+  std::array<size_t, EiemPerf::kBucketCount> order{};
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
     return valuesMs[a] > valuesMs[b];
   });

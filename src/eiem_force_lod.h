@@ -78,6 +78,19 @@ struct Status {
 class Channel {
   mutable std::mutex lock;
   Options desired;
+  Options baseline;
+  bool testOff = false;
+  std::atomic<bool> frozen{false};
+  std::atomic<bool> changed{false};
+
+  void SetDesired(Options next) {
+    if (desired == next) return;
+    desired = next;
+    if (frozen.load(std::memory_order_relaxed))
+      changed.store(true, std::memory_order_release);
+    else
+      revision.fetch_add(1, std::memory_order_release);
+  }
   bool modeOverride = false;
   bool clothFaceOverride = false;
   std::shared_ptr<const Status> published;
@@ -90,37 +103,75 @@ class Channel {
     return desired;
   }
 
+  // Only the performance monitor owns this transient layer. Never persist
+  // a comparison phase or replace the user's per-field preference flags.
+  bool Frozen() const noexcept { return frozen.load(std::memory_order_acquire); }
+
+  bool BeginTest() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (frozen.load(std::memory_order_relaxed)) return false;
+    baseline = desired;
+    testOff = false;
+    changed.store(false, std::memory_order_relaxed);
+    frozen.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool TestUnchanged() const noexcept {
+    return Frozen() && !changed.load(std::memory_order_acquire);
+  }
+
+  Options Effective() const {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!frozen.load(std::memory_order_relaxed)) return desired;
+    return testOff ? Options{Mode::Off, baseline.keepFarClothFace} : baseline;
+  }
+
+  bool SetTestOff(bool off) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!TestUnchanged()) return false;
+    if (testOff != off) {
+      testOff = off;
+      revision.fetch_add(1, std::memory_order_release);
+    }
+    return true;
+  }
+
+  void EndTest() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!frozen.load(std::memory_order_relaxed)) return;
+    const bool dirty = testOff || desired != baseline;
+    testOff = false;
+    frozen.store(false, std::memory_order_release);
+    if (dirty) revision.fetch_add(1, std::memory_order_release);
+  }
+
   void Write(Options next, bool fromUi = true) {
     std::lock_guard<std::mutex> guard(lock);
+    if (fromUi && Frozen()) return;
     if (fromUi) modeOverride = clothFaceOverride = true;
-    desired = next;
-    revision.fetch_add(1, std::memory_order_release);
+    SetDesired(next);
   }
 
   // A panel edit or a partial eff_gui.ini must not pin the other setting.
   // Merge under the same lock as config reloads rather than writing a stale snapshot.
-  void WriteOverrides(Options next, bool setMode, bool setClothFace) {
-    if (!setMode && !setClothFace) return;
+  bool WriteOverrides(Options next, bool setMode, bool setClothFace, bool loading = false) {
+    if (!setMode && !setClothFace) return false;
     std::lock_guard<std::mutex> guard(lock);
-    if (setMode) {
-      desired.mode = next.mode;
-      modeOverride = true;
-    }
-    if (setClothFace) {
-      desired.keepFarClothFace = next.keepFarClothFace;
-      clothFaceOverride = true;
-    }
-    revision.fetch_add(1, std::memory_order_release);
+    if (!loading && Frozen()) return false;
+    if (setMode) modeOverride = true;
+    else next.mode = desired.mode;
+    if (setClothFace) clothFaceOverride = true;
+    else next.keepFarClothFace = desired.keepFarClothFace;
+    SetDesired(next);
+    return true;
   }
 
   void SeedFromConfig(Options defaults) {
     std::lock_guard<std::mutex> guard(lock);
     if (modeOverride) defaults.mode = desired.mode;
     if (clothFaceOverride) defaults.keepFarClothFace = desired.keepFarClothFace;
-    if (desired != defaults) {
-      desired = defaults;
-      revision.fetch_add(1, std::memory_order_release);
-    }
+    SetDesired(defaults);
   }
 
   bool HasUiOverride() const {

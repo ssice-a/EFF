@@ -5,6 +5,8 @@
 #include "eiem_entry_game_ui.h"
 #include "eiem_entry_gpu_probe.h"
 namespace Entry {
+namespace RuntimePerf { void OnGenerationGap(bool hidden) noexcept; }
+namespace RuntimeStory { bool TryCachedWorldPresent(bool& outPresent) noexcept; }
 namespace RuntimeMaterials {
 bool Register(void*,void*,const RuntimeControls::Spec&);
 void ForgetLazySource(void*,void*);
@@ -2146,7 +2148,7 @@ struct FramePerfState {
   int64_t windowStartQpc = 0;
   int lastModsHidden = -1;
   uint32_t frames = 0;
-  double reloadTicks = 0.0;
+  double reloadTicks = 0.0, lodTicks = 0.0;
   double inputTicks = 0.0;
   double animTicks = 0.0;
   double shapesTicks = 0.0;
@@ -2169,7 +2171,7 @@ struct FramePerfState {
   void Flush(int frame, bool modsHiddenVal) noexcept {
     if (frames < 10 || freq <= 0) {
       frames = 0;
-      reloadTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
+      reloadTicks = lodTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
       frameDtMs.clear();
       windowStartQpc = Now();
       lastModsHidden = int(modsHiddenVal);
@@ -2187,19 +2189,19 @@ struct FramePerfState {
       maxMs = frameDtMs.back();
     }
     const double toMs = 1000.0 / (double(freq) * double(frames));
-    const double rMs = reloadTicks * toMs;
+    const double rMs = reloadTicks * toMs, lodMs = lodTicks * toMs;
     const double iMs = inputTicks * toMs;
     const double shMs = shapesTicks * toMs;
     const double aMs = (std::max)(0.0, (animTicks - shapesTicks) * toMs);
     const double sMs = surfaceTicks * toMs;
     const double pMs = postAnimTicks * toMs;
-    const double totMs = rMs + iMs + aMs + shMs + sMs + pMs;
+    const double totMs = rMs + lodMs + iMs + aMs + shMs + sMs + pMs;
     Log("[EFF-FRAME-PERF] frame=%d modsHidden=%d frames=%u avgFps=%.1f p95Ms=%.2f p99Ms=%.2f maxMs=%.2f "
-        "effMs=%.3f (reload=%.3f input=%.3f anim=%.3f shapes=%.3f surface=%.3f post=%.3f) "
+        "effMs=%.3f (reload=%.3f lod=%.3f input=%.3f anim=%.3f shapes=%.3f surface=%.3f post=%.3f) "
         "bound=%zu lazy=%zu hooks(vis=%u mat=%u blk=%u pd=%u) pooledClones=%zu",
         frame, lastModsHidden >= 0 ? lastModsHidden : int(modsHiddenVal), frames,
         avgFps, double(p95), double(p99), double(maxMs),
-        totMs, rMs, iMs, aMs, shMs, sMs, pMs,
+        totMs, rMs, lodMs, iMs, aMs, shMs, sMs, pMs,
         bound.size(), lazyBoundCount,
         RendererCompositor::activeVisCount.load(std::memory_order_relaxed),
         RendererCompositor::activeMatCount.load(std::memory_order_relaxed),
@@ -2207,12 +2209,58 @@ struct FramePerfState {
         RendererCompositor::activePerDrawCount.load(std::memory_order_relaxed),
         RendererCompositor::pooledClones.size());
     frames = 0;
-    reloadTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
+    reloadTicks = lodTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
     frameDtMs.clear();
     windowStartQpc = now;
     lastModsHidden = int(modsHiddenVal);
   }
 } framePerf;
+
+// Unity can switch renderers from native code without calling set_enabled.
+// Reconcile only tracked renderers on a real LOD transition, then once again
+// next frame for deferred culling. Do not override suppression or a retired owner.
+struct LodWakeWindow {
+  EiemForceLod::Mode last = EiemForceLod::Mode::Off;
+  int remaining = 0;
+
+  void Observe(EiemForceLod::Mode mode) noexcept {
+    if (mode != last) {
+      last = mode;
+      remaining = 2;
+    }
+  }
+
+  bool Consume() noexcept {
+    if (!remaining) return false;
+    --remaining;
+    return true;
+  }
+};
+
+void ReconcileLodVisibility() {
+  if (boundKeys.empty()) return;
+  static thread_local std::vector<void*> keys;
+  keys.assign(boundKeys.begin(), boundKeys.end());
+  for (void* key : keys) {
+    auto it = bound.find(key);
+    if (it == bound.end()) continue;
+    auto& b = it->second;
+    if (!b.tracksNativeEnabled || b.restoreNativeIntent || b.renderer.Get() != key || !Alive(key)) continue;
+    const auto* record = RendererCompositor::FindRecord(key);
+    if (!record || record->hw.suppressed || record->retiredIntentOnly) continue;
+    const bool enabledNow = RendererCompositor::RefreshNativeEnabledFromHardware(key);
+    if (b.nativeEnabled == enabledNow && !(enabledNow && deferredInactiveRenderers.count(key))) continue;
+    b.visibilityRevision = ~uint64_t(0);
+    if (b.materialSwitch) b.materialSwitch->revision = ~uint64_t(0);
+    OnNativeEnabledChanged(key, enabledNow);
+    if (enabledNow) {
+      auto live = bound.find(key);
+      if (live == bound.end() || live->second.renderer.Get() != key) continue;
+      if (live->second.lazyMaterial) lazyActiveRenderers.insert(key);
+      if (live->second.materialSwitch) switchActiveRenderers.insert(key);
+    }
+  }
+}
 
 void Update() {
   EiemLoadPerformance::Scope entry(EiemLoadPerformance::UpdateEntry);
@@ -2271,6 +2319,7 @@ void Update() {
   if(RuntimeGameUi::service.Tick(uiPanel.gameUi,uiPanel.open.load(),GetTickCount64(),
          RuntimeStage::SceneTransitionRevision(),uiPanel.stopping.load()))
     uiPanel.PanelDataUpdated();
+  const int64_t lodStart = FramePerfState::Now();
   {
     static uint64_t seededForceLodRev=0;
     const uint64_t sRev=settings.Revision();
@@ -2278,22 +2327,34 @@ void Update() {
       seededForceLodRev=sRev;
       uiPanel.forceLod.SeedFromConfig({settings.ForceLodMode(),settings.ForceLodClothFace()});
     }
-    if(EntryForceLod::Tick(uiPanel.forceLod,uiPanel.stopping.load()))
+    static LodWakeWindow wake;
+    if(EntryForceLod::Tick(uiPanel.forceLod,uiPanel.stopping.load())) {
+      if (auto current = uiPanel.forceLod.View()) wake.Observe(current->appliedMode);
       uiPanel.ForceLodUpdated();
+    }
+    if (wake.Consume() && !uiPanel.stopping.load() && CurrentGeneration())
+      ReconcileLodVisibility();
   }
+  const int64_t lodTicks = FramePerfState::Now() - lodStart;
   CommitPendingReload();
   if (snapshotPoolGeneration != packageGeneration) {
     try { PruneSnapshotPool(true); } catch (...) {}
     snapshotPoolGeneration = packageGeneration;
   }
   const int64_t t1 = FramePerfState::Now();
-  framePerf.reloadTicks += double(t1 - t0);
-  if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::Reload, t1 - t0);
+  const int64_t reloadTicks = (t1 - t0) - lodTicks;
+  framePerf.reloadTicks += double(reloadTicks);
+  framePerf.lodTicks += double(lodTicks);
+  if (perfSampling) {
+    RuntimePerf::AddBucketTicks(EiemPerf::Bucket::ForceLod, lodTicks);
+    RuntimePerf::AddBucketTicks(EiemPerf::Bucket::Reload, reloadTicks);
+  }
   EiemLoadPerformance::Scope controls(EiemLoadPerformance::Controls);
 #if defined(EIEM_PREFAB_ADAPTATION_PROBE)
   PrefabAdaptationProbe::AdvancePending();
 #endif
   if (!CurrentGeneration()) {
+    if (RuntimePerf::IsAbTestRunning()) RuntimePerf::OnGenerationGap(modsHiddenNow);
     RuntimePerf::ResetIfActive();
     RuntimeCharacterSurface::RestoreAllOutputs();
     return;
@@ -2950,4 +3011,28 @@ void Arm() {
   if (CaptureObservation::afterFinished) Log("[SHAPE-RUNTIME-READY] enabled=%d controlsBound=%u sourceShapesRetained=1 captureSnapshotReadyGuard=1",int(enabled.load()),boundCount.load());
 }
 } // namespace RuntimeShapes
+namespace EntryForceLod {
+// Called only after the native predicate declined an update. A missing scene,
+// unknown time source or paused clock is not permission to run simulation.
+bool CanAssistNpcUpdates() noexcept {
+  if (!UnityApi::OnMainThreadFast() || !Entry::active.load(std::memory_order_relaxed) ||
+      !RuntimeShapes::managedAlive || RuntimeControls::panel.stopping.load(std::memory_order_relaxed) ||
+      RuntimeControls::ProtectNativeAnimation() || RuntimeStage::IsInLoadingOrTransition()) return false;
+  bool present = false;
+  if (!RuntimeStory::TryCachedWorldPresent(present) || !present || !UnityApi::timeDeltaTime) return false;
+  const int frame = RuntimeShapes::lastFrame;
+  if (frame < 0) return false;
+  static int sampled = -1;
+  static bool advancing = false;
+  if (sampled != frame) {
+    sampled = frame;
+    advancing = false;
+    try {
+      const auto dt = RuntimeShapes::Scalar<float>(UnityApi::timeDeltaTime);
+      advancing = std::isfinite(dt) && dt > 0.0f;
+    } catch (...) {}
+  }
+  return advancing;
+}
+} // namespace EntryForceLod
 } // namespace Entry

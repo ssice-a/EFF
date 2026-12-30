@@ -183,7 +183,7 @@ inline Palette BuildPalette(Mode mode, float opacity = 0.96f) noexcept {
     p.graphRef120    = {0.550f, 0.620f, 0.720f, 0.32f};
   }
 
-  // Perceptually distinct 8-bucket palette (legible on both dark & light)
+  // Perceptually distinct bucket palette (legible on both dark & light)
   p.bucketColors = {
     ImVec4(0.54f, 0.60f, 0.72f, 1.0f), // 0 Reload / Scene (slate)
     ImVec4(0.32f, 0.76f, 0.94f, 1.0f), // 1 Input / 3D Interact (cyan)
@@ -193,6 +193,7 @@ inline Palette BuildPalette(Mode mode, float opacity = 0.96f) noexcept {
     ImVec4(0.92f, 0.44f, 0.62f, 1.0f), // 5 Surface / Material (rose)
     ImVec4(0.28f, 0.64f, 0.92f, 1.0f), // 6 Stage / Audio (azure)
     ImVec4(0.94f, 0.36f, 0.36f, 1.0f), // 7 Demand Load IO (crimson)
+    ImVec4(0.68f, 0.79f, 0.24f, 1.0f), // 8 LOD0 (lime)
   };
   return p;
 }

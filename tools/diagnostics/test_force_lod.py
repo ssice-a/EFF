@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def program():
+    shapes = (ROOT / "src/eiem_entry_runtime_shapes.h").read_text(encoding="utf-8-sig")
+    start = shapes.index("void ReconcileLodVisibility() {")
+    reconcile = shapes[start:shapes.index("\n}\n", start) + 2]
     return r'''
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -22,6 +25,7 @@ def program():
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -208,11 +212,27 @@ static int g_registerBiasCalls = 0;
 static std::map<int32_t, float> g_artTagBiases;
 static float g_qualityLodBias = 1.25f;
 static int32_t g_qualityMaxLod = 1;
+static bool g_resetOnDisable = false;
+static bool g_clampQuality = false;
+static int g_setBiasCalls = 0, g_setMaxCalls = 0;
+static bool g_safeUpdates = false;
+static bool g_nativeUpdates = false;
+static bool g_throwEligibility = false;
+
+namespace Entry::EntryForceLod {
+bool CanAssistNpcUpdates() noexcept { return g_safeUpdates; }
+}
 
 static void* g_current = &g_pipeline;
 static void* GameGetCurrentPipeline(const void*) { return g_current; }
 static void GameEnableForceLOD0(void*, const void*) { ++g_enableAllCalls; }
-static void GameDisableForceLOD0(void*, const void*) { ++g_disableAllCalls; }
+static void GameDisableForceLOD0(void*, const void*) {
+  ++g_disableAllCalls;
+  if (g_resetOnDisable) {
+    g_qualityLodBias = 1.0f;
+    g_qualityMaxLod = 0;
+  }
+}
 static void GameRegisterArtTagLODBias(void*, const void*) {
   ++g_registerBiasCalls;
   g_artTagBiases.clear();
@@ -220,9 +240,15 @@ static void GameRegisterArtTagLODBias(void*, const void*) {
 static uint8_t GameCheckGloablSetting(void*, const void*) { return 1; }
 static void GameSetArtTagLODBias(int32_t tag, float bias, const void*) { g_artTagBiases[tag] = bias; }
 static float GameQualityGetLodBias(const void*) { return g_qualityLodBias; }
-static void GameQualitySetLodBias(float v, const void*) { g_qualityLodBias = v; }
+static void GameQualitySetLodBias(float v, const void*) {
+  ++g_setBiasCalls;
+  g_qualityLodBias = g_clampQuality && v > 100.0f ? 100.0f : v;
+}
 static int32_t GameQualityGetMaxLod(const void*) { return g_qualityMaxLod; }
-static void GameQualitySetMaxLod(int32_t v, const void*) { g_qualityMaxLod = v; }
+static void GameQualitySetMaxLod(int32_t v, const void*) {
+  ++g_setMaxCalls;
+  g_qualityMaxLod = v;
+}
 static void GameLodGroupForceLOD(void* self, int32_t lod, const void*) {
   auto* m = static_cast<FakeManaged*>(self);
   m->lastLod = lod;
@@ -256,10 +282,11 @@ static uint8_t GameNpcLodGetIsCulled(void* self, const void*) {
   return static_cast<FakeManaged*>(self)->isCulled ? 1 : 0;
 }
 static uint8_t GameNpcLodGetIsLoaded(void* self, const void*) {
+  if (g_throwEligibility) throw std::runtime_error("NPC eligibility unavailable");
   return static_cast<FakeManaged*>(self)->isLoaded ? 1 : 0;
 }
-static uint8_t GameCanUpdateCloth(void*, const void*) { return 0; }
-static uint8_t GameCanUpdateFace(void*, const void*) { return 0; }
+static uint8_t GameCanUpdateCloth(void*, const void*) { return g_nativeUpdates; }
+static uint8_t GameCanUpdateFace(void*, const void*) { return g_nativeUpdates; }
 
 #include "eiem_entry_force_lod.h"
 
@@ -274,6 +301,76 @@ static void AddMethod(FakeClass& cls, const char* name, std::initializer_list<co
   cls.methods.push_back(&g_methods.back());
 }
 
+// Use the real transition reconciliation loop with only the renderer API
+// mocked. No Unity runtime, graphics device or project DLL needed.
+namespace VisibilityTest {
+struct Ref {
+  void* ptr = nullptr;
+  void* Get() const { return ptr; }
+};
+struct Switch { uint64_t revision = 0; };
+struct Binding {
+  Ref renderer;
+  bool tracksNativeEnabled = true, restoreNativeIntent = false, nativeEnabled = false;
+  uint64_t visibilityRevision = 0;
+  bool lazyMaterial = false;
+  Switch* materialSwitch = nullptr;
+};
+std::vector<void*> boundKeys;
+std::map<void*, Binding> bound;
+std::set<void*> deferredInactiveRenderers, lazyActiveRenderers, switchActiveRenderers;
+bool Alive(void* key) { return static_cast<FakeManaged*>(key)->live; }
+namespace RendererCompositor {
+struct Record {
+  struct { bool suppressed=false; } hw;
+  bool retiredIntentOnly=false, shown=false;
+  unsigned reads=0;
+};
+std::map<void*,Record> records;
+Record* FindRecord(void* key) { return &records.at(key); }
+bool RefreshNativeEnabledFromHardware(void* key) {
+  auto& rec=records.at(key);
+  ++rec.reads;
+  return rec.shown;
+}
+}
+int changed = 0;
+void OnNativeEnabledChanged(void* key, bool shown) {
+  ++changed;
+  bound.at(key).nativeEnabled=shown;
+  if (shown) deferredInactiveRenderers.erase(key);
+}
+// INSERT_LOD_RECONCILE
+template<class Fn> void Exercise(Fn check) {
+  FakeManaged models[6]{};
+  Switch sw;
+  for (auto& m:models) {
+    boundKeys.push_back(&m);
+    bound[&m].renderer.ptr=&m;
+    RendererCompositor::records[&m].shown=true;
+  }
+  bound[models].materialSwitch=&sw;
+  bound[models+1].lazyMaterial=true;
+  deferredInactiveRenderers.insert(models+1);
+  RendererCompositor::records[models+2].hw.suppressed=true;
+  RendererCompositor::records[models+3].retiredIntentOnly=true;
+  models[4].live=false;
+  bound[models+5].renderer.ptr=nullptr;
+  ReconcileLodVisibility();
+  check(changed==2 && switchActiveRenderers.count(models) && sw.revision==~uint64_t(0) &&
+        lazyActiveRenderers.count(models+1) && deferredInactiveRenderers.empty(),
+        "LOD transition wakes lazy textures and invalidates material switch");
+  check(!RendererCompositor::records[models+2].reads && !RendererCompositor::records[models+3].reads &&
+        !RendererCompositor::records[models+4].reads && !RendererCompositor::records[models+5].reads,
+        "suppressed, retired, destroyed and recycled renderers remain untouched");
+  ReconcileLodVisibility();
+  check(changed==2,"stable visibility not reapplied");
+  RendererCompositor::records[models].shown=false;
+  ReconcileLodVisibility();
+  check(changed==3 && !bound[models].nativeEnabled,"native hide propagated after LOD restore");
+}
+} // namespace VisibilityTest
+
 int main(int argc, char** argv) {
   int failures = 0;
   auto check = [&](bool ok, const char* label) {
@@ -281,6 +378,7 @@ int main(int argc, char** argv) {
     std::cout << (ok ? "PASS " : "FAIL ") << label << "\n";
   };
 
+  VisibilityTest::Exercise(check);
   // Pure parsing checks
   EiemForceLod::Mode parsed = EiemForceLod::Mode::Off;
   check(EiemForceLod::ParseMode("off", parsed) && parsed == EiemForceLod::Mode::Off, "parse off");
@@ -389,6 +487,29 @@ int main(int argc, char** argv) {
   check(modelA.lastLod == 0 && crowdCompA.lastLod == 0 && lodGroupA.lastLod == 0,
         "downgrades and SyncLodSetting LODGroup clamped to LOD0");
 
+  // The shared frame gate is false while paused, transitioning, in CG, or
+  // lacking positive world state. Do not override a native approval either.
+  auto npcUpdates = [&](int expected) {
+    return Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == expected &&
+           Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == expected;
+  };
+  check(npcUpdates(0), "unknown or unsafe frame leaves native NPC update veto intact");
+  g_nativeUpdates = true;
+  check(npcUpdates(1), "safety gate never suppresses a native NPC approval");
+  g_nativeUpdates = false;
+  g_safeUpdates = true;
+  Entry::active.store(false);
+  check(npcUpdates(0), "host disable prevents assistance before the next Tick");
+  Entry::active.store(true);
+  Entry::UnityApi::mainThread = false;
+  check(npcUpdates(0), "worker thread never overrides NPC eligibility");
+  Entry::UnityApi::mainThread = true;
+  g_throwEligibility = true;
+  check(npcUpdates(0), "failed NPC eligibility query falls back to the native answer");
+  g_throwEligibility = false;
+  check(!Entry::EntryForceLod::CanUpdate(nullptr, &crowdLodA, nullptr),
+        "missing original cannot authorize NPC updates");
+
   // Distant cloth & face keepalive respects isCulled / isLoaded / option toggle
   check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 1 &&
         Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 1,
@@ -461,6 +582,44 @@ int main(int argc, char** argv) {
           "shutdown while Off is idempotent and leaves newer native changes alone");
     return failures ? 1 : 0;
   }
+  // A field changed by the game during All belongs to the game, even when
+  // its sibling is still ours. Matching values should not invoke setters.
+  setMode(Mode::All);
+  g_qualityLodBias = 5.0f;
+  const int biasCalls = g_setBiasCalls;
+  setMode(Mode::Character);
+  check(g_qualityLodBias == 5.0f && g_qualityMaxLod == 3 && g_setBiasCalls == biasCalls,
+        "All -> Character leaves a new native bias alone and restores maximum");
+  setMode(Mode::All);
+  g_qualityMaxLod = 4;
+  const int maxCalls = g_setMaxCalls;
+  setMode(Mode::Off);
+  check(g_qualityLodBias == 5.0f && g_qualityMaxLod == 4 && g_setMaxCalls == maxCalls,
+        "All -> Off leaves a new native maximum alone and restores bias");
+
+  // The pipeline may rewrite both settings. Capture before it does.
+  g_resetOnDisable = true;
+  g_clampQuality = true;
+  setMode(Mode::All);
+  check(g_qualityLodBias == 100.0f, "simulate clamped engine bias");
+  g_qualityMaxLod = 2;
+  setMode(Mode::Off);
+  check(g_qualityLodBias == 5.0f && g_qualityMaxLod == 2,
+        "restore using actual owned value before a pipeline reset");
+  g_clampQuality = false;
+  setMode(Mode::All);
+  g_qualityMaxLod = 3;
+  Entry::EntryForceLod::HkRegisterArtTagLODBias(g_current, nullptr);
+  check(g_qualityMaxLod == 0, "native registration reapplies All ownership");
+  g_qualityLodBias = 6.0f;
+  Entry::active.store(false);
+  Lod::Tick(ch, false);
+  check(g_qualityLodBias == 6.0f && g_qualityMaxLod == 3,
+        "registration then disable restores most recent external value per field");
+  g_resetOnDisable = false;
+  Entry::active.store(true);
+  setMode(Mode::Off);
+
   g_qualityLodBias = 1.25f;
   g_qualityMaxLod = 1;
   Entry::UnityApi::mainThread = false;
@@ -477,6 +636,20 @@ int main(int argc, char** argv) {
         "missing getter prevents partial writes even during All");
   setMode(Mode::Off);
   Lod::state.fnQualityGetLodBias = getter;
+  setMode(Mode::All);
+  const auto beforeTrial = ch.Read();
+  check(ch.BeginTest() && ch.SetTestOff(true), "begin isolated LOD comparison");
+  Lod::Tick(ch,false);
+  check(ch.Read()==beforeTrial && ch.View()->appliedMode==Mode::Off && g_qualityMaxLod==1 &&
+        modelA.lastLod==2, "temporary Off applies through Tick without changing preference");
+  g_qualityMaxLod=4;
+  ch.EndTest();
+  Lod::Tick(ch,false);
+  check(ch.View()->appliedMode==Mode::All && g_qualityMaxLod==0 && modelA.lastLod==0,
+        "cancelling temporary Off re-applies desired mode");
+  setMode(Mode::Off);
+  check(g_qualityMaxLod==4, "native quality changed during Off sample retained");
+  g_qualityMaxLod=1;
   setMode(Mode::All);
   Entry::active.store(false);
   Lod::Tick(ch, false);
@@ -567,7 +740,7 @@ int main(int argc, char** argv) {
 
   return failures ? 1 : 0;
 }
-'''
+'''.replace('// INSERT_LOD_RECONCILE', reconcile)
 
 
 def main():

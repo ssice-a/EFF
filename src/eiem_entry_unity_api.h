@@ -288,6 +288,7 @@ inline void* shaderPropertyToId = nullptr;
 inline void* shaderFind = nullptr;
 inline void* shaderIsSupported = nullptr;
 inline void* timeFrameCount = nullptr;
+inline void* timeDeltaTime = nullptr;
 inline void* timeUnscaledDeltaTime = nullptr;
 inline int (*timeFrameCountIcall)() = nullptr;
 inline float (*timeUnscaledDeltaTimeIcall)() = nullptr;
@@ -953,6 +954,7 @@ inline void Bind(void** assemblies, size_t count) noexcept {
     }
     if (timeClass) {
       timeFrameCount             = Exact(timeClass, "get_frameCount", {}, "System.Int32", true);
+      timeDeltaTime              = Exact(timeClass, "get_deltaTime", {}, "System.Single", true);
       timeUnscaledDeltaTime      = Exact(timeClass, "get_unscaledDeltaTime", {}, "System.Single", true);
       timeFrameCountIcall        = ResolveIcall<decltype(timeFrameCountIcall)>("UnityEngine.Time::get_frameCount()");
       timeUnscaledDeltaTimeIcall = ResolveIcall<decltype(timeUnscaledDeltaTimeIcall)>("UnityEngine.Time::get_unscaledDeltaTime()");

@@ -235,7 +235,7 @@ class Window {
       auto& panel=*static_cast<Window*>(settings->UserData);
       panel.store.forceLod.WriteOverrides(
           {EiemForceLod::ClampMode(panel.savedForceLodMode),panel.savedForceLodClothFace},
-          panel.hasSavedForceLodMode,panel.hasSavedForceLodClothFace);
+          panel.hasSavedForceLodMode,panel.hasSavedForceLodClothFace,true);
     };
     handler.WriteAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings,ImGuiTextBuffer* output){
       const auto& panel=*static_cast<Window*>(settings->UserData);
@@ -3192,7 +3192,12 @@ class Window {
     SetWindowPos(hwnd,nullptr,0,0,int(nextW),int(nextH),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
     saveLayoutAt=GetTickCount64()+300;
   }
+  bool ComparisonLocked() const {
+    // The perf page can be closed (no fresh snapshot) while a comparison is running.
+    return store.forceLod.Frozen()||(perfView&&EiemPanelPerfView::ComparisonActive(perfView->abTest.phase));
+  }
   void SubmitGlobalAction(Action act) {
+    if((act==Action::TriggerReload||act==Action::TriggerToggleMods)&&ComparisonLocked())return;
     Command cmd{};
     cmd.revision=view?view->revision:0;
     cmd.scope=view?view->scope:0;
@@ -3226,6 +3231,7 @@ class Window {
   }
   void Settings(){
     using namespace EiemPanelWidgets;
+    const bool abActive=ComparisonLocked();
     ImGui::PushStyleColor(ImGuiCol_ChildBg,palette.cardBg);
     ImGui::PushStyleColor(ImGuiCol_Border,palette.borderSubtle);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,9.f);
@@ -3298,14 +3304,18 @@ class Window {
       const char* layBtn=(width>=940)?Localized(u8"切换紧凑单栏 (640×640)","Switch to Compact (640x640)")
                                      :Localized(u8"展开宽屏双栏 (980×680)","Expand to 2-Column Wide (980x680)");
       if(DrawAccentButton(layBtn,palette,false))ToggleWideCompactLayout();
+      ImGui::BeginDisabled(abActive);
       FlowSameLine(CalcButtonWidth(Localized(u8"F10 热重载 Mod","F10 Reload Mods")));
       if(DrawAccentButton(Localized(u8"F10 热重载 Mod","F10 Reload Mods"),palette,false))
         SubmitGlobalAction(Action::TriggerReload);
+      Item(Action::TriggerReload,"settings");
       const bool hiddenNow=store.modsHidden.load(std::memory_order_relaxed);
       const char* togBtn=hiddenNow?Localized(u8"F11 恢复全部 Mod","F11 Restore Mods")
                                   :Localized(u8"F11 隐藏全部 Mod","F11 Hide All Mods");
       FlowSameLine(CalcButtonWidth(togBtn));
       if(DrawNavPill(togBtn,hiddenNow,palette))SubmitGlobalAction(Action::TriggerToggleMods);
+      Item(Action::TriggerToggleMods,"settings");
+      ImGui::EndDisabled();
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -3318,6 +3328,10 @@ class Window {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{14.f,12.f});
     if(ImGui::BeginChild("##settings_force_lod_card",{0.f,0.f},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY)){
       ImGui::TextColored(palette.accent,"%s",Localized(u8"远距高模 LOD0 锁定","Engine Force LOD0 Lock"));
+      if(abActive)TextDisabledWrapped(Localized(
+          u8"A/B 对照期间锁定 LOD0、F10 和 F11。请在性能页取消测试或等待自动恢复。",
+          "LOD0, F10 and F11 are locked during A/B tests. Cancel in Performance or wait for automatic restoration."));
+      ImGui::BeginDisabled(abActive);
       const auto curLod=store.forceLod.Read();
       auto nextLod=curLod;
       const char* offLbl=Localized(u8"关闭（原生）##lod_off","Off (Native)##lod_off");
@@ -3344,11 +3358,11 @@ class Window {
         nextLod.keepFarClothFace=nextClothFace;
       }
       Item(Action::BrowseCharacter,"settings","force-lod-cloth");
+      ImGui::EndDisabled();
 
       const bool modeChanged=nextLod.mode!=curLod.mode;
       const bool clothFaceChanged=nextLod.keepFarClothFace!=curLod.keepFarClothFace;
-      if(modeChanged||clothFaceChanged){
-        store.forceLod.WriteOverrides(nextLod,modeChanged,clothFaceChanged);
+      if((modeChanged||clothFaceChanged)&&store.forceLod.WriteOverrides(nextLod,modeChanged,clothFaceChanged)){
         if(modeChanged){
           savedForceLodMode=int(nextLod.mode);hasSavedForceLodMode=true;
         }
@@ -3462,11 +3476,7 @@ class Window {
 
     // Right compact glass toolbar — dynamically drop optional pills based on actual scaled widths
     const bool hiddenNow=store.modsHidden.load(std::memory_order_relaxed);
-    const bool abActive=perfView&&(
-        perfView->abTest.phase==EiemPerf::AbPhase::SamplingOn||
-        perfView->abTest.phase==EiemPerf::AbPhase::WaitingHide||
-        perfView->abTest.phase==EiemPerf::AbPhase::SamplingOff||
-        perfView->abTest.phase==EiemPerf::AbPhase::WaitingRestore);
+    const bool abActive=ComparisonLocked();
     const char* f10Lbl="F10";
     const char* f11Lbl=hiddenNow?Localized(u8"恢复##f11","Show##f11"):Localized(u8"隐藏##f11","Hide##f11");
     const char* layoutLbl=(width>=940)?Localized(u8"单栏##lay","1-Col##lay"):Localized(u8"双栏##lay","2-Col##lay");
@@ -3522,10 +3532,12 @@ class Window {
     if(showQuickFKeys){
       ImGui::BeginDisabled(abActive);
       if(DrawNavPill(f10Lbl,false,palette))SubmitGlobalAction(Action::TriggerReload);
+      Item(Action::TriggerReload,"header");
       if(TooltipHovered())WrappedTooltip(Localized(u8"热重载全部 Mod 配置与资源 (等同 F10)","Hot-reload all Mod configs & assets (F10)"));
       ImGui::SameLine(0.f,sp);
 
       if(DrawNavPill(f11Lbl,hiddenNow,palette))SubmitGlobalAction(Action::TriggerToggleMods);
+      Item(Action::TriggerToggleMods,"header");
       if(TooltipHovered())WrappedTooltip(Localized(u8"一键临时隐藏 / 恢复全部 Mod (等同 F11)","Temporarily hide / restore all Mods (F11)"));
       ImGui::EndDisabled();
       ImGui::SameLine(0.f,sp);
@@ -3574,8 +3586,8 @@ class Window {
       if(showPerf)showSettings=showGameUi=false;
     }
     Item(Action::BrowseCharacter,"perf");
-    if(TooltipHovered())WrappedTooltip(Localized(u8"性能与卡顿归因中心（帧时曲线 / 3秒F11对比 / Mod排行 / 泄漏检测）",
-                                                 "Performance & Stutter Attribution Center (frametime graph / 3s A/B test / Mod ledger)"));
+    if(TooltipHovered())WrappedTooltip(Localized(u8"性能诊断（帧时曲线 / F11 和 LOD0 对照 / Mod 排行 / 泄漏检测）",
+                                                 "Performance (frametime graph / F11 and LOD0 A/B tests / Mod ledger)"));
     ImGui::SameLine(0.f,sp);
 
     if(DrawNavPill(settingsLbl,showSettings,palette)){
@@ -3708,13 +3720,10 @@ class Window {
   void DrawPerfPage() {
     perfView=store.ReadPerf();
     EiemPanelPerfView::Callbacks cb;
-    cb.sendPerfAction=[&](Action act){
-      Command cmd{};
-      cmd.revision=view?view->revision:0;
-      cmd.scope=view?view->scope:0;
-      cmd.action=act;
-      store.Submit(std::move(cmd));
-    };
+    cb.sendPerfAction=[&](Action act){SubmitGlobalAction(act);};
+#ifdef EIEM_PANEL_TEST
+    cb.testAction=[&](Action act){Item(act,"perf");};
+#endif
     cb.exportReport=[&](const EiemPerf::PerfSnapshot& snap){
       ExportPerfReportOnUiThread(snap);
     };

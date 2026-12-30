@@ -36,7 +36,16 @@ struct Callbacks {
   std::function<void(const std::string& characterGroup, const std::string& modId)> soloModAppearance;
   std::function<void(const std::string& characterGroup)> restoreCharAppearance;
   std::function<void(bool)> setMiniHud;
+#ifdef EIEM_PANEL_TEST
+  std::function<void(EiemControlPanel::Action)> testAction;
+#endif
 };
+
+inline bool ComparisonActive(EiemPerf::AbPhase phase) noexcept {
+  using Phase = EiemPerf::AbPhase;
+  return phase == Phase::SamplingOn || phase == Phase::WaitingHide ||
+         phase == Phase::SamplingOff || phase == Phase::WaitingRestore;
+}
 
 inline bool ContainsCI(const std::string& hay, const char* needle) noexcept {
   if (!needle || !*needle) return true;
@@ -84,10 +93,14 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
 
   const float availW = std::max(260.f, ImGui::GetContentRegionAvail().x);
   const auto& ab = snap->abTest;
-  const bool abActive = ab.phase == EiemPerf::AbPhase::SamplingOn ||
-                        ab.phase == EiemPerf::AbPhase::WaitingHide ||
-                        ab.phase == EiemPerf::AbPhase::SamplingOff ||
-                        ab.phase == EiemPerf::AbPhase::WaitingRestore;
+  const bool abActive = ComparisonActive(ab.phase);
+  const bool lodTest = ab.kind == EiemPerf::AbKind::ForceLod;
+  auto lodName = [&](int mode) {
+    return mode == int(EiemForceLod::Mode::All) ? L(u8"全场景", "All") :
+           mode == int(EiemForceLod::Mode::Character) ? L(u8"角色 / NPC", "Characters / NPCs") :
+           L(u8"关闭", "Off");
+  };
+  auto clothName = [&](bool enabled) { return enabled ? L(u8"开", "On") : L(u8"关", "Off"); };
 
   // ── 1. Hero Attribution Verdict Banner ────────────────────────────────────
   {
@@ -104,13 +117,14 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       if (!head || !*head) head = L(u8"正在采集性能基线...", "Collecting performance baseline...");
 
       // Top row: verdict title + status pills
-      ImGui::TextColored(vCol, "%s", head);
+      ImGui::PushStyleColor(ImGuiCol_Text, vCol);
+      ImGui::TextWrapped("%s", head);
+      ImGui::PopStyleColor();
       if (snap->modsHidden) {
-        ImGui::SameLine();
         DrawPillBadge(L(u8"F11 Mod 已隐藏", "Mods Hidden (F11)"), p.warnSoft, p.warn);
       }
       if (snap->inLoading) {
-        ImGui::SameLine();
+        if (snap->modsHidden) ImGui::SameLine();
         DrawPillBadge(L(u8"场景加载中", "Loading"), p.cyanSoft, p.cyan);
       }
       if (detail && *detail) {
@@ -120,34 +134,54 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       }
       ImGui::Spacing();
 
-      // Action toolbar inside verdict card
+      // Keep both comparisons on one command path and let narrow toolbars wrap.
+      using Action = EiemControlPanel::Action;
+      auto comparisonButton = [&](Action action, bool clicked) {
+#ifdef EIEM_PANEL_TEST
+        if (cb.testAction) cb.testAction(action);
+#endif
+        if (clicked && cb.sendPerfAction) cb.sendPerfAction(action);
+      };
+      auto flowButton = [](const char* label) {
+        const auto& style = ImGui::GetStyle();
+        const float width = ImGui::CalcTextSize(label, nullptr, true).x + 2.f * style.FramePadding.x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <=
+            ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
+      };
       if (!abActive) {
-        if (DrawAccentButton(L(u8"▶ 3秒卡顿归因 (自动F11对比)", "Run 3s A/B Stutter Test"), p, true)) {
-          if (cb.sendPerfAction) cb.sendPerfAction(EiemControlPanel::Action::PerfAbStart);
+        const bool lodEnabled = snap->lodMode == int(EiemForceLod::Mode::Character) ||
+                                snap->lodMode == int(EiemForceLod::Mode::All);
+        const bool canTestLod = snap->lodReady && lodEnabled && !snap->inLoading;
+        if (!lodEnabled) {
+          ImGui::TextWrapped("%s", L(u8"LOD0 已关闭。请在设置中启用角色或全场景模式，再做对照。",
+                                    "LOD0 is off. Enable Characters or All in Settings to compare."));
+        } else if (!snap->lodReady) {
+          ImGui::TextWrapped("%s", L(u8"内置 LOD0 未就绪，暂时无法对照。",
+                                    "Built-in LOD0 is not ready for comparison."));
+        } else {
+          ImGui::TextWrapped(L(u8"LOD0：%s  |  远处布料与面部：%s  |  LOD0 控制 CPU 均值 %.3f ms",
+                               "LOD0: %s  |  Distant cloth & face: %s  |  LOD0 control CPU avg %.3f ms"),
+                             lodName(snap->lodMode), clothName(snap->lodClothFace),
+                             snap->bucketAvgMs[static_cast<size_t>(EiemPerf::Bucket::ForceLod)]);
         }
+        comparisonButton(Action::PerfAbStart,
+            DrawAccentButton(L(u8"F11 对照 (2 × 3 秒)", "F11 A/B (2 x 3s)"), p));
         if (ImGui::IsItemHovered()) {
-          ShowWrappedTooltip(L(
-              u8"自动采样 3 秒 Mod 开启数据 → 自动触发 F11 隐藏全部 Mod 采样 3 秒 → 自动恢复原状态。\n用真实帧率/1% Low/显存差值一键判断卡顿来自 Mod 还是游戏本体。",
-              "Samples 3s with Mods ON -> auto-hides via F11 for 3s -> auto-restores.\nProves whether stutter comes from Mods or the base game."));
+          ShowWrappedTooltip(L(u8"先采样 3 秒当前 Mod，再用 F11 隐藏 Mod 采样 3 秒，最后自动恢复。LOD0 设置不变。",
+                               "Sample with Mods for 3s, hide them via F11 for 3s, then restore. LOD0 stays unchanged."));
         }
-      } else {
-        if (DrawDangerButton(L(u8"■ 取消测试并恢复", "Cancel & Restore"), p)) {
-          if (cb.sendPerfAction) cb.sendPerfAction(EiemControlPanel::Action::PerfAbCancel);
+        const char* lodLabel = L(u8"LOD0 对照 (2 × 3 秒)", "LOD0 A/B (2 x 3s)");
+        flowButton(lodLabel);
+        ImGui::BeginDisabled(!canTestLod);
+        comparisonButton(Action::PerfStartLodTest, DrawAccentButton(lodLabel, p, false));
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ShowWrappedTooltip(L(u8"保持视角不变。先按当前 LOD0 配置采样 3 秒，再临时关闭 LOD0 采样 3 秒，最后自动恢复。Mod 显隐不变。",
+                               "Keep the camera still. Sample current LOD0 for 3s, turn it off for 3s, then restore. Mod visibility stays unchanged."));
         }
-        ImGui::SameLine();
-        const char* stageTxt =
-            ab.phase == EiemPerf::AbPhase::SamplingOn     ? L(u8"[1/2] 采样 Mod 开启状态 (3s)...", "[1/2] Sampling Mods ON (3s)...") :
-            ab.phase == EiemPerf::AbPhase::WaitingHide    ? L(u8"正在临时隐藏 Mod (F11)...", "Temporarily hiding Mods (F11)...") :
-            ab.phase == EiemPerf::AbPhase::SamplingOff    ? L(u8"[2/2] 采样原版无 Mod 状态 (3s)...", "[2/2] Sampling Mods OFF (3s)...") :
-                                                            L(u8"正在自动恢复 Mod...", "Restoring Mods...");
-        ImGui::SetNextItemWidth(std::max(120.f, ImGui::GetContentRegionAvail().x));
-        ImGui::ProgressBar(ab.progress01, {0.f, 0.f}, stageTxt);
-      }
-
-      if (!abActive) {
-        ImGui::SameLine();
         const char* hudLbl = miniHudOn ? L(u8"● Mini HUD: 开", "Mini HUD: ON")
                                        : L(u8"○ Mini HUD: 关", "Mini HUD: OFF");
+        flowButton(hudLbl);
         if (DrawNavPill(hudLbl, miniHudOn, p)) {
           if (cb.setMiniHud) cb.setMiniHud(!miniHudOn);
         }
@@ -156,16 +190,38 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
               u8"开启后在游戏画面角落显示轻量级半透明性能浮窗（鼠标完全穿透，不抢夺游戏操作）；关闭面板和浮窗后后台零开销。",
               "Toggles a compact click-through corner HUD overlay. Closing both panel and HUD drops telemetry cost to zero."));
         }
-        ImGui::SameLine();
-        if (DrawAccentButton(L(u8"导出诊断报告", "Export Report"), p, false)) {
+        const char* exportLabel = L(u8"导出诊断报告", "Export Report");
+        flowButton(exportLabel);
+        if (DrawAccentButton(exportLabel, p, false)) {
           if (cb.exportReport) cb.exportReport(*snap);
-          else if (cb.sendPerfAction) cb.sendPerfAction(EiemControlPanel::Action::PerfExportReport);
+          else if (cb.sendPerfAction) cb.sendPerfAction(Action::PerfExportReport);
         }
         if (ImGui::IsItemHovered()) {
           ShowWrappedTooltip(L(
-              u8"导出当前性能概览、8 项子系统耗时、Mod 资源排行与卡顿快照为 .txt 和 .json 文件到 plugin 目录，便于反馈排查。",
-              "Exports summary, 8-bucket breakdown, Mod ledger and hitch log to .txt & .json in the plugin directory."));
+              u8"导出性能概览、A/B 对照、子系统耗时、Mod 排行和卡顿快照到 plugin 目录的 .txt 和 .json 文件。",
+              "Exports summary, A/B results, subsystem timings, Mod ledger and hitch log to .txt and .json in the plugin directory."));
         }
+      } else {
+        using Phase = EiemPerf::AbPhase;
+        const char* stageTxt;
+        if (lodTest) {
+          ImGui::TextWrapped(L(u8"LOD0 对照：%s  |  远处布料与面部：%s  |  Mod 显隐不变",
+                               "LOD0 test: %s  |  Distant cloth & face: %s  |  Mod visibility unchanged"),
+                             lodName(ab.lodMode), clothName(ab.lodClothFace));
+          stageTxt = ab.phase == Phase::SamplingOn  ? L(u8"[1/2] 当前 LOD0 (3 秒)", "[1/2] Current LOD0 (3s)") :
+                     ab.phase == Phase::WaitingHide ? L(u8"正在临时关闭 LOD0...", "Disabling LOD0 temporarily...") :
+                     ab.phase == Phase::SamplingOff ? L(u8"[2/2] 原生 LOD (3 秒)", "[2/2] Native LOD (3s)") :
+                                                     L(u8"正在恢复 LOD0...", "Restoring LOD0...");
+        } else {
+          ImGui::TextWrapped(L(u8"F11 对照：两段 LOD0 均为%s", "F11 test: LOD0 fixed at %s"), lodName(ab.lodMode));
+          stageTxt = ab.phase == Phase::SamplingOn  ? L(u8"[1/2] Mod 开启 (3 秒)", "[1/2] Mods ON (3s)") :
+                     ab.phase == Phase::WaitingHide ? L(u8"正在临时隐藏 Mod (F11)...", "Hiding Mods (F11)...") :
+                     ab.phase == Phase::SamplingOff ? L(u8"[2/2] Mod 隐藏 (3 秒)", "[2/2] Mods hidden (3s)") :
+                                                     L(u8"正在恢复 Mod...", "Restoring Mods...");
+        }
+        ImGui::ProgressBar(ab.progress01, {-1.f, 0.f}, stageTxt);
+        comparisonButton(Action::PerfAbCancel,
+            DrawDangerButton(L(u8"取消测试并恢复", "Cancel & Restore"), p));
       }
 
       const std::string& expPath = !ui.lastExportPath.empty() ? ui.lastExportPath : snap->lastExportPath;
@@ -177,7 +233,11 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       }
       if (ab.phase == EiemPerf::AbPhase::Cancelled) {
         const auto& reason = english ? ab.cancelReasonEn : ab.cancelReasonZh;
-        if (!reason.empty()) ImGui::TextColored(p.warn, "%s", reason.c_str());
+        if (!reason.empty()) {
+          ImGui::PushStyleColor(ImGuiCol_Text, p.warn);
+          ImGui::TextWrapped("%s: %s", lodTest ? "LOD0" : "F11", reason.c_str());
+          ImGui::PopStyleColor();
+        }
       }
     }
     ImGui::EndChild();
@@ -194,12 +254,21 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.f, 9.f});
     if (ImGui::BeginChild("##perf_ab_result", {0.f, 0.f},
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-      ImGui::TextColored(p.accent, "%s", L(u8"3 秒 A/B 实测对比结果（已自动恢复原状）", "3-Second A/B Test Results (Restored)"));
+      ImGui::TextColored(p.accent, "%s", lodTest ? L(u8"LOD0 对照结果（已恢复）", "LOD0 A/B results (restored)")
+                                                  : L(u8"F11 对照结果（已恢复）", "F11 A/B results (restored)"));
+      if (lodTest) {
+        ImGui::TextWrapped(L(u8"测试时 LOD0：%s  |  远处布料与面部：%s  |  两段 Mod 均%s",
+                             "Tested LOD0: %s  |  Distant cloth & face: %s  |  Mods %s in both samples"),
+                           lodName(ab.lodMode), clothName(ab.lodClothFace),
+                           ab.originalModsHidden ? L(u8"隐藏", "hidden") : L(u8"显示", "visible"));
+      } else {
+        ImGui::TextWrapped(L(u8"测试时两段 LOD0 均为%s", "LOD0 fixed at %s during both samples"), lodName(ab.lodMode));
+      }
       if (ImGui::BeginTable("##ab_tbl", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableSetupColumn(L(u8"指标", "Metric"));
-        ImGui::TableSetupColumn(L(u8"Mods 开启", "Mods ON"));
-        ImGui::TableSetupColumn(L(u8"Mods 隐藏 (F11)", "Mods OFF (F11)"));
-        ImGui::TableSetupColumn(L(u8"差值 (OFF - ON)", "Delta"));
+        ImGui::TableSetupColumn(lodTest ? "A: LOD0" : L(u8"A: Mod 开启", "A: Mods ON"));
+        ImGui::TableSetupColumn(lodTest ? L(u8"B: 原生 LOD", "B: Native LOD") : L(u8"B: Mod 隐藏", "B: Mods OFF"));
+        ImGui::TableSetupColumn(L(u8"差值 (B - A)", "Delta (B - A)"));
         ImGui::TableHeadersRow();
 
         auto row = [&](const char* name, const char* onS, const char* offS, const char* dS, const ImVec4& dCol) {
@@ -219,6 +288,11 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         std::snprintf(b, sizeof(b), "%.1f FPS", ab.offP1LowFps);
         std::snprintf(d, sizeof(d), "%+.1f FPS", ab.offP1LowFps - ab.onP1LowFps);
         row(L(u8"1% Low 帧率", "1% Low FPS"), a, b, d, (ab.offP1LowFps - ab.onP1LowFps) >= 6.f ? p.warn : p.good);
+
+        std::snprintf(a, sizeof(a), "%.2f ms", ab.onAvgFrameMs);
+        std::snprintf(b, sizeof(b), "%.2f ms", ab.offAvgFrameMs);
+        std::snprintf(d, sizeof(d), "%+.2f ms", ab.offAvgFrameMs - ab.onAvgFrameMs);
+        row(L(u8"平均帧时", "Avg frame"), a, b, d, p.textSecondary);
 
         std::snprintf(a, sizeof(a), "%.2f ms", ab.onEffMs);
         std::snprintf(b, sizeof(b), "%.2f ms", ab.offEffMs);
@@ -322,7 +396,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       L(u8"超过动态阈值的单帧长耗时尖峰次数，下方图表以红点标注并在日志记录当时热点模块。",
         "Single-frame spikes exceeding the dynamic hitch threshold, marked with red pins below."));
 
-  // ── 3. Dual Frametime Graph & 8-Subsystem Stacked Bar ─────────────────────
+  // ── 3. Dual Frametime Graph & Subsystem Stacked Bar ─────────────────────
   ImGui::Spacing();
   ImGui::PushStyleColor(ImGuiCol_ChildBg, p.cardBg);
   ImGui::PushStyleColor(ImGuiCol_Border, p.borderSubtle);
@@ -337,15 +411,17 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       ui.graphZoom50Ms = !ui.graphZoom50Ms;
     }
     ImGui::SameLine();
+    ImGui::BeginDisabled(abActive);
     if (ImGui::SmallButton(L(u8"重置曲线", "Reset"))) {
       ui.lastExportPath.clear();
       ui.lastExportError.clear();
       if (cb.sendPerfAction) cb.sendPerfAction(EiemControlPanel::Action::PerfResetCounters);
     }
+    ImGui::EndDisabled();
     DrawDualFrametimeGraph("eff_ft_graph", *snap, ui.graphZoom50Ms, p, english, 134.f);
 
     ImGui::Spacing();
-    ImGui::TextColored(p.textPrimary, "%s", L(u8"EFF 8 大子系统耗时构成", "EFF Subsystem Breakdown (8 Buckets)"));
+    ImGui::TextColored(p.textPrimary, "%s", L(u8"EFF 子系统耗时构成", "EFF Subsystem Breakdown"));
     ImGui::SameLine();
     if (ImGui::SmallButton(ui.bucketShowPeak ? L(u8"显示: 峰值 Peak", "Mode: Peak ms")
                                              : L(u8"显示: 均值 Avg", "Mode: Avg ms"))) {
@@ -489,7 +565,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
               cb.locateMod(m.characterGroup, m.id);
             }
           }
-          if (!m.characterGroup.empty() && canDisableAppearance && !snap->modsHidden) {
+          if (!abActive && !m.characterGroup.empty() && canDisableAppearance && !snap->modsHidden) {
             if (cb.disableCharAppearance) {
               ImGui::SameLine();
               if (ImGui::SmallButton(L(u8"切回原版排查", "Switch to Original"))) {
