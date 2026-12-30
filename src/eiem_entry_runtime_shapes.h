@@ -3,6 +3,7 @@
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_entry_controls.h"
 #include "eiem_entry_game_ui.h"
+#include "eiem_entry_gpu_probe.h"
 namespace Entry {
 namespace RuntimeMaterials {
 bool Register(void*,void*,const RuntimeControls::Spec&);
@@ -2269,7 +2270,7 @@ void Update() {
   auto& uiPanel=RuntimeControls::panel;
   if(RuntimeGameUi::service.Tick(uiPanel.gameUi,uiPanel.open.load(),GetTickCount64(),
          RuntimeStage::SceneTransitionRevision(),uiPanel.stopping.load()))
-    uiPanel.GameUiUpdated();
+    uiPanel.PanelDataUpdated();
   CommitPendingReload();
   if (snapshotPoolGeneration != packageGeneration) {
     try { PruneSnapshotPool(true); } catch (...) {}
@@ -2683,6 +2684,13 @@ void Tick(void* self, void* info) {
 }
 void FrameTick(void* self,void* info) {
   originalFrameTick(self,info);
+  // Independent compute only: no camera, graph buffers or scene dependencies.
+  // Poll every LateUpdate even during transitions, without skipping F10 frames.
+  auto& panel=RuntimeControls::panel;
+  if(panel.gpuProbe.Pending()&&UnityApi::OnMainThreadFast()&&
+     RuntimeGpuProbe::service.Tick(panel.gpuProbe,GetTickCount64(),
+        RuntimeStage::IsInLoadingOrTransition(),panel.stopping.load()||!Entry::active.load()))
+    panel.PanelDataUpdated();
   try {
     Update();
     const int64_t postT0 = FramePerfState::Now();

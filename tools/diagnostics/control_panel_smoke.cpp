@@ -1218,6 +1218,20 @@ void GameUiChecks(){
     auto serial=channel.revision.load();
     click("refresh");Require(channel.revision.load()>serial,"game UI refresh request");
     click("");Require(!channel.inspecting,"game UI back");
+    auto gpuDraw=[&]{ImGui::NewFrame();window.TestDrawGpuProbe();ImGui::Render();};
+    gpuDraw();gpuDraw();
+    auto gpuButton=window.TestRect(Action::BrowseCharacter,"gpu-probe","run");
+    Require(gpuButton.left>=0&&gpuButton.right<=io.DisplaySize.x,"GPU probe button clipped");
+    io.AddMousePosEvent((gpuButton.left+gpuButton.right)*.5f,(gpuButton.top+gpuButton.bottom)*.5f);
+    gpuDraw();io.AddMouseButtonEvent(0,true);gpuDraw();io.AddMouseButtonEvent(0,false);gpuDraw();gpuDraw();
+    Require(isolated.gpuProbe.state==EiemGpuProbe::State::Queued&&!isolated.gpuProbe.Request(),"GPU probe request");
+    isolated.gpuProbe.backend=english?2:21;
+    for(auto status:{EiemGpuProbe::State::Waiting,EiemGpuProbe::State::Passed,EiemGpuProbe::State::Mismatch,
+                     EiemGpuProbe::State::Quarantined,EiemGpuProbe::State::Unsupported,EiemGpuProbe::State::Failed}){
+      isolated.gpuProbe.state=status;gpuDraw();
+      Require(!isolated.gpuProbe.Request(),"GPU probe once per process");
+    }
+    std::cout<<"PASS GPU probe request and results "<<(english?"EN":"ZH")<<"\n";
     std::cout<<"PASS game UI interactive widgets "<<(english?"EN":"ZH")<<", no Mod graph, UID, per-layer, all, restore, refresh and back\n";
   }
 }

@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def program():
     return r'''
 #include <iostream>
+#include <cstdarg>
+#include <cstdio>
+#include <atomic>
 #include <stdexcept>
 #include <utility>
 #include <map>
@@ -34,7 +37,7 @@ std::map<string,int> names;
 std::map<void*,int> generation;
 std::vector<void*> canvases;
 int scans=0,reads=0,adds=0,destroys=0;
-bool fail=false;
+bool fail=false,ignoreNextZero=false;
 Obj* obj(void* p){return (Obj*)p;}
 Obj* make(string name,Obj* parent=nullptr){
  pool.emplace_back();auto& n=pool.back();
@@ -48,6 +51,11 @@ void* Exact(void*,const char* name,std::initializer_list<const char*>,const char
 string String(void* p){return p?*static_cast<string*>(p):"";}
 void Require(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
 namespace UnityApi {
+std::atomic_bool managedAlive{true};
+bool mainThread=true;
+bool initializedThread=true;
+bool Main(){return mainThread;}
+bool OnMainThreadFast(){return initializedThread&&mainThread;}
 struct Ref {
  void* p=nullptr;int gen=0;bool weak=false;
  static inline bool weakHandle=true;
@@ -69,7 +77,9 @@ bool ActiveInHierarchy(void* p){
 }
 string Name(void* p){return obj(p)->name;}
 std::vector<void*> ReferenceArray(void* p){return *static_cast<std::vector<void*>*>(p);}
-void DestroyObject(void* p){++destroys;obj(p)->live=false;}
+bool deferDestroy=false;
+std::vector<Obj*> destroyQueue;
+void DestroyObject(void* p){++destroys;if(deferDestroy)destroyQueue.push_back(obj(p));else obj(p)->live=false;}
 std::vector<void*> empty;
 void* Call(void* fn,void* self=nullptr,void** args=nullptr){
  auto o=obj(self);
@@ -80,12 +90,17 @@ void* Call(void* fn,void* self=nullptr,void** args=nullptr){
  if(fn==trGetParent)return o->parent;
  if(fn==trGetChild)return o->children.at(*static_cast<int*>(args[0]));
  if(fn==goGetComponentsInChildren)return args[0]==key("Text")?&o->labels:&empty;
- if(fn==goGetComponent)return o->group;
+ if(fn==goGetComponent){
+  if(args[0]==key("CanvasGroup"))return o->group;
+  return args[0]==key("TMP_Text")&&!o->text.empty()?self:nullptr;
+ }
  if(fn==key("AddComponent")){
   if(o->refuse)return nullptr;
   ++adds;return o->group=make("mask");
  }
- if(fn==key("set_alpha")){o->alpha=*static_cast<float*>(args[0]);return nullptr;}
+ if(fn==key("set_alpha")){
+  if(*static_cast<float*>(args[0])==0&&std::exchange(ignoreNextZero,false))return nullptr;
+  o->alpha=*static_cast<float*>(args[0]);return nullptr;}
  if(fn==key("get_text")){++reads;return &o->text;}
  throw std::runtime_error("unexpected call");
 }
@@ -97,6 +112,58 @@ template<class T>T Scalar(void* fn,void* p){
  if(fn==key("get_alpha"))return T(o->alpha);
  throw std::runtime_error("unexpected scalar");
 }
+}
+}
+#include "eiem_game_ui.h"
+namespace Entry {
+namespace RuntimeControls { struct {EiemGameUi::Channel gameUi;std::atomic_bool stopping{false};} panel; }
+std::vector<string> trace;
+void Log(const char* fmt,...){
+ char line[512];va_list args;va_start(args,fmt);vsnprintf(line,sizeof(line),fmt,args);va_end(args);
+ if(string(line).find("[GAME-UI-UID]")==0)trace.emplace_back(line);
+}
+bool recorded(const string& event){
+ for(const auto& line:trace)if(line.find(event)!=string::npos)return true;
+ return false;
+}
+using Event=void(*)(void*,void*);
+using Draw=void(*)(void*);
+int panelCalls=0,dirtyCalls=0,drawCalls=0;
+Obj* expectedMasked=nullptr;
+bool drawMasked=false;
+extern Draw renderEvent;
+bool nestedDraw=false,preMasked=false;
+int enabledCalls=0,preCalls=0;
+void onPanel(void*,void*){++panelCalls;if(nestedDraw)renderEvent(nullptr);}
+void onEnabled(void*,void*){++enabledCalls;if(nestedDraw)renderEvent(nullptr);}
+void onPre(void*){
+ ++preCalls;
+ preMasked=expectedMasked&&expectedMasked->group&&expectedMasked->group->live&&expectedMasked->group->alpha==0;
+}
+Event uiEnable=onEnabled,tmpEnable=onEnabled;
+Draw preEvent=onPre;
+void onDirty(void*,void*){++dirtyCalls;}
+extern Event dirtyEvent;
+Obj* duringDraw=nullptr;
+void onDraw(void*){
+ ++drawCalls;
+ if(duringDraw){
+  auto late=std::exchange(duringDraw,nullptr);
+  late->text="UID: 100000004";dirtyEvent(late,nullptr);
+  expectedMasked->group->alpha=.72f;
+ }drawMasked=expectedMasked&&expectedMasked->group&&expectedMasked->group->live&&expectedMasked->group->alpha==0;}
+Event panelEvent=onPanel,dirtyEvent=onDirty;
+Draw renderEvent=onDraw;
+bool Install(void* cls,const char* name,std::initializer_list<const char*> args,const char* result,bool stat,void* target,void** original){
+ if(!args.size()&&string(result)=="System.Void"){
+  if(!stat&&cls==key("UIText")&&string(name)=="OnEnable"){*original=(void*)onEnabled;uiEnable=Event(target);return true;}
+  if(!stat&&cls==key("TextMeshProUGUI")&&string(name)=="OnEnable"){*original=(void*)onEnabled;tmpEnable=Event(target);return true;}
+  if(stat&&cls==key("Canvas")&&string(name)=="SendPreWillRenderCanvases"){*original=(void*)onPre;preEvent=Draw(target);return true;}
+  if(!stat&&cls==key("LuaPanel")&&string(name)=="OnEnable"){*original=(void*)onPanel;panelEvent=Event(target);return true;}
+  if(!stat&&cls==key("TextMeshProUGUI")&&string(name)=="SetVerticesDirty"){*original=(void*)onDirty;dirtyEvent=Event(target);return true;}
+  if(stat&&cls==key("Canvas")&&string(name)=="SendWillRenderCanvases"){*original=(void*)onDraw;renderEvent=Draw(target);return true;}
+ }
+ throw std::runtime_error("unexpected event ABI");
 }
 }
 #include "eiem_entry_game_ui.h"
@@ -140,6 +207,11 @@ int main(){
  ch.inspecting=true;
  check(tick()&&ch.View()->ready&&ch.View()->uidMasked==1,"open panel requests fresh report");
  check(token("HUD / Stats")&&token("HUD / Menu")&&ch.View()->layers.front().order==9,"canvas hierarchy and sorting");
+ trace.clear();
+ badge->group->alpha=.8f;ignoreNextZero=true;
+ check(tick(900)&&ch.View()->uidMasked==0&&ch.View()->errors==1&&recorded("event=unmasked"),
+       "ignored alpha write reported, not counted as a hidden UID");
+ tick(90);check(hidden(badge)&&recorded("event=reapply"),"failed alpha write retried on next pass");
  auto prefs=ch.Read();
  prefs.layers.insert(token("HUD / Stats"));ch.Write(prefs);tick();
  check(hidden(bar)&&hidden(badge)&&!hidden(other),"select a single layer");
@@ -215,9 +287,151 @@ int main(){
  auto offUid=startup.Read();offUid.hideUid=false;startup.Write(offUid);
  fresh.Tick(startup,false,4,1);
  check(!hidden(uidBadge)&&!hidden(namedPanel),"named widget alpha restored");
+ // #39: the HUD already contains a UID. No scene, Ins, or settings change.
+ Channel& menu=RuntimeControls::panel.gameUi;
+ auto early=make("PlayerUidTxt",hud);hud->labels.push_back(early);
+ expectedMasked=early;
+ UnityApi::initializedThread=false;
+ preEvent(nullptr);
+ check(preMasked&&hidden(early),"UID first pre-canvas before main-thread cache and first tick");
+ UnityApi::initializedThread=true;
+ service.Tick(menu,false,10,1);
+ const int oldScans=scans;
+ auto card=make("Card",hud);
+ auto tag=make("PlayerUidTxt",card);
+ auto button=make("PlayerUidTxtBtn",card);
+ tag->group=make("native fade");tag->group->alpha=.9f;
+ card->labels={tag,button};
+ hud->labels.insert(hud->labels.end(),{tag,button});
+ panelEvent(card,nullptr);
+ service.Tick(menu,false,11,1);
+ expectedMasked=tag;
+ renderEvent(nullptr);
+ check(recorded("stage=will-after event=confirmed"),"initial mask checked again after canvas listeners");
+ check(hidden(tag)&&drawMasked&&!hidden(button)&&!hidden(card),"39 first draw of new card hides only PlayerUidTxt");
+ check(hidden(uidBadge)&&scans==oldScans,"39 incremental discovery preserves HUD without global search");
+ tag->group->alpha=.72f;
+ renderEvent(nullptr);
+ check(hidden(tag)&&drawMasked,"39 repeated Canvas pass catches native fade without another tick");
+ card->active=false;service.Tick(menu,false,120,1);
+ check(tag->group->alpha==.72f,"39 pool release restores latest alpha");
+ card->active=true;dirtyEvent(tag,nullptr);renderEvent(nullptr);
+ check(hidden(tag)&&drawMasked,"39 pooled label reopens after LateUpdate");
+ auto dynamic=make("Value",card);dynamic->text="UID: 100000001";
+ card->labels.push_back(dynamic);hud->labels.push_back(dynamic);
+ int oldReads=reads;
+ for(int i=0;i<100;i++)dirtyEvent(dynamic,nullptr);
+ expectedMasked=dynamic;
+ renderEvent(nullptr);
+ check(drawMasked&&hidden(dynamic)&&reads-oldReads==1,"39 late TMP assignment, repeated dirties coalesced");
+ dynamic->text="Daily mission";dirtyEvent(dynamic,nullptr);renderEvent(nullptr);
+ check(!hidden(dynamic)&&hidden(tag),"39 reuse as ordinary text restores only that label");
+ auto pair=make("Pair",card);
+ auto prefix=make("Caption",pair);prefix->text="UID";
+ auto value=make("Value",pair);value->text="100000002";
+ pair->labels={prefix,value};
+ dirtyEvent(value,nullptr);renderEvent(nullptr);
+ check(hidden(value)&&!hidden(prefix),"39 late split UID checks unchanged direct sibling");
+ auto score=make("Score",pair);score->text="100000005";pair->labels.push_back(score);
+ dirtyEvent(score,nullptr);renderEvent(nullptr);
+ check(!hidden(value)&&!hidden(score)&&!hidden(coin),"39 ambiguity restores number, no unrelated numeric masks");
+ auto gone=make("UID",card);dirtyEvent(gone,nullptr);gone->live=false;
+ auto inactive=make("UID",card);inactive->active=false;dirtyEvent(inactive,nullptr);
+ renderEvent(nullptr);
+ check(!gone->group&&!inactive->group&&hidden(tag),"39 destroyed and inactive labels ignored");
+ auto notMain=make("PlayerUidTxt",card);
+ UnityApi::mainThread=false;dirtyEvent(notMain,nullptr);renderEvent(nullptr);
+ UnityApi::mainThread=true;renderEvent(nullptr);
+ check(!hidden(notMain),"39 off-thread events do not touch Unity objects");
+ dynamic->text="UID: 100000003";dirtyEvent(dynamic,nullptr);
+ service.Tick(menu,false,121,1);
+ expectedMasked=tag;
+ check(hidden(dynamic)&&scans==oldScans,"39 main tick fallback without Canvas notification");
+ check(panelCalls==1&&dirtyCalls==108&&drawCalls==10,"39 forwarding exactly once including off-thread calls");
+ // Missing dirty notifications are normal for a pooled, unchanged number.
+ tag->active=false;renderEvent(nullptr);
+ check(!hidden(tag),"inactive named label releases the mask");
+ tag->active=true;expectedMasked=tag;drawMasked=false;
+ renderEvent(nullptr);
+ check(drawMasked&&hidden(tag),"silent reactivation hides UID on the first draw without dirty");
+ tag->active=false;renderEvent(nullptr);
+ tag->name="PlayerUidTxtBtn";tag->active=true;renderEvent(nullptr);
+ check(!hidden(tag),"pooled UID renamed to button is not masked");
+ tag->name="PlayerUidTxt";uiEnable(tag,nullptr);renderEvent(nullptr);
+ tag->active=false;renderEvent(nullptr);
+ tag->name="Value";tag->text="UID: 100000007";tag->active=true;
+ uiEnable(tag,nullptr);renderEvent(nullptr);
+ check(hidden(tag)&&drawMasked,"reactivation reclassified as dynamic UID wins over stale name");
+ tag->name="PlayerUidTxt";tag->text="";uiEnable(tag,nullptr);renderEvent(nullptr);
+ auto delayed=make("Value",card);delayed->text="UID: 100000008";delayed->active=false;
+ card->labels.push_back(delayed);hud->labels.push_back(delayed);
+ panelEvent(card,nullptr);renderEvent(nullptr);
+ delayed->active=true;expectedMasked=delayed;
+ nestedDraw=true;drawMasked=false;uiEnable(delayed,nullptr);nestedDraw=false;
+ check(drawMasked&&hidden(delayed),"late UIText OnEnable covers nested Canvas before dirty");
+ auto tmp=make("Value",card);tmp->text="UID: 100000009";
+ card->labels.push_back(tmp);hud->labels.push_back(tmp);
+ expectedMasked=tmp;tmpEnable(tmp,nullptr);preEvent(nullptr);
+ check(preMasked&&hidden(tmp),"TMP OnEnable hides at pre-canvas without panel or dirty");
+ auto latePanel=make("Popup",hud);auto panelUid=make("PlayerUidTxt",latePanel);
+ latePanel->labels={panelUid};hud->labels.push_back(panelUid);
+ expectedMasked=panelUid;drawMasked=false;nestedDraw=true;panelEvent(latePanel,nullptr);nestedDraw=false;
+ check(drawMasked&&hidden(panelUid),"panel OnEnable nested render cannot beat discovery");
+ check(enabledCalls==5&&preCalls==2&&scans==oldScans,"optional callbacks forwarded once, no global rescan");
+ expectedMasked=dynamic;renderEvent(nullptr);
+ trace.clear();
+ int beforeFrames=reads;
+ for(int frame=0;frame<120;++frame)renderEvent(nullptr);
+ check(trace.empty()&&scans==oldScans&&reads==beforeFrames,"39 no idle canvas or text scans on repeated submissions");
+ dynamic->text="unassigned";dirtyEvent(dynamic,nullptr);renderEvent(nullptr);
+ // A panel listener may populate a label from inside willRenderCanvases.
+ trace.clear();expectedMasked=tag;duringDraw=dynamic;renderEvent(nullptr);
+ check(!drawMasked&&hidden(tag)&&recorded("stage=will-after event=reapply")
+       &&recorded("stage=will-after event=acquire"),"late UID and alpha overwrite distinguished after listener");
+ check(!recorded("100000004")&&!recorded("PlayerUidTxt"),"no UID contents or widget names in trace");
+ check(hidden(dynamic)&&hidden(tag),"39 dirty and native fade inside canvas callbacks are corrected on return");
+ dynamic->text="Ordinary";dirtyEvent(dynamic,nullptr);renderEvent(nullptr);
+ score->text="ordinary";dirtyEvent(score,nullptr);renderEvent(nullptr);
+ check(hidden(value),"39 split UID reacquired when the other number disappears");
+ prefix->text="Rank";dirtyEvent(prefix,nullptr);renderEvent(nullptr);
+ check(!hidden(value),"39 changed standalone caption releases unchanged number");
+ // Destroy is deferred by Unity. A pooled instance can reactivate before it completes.
+ using UnityApi::deferDestroy;
+ using UnityApi::destroyQueue;
+ deferDestroy=true;dynamic->text="UID: 100000003";dirtyEvent(dynamic,nullptr);renderEvent(nullptr);
+ dynamic->active=false;renderEvent(nullptr);
+ dynamic->active=true;dirtyEvent(dynamic,nullptr);renderEvent(nullptr);
+ bool samePass=hidden(dynamic);
+ for(auto group:destroyQueue)group->live=false;
+ destroyQueue.clear();deferDestroy=false;renderEvent(nullptr);
+ check(samePass&&hidden(dynamic),"39 pooled reenable tolerates delayed group destruction");
+ auto allMode=menu.Read();allMode.hideAll=true;menu.Write(allMode);service.Tick(menu,false,122,1);
+ auto idleReads=reads;
+ for(int i=0;i<100;i++)dirtyEvent(dynamic,nullptr);
+ panelEvent(card,nullptr);renderEvent(nullptr);
+ check(hidden(hud)&&reads==idleReads,"39 closed hide-all skips text events");
+ allMode.hideAll=false;menu.Write(allMode);service.Tick(menu,false,123,1);
+ auto noUid=menu.Read();noUid.hideUid=false;menu.Write(noUid);
+ dirtyEvent(tag,nullptr);service.Tick(menu,false,124,1);
+ auto offReads=reads;
+ dirtyEvent(dynamic,nullptr);panelEvent(card,nullptr);renderEvent(nullptr);
+ check(!hidden(tag)&&tag->group->alpha==.72f&&!hidden(dynamic)&&reads==offReads,"39 disabled clears pending work and restores the native fade");
+ menu.Write({});service.Tick(menu,false,125,1);
+ menu.inspecting=true;service.Tick(menu,true,126,1);
+ auto selected=menu.Read();
+ for(const auto& row:menu.View()->layers)if(row.path=="HUD / Stats")selected.layers.insert(row.key);
+ menu.Write(selected);service.Tick(menu,true,127,1);
+ panelEvent(card,nullptr);dirtyEvent(tag,nullptr);renderEvent(nullptr);
+ check(!selected.layers.empty()&&hidden(bar)&&hidden(tag)&&menu.Read().layers==selected.layers,"39 partial update preserves selected layer and token");
+ selected.RestoreLayers();menu.Write(selected);service.Tick(menu,true,128,1);
+ dirtyEvent(tag,nullptr);service.Tick(menu,false,129,1,true);
+ renderEvent(nullptr);
+ check(!hidden(tag)&&!hidden(dynamic)&&!hidden(uidBadge),"39 no late masks after shutdown");
  Channel quiet;Service idle;
  auto off=quiet.Read();off.hideUid=false;quiet.Write(off);
  const auto before=scans;
+ idle.BeforeCanvas(quiet);
+ check(scans==before,"first pre-canvas respects UID disabled before startup");
  idle.Tick(quiet,false,1,1);idle.Tick(quiet,false,8000,1);
  check(scans==before,"no scans if feature off and inspector closed");
  api.ready=false;quiet.inspecting=true;

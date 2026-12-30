@@ -3157,6 +3157,31 @@ class Window {
     cmd.action=act;
     store.Submit(std::move(cmd));
   }
+  void DrawGpuProbe(){
+    using namespace EiemPanelWidgets;
+    using State=EiemGpuProbe::State;
+    auto& probe=store.gpuProbe;
+    const auto state=probe.state.load(std::memory_order_acquire);
+    ImGui::TextColored(palette.accent,"%s",Localized(u8"GPU 计算自检","GPU compute check"));
+    if(state==State::Idle){
+      TextDisabledWrapped(Localized(u8"在当前游戏设备上验证计算和异步读回。每次启动仅能运行一次。",
+                                    "Test compute and async readback on the game's current device. Once per launch."));
+      if(ImGui::Button(Localized(u8"运行一次###gpu_probe","Run once###gpu_probe")))probe.Request();
+      Item(Action::BrowseCharacter,"gpu-probe","run");
+      return;
+    }
+    if(state==State::Queued){
+      ImGui::TextWrapped("%s",Localized(u8"等待游戏主线程就绪…","Waiting for the game thread…"));
+      return;
+    }
+    const char* label=state==State::Waiting?Localized(u8"等待异步读回","Waiting for readback"):
+        state==State::Passed?Localized(u8"通过：输入及两个输出均匹配","Passed: input and both outputs match"):
+        state==State::Mismatch?Localized(u8"失败：数据不匹配","Failed: data mismatch"):
+        state==State::Unsupported?Localized(u8"当前环境不支持","Unsupported"):
+        state==State::Quarantined?Localized(u8"已停止，资源隔离至退出","Stopped; resources retained until exit"):
+        Localized(u8"自检失败","Check failed");
+    ImGui::TextWrapped("%s  |  %s  (%s)",EiemGpuProbe::Backend(probe.backend.load()),label,probe.detail.load());
+  }
   void Settings(){
     using namespace EiemPanelWidgets;
     ImGui::PushStyleColor(ImGuiCol_ChildBg,palette.cardBg);
@@ -3291,6 +3316,9 @@ class Window {
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
 
+    ImGui::Spacing();
+    ImGui::Separator();
+    DrawGpuProbe();
     ImGui::Spacing();
     if(!store.logDirectory.empty())
       ImGui::TextLinkOpenURL(Localized(u8"打开日志目录","Open log folder"),store.logDirectory.c_str());
@@ -4155,6 +4183,12 @@ public:
   ID3D11Device* TestDevice()const{return device.Get();}
   bool TestHasItem(Action action,const std::string& package,const std::string& name={})const{
     return testItems.count({action,package,name})!=0;
+  }
+  void TestDrawGpuProbe(){
+    ImGui::SetNextWindowPos({0.f,0.f});
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    if(ImGui::Begin("##gpu_probe_test",nullptr,ImGuiWindowFlags_NoDecoration))DrawGpuProbe();
+    ImGui::End();
   }
   void TestDrawGameUi(bool en) {
     english=en;

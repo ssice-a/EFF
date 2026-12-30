@@ -1,5 +1,6 @@
 #pragma once
 #include "eiem_physics_component_identity.h"
+#include "eiem_native_preload_closure.h"
 #include "eiem_renderer_input_builder.h"
 #include "eiem_author_bone_animation.h"
 #include <optional>
@@ -161,6 +162,7 @@ class MemberBuilder {
  };
  std::vector<ClothSelection> clothSelections;
  std::map<int64_t,std::vector<NativeReference>> preloads;
+ NativePreloadExpansion scriptPreloads;
  using Project=std::function<Value(int64_t,const std::set<std::string>&)>;
  Project project;
  std::function<Value(int64_t)> decode;
@@ -696,11 +698,29 @@ class MemberBuilder {
    else clothSelections.push_back({component,anchor,&d,group,std::move(nodes)});
    refs.emplace_back(cab,owner.first);refs.emplace_back(cab,owner.second);refs.emplace_back(cab,component);
   }
-  for(size_t i=addedStart;i<added.size();++i)refs.emplace_back(cab,added[i].id);
+  // Type registration alone does not load a MonoScript. A UI prefab can
+  // be instantiated before the donor's postmodel has ever been loaded.
+  for(size_t i=addedStart;i<added.size();++i){
+   const auto id=added[i].id;
+   refs.emplace_back(cab,id);
+   const auto& type=Schema(id);
+   if(type.classId!=114)continue;
+   const auto script=NullableReference(type,Child(type,Tree(id),"m_Script"),layout,cab);
+   Require(script.second&&script.first!=cab,"Physics component script unresolved after import");
+   scriptPreloads[{cab,preloadRenderer}].push_back(script);
+  }
   std::sort(refs.begin(),refs.end());refs.erase(std::unique(refs.begin(),refs.end()),refs.end());
   preloads[preloadRenderer].insert(preloads[preloadRenderer].end(),refs.begin(),refs.end());
  }
- void Preloads(){for(auto id:layout.order)if(Schema(id).classId==142){const auto& t=Schema(id);auto& bundle=Tree(id);auto& list=ArrayValue(t,Child(t,bundle,"m_PreloadTable"));std::vector<Value> next;std::vector<size_t> offsets{0};std::set<int64_t> covered;
+ void Preloads(){for(auto id:layout.order)if(Schema(id).classId==142){const auto& t=Schema(id);auto& bundle=Tree(id);
+   // Insert scripts in each covering asset range first. The local objects
+   // below stay after the renderer, using the already adjusted intervals.
+   if(!scriptPreloads.empty()){
+    std::set<NativeReference> anchors;
+    ExpandNativePreloads(t,bundle,layout,cab,scriptPreloads,anchors,NativePreloadPlacement::BeforeAnchor);
+    Require(anchors.size()==scriptPreloads.size(),"Physics script preload Renderer missing");
+   }
+   auto& list=ArrayValue(t,Child(t,bundle,"m_PreloadTable"));std::vector<Value> next;std::vector<size_t> offsets{0};std::set<int64_t> covered;
    for(const auto& item:list.children){next.push_back(item);auto ref=NullableReference(t,item,layout,cab);auto f=ref.first==cab?preloads.find(ref.second):preloads.end();if(f!=preloads.end()){covered.insert(ref.second);for(const auto& extra:f->second){auto p=ArrayElement(t,list);SetReference(t,p,extra,layout,cab);next.push_back(std::move(p));}}offsets.push_back(next.size());}
    Require(covered.size()==preloads.size(),"Physics target Renderer missing from preload closure");auto update=[&](Value& info){auto& start=Child(t,info,"preloadIndex");auto& count=Child(t,info,"preloadSize");auto a=Integer(start),b=Integer(count);Require(a<offsets.size()&&b<offsets.size()-a,"Physics preload interval differs");SetInteger(t,start,offsets[size_t(a)]);SetInteger(t,count,offsets[size_t(a+b)]-offsets[size_t(a)]);};
    for(const char* field:{"m_Container","m_HashContainer"})for(auto& row:ArrayValue(t,Child(t,bundle,field)).children)update(Child(t,row,"second"));update(Child(t,bundle,"m_MainAsset"));list.children=std::move(next);list.count=list.children.size();changed.insert(id);

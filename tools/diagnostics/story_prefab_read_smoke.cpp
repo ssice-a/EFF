@@ -172,6 +172,56 @@ std::pair<size_t,size_t> VerifyRetargetBindings(const Bytes& bytes,const std::st
   Require(!missing,"retarget rest bindings absent or ambiguous: "+std::to_string(missing)+" of "+std::to_string(verified.size()));
   return {verified.size(),paletteBindings};
 }
+// Inspect the final splice, not the donor: registration and in-interval
+// preload order are independent requirements for Unity's first Instantiate.
+void VerifyPhysicsPreloads(const Bytes& bytes,const std::string& cab,const SerializedLayout& original) {
+  const auto layout=ParseSerialized(bytes);
+  std::map<int64_t,NativeReference> components;
+  std::set<int64_t> covered;
+  size_t missing=0,checks=0;
+  for(auto id:layout.order){
+    const auto& object=layout.objects.at(id);
+    const auto& type=layout.types.at(object.type);
+    if(type.classId!=114||original.objects.count(id))continue;
+    const auto value=ObjectValue(bytes,layout,id);
+    auto script=NullableReference(type,Child(type,value,"m_Script"),layout,cab);
+    auto index=Le(type.nativeRecord,5,2);
+    Require(index<layout.scriptCount,"added component has no script registration");
+    const auto offset=layout.tableEnd+4+size_t(index)*12;
+    const auto file=Le(bytes,offset,4);
+    Require(file&&file<=layout.externals.size()&&layout.externals[file-1]==script.first&&
+            int64_t(Le(bytes,offset+4,8))==script.second,"registered script differs from component m_Script");
+    components.emplace(id,script);
+    std::cout<<"PHYSICS-SCRIPT bytes="<<object.size<<" index="<<index<<" pathId="<<script.second<<'\n';
+  }
+  for(auto id:layout.order){
+    const auto& type=layout.types.at(layout.objects.at(id).type);
+    if(type.classId!=142)continue;
+    auto bundle=ObjectValue(bytes,layout,id);
+    const auto& table=ArrayValue(type,Child(type,bundle,"m_PreloadTable")).children;
+    auto verify=[&](const Value& info){
+      auto first=Integer(Child(type,info,"preloadIndex")),count=Integer(Child(type,info,"preloadSize"));
+      Require(first<=table.size()&&count<=table.size()-first,"assembled preload interval out of bounds");
+      std::set<NativeReference> seen;
+      for(size_t i=first;i<first+count;++i){
+        auto ref=NullableReference(type,table[i],layout,cab);
+        if(ref.first==cab&&components.count(ref.second)){
+          covered.insert(ref.second);
+          ++checks;
+          if(!seen.count(components.at(ref.second)))++missing;
+        }
+        seen.insert(ref);
+      }
+    };
+    for(const char* field:{"m_Container","m_HashContainer"})
+      for(const auto& entry:ArrayValue(type,Child(type,bundle,field)).children)verify(Child(type,entry,"second"));
+    verify(Child(type,bundle,"m_MainAsset"));
+  }
+  std::cout<<"PHYSICS-PRELOAD components="<<components.size()<<" covered="<<covered.size()
+           <<" checks="<<checks<<" missing="<<missing<<std::endl;
+  Require(covered.size()==components.size(),"added components absent from asset preload ranges");
+  Require(!missing,"added component reached before its MonoScript in asset preload range");
+}
 }
 int wmain(int argc,wchar_t** argv){try{
   const bool discover=argc==4&&std::wstring_view(argv[3])==L"--mesh-sources";
@@ -263,15 +313,17 @@ int wmain(int argc,wchar_t** argv){try{
       auto output=EiemNativeSpliceView::BuildRanges(reader,{prepared.plan.rewrite},32*1024*1024);
       for(const auto& [stage,ms]:costs)std::cout<<"STAGE name="<<stage<<" ms="<<ms<<'\n';
       std::pair<size_t,size_t> retargets{};
-      if(std::any_of(prepared.result.parts.begin(),prepared.result.parts.end(),[&](const auto& part){
+      const bool hasRetarget=std::any_of(prepared.result.parts.begin(),prepared.result.parts.end(),[&](const auto& part){
            return !author.package.meshes.at(author.package.parts.at(part.part).mesh).skeleton.empty();
-         })){
+         });
+      if(hasRetarget||prepared.physicsDocuments){
         auto view=output.Bind([file](size_t at,unsigned char* out,size_t n){file->ReadAt(at,out,n);});
         Bytes encoded(view->Size());
         Require(view->ReadAt(0,encoded.data(),encoded.size())==encoded.size(),"assembled test bundle truncated");
         auto bundle=EndfieldInput::Decode(encoded);
-        retargets=VerifyRetargetBindings(bundle.members.at(size_t(&member-reader.directory.members.data())).bytes,
-                                       member.name,author,prepared.result,native);
+        const auto& assembled=bundle.members.at(size_t(&member-reader.directory.members.data())).bytes;
+        if(prepared.physicsDocuments)VerifyPhysicsPreloads(assembled,member.name,layout);
+        if(hasRetarget)retargets=VerifyRetargetBindings(assembled,member.name,author,prepared.result,native);
       }
       std::cout<<"PASS installed Mod story consumer mod="<<author.package.id<<" targets="<<targets.size()<<" parts="<<parts.size()
         <<" matches="<<prepared.result.matches<<" changedObjects="<<prepared.result.changedObjects<<" addedObjects="<<prepared.result.addedObjects

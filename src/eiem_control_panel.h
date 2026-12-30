@@ -1,6 +1,7 @@
 #pragma once
 #include "eiem_anim_types.h"
 #include "eiem_game_ui.h"
+#include "eiem_gpu_probe.h"
 #include "eiem_resource_directory.h"
 #include "eiem_character_mods.h"
 #include "eiem_shape_animation_player.h"
@@ -163,7 +164,8 @@ public:
   std::atomic_bool modsHidden{false};
   std::atomic_bool videoCgActive{false};
   EiemGameUi::Channel gameUi;
-  void GameUiUpdated() noexcept {
+  EiemGpuProbe::Channel gpuProbe;
+  void PanelDataUpdated() noexcept {
     fullVersion.fetch_add(1,std::memory_order_release);
     WakeUi();
   }

@@ -1,3 +1,10 @@
+# EFF v2.0.46
+
+- **Pointer interactions ([PR #41](https://github.com/ssice-a/EFF/pull/41))**: Skip expired or replaced renderers before reading their transforms. Thanks to @zhixhangPaperIM.
+- **UID masking ([#39](https://github.com/ssice-a/EFF/issues/39))**: Check newly opened and reused controls before drawing and recheck after UI fades. Diagnostics record mask events, not account text. Check the actual screen before sharing.
+- **Character physics ([#40](https://github.com/ssice-a/EFF/issues/40))**: Preload the scripts used by added physics components before the components themselves. This fixes missing dependencies when opening a character preview first. The reported hang still needs confirmation with the original Mod.
+- **Optional GPU diagnostic**: Use **Ins > Settings** to run a one-shot compute and readback check on the current graphics device. This is a diagnostic, not a visual effect. [Vulkan and DX11 test guide](https://github.com/ssice-a/EFF/blob/v2.0.46/docs/gpu-compute-probe.md)
+
 # EFF v2.0.45
 
 - **Game UI and UID**: Open **Ins > Game UI** to search active canvases and groups, hide individual layers, or hide all game UI. Restore layers keeps the UID setting. UID masking is on by default for each session. It only changes visuals, not game input. New or custom UI may still show a UID, so check the screen before sharing. [Layer controls](https://github.com/ssice-a/EFF/blob/v2.0.45/docs/game-ui-layers.md)
