@@ -213,7 +213,6 @@ struct MonitorState {
   AbAccumulator abOn{}, abOff{};
   ULONGLONG abPhaseStartTick = 0;
   ULONGLONG abSettledAtTick = 0;
-  bool abToggleRequested = false;
 
   // Report export feedback
   std::string lastExportPath;
@@ -638,41 +637,35 @@ inline void TriggerModsToggle() noexcept {
   if (Entry::queueEvent) SetEvent(Entry::queueEvent);
 }
 
-// Both experiments own a frozen settings snapshot. Only the LOD experiment
-// touches the temporary override. F11 parity belongs exclusively to the Mod test.
+// Freeze user preferences, not the runtime mode. F11 yields LOD to the game.
 inline void FinishAbTest(MonitorState& st) noexcept {
   RuntimeControls::panel.forceLod.EndTest();
   st.abRunning.store(false, std::memory_order_release);
-  st.abToggleRequested = false;
   st.lastPublishTick = 0;
 }
 
-inline void StartAbTest(MonitorState& st, EiemPerf::AbKind kind, ULONGLONG now,
-                        bool hidden, bool busy) {
+inline void StartAbTest(MonitorState& st, ULONGLONG now, bool hidden, bool busy) {
   if (st.abRunning.load(std::memory_order_relaxed)) return;
   st.ab = AbTestState{};
-  st.ab.kind = kind;
   st.lastPublishTick = 0;
   auto reject = [&](const char* zh, const char* en) {
     st.ab.phase = AbPhase::Cancelled;
     st.ab.cancelReasonZh = zh;
     st.ab.cancelReasonEn = en;
   };
-  const bool lodTest = kind == EiemPerf::AbKind::ForceLod;
   if (busy || !Entry::active.load() || RuntimeControls::panel.stopping.load())
     return reject(u8"请等场景和重载稳定后再开始对照。", "Wait for a stable scene before starting a comparison.");
-  if (!lodTest && hidden)
+  if (hidden)
     return reject(u8"请先按 F11 恢复 Mod。", "Restore Mods with F11 first.");
 
   auto& ch = RuntimeControls::panel.forceLod;
   const auto status = ch.View();
-  if (lodTest && (!status || !status->ready || status->appliedMode == EiemForceLod::Mode::Off))
-    return reject(u8"请先启用可用的 LOD0 模式。", "Enable a supported LOD0 mode first.");
   if (!ch.BeginTest())
     return reject(u8"已有对照在运行。", "Another comparison is in progress.");
   const auto opts = ch.Effective();
   if (status && status->ready &&
-      (opts.mode != status->appliedMode || opts.keepFarClothFace != status->appliedKeepFarClothFace)) {
+      (opts.mode != status->appliedMode ||
+       (opts.mode != EiemForceLod::Mode::Off && opts.keepFarClothFace != status->appliedKeepFarClothFace))) {
     ch.EndTest();
     return reject(u8"LOD 设置尚未生效，请稍后重试。", "Wait for the new LOD settings to apply.");
   }
@@ -697,7 +690,7 @@ inline void CancelAbTest(MonitorState& st, const char* zh, const char* en,
   st.ab.cancelReasonZh = zh ? zh : "";
   st.ab.cancelReasonEn = en ? en : "";
   FinishAbTest(st);
-  if (st.ab.kind == EiemPerf::AbKind::ForceLod || preserveManualToggle) return;
+  if (preserveManualToggle) return;
   // Parity-exact restoration:
   // - WaitingHide: 1 hide toggle was already queued (odd parity); queue 1 compensating toggle
   //   (if still unconsumed, 1+1=2 becomes a no-op; if already in-flight/hidden, it restores!).
@@ -719,10 +712,9 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
                        bool modsHiddenNow, bool inLoading, bool videoCg) noexcept {
   if (!st.abRunning.load(std::memory_order_relaxed)) return;
   auto& ch = RuntimeControls::panel.forceLod;
-  const bool lodTest = st.ab.kind == EiemPerf::AbKind::ForceLod;
   const bool reloadBusy = DemandGenerationReload::IsReloadInFlight();
   if (inLoading || videoCg || !Entry::active.load() || RuntimeControls::panel.stopping.load() ||
-      !ch.TestUnchanged() || (lodTest && (reloadBusy || modsHiddenNow != st.ab.originalModsHidden))) {
+      !ch.TestUnchanged()) {
     CancelAbTest(st, u8"场景、配置或运行状态变化，对照已取消。",
                  "Comparison cancelled: scene, settings or runtime state changed.", modsHiddenNow);
     return;
@@ -734,19 +726,18 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
   const int mode = status && status->ready ? int(status->appliedMode) : 0;
   const bool originalLod = mode == st.ab.lodMode &&
       (mode == 0 || status->appliedKeepFarClothFace == st.ab.lodClothFace);
-  const bool lodOff = status && status->ready && mode == 0;
-  const bool offSample = st.ab.phase == AbPhase::SamplingOff;
-  if ((!lodTest && !originalLod) || (lodTest && (
-      (offSample && !lodOff) || (st.ab.phase == AbPhase::SamplingOn && !originalLod)))) {
-    CancelAbTest(st, u8"LOD 状态变化，样本已作废。", "LOD changed during sampling; results discarded.", modsHiddenNow);
-    return;
-  }
+  // Missing status is not an acknowledgement that an active override was released.
+  const bool nativeLod = mode == 0 && (st.ab.lodMode == 0 || (status && status->ready));
 
   switch (st.ab.phase) {
     case AbPhase::SamplingOn: {
       if (modsHiddenNow != st.ab.originalModsHidden) {
         CancelAbTest(st, u8"测试期间手动切换了 F11 隐藏状态，已中止测试。",
                      "Manual F11 toggle detected during test; cancelled.", modsHiddenNow, true);
+        return;
+      }
+      if (!originalLod) {
+        CancelAbTest(st, u8"LOD 状态变化，样本已作废。", "LOD changed during sampling; results discarded.", modsHiddenNow);
         return;
       }
       if (reloadBusy) {
@@ -765,32 +756,35 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
         st.ab.phase = AbPhase::WaitingHide;
         st.abPhaseStartTick = nowTick;
         st.abSettledAtTick = 0;
-        st.abToggleRequested = !lodTest;
-        if (lodTest) ch.SetTestOff(true);
-        else TriggerModsToggle();
+        TriggerModsToggle();
       }
       break;
     }
     case AbPhase::WaitingHide: {
       st.ab.progress01 = 0.48f;
-      if ((lodTest ? lodOff : modsHiddenNow) && !reloadBusy) {
+      if (modsHiddenNow && nativeLod && !reloadBusy) {
         if (st.abSettledAtTick == 0) st.abSettledAtTick = nowTick;
         if (nowTick - st.abSettledAtTick >= kSettleMs) {
           st.abOff.Reset();
           st.ab.phase = AbPhase::SamplingOff;
           st.abPhaseStartTick = nowTick;
           st.abSettledAtTick = 0;
-          st.abToggleRequested = false;
         }
-      } else if (nowTick - st.abPhaseStartTick >= kTransitionTimeoutMs) {
-        CancelAbTest(st, u8"切换对照状态超时，已请求恢复。", "Comparison switch timed out; restoration requested.", modsHiddenNow);
+      } else {
+        st.abSettledAtTick = 0;
+        if (nowTick - st.abPhaseStartTick >= kTransitionTimeoutMs)
+          CancelAbTest(st, u8"切换对照状态超时，已请求恢复。", "Comparison switch timed out; restoration requested.", modsHiddenNow);
       }
       break;
     }
     case AbPhase::SamplingOff: {
-      if (!lodTest && !modsHiddenNow) {
+      if (!modsHiddenNow) {
         CancelAbTest(st, u8"测试期间 Mod 状态被外部恢复，已中止测试。",
                      "Mods were restored externally during OFF phase; cancelled.", modsHiddenNow, true);
+        return;
+      }
+      if (!nativeLod) {
+        CancelAbTest(st, u8"LOD 状态变化，样本已作废。", "LOD changed during sampling; results discarded.", modsHiddenNow);
         return;
       }
       if (reloadBusy) {
@@ -810,19 +804,18 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
         st.ab.phase = AbPhase::WaitingRestore;
         st.abPhaseStartTick = nowTick;
         st.abSettledAtTick = 0;
-        if (lodTest) ch.SetTestOff(false);
-        else TriggerModsToggle();
+        TriggerModsToggle();
       }
       break;
     }
     case AbPhase::WaitingRestore: {
       st.ab.progress01 = 0.96f;
-      if (modsHiddenNow == st.ab.originalModsHidden && !reloadBusy && originalLod) {
+      if (modsHiddenNow == st.ab.originalModsHidden && originalLod && !reloadBusy) {
         st.ab.phase = AbPhase::Done;
         st.ab.progress01 = 1.f;
         FinishAbTest(st);
       } else if (nowTick - st.abPhaseStartTick >= kTransitionTimeoutMs) {
-        CancelAbTest(st, u8"恢复超时，请检查 LOD 和 F11 状态。", "Restore timed out; check LOD and F11.", modsHiddenNow);
+        CancelAbTest(st, u8"恢复超时，请检查 F11 状态。", "Restore timed out; check F11.", modsHiddenNow);
       }
       break;
     }
@@ -832,12 +825,12 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
   }
 }
 
-// No generation means EndFrame may be skipped. Do not leave a comparison
-// holding a temporary LOD state or locking controls across a reload.
+// EndFrame may be skipped during a reload. Allow the expected F11 transitions
+// without keeping the controls locked across an unrelated generation gap.
 void OnGenerationGap(bool hidden) noexcept {
   auto& st = State();
   if (!st.abRunning.load(std::memory_order_acquire)) return;
-  if (st.ab.kind == EiemPerf::AbKind::Mods && Entry::active.load() &&
+  if (Entry::active.load() &&
       (st.ab.phase == AbPhase::WaitingHide || st.ab.phase == AbPhase::WaitingRestore) &&
       GetTickCount64() - st.abPhaseStartTick < 10000ULL) return;
   CancelAbTest(st, u8"资源代次变化，对照已取消。", "Comparison cancelled: resources changed.", hidden);
@@ -1040,11 +1033,8 @@ void HandleCommand(EiemControlPanel::Action action) noexcept {
     const bool videoCg = RuntimeControls::videoCgActive;
 
     switch (action) {
-      case EiemControlPanel::Action::PerfStartLodTest:
       case EiemControlPanel::Action::PerfAbStart: {
-        const bool lod = action == EiemControlPanel::Action::PerfStartLodTest;
-        StartAbTest(st, lod ? EiemPerf::AbKind::ForceLod : EiemPerf::AbKind::Mods, nowTick,
-                    modsHidden, inLoading || videoCg || DemandGenerationReload::IsReloadInFlight());
+        StartAbTest(st, nowTick, modsHidden, inLoading || videoCg || DemandGenerationReload::IsReloadInFlight());
         break;
       }
       case EiemControlPanel::Action::PerfAbCancel: {

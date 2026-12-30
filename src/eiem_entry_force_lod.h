@@ -24,7 +24,6 @@ using FnStaticSetFloat = void (*)(float value, const void* mi);
 using FnStaticGetFloat = float (*)(const void* mi);
 using FnStaticSetInt = void (*)(int32_t value, const void* mi);
 using FnStaticGetInt = int32_t (*)(const void* mi);
-using FnSetArtTagBias = void (*)(int32_t artTag, float bias, const void* mi);
 using FnVoidInstance = void (*)(void* self, const void* mi);
 using FnBoolInstance = uint8_t (*)(void* self, const void* mi);
 using FnForceSetLod = void (*)(void* self, int32_t lodIndex, const void* mi);
@@ -37,6 +36,8 @@ struct Ledger {
     Ref ref;
     int32_t requested = -1;  // native automatic selection unless a caller requested otherwise
     bool overridden = false;
+    bool started = false;  // NPCs can begin another lifetime without changing managed identity.
+    void* peer = nullptr;  // Ledger key only; never dereference. Both weak identities must match.
   };
 
   std::unordered_map<void*, Item> entries;
@@ -79,6 +80,21 @@ struct QualityValues {
   int32_t maximum = 0;
 };
 
+// The enum storage type does not determine the setter ABI. Keep the exact
+// MethodInfo paired with its typed call, including the trailing IL2CPP argument.
+struct ArtTagSetter {
+  void* info = nullptr;
+  void (*u32)(uint32_t, float, const void*) = nullptr;
+  void (*i32)(int32_t, float, const void*) = nullptr;
+
+  explicit operator bool() const noexcept { return u32 || i32; }
+  void operator()(int32_t tag, float bias) const {
+    // ResolveCharacterArtTags already restricts IDs to [0, 127].
+    if (u32) u32(static_cast<uint32_t>(tag), bias, info);
+    else if (i32) i32(tag, bias, info);
+  }
+};
+
 struct RuntimeState {
   std::atomic<bool> hooksArmed{false};
   std::atomic<bool> skippedExternal{false};
@@ -98,6 +114,8 @@ struct RuntimeState {
   Mode pipelineMode = Mode::Off;
 
   Ledger models, parts, avatars, crowds, groups;
+  void* avatarClass = nullptr;
+  void* crowdClass = nullptr;
   std::array<int32_t, 16> charArtTags{};
   size_t charArtTagCount = 0;
 
@@ -108,8 +126,7 @@ struct RuntimeState {
   FnVoidInstance fnEnableForceLOD0 = nullptr;
   void* miDisableForceLOD0 = nullptr;
   FnVoidInstance fnDisableForceLOD0 = nullptr;
-  void* miSetArtTagLODBias = nullptr;
-  FnSetArtTagBias fnSetArtTagLODBias = nullptr;
+  ArtTagSetter setArtTagBias;
 
   void* miQualityGetLodBias = nullptr;
   FnStaticGetFloat fnQualityGetLodBias = nullptr;
@@ -242,10 +259,10 @@ inline void Pipeline(void* current, Mode mode, bool registered = false) {
     state.pipelineMode = mode;
     state.fnEnableForceLOD0(current, state.miEnableForceLOD0);
   } else if (mode == Mode::Character && state.origRegisterArtTagBias &&
-             state.fnSetArtTagLODBias && state.charArtTagCount) {
+             state.setArtTagBias && state.charArtTagCount) {
     state.pipelineMode = mode;
     for (size_t i = 0; i < state.charArtTagCount; ++i)
-      state.fnSetArtTagLODBias(state.charArtTags[i], kForceLod0DistanceBias, state.miSetArtTagLODBias);
+      state.setArtTagBias(state.charArtTags[i], kForceLod0DistanceBias);
   }
   if (mode == Mode::Off) state.pipeline = {};
 }
@@ -401,23 +418,81 @@ inline void HkPartForceSetLod(void* self, int32_t index, const void* mi) {
   Forward(state.parts, self, index, mi, state.origPartForceSetLod);
 }
 
+// StartNPC and Reset are already intercepted by Stage. Never treat SetUpLodConfig,
+// SyncLodSetting or a registry refresh as a new NPC lifetime.
+void NpcStarting(void* avatar, void* crowd) noexcept {
+  if (!avatar || !CanObserve()) return;
+  auto begin = [](Ledger& ledger, void* obj, void* peer, FnForceSetLod fn) {
+    if (!obj || !fn) return;
+    if (auto* item = ledger.Remember(obj)) {
+      // Preserve pre-start requests on first sight. If Reset was missed, discard
+      // the previous lifetime's request *before* the new StartNPC makes its own.
+      if (item->started) item->requested = -1;
+      item->started = true;
+      item->peer = peer;
+    }
+  };
+  begin(state.avatars, avatar, crowd, state.origNpcForceSetLod);
+  begin(state.crowds, crowd, avatar, state.origCrowdCompForceSetLod);
+}
+
+// Native Reset may call the setters itself. Pass those calls through unchanged,
+// without re-registering the retiring objects or suppressing unrelated actors.
+struct ResetScope {
+  static inline thread_local ResetScope* current = nullptr;
+  ResetScope* previous = current;
+  void* avatar;
+  void* crowd;
+  ResetScope(void* a, void* c) : avatar(a), crowd(c) { current = this; }
+  ~ResetScope() { current = previous; }
+  static bool Retiring(void* obj) noexcept {
+    for (auto* scope = current; scope; scope = scope->previous)
+      if (obj == scope->avatar || obj == scope->crowd) return true;
+    return false;
+  }
+};
+
+void ResetNpc(void* avatar, void* crowd, void* method, void (*original)(void*, void*)) {
+  if (!avatar || !CanObserve()) return original(avatar, method);
+  // Some NPCs have no Stage root. A recycled Crowd may already belong to
+  // another avatar when the old avatar finally receives its Reset.
+  auto av = state.avatars.entries.find(avatar);
+  if (av != state.avatars.entries.end()) {
+    if (!crowd && av->second.ref.Get() == avatar) crowd = av->second.peer;
+    state.avatars.entries.erase(av);
+  }
+  if (crowd) {
+    auto cr = state.crowds.entries.find(crowd);
+    if (cr != state.crowds.entries.end() && cr->second.ref.Get() == crowd &&
+        (!cr->second.started || cr->second.peer == avatar))
+      state.crowds.entries.erase(cr);
+    else
+      crowd = nullptr;
+  }
+  ResetScope scope(avatar, crowd);
+  original(avatar, method);
+}
+
 inline void HkNpcSetUpLodCfg(void* self, const void* mi) {
   if (state.origNpcSetUpLodCfg) state.origNpcSetUpLodCfg(self, mi);
+  if (ResetScope::Retiring(self)) return;
   Discover(state.avatars, self, state.origNpcForceSetLod, state.miNpcForceSetLod);
 }
 
 inline void HkNpcSyncLodSetting(void* self, void* group, const void* mi) {
   if (state.origNpcSyncLodSetting) state.origNpcSyncLodSetting(self, group, mi);
-  if (!self) return;
+  if (!self || ResetScope::Retiring(self)) return;
   Discover(state.groups, group, state.fnLodGroupForceLOD, state.miLodGroupForceLOD, Target::Group);
   Discover(state.avatars, self, state.origNpcForceSetLod, state.miNpcForceSetLod);
 }
 
 inline void HkNpcForceSetLod(void* self, int32_t index, const void* mi) {
+  if (ResetScope::Retiring(self)) return state.origNpcForceSetLod(self, index, mi);
   Forward(state.avatars, self, index, mi, state.origNpcForceSetLod);
 }
 
 inline void HkCrowdCompForceSetLod(void* self, int32_t index, const void* mi) {
+  if (ResetScope::Retiring(self)) return state.origCrowdCompForceSetLod(self, index, mi);
   Forward(state.crowds, self, index, mi, state.origCrowdCompForceSetLod);
 }
 
@@ -523,6 +598,15 @@ void Report() noexcept {
       int(state.skippedExternal.load(std::memory_order_relaxed)));
 }
 
+// Stage calls through MethodInfo, never through a detour trampoline. Keep the
+// exact lookup available even if the global service was skipped or is incomplete.
+void* ResolveForceSetLod(void* klass) {
+  if (!klass) return nullptr;
+  if (klass == state.avatarClass && state.miNpcForceSetLod) return state.miNpcForceSetLod;
+  if (klass == state.crowdClass && state.miCrowdCompForceSetLod) return state.miCrowdCompForceSetLod;
+  return Exact(klass, "ForceSetLod", {"System.Int32"}, "System.Void", false);
+}
+
 void InstallOptional(void** assemblies, size_t count) noexcept {
   if (state.hooksArmed.load(std::memory_order_acquire)) return;
   try {
@@ -582,21 +666,30 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
 
     // Registration is also the native restore path for per-tag settings.
     const char* tagType = ResolveCharacterArtTags(find("HG.Rendering.Runtime", "ArtTags"));
-    void* tagSetter = nullptr;
-    if (current && tagType) {
+    ArtTagSetter tagSetter;
+    const char* tagParam = "none";
+    const bool checkSetter = current && tagType;
+    if (checkSetter) {
       auto* cull = find("UnityEngine.HyperGryph", "HGCullingSystem");
-      tagSetter = Exact(cull, "SetArtTagLODBias", {"System.Int32", "System.Single"}, "System.Void", true);
+      auto resolve = [&](const char* param, auto& call) {
+        if (auto* method = Exact(cull, "SetArtTagLODBias", {param, "System.Single"}, "System.Void", true)) {
+          BindDirect(method, tagSetter.info, call);
+          tagParam = param;
+        }
+      };
+      resolve("System.UInt32", tagSetter.u32);
+      if (!tagSetter) resolve("System.Int32", tagSetter.i32);
       if (!tagSetter && std::strcmp(tagType, kArtTagsType) == 0)
-        tagSetter = Exact(cull, "SetArtTagLODBias", {kArtTagsType, "System.Single"}, "System.Void", true);
+        resolve(kArtTagsType, tagSetter.i32);
     }
     if (pipelineReady || tagSetter) {
       BindDirect(current, state.miGetCurrentPipeline, state.fnGetCurrentPipeline);
       state.miRegisterArtTagBias = Exact(pipeline, "RegisterArtTagLODBias", {}, "System.Void", false);
       if (arm("HGRenderPipeline.RegisterArtTagLODBias", state.miRegisterArtTagBias,
               &HkRegisterArtTagLODBias, state.origRegisterArtTagBias) && tagSetter)
-        BindDirect(tagSetter, state.miSetArtTagLODBias, state.fnSetArtTagLODBias);
+        state.setArtTagBias = tagSetter;
     }
-    if (pipelineReady || state.fnSetArtTagLODBias) {
+    if (pipelineReady || state.setArtTagBias) {
       state.miCheckGlobalSetting = Exact(pipeline, "CheckGloablSetting", {}, "System.Boolean", false);
       if (!state.miCheckGlobalSetting)
         state.miCheckGlobalSetting = Exact(pipeline, "CheckGlobalSetting", {}, "System.Boolean", false);
@@ -605,21 +698,21 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
     }
 
     // Only collect instances when the associated ForceSetLod can also release them.
-    auto force = [](void* klass) { return Exact(klass, "ForceSetLod", {"System.Int32"}, "System.Void", false); };
-    state.miModelForceSetLod = force(model);
+    state.miModelForceSetLod = ResolveForceSetLod(model);
     if (arm("BaseModelComponent.ForceSetLod", state.miModelForceSetLod,
             &HkModelForceSetLod, state.origModelForceSetLod)) {
       state.miModelOnLoaded = Exact(model, "OnModelLoaded", {}, "System.Void", false);
       arm("BaseModelComponent.OnModelLoaded", state.miModelOnLoaded, &HkModelOnLoaded, state.origModelOnLoaded);
     }
-    state.miPartForceSetLod = force(part);
+    state.miPartForceSetLod = ResolveForceSetLod(part);
     if (arm("BaseModelViewPart.ForceSetLod", state.miPartForceSetLod,
             &HkPartForceSetLod, state.origPartForceSetLod)) {
       state.miPartRecoverVis = Exact(part, "_RecoverRenderVisibility", {}, "System.Void", false);
       arm("BaseModelViewPart._RecoverRenderVisibility", state.miPartRecoverVis,
           &HkPartRecoverVis, state.origPartRecoverVis);
     }
-    state.miNpcForceSetLod = force(avatar);
+    state.miNpcForceSetLod = ResolveForceSetLod(avatar);
+    state.avatarClass = avatar;
     if (arm("NPCAvatar.ForceSetLod", state.miNpcForceSetLod,
             &HkNpcForceSetLod, state.origNpcForceSetLod)) {
       state.miNpcSetUpLodCfg = Exact(avatar, "SetUpLodConfig", {}, "System.Void", false);
@@ -632,11 +725,12 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
       state.miNpcSyncLodSetting = Exact(avatar, "SyncLodSetting", {"UnityEngine.LODGroup"}, "System.Void", false);
       arm("NPCAvatar.SyncLodSetting", state.miNpcSyncLodSetting, &HkNpcSyncLodSetting, state.origNpcSyncLodSetting);
     }
-    state.miCrowdCompForceSetLod = force(crowd);
+    state.miCrowdCompForceSetLod = ResolveForceSetLod(crowd);
+    state.crowdClass = crowd;
     arm("NPCCrowdEntityComponent.ForceSetLod", state.miCrowdCompForceSetLod,
         &HkCrowdCompForceSetLod, state.origCrowdCompForceSetLod);
 
-    const bool ready = qualityReady || pipelineReady || state.fnSetArtTagLODBias ||
+    const bool ready = qualityReady || pipelineReady || state.setArtTagBias ||
                        state.origModelForceSetLod || state.origPartForceSetLod ||
                        state.origNpcForceSetLod || state.origCrowdCompForceSetLod ||
                        (state.origNpcSyncLodSetting && state.fnLodGroupForceLOD);
@@ -656,8 +750,11 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
     }
     state.hooksCount.store(armed, std::memory_order_relaxed);
     state.hooksArmed.store(true, std::memory_order_release);
-    Log("[FORCE-LOD0] ready hooks=%d quality=%d pipeline=%d artTags=%zu",
-        armed, int(qualityReady), int(pipelineReady), state.fnSetArtTagLODBias ? state.charArtTagCount : size_t{0});
+    Log("[FORCE-LOD0] ready hooks=%d quality=%d pipeline=%d artTags=%zu "
+        "artTagsResolved=%zu artTagSetter=%s artTagRestore=%d artTagParam=%s",
+        armed, int(qualityReady), int(pipelineReady), state.setArtTagBias ? state.charArtTagCount : size_t{0},
+        state.charArtTagCount, !checkSetter ? "unchecked" : tagSetter ? "matched" : "missing",
+        int(state.origRegisterArtTagBias != nullptr), tagParam);
   } catch (const std::exception& e) {
     Log("[FORCE-LOD0] Unavailable reason=%s resourceModulesPreserved=1", e.what());
   } catch (...) {
@@ -667,16 +764,18 @@ void InstallOptional(void** assemblies, size_t count) noexcept {
 
 // AP_PluginDisable may run on a host thread. Reconcile its flag on the next
 // Unity frame even when the channel revision did not change. A pause is not exit.
-bool Tick(EiemForceLod::Channel& channel, bool stopping) noexcept {
+bool Tick(EiemForceLod::Channel& channel, bool stopping, bool modsHidden) noexcept {
   if (!CanObserve()) return false;
-  const bool suspended = !active.load(std::memory_order_acquire);
+  // F11 yields the same runtime overrides as a host pause, not the preference.
+  // Restoration must run even when the user never touched the settings channel.
+  const bool suspended = modsHidden || !active.load(std::memory_order_acquire);
   const auto revision = channel.revision.load(std::memory_order_acquire);
   if (!stopping && state.revision == revision && state.suspended == suspended) return false;
   try {
     const auto opts = channel.Effective();
     const bool ready = state.hooksArmed.load(std::memory_order_acquire);
     Transition(ready && !suspended && !stopping ? opts.mode : Mode::Off);
-    state.appliedClothFace = opts.keepFarClothFace;
+    state.appliedClothFace = state.appliedMode != Mode::Off && opts.keepFarClothFace;
     state.suspended = suspended;
     state.revision = revision;
     state.stopped = stopping;
@@ -688,7 +787,7 @@ bool Tick(EiemForceLod::Channel& channel, bool stopping) noexcept {
       state.groups.entries.clear();
       state.pipeline = {};
     }
-    state.reportFlags.store(int(state.appliedMode) | (opts.keepFarClothFace ? 4 : 0),
+    state.reportFlags.store(int(state.appliedMode) | (state.appliedClothFace ? 4 : 0),
                             std::memory_order_release);
     PublishStatus(channel);
     Report();

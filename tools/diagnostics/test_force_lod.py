@@ -11,6 +11,11 @@ def program():
     shapes = (ROOT / "src/eiem_entry_runtime_shapes.h").read_text(encoding="utf-8-sig")
     start = shapes.index("void ReconcileLodVisibility() {")
     reconcile = shapes[start:shapes.index("\n}\n", start) + 2]
+    stage = (ROOT / "src/eiem_entry_stage.h").read_text(encoding="utf-8-sig")
+    walk = stage[stage.index("template <typename Fn>\nvoid ForEachSlotInstance("):
+                 stage.index("template <typename Fn>\nvoid ForEachSlotInstanceConst(")]
+    start = stage.index("using NpcAvatarStartFn =")
+    lifecycle = stage[start:stage.index("void InstallOptional(", start)]
     return r'''
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -30,7 +35,16 @@ def program():
 #include <string>
 #include <vector>
 
-void Log(const char*, ...) {}
+static std::string readyLog;
+void Log(const char* format, ...) {
+  if (!std::strstr(format, "[FORCE-LOD0] ready")) return;
+  char buffer[512]{};
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  readyLog = buffer;
+}
 
 #include <initializer_list>
 
@@ -238,7 +252,15 @@ static void GameRegisterArtTagLODBias(void*, const void*) {
   g_artTagBiases.clear();
 }
 static uint8_t GameCheckGloablSetting(void*, const void*) { return 1; }
-static void GameSetArtTagLODBias(int32_t tag, float bias, const void*) { g_artTagBiases[tag] = bias; }
+static int g_signedWrites = 0, g_unsignedWrites = 0;
+static void GameSetArtTagLODBias(int32_t tag, float bias, const void*) {
+  ++g_signedWrites;
+  g_artTagBiases[tag] = bias;
+}
+static void GameSetArtTagLODBiasU32(uint32_t tag, float bias, const void*) {
+  ++g_unsignedWrites;
+  g_artTagBiases[static_cast<int32_t>(tag)] = bias;
+}
 static float GameQualityGetLodBias(const void*) { return g_qualityLodBias; }
 static void GameQualitySetLodBias(float v, const void*) {
   ++g_setBiasCalls;
@@ -289,6 +311,32 @@ static uint8_t GameCanUpdateCloth(void*, const void*) { return g_nativeUpdates; 
 static uint8_t GameCanUpdateFace(void*, const void*) { return g_nativeUpdates; }
 
 #include "eiem_entry_force_lod.h"
+
+// Exercise the actual Stage hook order, including main + mirror ownership.
+namespace Entry::RuntimeShapes {
+bool managedAlive = true;
+bool enabled = true;
+bool Main() { return UnityApi::mainThread; }
+}
+namespace Entry::RuntimeStage {
+using UnityApi::Ref;
+struct SlotInstance {
+  Ref npcLodAvatar, npcLodCrowd;
+  std::map<void*, std::unique_ptr<SlotInstance>> mirrorInstances;
+};
+struct Live { Ref npcAvatar, npcCrowd; };
+std::map<int, SlotInstance> slots;
+std::map<void*, Live> liveWorldNpcRoots;
+std::set<void*> nonCharacterRoots;
+unsigned worldNpcRevision = 0;
+void* rootGo = nullptr;
+void* ReadNpcAvatarModelGo(void*) { return rootGo; }
+void RestoreAndReleaseNpcModOverlay(void*) {}
+bool IsSpawningStandIn() { return false; }
+void InspectAndRecordNpcAvatar(void*, void*, bool) {}
+// NPC_CALLBACKS
+}
+
 
 static FakeClass& AddClass(const char* ns, const char* name) {
   g_classes.push_back({ns, name, {}, {}});
@@ -409,20 +457,36 @@ int main(int argc, char** argv) {
   AddMethod(qualityCls, "set_maximumLODLevel", {"System.Int32"}, "System.Void", true, &GameQualitySetMaxLod);
 
   auto& cullCls = AddClass("UnityEngine.HyperGryph", "HGCullingSystem");
-  AddMethod(cullCls, "SetArtTagLODBias", {"System.Int32", "System.Single"}, "System.Void", true,
+  const std::string scenario = argc > 1 ? argv[1] : "";
+  const bool legacy = scenario == "signed" || scenario == "enum";
+  const char* tagParam = scenario == "enum" ? "HG.Rendering.Runtime.ArtTags" :
+                         legacy ? "System.Int32" : "System.UInt32";
+  // The live setter takes UInt32 even though ArtTags.value__ is Int32.
+  AddMethod(cullCls, "SetArtTagLODBias", {"System.Int64", "System.Single"}, "System.Void", true,
             &GameSetArtTagLODBias);
+  if (legacy)
+    AddMethod(cullCls, "SetArtTagLODBias", {tagParam, "System.Single"}, "System.Void", true,
+              &GameSetArtTagLODBias);
+  else if (scenario != "nosetter")
+    AddMethod(cullCls, "SetArtTagLODBias", {tagParam, "System.Single"}, "System.Void", true,
+              &GameSetArtTagLODBiasU32);
 
   auto& pipeCls = AddClass("HG.Rendering.Runtime", "HGRenderPipeline");
   AddMethod(pipeCls, "get_currentPipeline", {}, "HG.Rendering.Runtime.HGRenderPipeline", true,
             &GameGetCurrentPipeline);
   AddMethod(pipeCls, "EnableForceLOD0", {}, "System.Void", false, &GameEnableForceLOD0);
   AddMethod(pipeCls, "DisableForceLOD0", {}, "System.Void", false, &GameDisableForceLOD0);
-  AddMethod(pipeCls, "RegisterArtTagLODBias", {}, "System.Void", false, &GameRegisterArtTagLODBias);
+  if (scenario != "norestore") AddMethod(pipeCls, "RegisterArtTagLODBias", {}, "System.Void", false, &GameRegisterArtTagLODBias);
   AddMethod(pipeCls, "CheckGloablSetting", {}, "System.Boolean", false, &GameCheckGloablSetting);
 
   auto& artTagsCls = AddClass("HG.Rendering.Runtime", "ArtTags");
   artTagsCls.fields = {{"value__", 0, "System.Int32", 0}, {"Character", 9}, {"NPC", 12},
                        {"Weapon", 13}, {"Terrain", 2}, {"Actor", 9}, {"Enemy", 21, "System.Int64"}};
+  check(Entry::EntryForceLod::ResolveCharacterArtTags(&artTagsCls) &&
+        Entry::EntryForceLod::state.charArtTagCount == 3, "ignore duplicate IDs and wrong field types");
+  artTagsCls.fields = {{"value__", 0, "System.Int32", 0}, {"Character", 9}, {"NPC", 12},
+                       {"Weapon", 13}, {"Terrain", 2}, {"Actor", 10}, {"Enemy", 21}, {"Animal", 31},
+                       {"Cloth", 32}, {"SceneSkinAnimated", 42}, {"ShadowProxy", 127}};
 
   auto& modelCls = AddClass("Beyond.Gameplay.View", "BaseModelComponent");
   AddMethod(modelCls, "OnModelLoaded", {}, "System.Void", false, &GameModelOnLoaded);
@@ -447,14 +511,40 @@ int main(int argc, char** argv) {
   AddMethod(crowdLodCls, "CanUpdateBeyondCloth", {}, "System.Boolean", false, &GameCanUpdateCloth);
   AddMethod(crowdLodCls, "CanUpdateFace", {}, "System.Boolean", false, &GameCanUpdateFace);
 
-  Entry::EntryForceLod::InstallOptional(nullptr, 0);
-  check(Entry::EntryForceLod::state.hooksArmed.load() && Entry::EntryForceLod::state.hooksCount.load() == 12,
-        "all 12 optional hooks armed");
-  check(Entry::EntryForceLod::state.charArtTagCount == 3, "character ArtTags resolved dynamically");
+  if (scenario == "notags") artTagsCls.fields.clear();
+  namespace Service = Entry::EntryForceLod;
+  auto* stageMethod = Service::ResolveForceSetLod(&npcCls);
+  check(stageMethod && !Service::ResolveForceSetLod(nullptr), "Stage resolves independently before global install");
+  Service::InstallOptional(nullptr, 0);
+  check(Service::state.hooksArmed.load() &&
+        Service::state.hooksCount.load() == (scenario == "norestore" ? 11 : 12), "no extra NPC lifecycle hooks");
+  check(Service::ResolveForceSetLod(&npcCls) == stageMethod && stageMethod == Service::state.miNpcForceSetLod &&
+        Service::ResolveForceSetLod(&crowdCompCls) == Service::state.miCrowdCompForceSetLod,
+        "Stage shares exact NPC and crowd MethodInfo with global LOD");
+  const char* expected = scenario == "notags" ? "artTags=0 artTagsResolved=0 artTagSetter=unchecked artTagRestore=1" :
+                         scenario == "nosetter" ? "artTags=0 artTagsResolved=9 artTagSetter=missing artTagRestore=1" :
+                         scenario == "norestore" ? "artTags=0 artTagsResolved=9 artTagSetter=matched artTagRestore=0" :
+                         "artTags=9 artTagsResolved=9 artTagSetter=matched artTagRestore=1";
+  std::cout << readyLog << "\n";
+  check(readyLog.find(expected) != std::string::npos, "independent tag diagnostics");
+  const bool noMatch = scenario == "notags" || scenario == "nosetter";
+  check(readyLog.find(std::string("artTagParam=") + (noMatch ? "none" : tagParam)) != std::string::npos,
+        "diagnostics identify exact setter parameter");
+  if (noMatch || scenario == "norestore") {
+    EiemForceLod::Channel opts;
+    FakeManaged actor{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+    Service::HkNpcForceSetLod(&actor, 2, nullptr);
+    opts.Write({EiemForceLod::Mode::Character, true});
+    Service::Tick(opts, false, false);
+    check(actor.lastLod == 0 && g_artTagBiases.empty(), "NPC works without unsafe tag writes");
+    Service::Tick(opts, true, false);
+    check(actor.lastLod == 2, "NPC restored without tag support");
+    return failures ? 1 : 0;
+  }
 
   // 1. Default Off: no forced writes
   EiemForceLod::Channel ch;
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   FakeManaged modelA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
   FakeManaged partA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
   FakeManaged npcA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
@@ -472,9 +562,12 @@ int main(int argc, char** argv) {
 
   // 2. Switch to Character mode -> immediate 1-frame refresh of tracked models/parts/NPCs + character ArtTags only
   ch.Write({EiemForceLod::Mode::Character, true}, true);
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   check(modelA.lastLod == 0 && partA.lastLod == 0 && npcA.lastLod == 0, "live models/parts/NPCs locked to LOD0");
-  check(g_artTagBiases.size() == 3 && g_artTagBiases[9] == 100000.0f && g_artTagBiases.count(2) == 0,
+  check(g_signedWrites == (legacy ? 9 : 0) && g_unsignedWrites == (legacy ? 0 : 9),
+        "each tag uses the matching typed setter exactly once");
+  check(g_artTagBiases.size() == 9 && g_artTagBiases[9] == 100000.0f &&
+        g_artTagBiases[127] == 100000.0f && g_artTagBiases.count(2) == 0,
         "Character mode biases only character ArtTags (leaves Terrain native)");
   check(g_enableAllCalls == 0 && g_qualityLodBias == 1.25f && g_qualityMaxLod == 1,
         "Character mode preserves QualitySettings");
@@ -521,19 +614,19 @@ int main(int argc, char** argv) {
   check(Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 0, "unloaded NPC stays skipped");
   crowdLodA.isLoaded = true;
   ch.Write({EiemForceLod::Mode::Character, false}, true);
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 0 &&
         Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 0,
         "keepFarClothFace=false disables cloth/face keepalive");
 
   // Game re-registers ArtTag biases -> hook re-applies our bias automatically
   Entry::EntryForceLod::HkRegisterArtTagLODBias(&g_pipeline, nullptr);
-  check(g_artTagBiases.size() == 3 && g_artTagBiases[12] == 100000.0f,
+  check(g_artTagBiases.size() == 9 && g_artTagBiases[12] == 100000.0f,
         "RegisterArtTagLODBias re-applies Character bias");
 
   // 3. Switch to All Scene mode -> calls EnableForceLOD0 + saves/overrides QualitySettings
   ch.Write({EiemForceLod::Mode::All, true}, true);
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   check(g_enableAllCalls == 1 && g_qualityMaxLod == 0 && g_qualityLodBias == 10000.0f,
         "All mode enables pipeline ForceLOD0 and QualitySettings");
 
@@ -543,7 +636,7 @@ int main(int argc, char** argv) {
 
   // 4. Switch back to Off -> restores QualitySettings + native ArtTags + restores latest requests
   ch.Write({EiemForceLod::Mode::Off, true}, true);
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && g_artTagBiases.empty(),
         "Off restores saved QualitySettings and native ArtTag biases");
   check(modelA.lastLod == 2 && npcA.lastLod == -1 && partA.lodCalls == partCallsBeforeOff,
@@ -564,7 +657,7 @@ int main(int argc, char** argv) {
   namespace Lod = Entry::EntryForceLod;
   auto setMode = [&](Mode m) {
     ch.Write({m, true}, true);
-    Lod::Tick(ch, false);
+    Lod::Tick(ch, false, false);
   };
   check(crowdCompA.lastLod == 2 && lodGroupA.lastLod == -1,
         "Off restores crowd request and releases direct LODGroup override");
@@ -577,8 +670,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "offshutdown") {
     g_qualityLodBias = 3.5f;
     g_qualityMaxLod = 4;
-    Lod::Tick(ch, true);
-    check(g_qualityLodBias == 3.5f && g_qualityMaxLod == 4 && !Lod::Tick(ch, true),
+    Lod::Tick(ch, true, false);
+    check(g_qualityLodBias == 3.5f && g_qualityMaxLod == 4 && !Lod::Tick(ch, true, false),
           "shutdown while Off is idempotent and leaves newer native changes alone");
     return failures ? 1 : 0;
   }
@@ -613,7 +706,7 @@ int main(int argc, char** argv) {
   check(g_qualityMaxLod == 0, "native registration reapplies All ownership");
   g_qualityLodBias = 6.0f;
   Entry::active.store(false);
-  Lod::Tick(ch, false);
+  Lod::Tick(ch, false, false);
   check(g_qualityLodBias == 6.0f && g_qualityMaxLod == 3,
         "registration then disable restores most recent external value per field");
   g_resetOnDisable = false;
@@ -625,7 +718,7 @@ int main(int argc, char** argv) {
   Entry::UnityApi::mainThread = false;
   ch.Write({Mode::All, true}, true);
   Lod::HkNpcForceSetLod(&npcA, 3, nullptr);
-  check(!Lod::Tick(ch, false) && npcA.lastLod == 3 && g_qualityMaxLod == 1,
+  check(!Lod::Tick(ch, false, false) && npcA.lastLod == 3 && g_qualityMaxLod == 1,
         "worker thread never applies the override or consumes pending settings");
   Entry::UnityApi::mainThread = true;
   setMode(Mode::Off);
@@ -638,27 +731,68 @@ int main(int argc, char** argv) {
   Lod::state.fnQualityGetLodBias = getter;
   setMode(Mode::All);
   const auto beforeTrial = ch.Read();
-  check(ch.BeginTest() && ch.SetTestOff(true), "begin isolated LOD comparison");
-  Lod::Tick(ch,false);
-  check(ch.Read()==beforeTrial && ch.View()->appliedMode==Mode::Off && g_qualityMaxLod==1 &&
-        modelA.lastLod==2, "temporary Off applies through Tick without changing preference");
-  g_qualityMaxLod=4;
+  const auto beforeRevision = ch.revision.load();
+  check(ch.BeginTest(), "F11 comparison freezes preferences");
+  ch.Write({Mode::Off, false}, true);
+  check(!Lod::Tick(ch, false, false) && ch.Effective() == beforeTrial && g_qualityMaxLod == 0 &&
+        modelA.lastLod == 0, "no LOD change before F11 visibility is committed");
+  const auto beforeHide = g_disableAllCalls;
+  check(Lod::Tick(ch, false, true) && ch.View()->appliedMode == Mode::Off &&
+        !ch.View()->appliedKeepFarClothFace && npcUpdates(0) && g_disableAllCalls == beforeHide + 1 &&
+        g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && modelA.lastLod == 2 &&
+        crowdCompA.lastLod == 2 && lodGroupA.lastLod == -1,
+        "F11 hidden releases global quality, models, crowd, LODGroup and cloth/face assistance");
+  const auto callsHidden = modelA.lodCalls;
+  check(!Lod::Tick(ch, false, true) && modelA.lodCalls == callsHidden && ch.TestUnchanged() &&
+        ch.Read() == beforeTrial && ch.Effective() == beforeTrial, "hidden frames are idle and keep preferences");
+  check(Lod::Tick(ch, false, false) && ch.View()->appliedMode == Mode::All &&
+        g_qualityMaxLod == 0 && modelA.lastLod == 0 && npcUpdates(1),
+        "F11 restore reapplies global LOD without editing the channel");
   ch.EndTest();
-  Lod::Tick(ch,false);
-  check(ch.View()->appliedMode==Mode::All && g_qualityMaxLod==0 && modelA.lastLod==0,
-        "cancelling temporary Off re-applies desired mode");
-  setMode(Mode::Off);
-  check(g_qualityMaxLod==4, "native quality changed during Off sample retained");
-  g_qualityMaxLod=1;
-  setMode(Mode::All);
+  check(ch.revision.load() == beforeRevision && ch.Read() == beforeTrial, "F11 leaves no saved LOD change");
+  {
+    setMode(Mode::Character);
+    check(!g_artTagBiases.empty() && Lod::Tick(ch, false, true) && g_artTagBiases.empty() &&
+          modelA.lastLod == 2, "manual F11 restores native character tags and model request");
+    Lod::HkModelForceSetLod(&modelA, 4, nullptr);
+    Lod::HkRegisterArtTagLODBias(g_current, nullptr);
+    check(modelA.lastLod == 4 && g_artTagBiases.empty(), "native LOD changes pass through while hidden");
+    Entry::active.store(false);
+    Lod::Tick(ch, false, true);
+    Entry::active.store(true);
+    Lod::Tick(ch, false, true);
+    check(ch.View()->appliedMode == Mode::Off && modelA.lastLod == 4,
+          "host re-enable cannot bypass F11");
+    check(Lod::Tick(ch, false, false) && !g_artTagBiases.empty() && modelA.lastLod == 0,
+          "manual F11 restore reapplies character-only mode");
+    check(Lod::Tick(ch, false, true) && modelA.lastLod == 4, "new native request survives the next F11 cycle");
+    ch.Write({Mode::All, false}, false);
+    Lod::Tick(ch, false, true);
+    check(g_qualityMaxLod == 1 && ch.View()->appliedMode == Mode::Off && modelA.lastLod == 4,
+          "settings reload while hidden does not reactivate LOD");
+    g_qualityLodBias = 2.75f;
+    check(Lod::Tick(ch, false, false) && ch.View()->appliedMode == Mode::All &&
+          !ch.View()->appliedKeepFarClothFace && modelA.lastLod == 0,
+          "showing Mods uses current preferences, not a stale pre-hide copy");
+    setMode(Mode::Off);
+    check(g_qualityLodBias == 2.75f && modelA.lastLod == 4, "native quality edited during F11 is preserved");
+    const auto enables = g_enableAllCalls;
+    Lod::Tick(ch, false, true);
+    Lod::Tick(ch, false, false);
+    check(g_enableAllCalls == enables && ch.View()->appliedMode == Mode::Off && modelA.lastLod == 4,
+          "initially native mode stays native across F11");
+    g_qualityLodBias = 1.25f;
+    Lod::HkModelForceSetLod(&modelA, 2, nullptr);
+    setMode(Mode::All);
+  }
   Entry::active.store(false);
-  Lod::Tick(ch, false);
+  Lod::Tick(ch, false, false);
   check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && modelA.lastLod == 2 &&
         ch.View()->appliedMode == Mode::Off, "plugin disable releases without shutdown");
   Lod::HkCrowdCompForceSetLod(&crowdCompA, 3, nullptr);
-  check(crowdCompA.lastLod == 3 && !Lod::Tick(ch, false), "disabled frame remains native");
+  check(crowdCompA.lastLod == 3 && !Lod::Tick(ch, false, false), "disabled frame remains native");
   Entry::active.store(true);
-  Lod::Tick(ch, false);
+  Lod::Tick(ch, false, false);
   check(g_qualityMaxLod == 0 && modelA.lastLod == 0 && crowdCompA.lastLod == 0,
         "re-enable without new channel revision reapplies requested mode");
   setMode(Mode::Character);
@@ -666,6 +800,67 @@ int main(int argc, char** argv) {
         "All to Character releases only global quality");
   setMode(Mode::Off);
   check(crowdCompA.lastLod == 3, "honor later native request during disabled interval");
+
+  {
+    namespace Stage = Entry::RuntimeStage;
+    const auto k = reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel);
+    FakeManaged avatar{k}, crowd{k}, other{k};
+    Stage::originalNpcAvatarStart = [](void* av, void*, void* request) {
+      Lod::HkNpcSetUpLodCfg(av, nullptr);
+      if (request) Lod::HkNpcForceSetLod(av, 2, nullptr);
+    };
+    Stage::originalNpcAvatarReset = [](void* av, void* cr) {
+      static_cast<FakeManaged*>(av)->lastLod = -1;  // game silently restores automatic selection
+      if (cr) {
+        Lod::HkCrowdCompForceSetLod(cr, -1, nullptr);
+        Lod::HkNpcForceSetLod(av, -1, nullptr);
+        Lod::HkNpcSetUpLodCfg(av, nullptr);
+      }
+    };
+    Lod::HkNpcForceSetLod(&avatar, 3, nullptr);
+    Stage::NpcAvatarStartHook(&avatar, &crowd, nullptr);
+    setMode(Mode::Character);
+    setMode(Mode::Off);
+    check(avatar.lastLod == 3, "first StartNPC retains a pre-start request");
+    setMode(Mode::All);
+    Stage::rootGo = &avatar;
+    auto& primary = Stage::slots[0];
+    auto& mirror = primary.mirrorInstances[&avatar];
+    mirror = std::make_unique<Stage::SlotInstance>();
+    primary.npcLodAvatar = mirror->npcLodAvatar = Entry::UnityApi::Ref::Make(&avatar, true);
+    primary.npcLodCrowd = mirror->npcLodCrowd = Entry::UnityApi::Ref::Make(&crowd, true);
+    Stage::liveWorldNpcRoots[&avatar] = {primary.npcLodAvatar, primary.npcLodCrowd};
+    Stage::NpcAvatarResetHook(&avatar, nullptr);
+    check(!primary.npcLodAvatar.Get() && !mirror->npcLodCrowd.Get() && Stage::liveWorldNpcRoots.empty(),
+          "Reset releases primary and mirror ownership");
+    Stage::NpcAvatarStartHook(&avatar, &crowd, nullptr);
+    setMode(Mode::Off);
+    check(avatar.lastLod == -1, "same managed identity after silent Reset does not restore old request 3");
+    setMode(Mode::Character);
+    Stage::NpcAvatarResetHook(&avatar, &crowd);
+    check(avatar.lastLod == -1 && crowd.lastLod == -1 &&
+          !Lod::state.avatars.entries.count(&avatar) && !Lod::state.crowds.entries.count(&crowd),
+          "rootless Reset passes through native writes and does not rediscover retiring pair");
+    Stage::NpcAvatarStartHook(&avatar, &crowd, &avatar);
+    Lod::HkNpcSetUpLodCfg(&avatar, nullptr);
+    setMode(Mode::Off);
+    check(avatar.lastLod == 2, "new request inside native StartNPC survives configuration refresh");
+    Stage::NpcAvatarStartHook(&avatar, &crowd, nullptr);
+    setMode(Mode::All);
+    setMode(Mode::Off);
+    check(avatar.lastLod == -1, "repeated StartNPC is a boundary when Reset was missed");
+    Stage::NpcAvatarStartHook(&other, &crowd, nullptr);
+    Stage::liveWorldNpcRoots[&avatar] = {Entry::UnityApi::Ref::Make(&other,true),Entry::UnityApi::Ref::Make(&crowd,true)};
+    Lod::HkCrowdCompForceSetLod(&crowd, 3, nullptr);
+    setMode(Mode::Character);
+    Stage::NpcAvatarResetHook(&avatar, nullptr);
+    setMode(Mode::Off);
+    check(crowd.lastLod == 3 && Stage::liveWorldNpcRoots.count(&avatar),
+          "late Reset preserves replacement root and rebound crowd");
+    Stage::NpcAvatarResetHook(&other, nullptr);
+    Stage::rootGo = nullptr;
+    Stage::slots.clear();
+  }
 
   FakeManaged owner{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
   Lod::HkNpcForceSetLod(&owner, 0, nullptr);
@@ -726,21 +921,21 @@ int main(int argc, char** argv) {
   const int beforeRegister = g_registerBiasCalls;
   setMode(Mode::Character);
   Lod::HkRegisterArtTagLODBias(g_current, nullptr);
-  check(g_registerBiasCalls == beforeRegister + 1 && g_artTagBiases.size() == 3,
+  check(g_registerBiasCalls == beforeRegister + 1 && g_artTagBiases.size() == 9,
         "native registration occurs once and character tags are reapplied");
   setMode(Mode::Off);
 
   // 6. Shutdown restores active Force LOD0 cleanly
   ch.Write({EiemForceLod::Mode::All, true}, true);
-  Entry::EntryForceLod::Tick(ch, false);
+  Entry::EntryForceLod::Tick(ch, false, false);
   check(modelA.lastLod == 0 && g_qualityMaxLod == 0, "re-enabled All before shutdown");
-  Entry::EntryForceLod::Tick(ch, true);
+  Entry::EntryForceLod::Tick(ch, true, false);
   check(modelA.lastLod == 2 && g_qualityMaxLod == 1 && g_qualityLodBias == 1.25f,
         "shutdown cleanly restores native LOD and QualitySettings");
 
   return failures ? 1 : 0;
 }
-'''.replace('// INSERT_LOD_RECONCILE', reconcile)
+'''.replace('// INSERT_LOD_RECONCILE', reconcile).replace('// NPC_CALLBACKS', walk + lifecycle)
 
 
 def main():
@@ -761,7 +956,9 @@ def main():
         )
         subprocess.run('cmd.exe /d /s /c "' + cmd + '"', cwd=tmp, check=True)
         subprocess.run([path / "check.exe"], cwd=tmp, check=True)
-        return subprocess.call([path / "check.exe", "offshutdown"], cwd=tmp)
+        for scenario in ("signed", "enum", "offshutdown", "notags", "nosetter", "norestore"):
+            subprocess.run([path / "check.exe", scenario], cwd=tmp, check=True)
+        return 0
 
 
 if __name__ == "__main__":

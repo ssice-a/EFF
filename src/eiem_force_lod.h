@@ -79,7 +79,6 @@ class Channel {
   mutable std::mutex lock;
   Options desired;
   Options baseline;
-  bool testOff = false;
   std::atomic<bool> frozen{false};
   std::atomic<bool> changed{false};
 
@@ -103,15 +102,14 @@ class Channel {
     return desired;
   }
 
-  // Only the performance monitor owns this transient layer. Never persist
-  // a comparison phase or replace the user's per-field preference flags.
+  // Freeze the preference, not the F11 visibility override. Config edits
+  // invalidate the comparison and take effect when the baseline is released.
   bool Frozen() const noexcept { return frozen.load(std::memory_order_acquire); }
 
   bool BeginTest() {
     std::lock_guard<std::mutex> guard(lock);
     if (frozen.load(std::memory_order_relaxed)) return false;
     baseline = desired;
-    testOff = false;
     changed.store(false, std::memory_order_relaxed);
     frozen.store(true, std::memory_order_release);
     return true;
@@ -123,25 +121,13 @@ class Channel {
 
   Options Effective() const {
     std::lock_guard<std::mutex> guard(lock);
-    if (!frozen.load(std::memory_order_relaxed)) return desired;
-    return testOff ? Options{Mode::Off, baseline.keepFarClothFace} : baseline;
-  }
-
-  bool SetTestOff(bool off) {
-    std::lock_guard<std::mutex> guard(lock);
-    if (!TestUnchanged()) return false;
-    if (testOff != off) {
-      testOff = off;
-      revision.fetch_add(1, std::memory_order_release);
-    }
-    return true;
+    return frozen.load(std::memory_order_relaxed) ? baseline : desired;
   }
 
   void EndTest() {
     std::lock_guard<std::mutex> guard(lock);
     if (!frozen.load(std::memory_order_relaxed)) return;
-    const bool dirty = testOff || desired != baseline;
-    testOff = false;
+    const bool dirty = desired != baseline;
     frozen.store(false, std::memory_order_release);
     if (dirty) revision.fetch_add(1, std::memory_order_release);
   }

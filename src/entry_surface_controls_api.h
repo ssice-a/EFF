@@ -507,8 +507,11 @@ void Report();
 }
 
 namespace EntryForceLod {
+void* ResolveForceSetLod(void* klass);
+void NpcStarting(void* avatar, void* crowd) noexcept;
+void ResetNpc(void* avatar, void* crowd, void* method, void (*original)(void*, void*));
 void InstallOptional(void** assemblies, size_t count) noexcept;
-bool Tick(EiemForceLod::Channel& channel, bool stopping) noexcept;
+bool Tick(EiemForceLod::Channel& channel, bool stopping, bool modsHidden) noexcept;
 void Report() noexcept;
 }
 

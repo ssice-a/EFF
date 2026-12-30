@@ -111,7 +111,7 @@ enum class Action {
   CameraToggle, CameraSessionLock, CameraDistanceScale, CameraHeightOffset, StageFollowToggle, StageModeSet,
   AudioToggle, AudioVolume, AudioMixMode, AudioMaxDist, StageStandInClothToggle,
   // Performance & Stutter Attribution + Quick Global Actions
-  PerfAbStart, PerfStartLodTest, PerfAbCancel, PerfCaptureBaseline, PerfClearBaseline,
+  PerfAbStart, PerfAbCancel, PerfCaptureBaseline, PerfClearBaseline,
   PerfClearHitches, PerfExportReport, PerfResetCounters,
   TriggerReload, TriggerToggleMods
 };

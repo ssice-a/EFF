@@ -1359,14 +1359,15 @@ void ForceLodChecks(){
     stats->sampleLevel=EiemPerf::SampleLevel::Detailed;
     isolated.PublishPerf(stats);
     click("perf");
-    const auto r=window.TestRect(Action::PerfStartLodTest,"perf");
-    Require(r.right>r.left && r.bottom>r.top && r.bottom<=io.DisplaySize.y,"LOD comparison button absent");
+    const auto r=window.TestRect(Action::PerfAbStart,"perf");
+    Require(r.right>r.left && r.bottom>r.top && r.bottom<=io.DisplaySize.y,"F11 comparison button absent");
     io.AddMousePosEvent((r.left+r.right)*.5f,(r.top+r.bottom)*.5f);
     draw();io.AddMouseButtonEvent(0,true);draw();io.AddMouseButtonEvent(0,false);draw();draw();
     auto actions=isolated.Drain();
-    Require(std::any_of(actions.begin(),actions.end(),[](const auto& item){
-      return item.action==Action::PerfStartLodTest;
-    }),"LOD comparison button did not issue a command");
+    Require(std::count_if(actions.begin(),actions.end(),[](const auto& item){
+      return item.action==Action::PerfAbStart;
+    })==1 && channel.Read()==EiemForceLod::Options{Mode::Off,false},
+            "F11 comparison did not issue one command or changed LOD settings");
     std::cout<<"PASS force-lod settings widgets "<<(english?"EN":"ZH")<<", partial preferences, GPU coexistence\n";
   }
 }
@@ -2423,7 +2424,7 @@ ui.type=slider
   std::cout<<"PASS real ImGui/D3D HWND, independent checkboxes, character dropdown, cycle button, shape slider and close; injected foreground/mouse observation\n";
   std::cout<<"PASS Ins language settings switch both ways, work with no Mods, and persist alongside window size\n";
 }
-void LodAttributionChecks() {
+void ModAttributionChecks() {
   using namespace EiemPerf;
   using Mode = EiemForceLod::Mode;
   using Opt = EiemForceLod::Options;
@@ -2431,105 +2432,173 @@ void LodAttributionChecks() {
   auto& channel = Entry::RuntimeControls::panel.forceLod;
   const auto saved = channel.Read();
   const auto published = channel.View();
-  const auto requests = Entry::toggleModsRequests.load();
-  auto applied = [&] {
+  const auto requests = Entry::toggleModsRequests.exchange(0);
+  auto applied = [&](bool native = false) {
     auto status = std::make_shared<EiemForceLod::Status>();
-    auto effective = channel.Effective();
-    status->appliedMode = effective.mode;
-    status->appliedKeepFarClothFace = effective.keepFarClothFace;
+    const auto effective = channel.Effective();
+    status->appliedMode = native ? Mode::Off : effective.mode;
+    status->appliedKeepFarClothFace = status->appliedMode != Mode::Off && effective.keepFarClothFace;
     status->ready = true;
     channel.Publish(status);
   };
   R::MonitorState trial;
-  channel.Write({Mode::Off, true}, false);
-  applied();
-  R::StartAbTest(trial, AbKind::ForceLod, 1000, false, false);
-  Require(trial.ab.phase == AbPhase::Cancelled && !channel.Frozen(), "test started with LOD off");
-  const Opt enabled{Mode::All,true};
-  channel.Write(enabled, false);
-  applied();
   auto step = [&](ULONGLONG t, bool hidden, bool loading = false, float ms = 25.f) {
     R::StepAbTest(trial, t, ms, .1f, hidden, loading, false);
   };
-  auto first = [&](bool hidden) {
-    R::StartAbTest(trial, AbKind::ForceLod, 1000, hidden, false);
-    Require(channel.Frozen() && trial.ab.phase == AbPhase::SamplingOn, "LOD comparison failed to start");
+  auto sampleOn = [&] {
+    step(1100,false);
+    Require(trial.abOn.frameMs.empty(), "counted the transition frame");
+    for (unsigned i=0; i<=30; ++i) step(1450+i*100,false);
+    Require(trial.ab.phase==AbPhase::WaitingHide && Entry::toggleModsRequests.load()==1,
+            "on sample did not request one F11 hide");
+  };
+  auto sampleOff = [&](ULONGLONG start) {
+    for (unsigned i=1; i<=30; ++i) step(start+i*100,true,false,16.f);
+    Require(trial.ab.phase==AbPhase::WaitingRestore && Entry::toggleModsRequests.load()==1,
+            "native sample did not request one F11 restore");
+  };
+
+  channel.Write({Mode::Off, true}, false);
+  applied();
+  R::StartAbTest(trial, 1000, true, false);
+  Require(trial.ab.phase == AbPhase::Cancelled && !channel.Frozen(), "test started with Mods hidden");
+  R::StartAbTest(trial, 1000, false, false);
+  Require(channel.Frozen() && trial.ab.lodMode == 0 && trial.ab.phase == AbPhase::SamplingOn,
+          "F11 comparison required LOD0");
+  R::CancelAbTest(trial, "cancel", "cancel", false);
+  Require(!channel.Frozen() && !Entry::toggleModsRequests.load(), "cancel before hiding toggled Mods");
+  R::StartAbTest(trial,1000,false,false);
+  sampleOn();
+  Entry::toggleModsRequests.store(0);
+  step(4600,true);step(5050,true);
+  sampleOff(5050);
+  Entry::toggleModsRequests.store(0);
+  step(8100,false);
+  Require(trial.ab.phase==AbPhase::Done && channel.Read()==Opt{Mode::Off,true} && !channel.Frozen(),
+          "native-to-native F11 comparison did not finish");
+
+  const Opt enabled{Mode::All,true};
+  channel.Write(enabled, false);
+  const auto revision = channel.revision.load();
+  auto first = [&] {
+    applied();
+    R::StartAbTest(trial, 1000, false, false);
+    Require(channel.Frozen() && trial.ab.phase == AbPhase::SamplingOn &&
+            trial.ab.lodMode == 2 && trial.ab.lodClothFace, "F11 missed initial LOD");
     Require(!channel.WriteOverrides({Mode::Off,false},true,true) && channel.Read() == enabled,
             "comparison accepted an interactive edit");
-    step(1100,hidden);
-    Require(trial.abOn.frameMs.empty(), "counted the transition frame");
-    for (unsigned i=0; i<=30; ++i) step(1450 + i*100,hidden);
-    Require(trial.ab.phase == AbPhase::WaitingHide && channel.Read() == enabled &&
-            channel.Effective().mode == Mode::Off, "LOD comparison overwrote preferences");
+    sampleOn();
+    Require(channel.Read()==enabled && channel.Effective()==enabled, "F11 hide changed LOD preference");
   };
-  first(true);
-  step(4600,true);
-  Require(trial.ab.phase == AbPhase::WaitingHide, "off sample began before runtime acknowledgement");
+  first();
+  step(4600,false);
+  Require(trial.ab.phase == AbPhase::WaitingHide, "off sample began before F11 acknowledgement");
+  Entry::toggleModsRequests.store(0);
+  // EndFrame can see a visibility change before Tick publishes the new LOD.
+  step(4800,true);step(5300,true);
+  Require(trial.ab.phase==AbPhase::WaitingHide && trial.abOff.frameMs.empty(),
+          "hidden sample started while LOD0 was still applied");
+  applied(true);
+  step(5400,true);
   applied();
-  step(4800,true);
-  step(5250,true);
-  Require(trial.ab.phase == AbPhase::SamplingOff, "did not settle after applied Off");
-  for (unsigned i=1; i<=30; ++i) step(5250+i*100,true,false,16.f);
-  Require(trial.ab.phase == AbPhase::WaitingRestore && channel.Effective() == enabled,
-          "LOD request not restored");
-  step(8300,true);
+  step(5800,true);
+  applied(true);
+  step(5900,true);step(6349,true);
+  Require(trial.ab.phase==AbPhase::WaitingHide, "non-contiguous LOD acknowledgements counted as settled");
+  step(6350,true);
+  Require(trial.ab.phase==AbPhase::SamplingOff && channel.Effective()==enabled &&
+          channel.View()->appliedMode==Mode::Off, "native sample lost the saved LOD preference");
+  sampleOff(6350);
+  step(9400,true);
   Require(channel.Frozen(), "test completed before restoration");
+  Entry::toggleModsRequests.store(0);
+  step(9450,false);
+  Require(trial.ab.phase==AbPhase::WaitingRestore && channel.Frozen(),
+          "test completed before original LOD was restored");
   applied();
-  step(8350,true);
-  Require(trial.ab.phase == AbPhase::Done && !channel.Frozen() && trial.ab.originalModsHidden &&
-          trial.ab.onFrames == 31 && trial.ab.offFrames == 30 && trial.ab.fpsGainPct > 50,
-          "LOD phase sample or restoration wrong");
+  step(9500,false);
+  Require(trial.ab.phase==AbPhase::Done && !channel.Frozen() && !trial.ab.originalModsHidden &&
+          trial.ab.onFrames==31 && trial.ab.offFrames==30 && trial.ab.fpsGainPct>50 &&
+          channel.revision.load()==revision && channel.Effective()==enabled && !Entry::toggleModsRequests.load(),
+          "F11 sample counts, restoration or frozen LOD wrong");
   PerfSnapshot result{};
   result.lodMode=2;result.lodClothFace=true;result.lodReady=true;result.abTest=trial.ab;
+  result.culpritModId="stale";result.culpritModLabel="stale";
   ClassifyVerdict(result);
-  Require(result.verdict==VerdictKind::Mixed && result.culpritModId.empty(),
-          "LOD comparison blamed a Mod");
+  Require(result.verdict==VerdictKind::Mixed && result.culpritModId.empty() && result.culpritModLabel.empty(),
+          "combined Mod and LOD comparison blamed an individual Mod");
   const auto txt=FormatReportText(result,"test");
   const auto json=FormatReportJson(result,"test");
-  Require(txt.find("A/B: LOD0")!=std::string::npos && json.find("\"kind\": \"forceLod\"")!=std::string::npos &&
-          json.find("\"lodMode\": 2")!=std::string::npos, "LOD context missing from reports");
+  Require(txt.find("LOD0")!=std::string::npos && json.find("\"kind\": \"mods\"")!=std::string::npos &&
+          json.find("\"lodMode\": 2")!=std::string::npos && json.find("\"offLodMode\": 0")!=std::string::npos,
+          "F11 comparison missing initial or native LOD context");
   result.abTest.fpsGainPct=1;result.abTest.offAvgFrameMs=result.abTest.onAvgFrameMs;
   ClassifyVerdict(result);
-  Require(result.verdict==VerdictKind::Mixed,"small LOD delta misclassified");
-  result.abTest.kind=AbKind::Mods;
-  ClassifyVerdict(result);
-  Require(result.verdict!=VerdictKind::GameBottleneck,"fixed LOD test claimed native baseline");
-  std::cout<<"PASS independent LOD A/B phase durations, acknowledgement, attribution and reports\n";
+  Require(result.verdict==VerdictKind::Mixed,"combined test blamed the base game");
+  std::cout<<"PASS F11 native LOD handoff, continuous settling, restoration and reports\n";
 
-  first(false);
+  first();
   R::CancelAbTest(trial,"cancel","cancel",false);
-  Require(!channel.Frozen() && channel.Effective()==enabled, "cancel did not restore");
-  first(false);
+  Require(!channel.Frozen() && Entry::toggleModsRequests.exchange(0)==2 && channel.Effective()==enabled,
+          "cancel did not compensate pending hide");
+  first();
   step(15000,false);
-  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && channel.Effective()==enabled,
-          "timeout did not restore");
-  first(false);
-  step(4600,false,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && channel.Effective()==enabled, "loading did not restore");
-  first(false);
-  step(4600,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && channel.Effective()==enabled, "mod change polluted test");
-  first(false);
-  channel.Write({Mode::Character,false},false);
-  step(4600,false);
-  Require(!channel.Frozen() && channel.Effective()==Opt{Mode::Character,false}, "ignored config after cancel");
-  Require(Entry::toggleModsRequests.load()==requests,"LOD trial toggled F11");
-  channel.Write(enabled,false);
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && Entry::toggleModsRequests.exchange(0)==2,
+          "timeout did not compensate pending hide");
+  first();
+  Entry::toggleModsRequests.store(0);
+  step(15000,true);
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && Entry::toggleModsRequests.exchange(0)==1,
+          "native LOD timeout did not restore hidden Mods");
+  first();
+  Entry::toggleModsRequests.store(0);
+  step(4600,true,true);
+  Require(trial.ab.phase==AbPhase::Cancelled && Entry::toggleModsRequests.exchange(0)==1,
+          "loading did not restore hidden Mods");
+  R::StartAbTest(trial,1000,false,false);
+  applied(true);
+  step(1100,true);
+  Require(trial.ab.phase==AbPhase::Cancelled && !Entry::toggleModsRequests.load(),
+          "manual F11 was undone");
+  auto hidden = [&] {
+    first();
+    Entry::toggleModsRequests.store(0);
+    applied(true);
+    step(4600,true);step(5050,true);
+    Require(trial.ab.phase==AbPhase::SamplingOff, "missing native sample");
+  };
+  hidden();
   applied();
-  R::StartAbTest(trial, AbKind::Mods, 1000, false, false);
-  Require(channel.Frozen() && trial.ab.lodMode==2 && trial.ab.lodClothFace,"Mod test missed fixed LOD");
-  step(4500,false);
-  Require(Entry::toggleModsRequests.load()==requests+1 && channel.Effective()==enabled,"F11 altered LOD");
+  step(5100,false);
+  Require(trial.ab.phase==AbPhase::Cancelled && !Entry::toggleModsRequests.load(),
+          "manual restoration was undone");
+  hidden();
+  applied();
+  step(5100,true);
+  Require(trial.ab.phase==AbPhase::Cancelled && Entry::toggleModsRequests.exchange(0)==1,
+          "native sample accepted an unexpected LOD override");
+  hidden();
+  sampleOff(5050);
+  Entry::toggleModsRequests.store(0);
+  step(19000,false);
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && !Entry::toggleModsRequests.load(),
+          "LOD restore timeout sent a second F11 toggle");
+  hidden();
+  sampleOff(5050);
+  R::CancelAbTest(trial,"cancel","cancel",true);
+  Require(!channel.Frozen() && Entry::toggleModsRequests.exchange(0)==1 && channel.revision.load()==revision,
+          "cancel duplicated restore or changed LOD");
+  first();
+  channel.Write({Mode::Character,false},false);
+  Require(channel.Effective()==enabled && !channel.TestUnchanged(), "config drift changed the sample");
+  step(4600,false);
+  Require(!channel.Frozen() && channel.Effective()==Opt{Mode::Character,false} &&
+          channel.revision.load()==revision+1 && Entry::toggleModsRequests.exchange(0)==2,
+          "ignored config after cancel or failed to compensate F11");
   Entry::toggleModsRequests.store(requests);
-  step(4600,true);step(5100,true);step(8200,true);
-  Require(Entry::toggleModsRequests.load()==requests+1,"F11 restore not requested");
-  Entry::toggleModsRequests.store(requests);
-  step(8400,false);
-  Require(trial.ab.phase==AbPhase::Done && !channel.Frozen() && channel.Effective()==enabled,
-          "Mod comparison did not release the frozen LOD");
   channel.Write(saved,false);
   channel.Publish(published);
-  std::cout<<"PASS timeout, cancellation, loading, config drift and F11 independence\n";
+  std::cout<<"PASS F11 timeout, cancellation, manual override, loading and config drift\n";
 
   Entry::RuntimeShapes::LodWakeWindow wake;
   Require(!wake.Consume(),"unnecessary renderer walk at startup");
@@ -2544,7 +2613,7 @@ void LodAttributionChecks() {
 }
 
 void PerfDiagnosticsChecks() {
-  LodAttributionChecks();
+  ModAttributionChecks();
   using namespace EiemPerf;
   // 1. Healthy baseline
   {

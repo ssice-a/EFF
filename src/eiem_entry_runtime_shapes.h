@@ -2319,6 +2319,10 @@ void Update() {
   if(RuntimeGameUi::service.Tick(uiPanel.gameUi,uiPanel.open.load(),GetTickCount64(),
          RuntimeStage::SceneTransitionRevision(),uiPanel.stopping.load()))
     uiPanel.PanelDataUpdated();
+  // Only a committed F11 toggle changes visibility. Stage releases its NPC
+  // locks during this commit, before the global LOD override is reconciled.
+  CommitPendingReload();
+  const bool hiddenAfterCommit = uiPanel.modsHidden.load(std::memory_order_acquire);
   const int64_t lodStart = FramePerfState::Now();
   {
     static uint64_t seededForceLodRev=0;
@@ -2328,7 +2332,7 @@ void Update() {
       uiPanel.forceLod.SeedFromConfig({settings.ForceLodMode(),settings.ForceLodClothFace()});
     }
     static LodWakeWindow wake;
-    if(EntryForceLod::Tick(uiPanel.forceLod,uiPanel.stopping.load())) {
+    if(EntryForceLod::Tick(uiPanel.forceLod,uiPanel.stopping.load(),hiddenAfterCommit)) {
       if (auto current = uiPanel.forceLod.View()) wake.Observe(current->appliedMode);
       uiPanel.ForceLodUpdated();
     }
@@ -2336,7 +2340,6 @@ void Update() {
       ReconcileLodVisibility();
   }
   const int64_t lodTicks = FramePerfState::Now() - lodStart;
-  CommitPendingReload();
   if (snapshotPoolGeneration != packageGeneration) {
     try { PruneSnapshotPool(true); } catch (...) {}
     snapshotPoolGeneration = packageGeneration;
@@ -2354,7 +2357,7 @@ void Update() {
   PrefabAdaptationProbe::AdvancePending();
 #endif
   if (!CurrentGeneration()) {
-    if (RuntimePerf::IsAbTestRunning()) RuntimePerf::OnGenerationGap(modsHiddenNow);
+    if (RuntimePerf::IsAbTestRunning()) RuntimePerf::OnGenerationGap(hiddenAfterCommit);
     RuntimePerf::ResetIfActive();
     RuntimeCharacterSurface::RestoreAllOutputs();
     return;

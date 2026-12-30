@@ -3381,6 +3381,10 @@ class Window {
         TextDisabledWrapped(Localized(
             u8"当前游戏版本未匹配到 LOD0 引擎接口，已保持原生 LOD。",
             "LOD0 engine entry points unavailable on this game build; native LOD preserved."));
+      }else if(store.modsHidden.load(std::memory_order_relaxed)){
+        TextDisabledWrapped(Localized(
+            u8"F11 已隐藏 Mod，当前使用游戏原生 LOD。恢复 Mod 后应用上方设置。",
+            "F11: Mods hidden, native LOD active. Restoring Mods applies the settings above."));
       }else{
         TextDisabledWrapped(Localized(
             u8"角色模式优先保留远处角色和 NPC 的细节；全场景还会提高环境细节，可能增加 GPU 负载。仅启用当前版本支持的功能。",
@@ -3538,7 +3542,7 @@ class Window {
 
       if(DrawNavPill(f11Lbl,hiddenNow,palette))SubmitGlobalAction(Action::TriggerToggleMods);
       Item(Action::TriggerToggleMods,"header");
-      if(TooltipHovered())WrappedTooltip(Localized(u8"一键临时隐藏 / 恢复全部 Mod (等同 F11)","Temporarily hide / restore all Mods (F11)"));
+      if(TooltipHovered())WrappedTooltip(Localized(u8"F11 隐藏 Mod 并恢复游戏原生 LOD，再按一次恢复 Mod 和 LOD 设置。","F11 hides Mods and restores native LOD. Press again to restore Mods and your LOD settings."));
       ImGui::EndDisabled();
       ImGui::SameLine(0.f,sp);
     }
@@ -3586,8 +3590,8 @@ class Window {
       if(showPerf)showSettings=showGameUi=false;
     }
     Item(Action::BrowseCharacter,"perf");
-    if(TooltipHovered())WrappedTooltip(Localized(u8"性能诊断（帧时曲线 / F11 和 LOD0 对照 / Mod 排行 / 泄漏检测）",
-                                                 "Performance (frametime graph / F11 and LOD0 A/B tests / Mod ledger)"));
+    if(TooltipHovered())WrappedTooltip(Localized(u8"性能诊断（帧时曲线 / F11 对照 / Mod 排行 / 泄漏检测）",
+                                                 "Performance (frametime graph / F11 A/B test / Mod ledger)"));
     ImGui::SameLine(0.f,sp);
 
     if(DrawNavPill(settingsLbl,showSettings,palette)){

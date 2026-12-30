@@ -94,7 +94,6 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
   const float availW = std::max(260.f, ImGui::GetContentRegionAvail().x);
   const auto& ab = snap->abTest;
   const bool abActive = ComparisonActive(ab.phase);
-  const bool lodTest = ab.kind == EiemPerf::AbKind::ForceLod;
   auto lodName = [&](int mode) {
     return mode == int(EiemForceLod::Mode::All) ? L(u8"全场景", "All") :
            mode == int(EiemForceLod::Mode::Character) ? L(u8"角色 / NPC", "Characters / NPCs") :
@@ -134,7 +133,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
       }
       ImGui::Spacing();
 
-      // Keep both comparisons on one command path and let narrow toolbars wrap.
+      // Keep the F11 controls on one command path and let narrow toolbars wrap.
       using Action = EiemControlPanel::Action;
       auto comparisonButton = [&](Action action, bool clicked) {
 #ifdef EIEM_PANEL_TEST
@@ -149,16 +148,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
             ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
       };
       if (!abActive) {
-        const bool lodEnabled = snap->lodMode == int(EiemForceLod::Mode::Character) ||
-                                snap->lodMode == int(EiemForceLod::Mode::All);
-        const bool canTestLod = snap->lodReady && lodEnabled && !snap->inLoading;
-        if (!lodEnabled) {
-          ImGui::TextWrapped("%s", L(u8"LOD0 已关闭。请在设置中启用角色或全场景模式，再做对照。",
-                                    "LOD0 is off. Enable Characters or All in Settings to compare."));
-        } else if (!snap->lodReady) {
-          ImGui::TextWrapped("%s", L(u8"内置 LOD0 未就绪，暂时无法对照。",
-                                    "Built-in LOD0 is not ready for comparison."));
-        } else {
+        if (snap->lodReady && snap->lodMode != 0) {
           ImGui::TextWrapped(L(u8"LOD0：%s  |  远处布料与面部：%s  |  LOD0 控制 CPU 均值 %.3f ms",
                                "LOD0: %s  |  Distant cloth & face: %s  |  LOD0 control CPU avg %.3f ms"),
                              lodName(snap->lodMode), clothName(snap->lodClothFace),
@@ -167,17 +157,8 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         comparisonButton(Action::PerfAbStart,
             DrawAccentButton(L(u8"F11 对照 (2 × 3 秒)", "F11 A/B (2 x 3s)"), p));
         if (ImGui::IsItemHovered()) {
-          ShowWrappedTooltip(L(u8"先采样 3 秒当前 Mod，再用 F11 隐藏 Mod 采样 3 秒，最后自动恢复。LOD0 设置不变。",
-                               "Sample with Mods for 3s, hide them via F11 for 3s, then restore. LOD0 stays unchanged."));
-        }
-        const char* lodLabel = L(u8"LOD0 对照 (2 × 3 秒)", "LOD0 A/B (2 x 3s)");
-        flowButton(lodLabel);
-        ImGui::BeginDisabled(!canTestLod);
-        comparisonButton(Action::PerfStartLodTest, DrawAccentButton(lodLabel, p, false));
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-          ShowWrappedTooltip(L(u8"保持视角不变。先按当前 LOD0 配置采样 3 秒，再临时关闭 LOD0 采样 3 秒，最后自动恢复。Mod 显隐不变。",
-                               "Keep the camera still. Sample current LOD0 for 3s, turn it off for 3s, then restore. Mod visibility stays unchanged."));
+          ShowWrappedTooltip(L(u8"先按当前 Mod 和 LOD 设置采样 3 秒，再隐藏 Mod、恢复游戏原生 LOD 采样 3 秒。测试结束后自动恢复。",
+                               "Sample Mods and current LOD for 3s, then hide Mods and use native LOD for 3s. Both are restored automatically."));
         }
         const char* hudLbl = miniHudOn ? L(u8"● Mini HUD: 开", "Mini HUD: ON")
                                        : L(u8"○ Mini HUD: 关", "Mini HUD: OFF");
@@ -203,22 +184,12 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         }
       } else {
         using Phase = EiemPerf::AbPhase;
-        const char* stageTxt;
-        if (lodTest) {
-          ImGui::TextWrapped(L(u8"LOD0 对照：%s  |  远处布料与面部：%s  |  Mod 显隐不变",
-                               "LOD0 test: %s  |  Distant cloth & face: %s  |  Mod visibility unchanged"),
-                             lodName(ab.lodMode), clothName(ab.lodClothFace));
-          stageTxt = ab.phase == Phase::SamplingOn  ? L(u8"[1/2] 当前 LOD0 (3 秒)", "[1/2] Current LOD0 (3s)") :
-                     ab.phase == Phase::WaitingHide ? L(u8"正在临时关闭 LOD0...", "Disabling LOD0 temporarily...") :
-                     ab.phase == Phase::SamplingOff ? L(u8"[2/2] 原生 LOD (3 秒)", "[2/2] Native LOD (3s)") :
-                                                     L(u8"正在恢复 LOD0...", "Restoring LOD0...");
-        } else {
-          ImGui::TextWrapped(L(u8"F11 对照：两段 LOD0 均为%s", "F11 test: LOD0 fixed at %s"), lodName(ab.lodMode));
-          stageTxt = ab.phase == Phase::SamplingOn  ? L(u8"[1/2] Mod 开启 (3 秒)", "[1/2] Mods ON (3s)") :
-                     ab.phase == Phase::WaitingHide ? L(u8"正在临时隐藏 Mod (F11)...", "Hiding Mods (F11)...") :
-                     ab.phase == Phase::SamplingOff ? L(u8"[2/2] Mod 隐藏 (3 秒)", "[2/2] Mods hidden (3s)") :
-                                                     L(u8"正在恢复 Mod...", "Restoring Mods...");
-        }
+        ImGui::TextWrapped(L(u8"A：Mod 开启，LOD0 %s  |  B：Mod 隐藏，原生 LOD", "A: Mods on, LOD0 %s  |  B: Mods hidden, native LOD"), lodName(ab.lodMode));
+        const char* stageTxt =
+            ab.phase == Phase::SamplingOn  ? L(u8"[1/2] Mod 开启 (3 秒)", "[1/2] Mods ON (3s)") :
+            ab.phase == Phase::WaitingHide ? L(u8"正在临时隐藏 Mod (F11)...", "Hiding Mods (F11)...") :
+            ab.phase == Phase::SamplingOff ? L(u8"[2/2] Mod 隐藏 (3 秒)", "[2/2] Mods hidden (3s)") :
+                                             L(u8"正在恢复 Mod...", "Restoring Mods...");
         ImGui::ProgressBar(ab.progress01, {-1.f, 0.f}, stageTxt);
         comparisonButton(Action::PerfAbCancel,
             DrawDangerButton(L(u8"取消测试并恢复", "Cancel & Restore"), p));
@@ -235,7 +206,7 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         const auto& reason = english ? ab.cancelReasonEn : ab.cancelReasonZh;
         if (!reason.empty()) {
           ImGui::PushStyleColor(ImGuiCol_Text, p.warn);
-          ImGui::TextWrapped("%s: %s", lodTest ? "LOD0" : "F11", reason.c_str());
+          ImGui::TextWrapped("F11: %s", reason.c_str());
           ImGui::PopStyleColor();
         }
       }
@@ -254,20 +225,12 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.f, 9.f});
     if (ImGui::BeginChild("##perf_ab_result", {0.f, 0.f},
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-      ImGui::TextColored(p.accent, "%s", lodTest ? L(u8"LOD0 对照结果（已恢复）", "LOD0 A/B results (restored)")
-                                                  : L(u8"F11 对照结果（已恢复）", "F11 A/B results (restored)"));
-      if (lodTest) {
-        ImGui::TextWrapped(L(u8"测试时 LOD0：%s  |  远处布料与面部：%s  |  两段 Mod 均%s",
-                             "Tested LOD0: %s  |  Distant cloth & face: %s  |  Mods %s in both samples"),
-                           lodName(ab.lodMode), clothName(ab.lodClothFace),
-                           ab.originalModsHidden ? L(u8"隐藏", "hidden") : L(u8"显示", "visible"));
-      } else {
-        ImGui::TextWrapped(L(u8"测试时两段 LOD0 均为%s", "LOD0 fixed at %s during both samples"), lodName(ab.lodMode));
-      }
+      ImGui::TextColored(p.accent, "%s", L(u8"F11 对照结果（已恢复）", "F11 A/B results (restored)"));
+      ImGui::TextWrapped(L(u8"A：LOD0 %s  |  B：原生 LOD", "A: LOD0 %s  |  B: native LOD"), lodName(ab.lodMode));
       if (ImGui::BeginTable("##ab_tbl", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableSetupColumn(L(u8"指标", "Metric"));
-        ImGui::TableSetupColumn(lodTest ? "A: LOD0" : L(u8"A: Mod 开启", "A: Mods ON"));
-        ImGui::TableSetupColumn(lodTest ? L(u8"B: 原生 LOD", "B: Native LOD") : L(u8"B: Mod 隐藏", "B: Mods OFF"));
+        ImGui::TableSetupColumn(L(u8"A: Mod 开启", "A: Mods ON"));
+        ImGui::TableSetupColumn(L(u8"B: Mod 隐藏", "B: Mods OFF"));
         ImGui::TableSetupColumn(L(u8"差值 (B - A)", "Delta (B - A)"));
         ImGui::TableHeadersRow();
 

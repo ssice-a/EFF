@@ -166,8 +166,6 @@ struct LeakCounters {
   float texCurrentMb = 0.f;
 };
 
-enum class AbKind : uint8_t { Mods, ForceLod };
-
 inline const char* LodModeName(int mode) noexcept {
   return mode == 2 ? "all" : mode == 1 ? "character" : "off";
 }
@@ -184,8 +182,7 @@ enum class AbPhase : uint8_t {
 
 struct AbTestState {
   AbPhase phase = AbPhase::Idle;
-  AbKind kind = AbKind::Mods;
-  int lodMode = 0;  // initial mode, preserved across the temporary LOD0-off sample
+  int lodMode = 0;  // applied with Mods visible; F11 restores native LOD for sample B
   bool lodClothFace = false;
   float progress01 = 0.f;
   bool originalModsHidden = false;
@@ -348,10 +345,9 @@ inline void ClassifyVerdict(PerfSnapshot& snap) {
       (snap.timestampMs >= snap.demandLoads.front().timestampMs) &&
       (snap.timestampMs - snap.demandLoads.front().timestampMs) <= 15000ULL;
 
-  // The Mod A/B changes F11, not LOD. The LOD A/B changes only the LOD override.
+  // F11 compares visible Mods and any active LOD override against native settings.
   // Keep raw pressure flags above available even when attribution is deferred.
   const auto& ab = snap.abTest;
-  const bool lodTest = ab.kind == AbKind::ForceLod;
   const bool sampling = ab.phase == AbPhase::SamplingOn || ab.phase == AbPhase::WaitingHide ||
                         ab.phase == AbPhase::SamplingOff || ab.phase == AbPhase::WaitingRestore;
   auto mixed = [&](const char* titleZh, const char* titleEn, const char* detailZh, const char* detailEn) {
@@ -364,8 +360,7 @@ inline void ClassifyVerdict(PerfSnapshot& snap) {
     snap.verdictDetailEn = detailEn;
   };
   if (sampling) {
-    mixed(lodTest ? u8"正在对比 LOD0 开关" : u8"正在对比 Mod 显隐",
-          lodTest ? "LOD0 A/B in progress" : "Mod A/B in progress",
+    mixed(u8"正在对比 Mod 显隐", "Mod A/B in progress",
           u8"请保持镜头和设置不变。两段采样和恢复完成后再判断。",
           "Keep the camera and settings fixed. Waiting for both samples and restoration.");
     return;
@@ -383,39 +378,21 @@ inline void ClassifyVerdict(PerfSnapshot& snap) {
     const float frameSaved = ab.onAvgFrameMs - ab.offAvgFrameMs;
     const bool improved = gain >= 12.f || (ab.offAvgFrameMs > 0.f && frameSaved >= 3.f);
     char zh[512]{}, en[512]{};
-    if (lodTest) {
-      std::snprintf(zh, sizeof(zh),
-          u8"保持 Mod 显隐不变，关闭 LOD0 后 %.1f → %.1f FPS（%+.1f%%），帧时变化 %+.2f ms，EFF CPU 变化 %+.2f ms。差值包含渲染及远距更新，不是单个 Mod 的耗时。",
-          ab.onFps, ab.offFps, gain, -frameSaved, -effDelta);
-      std::snprintf(en, sizeof(en),
-          "Mods unchanged. LOD0 on/off: %.1f -> %.1f FPS (%+.1f%%), frame time %+.2f ms, EFF CPU %+.2f ms. Includes rendering and distant updates, not an individual Mod.",
-          ab.onFps, ab.offFps, gain, -frameSaved, -effDelta);
-      mixed(improved ? u8"LOD0 A/B：关闭后性能改善" : u8"LOD0 A/B：关闭后未见明显改善",
-            improved ? "LOD0 A/B: faster with LOD0 off" : "LOD0 A/B: no clear gain with LOD0 off", zh, en);
-      return;
-    }
-    if (ab.lodMode != snap.lodMode || (ab.lodMode != 0 && ab.lodClothFace != snap.lodClothFace)) {
+    if (!snap.modsHidden && (ab.lodMode != snap.lodMode ||
+        (ab.lodMode != 0 && ab.lodClothFace != snap.lodClothFace))) {
       mixed(u8"上次 Mod 对照的 LOD0 设置已变化", "LOD0 settings changed since the Mod A/B",
             u8"当前设置与上次采样不一致，请重新测试。",
             "Current settings differ from the recorded sample. Run a new comparison.");
       return;
     }
-    if (ab.lodMode != 0 && !improved) {
-      mixed(u8"Mod A/B：两段都启用了 LOD0", "Mod A/B: LOD0 active in both samples",
-            u8"隐藏 Mod 后未见明显改善。F11 保留 LOD0，不能据此判定是游戏本体瓶颈。请另测 LOD0 开关。",
-            "Hiding Mods did not clearly improve performance. F11 keeps LOD0 active. Test LOD0 separately before attributing this to the base game.");
-      return;
-    }
-    if (ab.lodMode != 0 && improved) {
-      snap.culpritModId.clear();
-      snap.culpritModLabel.clear();
-      snap.verdict = effDelta >= 2.f ? VerdictKind::ModCpuHeavy : VerdictKind::Mixed;
-      snap.verdictHeadlineZh = u8"Mod A/B：固定 LOD0 后，隐藏 Mod 有改善";
-      snap.verdictHeadlineEn = "Mod A/B: faster with Mods hidden at fixed LOD0";
-      std::snprintf(zh, sizeof(zh), u8"隐藏后帧率 %+.1f%%，EFF CPU 变化 %+.2f ms。此对照只测 Mod 显隐差异，未隔离 LOD0 本身的负载。", gain, -effDelta);
-      std::snprintf(en, sizeof(en), "Hiding Mods: FPS %+.1f%%, EFF CPU %+.2f ms. This comparison does not isolate LOD0 itself.", gain, -effDelta);
-      snap.verdictDetailZh = zh;
-      snap.verdictDetailEn = en;
+    if (ab.lodMode != 0) {
+      std::snprintf(zh, sizeof(zh),
+          u8"隐藏 Mod 并恢复游戏原生 LOD 后，帧率 %+.1f%%，EFF CPU 耗时 %+.2f ms。差值包含两项变化，不能单独归因于某个 Mod 或 LOD0。",
+          gain, -effDelta);
+      std::snprintf(en, sizeof(en),
+          "Mods hidden and native LOD restored: FPS %+.1f%%, EFF CPU %+.2f ms. This measures both changes, not one Mod or LOD0 alone.",
+          gain, -effDelta);
+      mixed(u8"F11 对照：Mod 与 LOD0 的合计影响", "F11: combined effect of Mods and LOD0", zh, en);
       return;
     }
     if (improved) {
@@ -476,15 +453,15 @@ inline void ClassifyVerdict(PerfSnapshot& snap) {
     snap.culpritModLabel.clear();
     if (snap.vramNearBudget || snap.texStreamOverBudget) {
       mixed(u8"LOD0 已开启，显存或贴图池承压", "Memory pressure with LOD0 active",
-            u8"显存和贴图池包含原生场景。先做 LOD0 对照，再检查 Mod 贴图占用。",
-            "VRAM and texture pool totals include the game scene. Compare LOD0 on/off before attributing this to Mod textures.");
+            u8"显存和贴图池包含原生场景。无法仅凭总量判断 Mod 的贴图占用。",
+            "VRAM and texture pool totals include the game scene. Totals alone do not identify Mod texture usage.");
       return;
     }
     if (cpuHigh) {
       char zh[384]{}, en[384]{};
-      std::snprintf(zh, sizeof(zh), u8"热点：%s（%.2f ms）。请在同一场景对比 LOD0 开关，区分远距更新与 Mod 开销。",
+      std::snprintf(zh, sizeof(zh), u8"热点：%s（%.2f ms）。此项包含场景更新，不能直接归因于某个 Mod。",
                     BucketName(topBucket, false), topBucketMs);
-      std::snprintf(en, sizeof(en), "Hotspot: %s (%.2f ms). Compare LOD0 on/off in the same scene to isolate distant updates.",
+      std::snprintf(en, sizeof(en), "Hotspot: %s (%.2f ms). This includes scene updates and cannot isolate any single Mod.",
                     BucketName(topBucket, true), topBucketMs);
       mixed(u8"LOD0 已开启，EFF CPU 耗时偏高", "High EFF CPU with LOD0 active", zh, en);
       return;
@@ -584,8 +561,8 @@ inline void ClassifyVerdict(PerfSnapshot& snap) {
 
   if (slow && snap.lodMode != 0) {
     mixed(u8"帧时偏高，LOD0 已开启", "High frame time with LOD0 active",
-          u8"EFF CPU 计时不含后续渲染和远距模拟。保持 Mod 不变，先对比 LOD0 开关。",
-          "EFF CPU timing excludes downstream rendering and simulation. Compare LOD0 on/off with Mods unchanged.");
+          u8"EFF CPU 计时不含后续渲染和远距模拟。",
+          "EFF CPU timing excludes downstream rendering and simulation.");
     return;
   }
   if (slow && snap.effAvgMs < 1.2f) {
@@ -651,9 +628,8 @@ inline std::string FormatReportText(const PerfSnapshot& s, const std::string& ef
   o << "LOD0: " << LodModeName(s.lodMode) << " | Ready: " << (s.lodReady ? "yes" : "no")
     << " | Distant cloth/face: " << (s.lodClothFace ? "on" : "off") << "\n";
   const auto& ab = s.abTest;
-  const bool lodTest = ab.kind == AbKind::ForceLod;
-  o << "A/B: " << (lodTest ? "LOD0" : "Mods") << " | Phase: " << int(ab.phase)
-    << " | Initial LOD0: " << LodModeName(ab.lodMode) << " | Cloth/face: " << (ab.lodClothFace ? "on" : "off")
+  o << "A/B: Mods | Phase: " << int(ab.phase)
+    << " | A LOD0: " << LodModeName(ab.lodMode) << " | Cloth/face: " << (ab.lodClothFace ? "on" : "off")
     << " | Initial Mods hidden: " << (ab.originalModsHidden ? "yes" : "no") << "\n";
   if (ab.phase == AbPhase::Cancelled) o << "A/B cancelled: " << ab.cancelReasonZh << " (" << ab.cancelReasonEn << ")\n";
   o << "Verdict: " << s.verdictHeadlineZh << " (" << s.verdictHeadlineEn << ")\n";
@@ -695,11 +671,11 @@ inline std::string FormatReportText(const PerfSnapshot& s, const std::string& ef
   if (s.abTest.phase == AbPhase::Done) {
     o << "\n--- 3-Second A/B Attribution Test ---\n";
     std::snprintf(buf, sizeof(buf),
-        "  %s ON : %.1f FPS (1%% Low %.1f) | Frame %.2f ms | EFF %.3f ms | VRAM %.0f MB\n"
-        "  %s OFF: %.1f FPS (1%% Low %.1f) | Frame %.2f ms | EFF %.3f ms | VRAM %.0f MB\n"
+        "  Mods ON : %.1f FPS (1%% Low %.1f) | Frame %.2f ms | EFF %.3f ms | VRAM %.0f MB\n"
+        "  Mods OFF (native LOD): %.1f FPS (1%% Low %.1f) | Frame %.2f ms | EFF %.3f ms | VRAM %.0f MB\n"
         "  Delta   : FPS %+.1f%% | EFF Saved %.3f ms | VRAM Saved %.0f MB\n",
-        lodTest ? "LOD0" : "Mods", s.abTest.onFps, s.abTest.onP1LowFps, s.abTest.onAvgFrameMs, s.abTest.onEffMs, s.abTest.onVramMb,
-        lodTest ? "LOD0" : "Mods", s.abTest.offFps, s.abTest.offP1LowFps, s.abTest.offAvgFrameMs, s.abTest.offEffMs, s.abTest.offVramMb,
+        s.abTest.onFps, s.abTest.onP1LowFps, s.abTest.onAvgFrameMs, s.abTest.onEffMs, s.abTest.onVramMb,
+        s.abTest.offFps, s.abTest.offP1LowFps, s.abTest.offAvgFrameMs, s.abTest.offEffMs, s.abTest.offVramMb,
         s.abTest.fpsGainPct, s.abTest.effSavedMs, s.abTest.vramSavedMb);
     o << buf;
   }
@@ -770,10 +746,10 @@ inline std::string FormatReportJson(const PerfSnapshot& s, const std::string& ef
     << ", \"lodReady\": " << (s.lodReady ? "true" : "false") << ",\n";
   const auto& ab = s.abTest;
   o << "  \"abTest\": {\n"
-    << "    \"kind\": \"" << (ab.kind == AbKind::ForceLod ? "forceLod" : "mods") << "\", \"phase\": " << int(ab.phase)
+    << "    \"kind\": \"mods\", \"phase\": " << int(ab.phase)
     << ", \"progress01\": " << jf(ab.progress01) << ",\n"
     << "    \"lodMode\": " << ab.lodMode << ", \"lodClothFace\": " << (ab.lodClothFace ? "true" : "false")
-    << ", \"originalModsHidden\": " << (ab.originalModsHidden ? "true" : "false") << ",\n"
+    << ", \"offLodMode\": 0, \"originalModsHidden\": " << (ab.originalModsHidden ? "true" : "false") << ",\n"
     << "    \"cancelReasonZh\": \"" << JsonEscape(ab.cancelReasonZh) << "\", \"cancelReasonEn\": \"" << JsonEscape(ab.cancelReasonEn) << "\",\n"
     << "    \"onFrames\": " << ab.onFrames << ", \"offFrames\": " << ab.offFrames
     << ", \"onFps\": " << jf(ab.onFps) << ", \"offFps\": " << jf(ab.offFps) << ",\n"

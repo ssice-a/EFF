@@ -2788,8 +2788,7 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
   bool publish=false;std::set<std::string> changed;
   for(const auto& command:panel.Drain()) {
     using EiemControlPanel::Action;
-    if(command.action==Action::PerfAbStart||command.action==Action::PerfStartLodTest||
-       command.action==Action::PerfAbCancel||
+    if(command.action==Action::PerfAbStart||command.action==Action::PerfAbCancel||
        command.action==Action::PerfCaptureBaseline||command.action==Action::PerfClearBaseline||
        command.action==Action::PerfClearHitches||command.action==Action::PerfExportReport||
        command.action==Action::PerfResetCounters||command.action==Action::TriggerReload||
