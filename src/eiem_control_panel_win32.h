@@ -121,6 +121,9 @@ class Window {
   double savedAudioMaxDist=20.0;
   bool savedStandInCloth=true;
   bool hasSavedAudioMixMode=false,hasSavedAudioMaxDist=false,hasSavedStandInCloth=false;
+  int savedForceLodMode=0;
+  bool savedForceLodClothFace=true;
+  bool hasSavedForceLodMode=false,hasSavedForceLodClothFace=false;
   std::string savedCharacter,selectedTab="appearance";
   std::string parameterPackage;
   std::string selectedActionPackage,selectedActionItem;
@@ -219,6 +222,20 @@ class Window {
       if(sscanf(line,"MiniHudCorner=%d",&parsedCorner)==1&&parsedCorner>=0&&parsedCorner<=3){
         panel.miniHudCorner=parsedCorner;
       }
+      int parsedLodMode=0;
+      if(sscanf(line,"ForceLodMode=%d",&parsedLodMode)==1&&parsedLodMode>=0&&parsedLodMode<=2){
+        panel.savedForceLodMode=parsedLodMode;panel.hasSavedForceLodMode=true;
+      }
+      int parsedLodCloth=1;
+      if(sscanf(line,"ForceLodClothFace=%d",&parsedLodCloth)==1&&(parsedLodCloth==0||parsedLodCloth==1)){
+        panel.savedForceLodClothFace=(parsedLodCloth!=0);panel.hasSavedForceLodClothFace=true;
+      }
+    };
+    handler.ApplyAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings){
+      auto& panel=*static_cast<Window*>(settings->UserData);
+      panel.store.forceLod.WriteOverrides(
+          {EiemForceLod::ClampMode(panel.savedForceLodMode),panel.savedForceLodClothFace},
+          panel.hasSavedForceLodMode,panel.hasSavedForceLodClothFace);
     };
     handler.WriteAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings,ImGuiTextBuffer* output){
       const auto& panel=*static_cast<Window*>(settings->UserData);
@@ -233,6 +250,8 @@ class Window {
       if(panel.hasSavedAudioMixMode)output->appendf("StageAudioMixMode=%d\n",panel.savedAudioMixMode);
       if(panel.hasSavedAudioMaxDist)output->appendf("StageAudioMaxDist=%.2f\n",panel.savedAudioMaxDist);
       if(panel.hasSavedStandInCloth)output->appendf("StageStandInCloth=%d\n",int(panel.savedStandInCloth));
+      if(panel.hasSavedForceLodMode)output->appendf("ForceLodMode=%d\n",panel.savedForceLodMode);
+      if(panel.hasSavedForceLodClothFace)output->appendf("ForceLodClothFace=%d\n",int(panel.savedForceLodClothFace));
       output->append("\n");
     };
     ImGui::AddSettingsHandler(&handler);
@@ -3297,6 +3316,72 @@ class Window {
     ImGui::PushStyleColor(ImGuiCol_Border,palette.borderSubtle);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,9.f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{14.f,12.f});
+    if(ImGui::BeginChild("##settings_force_lod_card",{0.f,0.f},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY)){
+      ImGui::TextColored(palette.accent,"%s",Localized(u8"远距高模 LOD0 锁定","Engine Force LOD0 Lock"));
+      const auto curLod=store.forceLod.Read();
+      auto nextLod=curLod;
+      const char* offLbl=Localized(u8"关闭（原生）##lod_off","Off (Native)##lod_off");
+      const char* charLbl=Localized(u8"仅角色 / NPC（推荐）##lod_char","Characters & NPCs##lod_char");
+      const char* allLbl=Localized(u8"全场景（高负载）##lod_all","All Scene (Heavy)##lod_all");
+      if(DrawNavPill(offLbl,curLod.mode==EiemForceLod::Mode::Off,palette))
+        nextLod.mode=EiemForceLod::Mode::Off;
+      Item(Action::BrowseCharacter,"settings","force-lod-off");
+      FlowSameLine(CalcButtonWidth(Localized(u8"仅角色 / NPC（推荐）","Characters & NPCs")));
+      if(DrawNavPill(charLbl,curLod.mode==EiemForceLod::Mode::Character,palette))
+        nextLod.mode=EiemForceLod::Mode::Character;
+      Item(Action::BrowseCharacter,"settings","force-lod-char");
+      FlowSameLine(CalcButtonWidth(Localized(u8"全场景（高负载）","All Scene (Heavy)")));
+      if(DrawNavPill(allLbl,curLod.mode==EiemForceLod::Mode::All,palette))
+        nextLod.mode=EiemForceLod::Mode::All;
+      Item(Action::BrowseCharacter,"settings","force-lod-all");
+
+      ImGui::Spacing();
+      bool nextClothFace=curLod.keepFarClothFace;
+      if(CheckboxWrapped("force_lod_cloth_chk",Localized(
+          u8"开启 LOD0 时保持远处角色布料物理与面部表情更新",
+          "Keep distant character cloth physics & facial updates active while LOD0 lock is enabled"),
+          &nextClothFace)){
+        nextLod.keepFarClothFace=nextClothFace;
+      }
+      Item(Action::BrowseCharacter,"settings","force-lod-cloth");
+
+      const bool modeChanged=nextLod.mode!=curLod.mode;
+      const bool clothFaceChanged=nextLod.keepFarClothFace!=curLod.keepFarClothFace;
+      if(modeChanged||clothFaceChanged){
+        store.forceLod.WriteOverrides(nextLod,modeChanged,clothFaceChanged);
+        if(modeChanged){
+          savedForceLodMode=int(nextLod.mode);hasSavedForceLodMode=true;
+        }
+        if(clothFaceChanged){
+          savedForceLodClothFace=nextLod.keepFarClothFace;hasSavedForceLodClothFace=true;
+        }
+        saveLayoutAt=GetTickCount64()+300;
+      }
+
+      const auto status=store.forceLod.View();
+      if(status&&status->skippedExternal){
+        TextDisabledWrapped(Localized(
+            u8"检测到独立 EFMI-ForceLOD0.dll，已跳过内置 LOD0 钩子以避免冲突。",
+            "Standalone EFMI-ForceLOD0.dll detected; built-in LOD0 hooks skipped to avoid conflicts."));
+      }else if(status&&!status->ready){
+        TextDisabledWrapped(Localized(
+            u8"当前游戏版本未匹配到 LOD0 引擎接口，已保持原生 LOD。",
+            "LOD0 engine entry points unavailable on this game build; native LOD preserved."));
+      }else{
+        TextDisabledWrapped(Localized(
+            u8"角色模式优先保留远处角色和 NPC 的细节；全场景还会提高环境细节，可能增加 GPU 负载。仅启用当前版本支持的功能。",
+            "Character favors distant actor detail. All also increases world detail and GPU load. Only supported features are applied."));
+      }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,palette.cardBg);
+    ImGui::PushStyleColor(ImGuiCol_Border,palette.borderSubtle);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,9.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{14.f,12.f});
     if(ImGui::BeginChild("##settings_font_card",{0.f,0.f},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY)){
       ImGui::TextColored(palette.accent,"%s",Localized(u8"界面字体大小","Interface Font Size"));
       struct FontPreset { const char* zh; const char* en; float px; };
@@ -4207,6 +4292,7 @@ public:
   bool TestHasItem(Action action,const std::string& package,const std::string& name={})const{
     return testItems.count({action,package,name})!=0;
   }
+  void TestRegisterInsSettings(){RegisterInsSettings();}
   void TestDrawGpuProbe(){
     ImGui::SetNextWindowPos({0.f,0.f});
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);

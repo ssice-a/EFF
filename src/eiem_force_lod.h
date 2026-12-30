@@ -1,0 +1,140 @@
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+// Engine-level 3-mode Force LOD0 state & Ins panel channel.
+// Pure C++ (zero Unity/IL2CPP dependencies) so UI, config, and unit tests share it cleanly.
+namespace EiemForceLod {
+
+enum class Mode : int {
+  Off = 0,       // Native game LOD distance switching (default; no forced writes)
+  Character = 1, // Characters, squad, NPCs, enemies & weapons locked to LOD0; world stays native
+  All = 2,       // Characters + entire world (terrain, foliage, buildings) locked to LOD0
+};
+
+inline Mode ClampMode(int raw) noexcept {
+  if (raw <= 0) return Mode::Off;
+  if (raw >= 2) return Mode::All;
+  return Mode::Character;
+}
+
+inline const char* ModeName(Mode mode) noexcept {
+  switch (mode) {
+    case Mode::Character: return "character";
+    case Mode::All: return "all";
+    default: return "off";
+  }
+}
+
+inline bool ParseMode(std::string_view text, Mode& out) noexcept {
+  std::string low;
+  low.reserve(text.size());
+  for (unsigned char c : text) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    low.push_back(static_cast<char>(std::tolower(c)));
+  }
+  if (low == "0" || low == "off" || low == "false" || low == "none") {
+    out = Mode::Off;
+    return true;
+  }
+  if (low == "1" || low == "character" || low == "characters" || low == "char" || low == "npc") {
+    out = Mode::Character;
+    return true;
+  }
+  if (low == "2" || low == "all" || low == "global" || low == "world" || low == "ultra") {
+    out = Mode::All;
+    return true;
+  }
+  return false;
+}
+
+struct Options {
+  Mode mode = Mode::Off;
+  bool keepFarClothFace = true;
+
+  bool operator==(const Options& o) const noexcept {
+    return mode == o.mode && keepFarClothFace == o.keepFarClothFace;
+  }
+  bool operator!=(const Options& o) const noexcept { return !(*this == o); }
+};
+
+struct Status {
+  bool ready = false;
+  bool skippedExternal = false;
+  int hooksArmed = 0;
+  Mode appliedMode = Mode::Off;
+  bool appliedKeepFarClothFace = true;
+  size_t trackedModels = 0;
+  size_t trackedParts = 0;
+  size_t trackedNpcs = 0;
+};
+
+class Channel {
+  mutable std::mutex lock;
+  Options desired;
+  bool modeOverride = false;
+  bool clothFaceOverride = false;
+  std::shared_ptr<const Status> published;
+
+ public:
+  std::atomic<uint64_t> revision{1};
+
+  Options Read() const {
+    std::lock_guard<std::mutex> guard(lock);
+    return desired;
+  }
+
+  void Write(Options next, bool fromUi = true) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (fromUi) modeOverride = clothFaceOverride = true;
+    desired = next;
+    revision.fetch_add(1, std::memory_order_release);
+  }
+
+  // A panel edit or a partial eff_gui.ini must not pin the other setting.
+  // Merge under the same lock as config reloads rather than writing a stale snapshot.
+  void WriteOverrides(Options next, bool setMode, bool setClothFace) {
+    if (!setMode && !setClothFace) return;
+    std::lock_guard<std::mutex> guard(lock);
+    if (setMode) {
+      desired.mode = next.mode;
+      modeOverride = true;
+    }
+    if (setClothFace) {
+      desired.keepFarClothFace = next.keepFarClothFace;
+      clothFaceOverride = true;
+    }
+    revision.fetch_add(1, std::memory_order_release);
+  }
+
+  void SeedFromConfig(Options defaults) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (modeOverride) defaults.mode = desired.mode;
+    if (clothFaceOverride) defaults.keepFarClothFace = desired.keepFarClothFace;
+    if (desired != defaults) {
+      desired = defaults;
+      revision.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  bool HasUiOverride() const {
+    std::lock_guard<std::mutex> guard(lock);
+    return modeOverride || clothFaceOverride;
+  }
+
+  void Publish(std::shared_ptr<const Status> next) {
+    std::atomic_store(&published, std::move(next));
+  }
+
+  std::shared_ptr<const Status> View() const {
+    return std::atomic_load(&published);
+  }
+};
+
+}  // namespace EiemForceLod

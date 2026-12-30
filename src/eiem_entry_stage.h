@@ -1199,6 +1199,21 @@ struct ClipTrackFlagsEntry {
 };
 std::map<std::tuple<const void*, std::string, size_t>, ClipTrackFlagsEntry> clipTrackFlagsCache;
 std::map<EiemAnim::StageSlotKey, SlotInstance> slots;
+
+// A global LOD override must not release a primary or mirrored Stage actor.
+// Called only during main-thread restoration, never from the per-object hot path.
+bool OwnsNpcLod(void* target) noexcept {
+  if (!target) return false;
+  for (const auto& pair : slots) {
+    bool owned = false;
+    ForEachSlotInstanceConst(pair.second, [&](const SlotInstance& slot) {
+      owned = owned || slot.npcLodAvatar.Get() == target || slot.npcLodCrowd.Get() == target;
+    });
+    if (owned) return true;
+  }
+  return false;
+}
+
 std::map<EiemAnim::AnimSessionId, StageAnchorState> stageAnchors;          // session -> base anchor
 std::map<EiemAnim::AnimSessionId, StageAnchorState> stageEffectiveAnchors; // session -> post-transform live anchor
 std::map<EiemAnim::AnimSessionId, FollowingStageAnchor> followingStageAnchors; // session -> live follow anchor target

@@ -1,0 +1,595 @@
+"""Exercise the real EFF Force LOD0 runtime service with in-memory IL2CPP doubles (MSVC)."""
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def program():
+    return r'''
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+void Log(const char*, ...) {}
+
+#include <initializer_list>
+
+struct MInfo {
+  void* mp;
+  const char* name;
+  std::vector<const char*> arguments;
+  const char* result;
+  bool isStatic;
+};
+
+struct FakeField {
+  const char* name;
+  int32_t value;
+  const char* type = "HG.Rendering.Runtime.ArtTags";
+  int flags = 0x50;
+};
+
+struct FakeClass {
+  std::string ns, name;
+  std::vector<MInfo*> methods;
+  std::vector<FakeField> fields;
+  int32_t width = 4;
+};
+
+static std::deque<FakeClass> g_classes;
+static std::deque<MInfo> g_methods;
+static int g_fieldReads = 0;
+
+namespace FakeApi {
+void* il2cpp_class_get_methods(void* k, void** iter) {
+  auto* c = static_cast<FakeClass*>(k);
+  size_t idx = reinterpret_cast<uintptr_t>(*iter);
+  if (idx >= c->methods.size()) return nullptr;
+  *iter = reinterpret_cast<void*>(idx + 1);
+  return c->methods[idx];
+}
+const char* il2cpp_method_get_name(void* m) { return static_cast<MInfo*>(m)->name; }
+uint32_t il2cpp_method_get_param_count(void* m) { return uint32_t(static_cast<MInfo*>(m)->arguments.size()); }
+uint32_t il2cpp_method_get_flags(void* m, uint32_t*) { return static_cast<MInfo*>(m)->isStatic ? 0x10u : 0u; }
+void* il2cpp_method_get_param(void* m, uint32_t i) {
+  return const_cast<char*>(static_cast<MInfo*>(m)->arguments.at(i));
+}
+void* il2cpp_method_get_return_type(void* m) { return const_cast<char*>(static_cast<MInfo*>(m)->result); }
+const char* il2cpp_type_get_name(void* t) { return static_cast<const char*>(t); }
+void il2cpp_free(void*) {}  // Fake type names are literals.
+void* il2cpp_class_get_fields(void* k, void** iter) {
+  auto* c = static_cast<FakeClass*>(k);
+  size_t idx = reinterpret_cast<uintptr_t>(*iter);
+  if (idx >= c->fields.size()) return nullptr;
+  *iter = reinterpret_cast<void*>(idx + 1);
+  return &c->fields[idx];
+}
+const char* il2cpp_field_get_name(void* f) { return static_cast<FakeField*>(f)->name; }
+int il2cpp_field_get_flags(void* f) { return static_cast<FakeField*>(f)->flags; }
+void* il2cpp_field_get_type(void* f) { return const_cast<char*>(static_cast<FakeField*>(f)->type); }
+int32_t il2cpp_class_value_size(void* k, uint32_t* alignment) {
+  *alignment = 4;
+  return static_cast<FakeClass*>(k)->width;
+}
+void il2cpp_field_static_get_value(void* f, void* out) {
+  ++g_fieldReads;
+  *static_cast<int32_t*>(out) = static_cast<FakeField*>(f)->value;
+}
+}  // namespace FakeApi
+
+static auto il2cpp_class_get_methods = &FakeApi::il2cpp_class_get_methods;
+static auto il2cpp_method_get_name = &FakeApi::il2cpp_method_get_name;
+static auto il2cpp_method_get_param_count = &FakeApi::il2cpp_method_get_param_count;
+static auto il2cpp_method_get_flags = &FakeApi::il2cpp_method_get_flags;
+static auto il2cpp_method_get_param = &FakeApi::il2cpp_method_get_param;
+static auto il2cpp_method_get_return_type = &FakeApi::il2cpp_method_get_return_type;
+static auto il2cpp_type_get_name = &FakeApi::il2cpp_type_get_name;
+static auto il2cpp_free = &FakeApi::il2cpp_free;
+static auto il2cpp_class_get_fields = &FakeApi::il2cpp_class_get_fields;
+static auto il2cpp_field_get_name = &FakeApi::il2cpp_field_get_name;
+static auto il2cpp_field_get_flags = &FakeApi::il2cpp_field_get_flags;
+static auto il2cpp_field_get_type = &FakeApi::il2cpp_field_get_type;
+static auto il2cpp_class_value_size = &FakeApi::il2cpp_class_value_size;
+static auto il2cpp_field_static_get_value = &FakeApi::il2cpp_field_static_get_value;
+
+namespace Entry {
+// Match Entry::Exact's contract, including rejection of duplicate signatures.
+void* Exact(void* klass, const char* name, std::initializer_list<const char*> args,
+            const char* result, bool isStatic) {
+  if (!klass) return nullptr;
+  void* match = nullptr;
+  void* it = nullptr;
+  while (void* m = il2cpp_class_get_methods(klass, &it)) {
+    uint32_t impl = 0;
+    if (!static_cast<MInfo*>(m)->mp || std::strcmp(il2cpp_method_get_name(m), name) ||
+        il2cpp_method_get_param_count(m) != args.size() ||
+        bool(il2cpp_method_get_flags(m, &impl) & 0x10) != isStatic) continue;
+    auto same = [](void* type, const char* expected) {
+      const char* actual = il2cpp_type_get_name(type);
+      return actual && !std::strcmp(actual, expected);
+    };
+    if (!same(il2cpp_method_get_return_type(m), result)) continue;
+    uint32_t i = 0;
+    bool ok = true;
+    for (const char* arg : args) ok &= same(il2cpp_method_get_param(m, i++), arg);
+    if (!ok) continue;
+    if (match) return nullptr;
+    match = m;
+  }
+  return match;
+}
+}  // namespace Entry
+void* FindClass(const char* ns, const char* name, void**, size_t) {
+  for (auto& c : g_classes) {
+    if (c.ns == ns && c.name == name) return &c;
+  }
+  return nullptr;
+}
+
+struct FakeManaged {
+  uintptr_t klassPtr;
+  int lastLod = -999;
+  int lodCalls = 0;
+  bool live = true;
+  bool isCulled = false;
+  bool isLoaded = true;
+};
+
+static uintptr_t g_fakeKlassSentinel = 0x12345678u;
+static std::map<void*, int> g_gen;
+
+// Hook table: maps original function pointer -> detour function pointer
+static std::map<void*, void*> g_detours;
+
+namespace Entry {
+std::atomic_bool active{true};
+void* Address(void* m) { return m ? static_cast<MInfo*>(m)->mp : nullptr; }
+bool CopyRaw(const void* in, void* out, size_t bytes) {
+  if (!in || !out) return false;
+  std::memcpy(out, in, bytes);
+  return true;
+}
+bool InstallAddress(void* addr, const char*, void* detour, void** orig) {
+  if (!addr) return false;
+  *orig = addr;
+  g_detours[addr] = detour;
+  return true;
+}
+
+namespace RuntimeStage {
+void* owner = nullptr;
+bool OwnsNpcLod(void* p) noexcept { return owner == p; }
+}
+namespace UnityApi {
+struct Ref {
+  std::shared_ptr<int> handle;
+  void* ptr = nullptr;
+  int gen = 0;
+  static inline bool weakHandle = true;
+  static inline bool fail = false;
+  void* Get() const { return (ptr && g_gen[ptr] == gen) ? ptr : nullptr; }
+  static Ref Make(void* p, bool) {
+    if (fail) throw std::runtime_error("weak handle unavailable");
+    Ref r;
+    if (!p) return r;
+    r.handle = std::make_shared<int>(1);
+    r.ptr = p;
+    r.gen = g_gen[p];
+    return r;
+  }
+};
+inline bool mainThread = true;
+inline bool OnMainThreadFast() noexcept { return mainThread; }
+inline bool Alive(void* p) { return p && static_cast<FakeManaged*>(p)->live; }
+}  // namespace UnityApi
+}  // namespace Entry
+
+// Fake game functions
+static FakeManaged g_pipeline{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+static int g_enableAllCalls = 0;
+static int g_disableAllCalls = 0;
+static int g_registerBiasCalls = 0;
+static std::map<int32_t, float> g_artTagBiases;
+static float g_qualityLodBias = 1.25f;
+static int32_t g_qualityMaxLod = 1;
+
+static void* g_current = &g_pipeline;
+static void* GameGetCurrentPipeline(const void*) { return g_current; }
+static void GameEnableForceLOD0(void*, const void*) { ++g_enableAllCalls; }
+static void GameDisableForceLOD0(void*, const void*) { ++g_disableAllCalls; }
+static void GameRegisterArtTagLODBias(void*, const void*) {
+  ++g_registerBiasCalls;
+  g_artTagBiases.clear();
+}
+static uint8_t GameCheckGloablSetting(void*, const void*) { return 1; }
+static void GameSetArtTagLODBias(int32_t tag, float bias, const void*) { g_artTagBiases[tag] = bias; }
+static float GameQualityGetLodBias(const void*) { return g_qualityLodBias; }
+static void GameQualitySetLodBias(float v, const void*) { g_qualityLodBias = v; }
+static int32_t GameQualityGetMaxLod(const void*) { return g_qualityMaxLod; }
+static void GameQualitySetMaxLod(int32_t v, const void*) { g_qualityMaxLod = v; }
+static void GameLodGroupForceLOD(void* self, int32_t lod, const void*) {
+  auto* m = static_cast<FakeManaged*>(self);
+  m->lastLod = lod;
+  ++m->lodCalls;
+}
+static void GameModelOnLoaded(void*, const void*) {}
+static void GameModelForceSetLod(void* self, int32_t lod, const void*) {
+  auto* m = static_cast<FakeManaged*>(self);
+  m->lastLod = lod;
+  ++m->lodCalls;
+}
+static void GamePartRecoverVis(void*, const void*) {}
+static void GamePartForceSetLod(void* self, int32_t lod, const void*) {
+  auto* m = static_cast<FakeManaged*>(self);
+  m->lastLod = lod;
+  ++m->lodCalls;
+}
+static void GameNpcSetUpLodCfg(void*, const void*) {}
+static void GameNpcSyncLodSetting(void*, void*, const void*) {}
+static void GameNpcForceSetLod(void* self, int32_t lod, const void*) {
+  auto* m = static_cast<FakeManaged*>(self);
+  m->lastLod = lod;
+  ++m->lodCalls;
+}
+static void GameCrowdCompForceSetLod(void* self, int32_t lod, const void*) {
+  auto* m = static_cast<FakeManaged*>(self);
+  m->lastLod = lod;
+  ++m->lodCalls;
+}
+static uint8_t GameNpcLodGetIsCulled(void* self, const void*) {
+  return static_cast<FakeManaged*>(self)->isCulled ? 1 : 0;
+}
+static uint8_t GameNpcLodGetIsLoaded(void* self, const void*) {
+  return static_cast<FakeManaged*>(self)->isLoaded ? 1 : 0;
+}
+static uint8_t GameCanUpdateCloth(void*, const void*) { return 0; }
+static uint8_t GameCanUpdateFace(void*, const void*) { return 0; }
+
+#include "eiem_entry_force_lod.h"
+
+static FakeClass& AddClass(const char* ns, const char* name) {
+  g_classes.push_back({ns, name, {}, {}});
+  return g_classes.back();
+}
+template <typename Fn>
+static void AddMethod(FakeClass& cls, const char* name, std::initializer_list<const char*> args,
+                      const char* result, bool isStatic, Fn fn) {
+  g_methods.push_back({reinterpret_cast<void*>(fn), name, std::vector<const char*>(args), result, isStatic});
+  cls.methods.push_back(&g_methods.back());
+}
+
+int main(int argc, char** argv) {
+  int failures = 0;
+  auto check = [&](bool ok, const char* label) {
+    if (!ok) ++failures;
+    std::cout << (ok ? "PASS " : "FAIL ") << label << "\n";
+  };
+
+  // Pure parsing checks
+  EiemForceLod::Mode parsed = EiemForceLod::Mode::Off;
+  check(EiemForceLod::ParseMode("off", parsed) && parsed == EiemForceLod::Mode::Off, "parse off");
+  check(EiemForceLod::ParseMode("character", parsed) && parsed == EiemForceLod::Mode::Character, "parse character");
+  check(EiemForceLod::ParseMode("ALL", parsed) && parsed == EiemForceLod::Mode::All, "parse all");
+  check(!EiemForceLod::ParseMode("invalid", parsed), "reject invalid mode");
+
+
+  // Wrong-width and non-literal fields must be rejected before any value read.
+  FakeClass badTags{};
+  badTags.fields = {{"value__", 0, "System.Int32", 0}, {"Character", 9}};
+  badTags.width = 8;
+  check(!Entry::EntryForceLod::ResolveCharacterArtTags(&badTags) && g_fieldReads == 0,
+        "unsupported enum width never touches static values");
+  badTags.fields = {{"Character", 9, "System.Int32", 0x10}, {"Weapon", 13, "System.Int64"}};
+  check(!Entry::EntryForceLod::ResolveCharacterArtTags(&badTags) && g_fieldReads == 0 &&
+        Entry::EntryForceLod::state.charArtTagCount == 0, "invalid fields have no numeric fallback");
+
+  // Synthetic metadata includes same-arity overloads with incompatible ABIs.
+  auto& lodGroupCls = AddClass("UnityEngine", "LODGroup");
+  AddMethod(lodGroupCls, "ForceLOD", {"System.Int32"}, "System.Void", false, &GameLodGroupForceLOD);
+
+  auto& qualityCls = AddClass("UnityEngine", "QualitySettings");
+  AddMethod(qualityCls, "get_lodBias", {}, "System.Single", true, &GameQualityGetLodBias);
+  AddMethod(qualityCls, "get_lodBias", {}, "System.Int32", true, &GameQualityGetMaxLod);
+  AddMethod(qualityCls, "set_lodBias", {"System.Single"}, "System.Void", true, &GameQualitySetLodBias);
+  AddMethod(qualityCls, "get_maximumLODLevel", {}, "System.Int32", true, &GameQualityGetMaxLod);
+  AddMethod(qualityCls, "set_maximumLODLevel", {"System.Int32"}, "System.Void", true, &GameQualitySetMaxLod);
+
+  auto& cullCls = AddClass("UnityEngine.HyperGryph", "HGCullingSystem");
+  AddMethod(cullCls, "SetArtTagLODBias", {"System.Int32", "System.Single"}, "System.Void", true,
+            &GameSetArtTagLODBias);
+
+  auto& pipeCls = AddClass("HG.Rendering.Runtime", "HGRenderPipeline");
+  AddMethod(pipeCls, "get_currentPipeline", {}, "HG.Rendering.Runtime.HGRenderPipeline", true,
+            &GameGetCurrentPipeline);
+  AddMethod(pipeCls, "EnableForceLOD0", {}, "System.Void", false, &GameEnableForceLOD0);
+  AddMethod(pipeCls, "DisableForceLOD0", {}, "System.Void", false, &GameDisableForceLOD0);
+  AddMethod(pipeCls, "RegisterArtTagLODBias", {}, "System.Void", false, &GameRegisterArtTagLODBias);
+  AddMethod(pipeCls, "CheckGloablSetting", {}, "System.Boolean", false, &GameCheckGloablSetting);
+
+  auto& artTagsCls = AddClass("HG.Rendering.Runtime", "ArtTags");
+  artTagsCls.fields = {{"value__", 0, "System.Int32", 0}, {"Character", 9}, {"NPC", 12},
+                       {"Weapon", 13}, {"Terrain", 2}, {"Actor", 9}, {"Enemy", 21, "System.Int64"}};
+
+  auto& modelCls = AddClass("Beyond.Gameplay.View", "BaseModelComponent");
+  AddMethod(modelCls, "OnModelLoaded", {}, "System.Void", false, &GameModelOnLoaded);
+  AddMethod(modelCls, "ForceSetLod", {"System.Int32"}, "System.Void", false, &GameModelForceSetLod);
+  AddMethod(modelCls, "ForceSetLod", {"UnityEngine.LODGroup"}, "System.Void", false, &GameNpcSyncLodSetting);
+
+  auto& partCls = AddClass("Beyond.Gameplay.View", "BaseModelViewPart");
+  AddMethod(partCls, "_RecoverRenderVisibility", {}, "System.Void", false, &GamePartRecoverVis);
+  AddMethod(partCls, "ForceSetLod", {"System.Int32"}, "System.Void", false, &GamePartForceSetLod);
+
+  auto& npcCls = AddClass("Beyond.NPC.Avatar", "NPCAvatar");
+  AddMethod(npcCls, "SetUpLodConfig", {}, "System.Void", false, &GameNpcSetUpLodCfg);
+  AddMethod(npcCls, "SyncLodSetting", {"UnityEngine.LODGroup"}, "System.Void", false, &GameNpcSyncLodSetting);
+  AddMethod(npcCls, "ForceSetLod", {"System.Int32"}, "System.Void", false, &GameNpcForceSetLod);
+
+  auto& crowdCompCls = AddClass("Beyond.NPC", "NPCCrowdEntityComponent");
+  AddMethod(crowdCompCls, "ForceSetLod", {"System.Int32"}, "System.Void", false, &GameCrowdCompForceSetLod);
+
+  auto& crowdLodCls = AddClass("Beyond.NPC.Lod", "NPCCrowdLOD");
+  AddMethod(crowdLodCls, "get_isCulled", {}, "System.Boolean", false, &GameNpcLodGetIsCulled);
+  AddMethod(crowdLodCls, "get_isLoadedModel", {}, "System.Boolean", false, &GameNpcLodGetIsLoaded);
+  AddMethod(crowdLodCls, "CanUpdateBeyondCloth", {}, "System.Boolean", false, &GameCanUpdateCloth);
+  AddMethod(crowdLodCls, "CanUpdateFace", {}, "System.Boolean", false, &GameCanUpdateFace);
+
+  Entry::EntryForceLod::InstallOptional(nullptr, 0);
+  check(Entry::EntryForceLod::state.hooksArmed.load() && Entry::EntryForceLod::state.hooksCount.load() == 12,
+        "all 12 optional hooks armed");
+  check(Entry::EntryForceLod::state.charArtTagCount == 3, "character ArtTags resolved dynamically");
+
+  // 1. Default Off: no forced writes
+  EiemForceLod::Channel ch;
+  Entry::EntryForceLod::Tick(ch, false);
+  FakeManaged modelA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  FakeManaged partA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  FakeManaged npcA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  FakeManaged lodGroupA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  FakeManaged crowdLodA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  Entry::EntryForceLod::HkModelOnLoaded(&modelA, nullptr);
+  Entry::EntryForceLod::HkPartRecoverVis(&partA, nullptr);
+  Entry::EntryForceLod::HkNpcSetUpLodCfg(&npcA, nullptr);
+  Entry::EntryForceLod::HkModelForceSetLod(&modelA, 2, nullptr);
+  check(modelA.lastLod == 2 && g_enableAllCalls == 0 && g_artTagBiases.empty() && g_registerBiasCalls == 0,
+        "no forced writes when Off");
+  check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 0 &&
+        Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 0,
+        "cloth/face untouched when Off");
+
+  // 2. Switch to Character mode -> immediate 1-frame refresh of tracked models/parts/NPCs + character ArtTags only
+  ch.Write({EiemForceLod::Mode::Character, true}, true);
+  Entry::EntryForceLod::Tick(ch, false);
+  check(modelA.lastLod == 0 && partA.lastLod == 0 && npcA.lastLod == 0, "live models/parts/NPCs locked to LOD0");
+  check(g_artTagBiases.size() == 3 && g_artTagBiases[9] == 100000.0f && g_artTagBiases.count(2) == 0,
+        "Character mode biases only character ArtTags (leaves Terrain native)");
+  check(g_enableAllCalls == 0 && g_qualityLodBias == 1.25f && g_qualityMaxLod == 1,
+        "Character mode preserves QualitySettings");
+
+  // Game attempts to downgrade model & crowd component to LOD2 -> clamped to 0
+  Entry::EntryForceLod::HkModelForceSetLod(&modelA, 2, nullptr);
+  FakeManaged crowdCompA{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  Entry::EntryForceLod::HkCrowdCompForceSetLod(&crowdCompA, 2, nullptr);
+  Entry::EntryForceLod::HkNpcSyncLodSetting(&npcA, &lodGroupA, nullptr);
+  check(modelA.lastLod == 0 && crowdCompA.lastLod == 0 && lodGroupA.lastLod == 0,
+        "downgrades and SyncLodSetting LODGroup clamped to LOD0");
+
+  // Distant cloth & face keepalive respects isCulled / isLoaded / option toggle
+  check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 1 &&
+        Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 1,
+        "distant cloth/face enabled when loaded & not culled");
+  crowdLodA.isCulled = true;
+  check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 0, "culled NPC stays culled");
+  crowdLodA.isCulled = false;
+  crowdLodA.isLoaded = false;
+  check(Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 0, "unloaded NPC stays skipped");
+  crowdLodA.isLoaded = true;
+  ch.Write({EiemForceLod::Mode::Character, false}, true);
+  Entry::EntryForceLod::Tick(ch, false);
+  check(Entry::EntryForceLod::HkCanUpdateCloth(&crowdLodA, nullptr) == 0 &&
+        Entry::EntryForceLod::HkCanUpdateFace(&crowdLodA, nullptr) == 0,
+        "keepFarClothFace=false disables cloth/face keepalive");
+
+  // Game re-registers ArtTag biases -> hook re-applies our bias automatically
+  Entry::EntryForceLod::HkRegisterArtTagLODBias(&g_pipeline, nullptr);
+  check(g_artTagBiases.size() == 3 && g_artTagBiases[12] == 100000.0f,
+        "RegisterArtTagLODBias re-applies Character bias");
+
+  // 3. Switch to All Scene mode -> calls EnableForceLOD0 + saves/overrides QualitySettings
+  ch.Write({EiemForceLod::Mode::All, true}, true);
+  Entry::EntryForceLod::Tick(ch, false);
+  check(g_enableAllCalls == 1 && g_qualityMaxLod == 0 && g_qualityLodBias == 10000.0f,
+        "All mode enables pipeline ForceLOD0 and QualitySettings");
+
+  // GC collects partA before switching Off -> must skip dead weak ref safely
+  ++g_gen[&partA];
+  const int partCallsBeforeOff = partA.lodCalls;
+
+  // 4. Switch back to Off -> restores QualitySettings + native ArtTags + restores latest requests
+  ch.Write({EiemForceLod::Mode::Off, true}, true);
+  Entry::EntryForceLod::Tick(ch, false);
+  check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && g_artTagBiases.empty(),
+        "Off restores saved QualitySettings and native ArtTag biases");
+  check(modelA.lastLod == 2 && npcA.lastLod == -1 && partA.lodCalls == partCallsBeforeOff,
+        "Off restores latest requests and skips GC-collected weak refs");
+
+  // 5. SeedFromConfig respects UI override
+  EiemForceLod::Channel cfgCh;
+  cfgCh.SeedFromConfig({EiemForceLod::Mode::Character, false});
+  check(cfgCh.Read().mode == EiemForceLod::Mode::Character && !cfgCh.Read().keepFarClothFace,
+        "SeedFromConfig applies eff.ini defaults before UI override");
+  cfgCh.Write({EiemForceLod::Mode::All, true}, true);
+  cfgCh.SeedFromConfig({EiemForceLod::Mode::Off, false});
+  check(cfgCh.Read().mode == EiemForceLod::Mode::All && cfgCh.Read().keepFarClothFace,
+        "SeedFromConfig never clobbers explicit Ins UI selection");
+
+  // Independent activation intervals, suspended host and Stage ownership.
+  using Mode = EiemForceLod::Mode;
+  namespace Lod = Entry::EntryForceLod;
+  auto setMode = [&](Mode m) {
+    ch.Write({m, true}, true);
+    Lod::Tick(ch, false);
+  };
+  check(crowdCompA.lastLod == 2 && lodGroupA.lastLod == -1,
+        "Off restores crowd request and releases direct LODGroup override");
+  g_qualityLodBias = 2.5f;
+  g_qualityMaxLod = 3;
+  setMode(Mode::All);
+  setMode(Mode::Off);
+  check(g_qualityLodBias == 2.5f && g_qualityMaxLod == 3,
+        "restore latest native settings after second activation");
+  if (argc > 1 && std::string(argv[1]) == "offshutdown") {
+    g_qualityLodBias = 3.5f;
+    g_qualityMaxLod = 4;
+    Lod::Tick(ch, true);
+    check(g_qualityLodBias == 3.5f && g_qualityMaxLod == 4 && !Lod::Tick(ch, true),
+          "shutdown while Off is idempotent and leaves newer native changes alone");
+    return failures ? 1 : 0;
+  }
+  g_qualityLodBias = 1.25f;
+  g_qualityMaxLod = 1;
+  Entry::UnityApi::mainThread = false;
+  ch.Write({Mode::All, true}, true);
+  Lod::HkNpcForceSetLod(&npcA, 3, nullptr);
+  check(!Lod::Tick(ch, false) && npcA.lastLod == 3 && g_qualityMaxLod == 1,
+        "worker thread never applies the override or consumes pending settings");
+  Entry::UnityApi::mainThread = true;
+  setMode(Mode::Off);
+  const auto getter = Lod::state.fnQualityGetLodBias;
+  Lod::state.fnQualityGetLodBias = nullptr;
+  setMode(Mode::All);
+  check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1,
+        "missing getter prevents partial writes even during All");
+  setMode(Mode::Off);
+  Lod::state.fnQualityGetLodBias = getter;
+  setMode(Mode::All);
+  Entry::active.store(false);
+  Lod::Tick(ch, false);
+  check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && modelA.lastLod == 2 &&
+        ch.View()->appliedMode == Mode::Off, "plugin disable releases without shutdown");
+  Lod::HkCrowdCompForceSetLod(&crowdCompA, 3, nullptr);
+  check(crowdCompA.lastLod == 3 && !Lod::Tick(ch, false), "disabled frame remains native");
+  Entry::active.store(true);
+  Lod::Tick(ch, false);
+  check(g_qualityMaxLod == 0 && modelA.lastLod == 0 && crowdCompA.lastLod == 0,
+        "re-enable without new channel revision reapplies requested mode");
+  setMode(Mode::Character);
+  check(g_qualityLodBias == 1.25f && g_qualityMaxLod == 1 && modelA.lastLod == 0,
+        "All to Character releases only global quality");
+  setMode(Mode::Off);
+  check(crowdCompA.lastLod == 3, "honor later native request during disabled interval");
+
+  FakeManaged owner{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  Lod::HkNpcForceSetLod(&owner, 0, nullptr);
+  setMode(Mode::Character);
+  setMode(Mode::Off);
+  check(owner.lastLod == 0, "keep an existing external lock");
+  Entry::RuntimeStage::owner = &owner;
+  setMode(Mode::Character);
+  Lod::HkNpcForceSetLod(&owner, 2, nullptr);
+  setMode(Mode::Off);
+  check(owner.lastLod == 0, "independent Stage owner has priority over native downgrade");
+  setMode(Mode::All);
+  Lod::HkNpcForceSetLod(&owner, -1, nullptr);
+  Entry::RuntimeStage::owner = nullptr;
+  setMode(Mode::Off);
+  check(owner.lastLod == -1, "Stage release during All is not resurrected");
+
+  setMode(Mode::Character);
+  FakeManaged noHandle{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
+  Entry::UnityApi::Ref::fail = true;
+  Lod::HkModelOnLoaded(&noHandle, nullptr);
+  Lod::HkModelForceSetLod(&noHandle, 4, nullptr);
+  Entry::UnityApi::Ref::fail = false;
+  check(noHandle.lodCalls == 1 && noHandle.lastLod == 4,
+        "weak handle failure allows the native call unchanged");
+  std::vector<FakeManaged> extra(257);
+  for (auto& o : extra) {
+    o.klassPtr = reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel);
+    Lod::HkModelOnLoaded(&o, nullptr);
+  }
+  int locked = 0;
+  for (const auto& o : extra) locked += o.lastLod == 0;
+  ++g_gen[&modelA];
+  Lod::HkModelOnLoaded(&modelA, nullptr);
+  lodGroupA.live = false;
+  const int destroyedCalls = lodGroupA.lodCalls;
+  setMode(Mode::Off);
+  int restored = 0;
+  for (const auto& o : extra) restored += o.lastLod == -1;
+  check(locked == 257 && restored == 257, "no live eviction beyond 256 models");
+  check(modelA.lastLod == -1 && lodGroupA.lodCalls == destroyedCalls,
+        "address reuse discards old requests and destroyed Unity objects are skipped");
+  Lod::HkModelForceSetLod(&modelA, 2, nullptr);
+
+  g_current = nullptr;
+  const auto enabled = g_enableAllCalls, disabled = g_disableAllCalls;
+  setMode(Mode::All);
+  check(g_enableAllCalls == enabled, "no pipeline writes before creation");
+  g_current = &g_pipeline;
+  Lod::HkCheckGlobalSetting(g_current, nullptr);
+  Lod::HkCheckGlobalSetting(g_current, nullptr);
+  check(g_enableAllCalls == enabled + 1, "late pipeline enabled only once");
+  ++g_gen[g_current];
+  Lod::HkCheckGlobalSetting(g_current, nullptr);
+  setMode(Mode::Off);
+  check(g_enableAllCalls == enabled + 2 && g_disableAllCalls == disabled + 1,
+        "recreated pipeline at same address has its own lifetime");
+  const int beforeRegister = g_registerBiasCalls;
+  setMode(Mode::Character);
+  Lod::HkRegisterArtTagLODBias(g_current, nullptr);
+  check(g_registerBiasCalls == beforeRegister + 1 && g_artTagBiases.size() == 3,
+        "native registration occurs once and character tags are reapplied");
+  setMode(Mode::Off);
+
+  // 6. Shutdown restores active Force LOD0 cleanly
+  ch.Write({EiemForceLod::Mode::All, true}, true);
+  Entry::EntryForceLod::Tick(ch, false);
+  check(modelA.lastLod == 0 && g_qualityMaxLod == 0, "re-enabled All before shutdown");
+  Entry::EntryForceLod::Tick(ch, true);
+  check(modelA.lastLod == 2 && g_qualityMaxLod == 1 && g_qualityLodBias == 1.25f,
+        "shutdown cleanly restores native LOD and QualitySettings");
+
+  return failures ? 1 : 0;
+}
+'''
+
+
+def main():
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    vs = subprocess.check_output(
+        [vswhere, "-latest", "-products", "*", "-requires",
+         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+         "-property", "installationPath"],
+        text=True,
+    ).strip()
+    vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        (path / "check.cpp").write_text(program(), encoding="utf8")
+        cmd = (
+            f'call "{vcvars}" >nul && cl /nologo /utf-8 /EHsc /std:c++17 /MT /W4 '
+            f'/I"{ROOT / "src"}" check.cpp /Fecheck.exe'
+        )
+        subprocess.run('cmd.exe /d /s /c "' + cmd + '"', cwd=tmp, check=True)
+        subprocess.run([path / "check.exe"], cwd=tmp, check=True)
+        return subprocess.call([path / "check.exe", "offshutdown"], cwd=tmp)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

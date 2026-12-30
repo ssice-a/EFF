@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include "eiem_keys.h"
+#include "eiem_force_lod.h"
 #include <algorithm>
 #include <charconv>
 #include <fstream>
@@ -15,6 +16,8 @@ struct EiemGlobalConfig {
   bool allowModCamera = true;
   bool detailedDiagnostics = false;
   unsigned modTextureMaxSize = 0;
+  EiemForceLod::Mode forceLodMode = EiemForceLod::Mode::Off;
+  bool forceLodClothFace = true;
   bool legacyLuaPanels = false;
   bool allowModJunctions = false;
   float audioVolume = 1.0f;
@@ -45,6 +48,12 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "; Mod DDS longest side. 0 keeps full resolution.\n"
     "; With a cap, use existing lower mips or the declared game texture if no mip fits.\n"
     "mod_texture_max_size=0\n"
+    "; Engine-level Force LOD0 lock: off | character | all (default off).\n"
+    "; character leaves world LOD native; all also locks world LOD (higher GPU cost).\n"
+    "; Ins settings override only the individual values changed in the panel.\n"
+    "force_lod0=off\n"
+    "; Keep distant NPC/operator cloth physics and facial updates active while force_lod0 is enabled.\n"
+    "force_lod0_cloth_face=true\n"
     "\n[Audio]\n"
     "; Global Mod audio master volume multiplier (0..2).\n"
     "volume=1.0\n"
@@ -157,6 +166,17 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
         auto parsed = std::from_chars(value.data(), value.data()+value.size(), next.modTextureMaxSize);
         if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || next.modTextureMaxSize>16384)
           return fail("mod_texture_max_size expects an integer from 0 to 16384");
+        continue;
+      }
+      if (key == "force_lod0") {
+        if (!EiemForceLod::ParseMode(value, next.forceLodMode))
+          return fail("force_lod0 expects off, character, or all");
+        continue;
+      }
+      if (key == "force_lod0_cloth_face") {
+        if (!_stricmp(value.c_str(), "true")) next.forceLodClothFace = true;
+        else if (!_stricmp(value.c_str(), "false")) next.forceLodClothFace = false;
+        else return fail("force_lod0_cloth_face expects true or false");
         continue;
       }
       if (key != "disable_camera_fade") return fail("Unknown setting: " + key);

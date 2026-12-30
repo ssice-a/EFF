@@ -1235,6 +1235,123 @@ void GameUiChecks(){
     std::cout<<"PASS game UI interactive widgets "<<(english?"EN":"ZH")<<", no Mod graph, UID, per-layer, all, restore, refresh and back\n";
   }
 }
+void ForceLodChecks(){
+  // Exercise the real Stage ownership query, including a secondary instance.
+  {
+    int avatar=0,crowd=0,other=0;
+    auto pinned=[](void* ptr){
+      UnityApi::Ref ref;
+      ref.handle=std::make_shared<uint32_t>(1);
+      ref.pinned=ptr;
+      return ref;
+    };
+    EiemAnim::StageSlotKey key{};
+    key.slotId="lod-ownership-test";
+    auto& primary=RuntimeStage::slots[key];
+    primary.npcLodAvatar=pinned(&avatar);
+    auto& mirror=primary.mirrorInstances[&crowd];
+    mirror=std::make_unique<RuntimeStage::SlotInstance>();
+    mirror->npcLodCrowd=pinned(&crowd);
+    Require(RuntimeStage::OwnsNpcLod(&avatar)&&RuntimeStage::OwnsNpcLod(&crowd)&&
+            !RuntimeStage::OwnsNpcLod(&other),"Stage LOD ownership did not cover primary and mirror");
+    RuntimeStage::slots.erase(key);
+    Require(!RuntimeStage::OwnsNpcLod(&avatar)&&!RuntimeStage::OwnsNpcLod(&crowd),
+            "removed Stage actor still owns LOD");
+    std::cout<<"PASS Stage primary and mirrored NPC LOD ownership\n";
+  }
+  // 1. Global config parsing for [Graphics] force_lod0 / force_lod0_cloth_face
+  {
+    std::istringstream in(
+        "[Hotkeys]\nreload=F10\ngui=INSERT\ntoggle_mods=F11\n"
+        "[Graphics]\nforce_lod0=character\nforce_lod0_cloth_face=false\n");
+    EiemGlobalConfig cfg{};std::string err;
+    Require(EiemParseGlobalConfig(in,&cfg,err),"eff.ini force_lod0 parse failed: "+err);
+    Require(cfg.forceLodMode==EiemForceLod::Mode::Character&&!cfg.forceLodClothFace,
+            "eff.ini force_lod0 values mismatch");
+  }
+  {
+    std::istringstream bad(
+        "[Hotkeys]\nreload=F10\ngui=INSERT\ntoggle_mods=F11\n"
+        "[Graphics]\nforce_lod0=turbo\n");
+    EiemGlobalConfig cfg{};std::string err;
+    Require(!EiemParseGlobalConfig(bad,&cfg,err),"invalid force_lod0 mode should be rejected");
+  }
+  using Mode=EiemForceLod::Mode;
+  struct Context {
+    Context(){ImGui::CreateContext();ImGui::GetIO().IniFilename=nullptr;}
+    ~Context(){ImGui::DestroyContext();}
+  };
+  // Partial eff_gui.ini overrides must work regardless of startup ordering.
+  for(bool configFirst:{false,true}){
+    Context context;
+    EiemControlPanel::Store isolated;
+    EiemControlPanel::Window window(isolated);
+    window.TestRegisterInsSettings();
+    auto& channel=isolated.forceLod;
+    if(configFirst)channel.SeedFromConfig({Mode::Character,true});
+    ImGui::LoadIniSettingsFromMemory("[EFF][Ins]\nForceLodClothFace=0\n\n");
+    if(!configFirst)channel.SeedFromConfig({Mode::Character,true});
+    Require(channel.Read()==EiemForceLod::Options{Mode::Character,false},"partial LOD preference on startup");
+    channel.SeedFromConfig({Mode::All,true});
+    Require(channel.Read()==EiemForceLod::Options{Mode::All,false},"cloth preference pinned mode on reload");
+    const std::string saved=ImGui::SaveIniSettingsToMemory();
+    Require(saved.find("ForceLodMode=")==std::string::npos&&saved.find("ForceLodClothFace=0")!=std::string::npos,
+            "partial LOD preferences captured config-only mode");
+  }
+  // 2. Interactive Ins Settings widgets (ZH & EN, no Mod graph required)
+  for(bool english:{false,true}){
+    Context context;
+    auto& io=ImGui::GetIO();
+    unsigned char* pixels;int width,height;io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+    EiemControlPanel::Store isolated;
+    EiemControlPanel::Window window(isolated);
+    window.TestRegisterInsSettings();
+    auto& channel=isolated.forceLod;
+    auto st=std::make_shared<EiemForceLod::Status>();
+    st->ready=true;st->hooksArmed=12;
+    channel.Publish(st);
+    io.DisplaySize={980.f,820.f};
+    auto draw=[&]{
+      ImGui::NewFrame();
+      window.TestDrawGameUi(english);
+      ImGui::Render();
+      Require(ImGui::GetDrawData()->TotalVtxCount>0,"empty settings force-lod frame");
+    };
+    draw();draw();
+    auto click=[&](const std::string& part,const std::string& name=""){
+      auto r=window.TestRect(Action::BrowseCharacter,part,name);
+      Require(r.left>=0&&r.top>=0&&r.right<=io.DisplaySize.x&&r.bottom<=io.DisplaySize.y&&r.right>r.left,
+              "force-lod control out of frame: "+part+"/"+name);
+      const float cx=(name=="force-lod-cloth")?(r.left+10.f):(r.left+r.right)*.5f;
+      io.AddMousePosEvent(cx,(r.top+r.bottom)*.5f);
+      draw();io.AddMouseButtonEvent(0,true);draw();io.AddMouseButtonEvent(0,false);draw();draw();
+    };
+    click("settings");
+    Require(channel.Read().mode==EiemForceLod::Mode::Off&&channel.Read().keepFarClothFace,"force-lod default");
+    click("settings","force-lod-char");
+    Require(channel.Read().mode==EiemForceLod::Mode::Character&&channel.HasUiOverride(),"force-lod character pill");
+    const std::string saved=ImGui::SaveIniSettingsToMemory();
+    Require(saved.find("ForceLodMode=1")!=std::string::npos&&saved.find("ForceLodClothFace=")==std::string::npos,
+            "changing LOD mode persisted an unrelated cloth setting");
+    channel.SeedFromConfig({Mode::Off,false});
+    Require(channel.Read()==EiemForceLod::Options{Mode::Character,false},"mode preference pinned cloth on reload");
+    channel.SeedFromConfig({Mode::Off,true});
+    click("settings","force-lod-all");
+    Require(channel.Read().mode==EiemForceLod::Mode::All,"force-lod all pill");
+    click("settings","force-lod-cloth");
+    Require(!channel.Read().keepFarClothFace,"force-lod cloth/face checkbox off");
+    click("settings","force-lod-off");
+    Require(channel.Read().mode==EiemForceLod::Mode::Off,"force-lod off pill");
+    channel.SeedFromConfig({Mode::All,true});
+    Require(channel.Read()==EiemForceLod::Options{Mode::Off,false},"explicit settings lost during config reload");
+    io.DisplaySize={980.f,1100.f};
+    draw();draw();
+    click("gpu-probe","run");
+    Require(isolated.gpuProbe.state==EiemGpuProbe::State::Queued&&channel.Read()==EiemForceLod::Options{Mode::Off,false},
+            "GPU probe and LOD controls collided");
+    std::cout<<"PASS force-lod settings widgets "<<(english?"EN":"ZH")<<", partial preferences, GPU coexistence\n";
+  }
+}
 void ShortcutVisibilityChecks(){
   // No weather/dissolve fixtures: this verifies physical dispatch, not transitions.
   auto make=[](const std::string& id){
@@ -2408,6 +2525,6 @@ int main(int argc,char** argv) {
   std::cout.setf(std::ios::unitbuf);
   _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
   if(argc==3&&std::string(argv[1])=="--animation-package")try{auto p=EiemDirectory::Load(std::filesystem::u8path(argv[2]));Require(p.shapeAnimations.size()==1,"Python animation package lost clips");const auto& clip=p.shapeAnimations.begin()->second;Require(clip.label==u8"翅膀运动"&&clip.key.vk==VK_F6&&clip.duration==1&&clip.tracks.size()==1,"Python/C++ animation fields differ");std::cout<<"PASS Python/C++ animation package\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
-  try {if(argc>1&&std::string(argv[1])=="--game-ui"){TestPanel::GameUiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--shortcut-visibility"){TestPanel::ShortcutVisibilityChecks();return 0;}if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}if(argc>1&&std::string(argv[1])=="--perf"){TestPanel::PerfDiagnosticsChecks();return 0;}TestPanel::PerfDiagnosticsChecks();TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::GameUiChecks();TestPanel::ShortcutVisibilityChecks();TestPanel::SavedPreferencesChecks();TestPanel::StageMultiGroupAudioAndDraftChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
+  try {if(argc>1&&std::string(argv[1])=="--game-ui"){TestPanel::GameUiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--force-lod"){TestPanel::ForceLodChecks();return 0;}if(argc>1&&std::string(argv[1])=="--shortcut-visibility"){TestPanel::ShortcutVisibilityChecks();return 0;}if(argc>1&&std::string(argv[1])=="--ini-render-rules"){TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();return 0;}if(argc>1&&std::string(argv[1])=="--graphics-recovery"){TestPanel::GraphicsRecoveryChecks();return 0;}if(argc>1&&std::string(argv[1])=="--cross-thread-window"){TestPanel::CrossThreadWindowChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-images"){TestPanel::GuiImageChecks();return 0;}if(argc>1&&std::string(argv[1])=="--custom-gui"){TestPanel::CustomGuiChecks();return 0;}if(argc>1&&std::string(argv[1])=="--gui-persistence"){TestPanel::GuiPersistenceChecks();return 0;}if(argc>1&&std::string(argv[1])=="--perf"){TestPanel::PerfDiagnosticsChecks();return 0;}TestPanel::PerfDiagnosticsChecks();TestPanel::InstalledAnimationKeyChecks();TestPanel::Checks();TestPanel::GameUiChecks();TestPanel::ForceLodChecks();TestPanel::ShortcutVisibilityChecks();TestPanel::SavedPreferencesChecks();TestPanel::StageMultiGroupAudioAndDraftChecks();TestPanel::KeySettingsChecks();TestPanel::IniRenderRulesChecks();TestPanel::VisibilityEventSources();TestPanel::WeatherRenderingChecks();TestPanel::CustomGuiChecks();TestPanel::GuiPersistenceChecks();TestPanel::GuiImageChecks();if(argc>1) TestPanel::WindowChecks(std::string(argv[1])=="--demo");return 0;}
   catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

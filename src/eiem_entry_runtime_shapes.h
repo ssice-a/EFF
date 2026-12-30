@@ -2271,6 +2271,16 @@ void Update() {
   if(RuntimeGameUi::service.Tick(uiPanel.gameUi,uiPanel.open.load(),GetTickCount64(),
          RuntimeStage::SceneTransitionRevision(),uiPanel.stopping.load()))
     uiPanel.PanelDataUpdated();
+  {
+    static uint64_t seededForceLodRev=0;
+    const uint64_t sRev=settings.Revision();
+    if(sRev!=seededForceLodRev){
+      seededForceLodRev=sRev;
+      uiPanel.forceLod.SeedFromConfig({settings.ForceLodMode(),settings.ForceLodClothFace()});
+    }
+    if(EntryForceLod::Tick(uiPanel.forceLod,uiPanel.stopping.load()))
+      uiPanel.ForceLodUpdated();
+  }
   CommitPendingReload();
   if (snapshotPoolGeneration != packageGeneration) {
     try { PruneSnapshotPool(true); } catch (...) {}

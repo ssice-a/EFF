@@ -47,6 +47,7 @@ bool GetCursorRay(std::array<float, 3>& outOrigin, std::array<float, 3>& outDir,
 }  // namespace RuntimePointer
 
 namespace RuntimeStage {
+bool OwnsNpcLod(void* target) noexcept;
 struct StageSurfaceRoot {
   UnityApi::Ref root;
   std::string source;      // "stage_game", "stage_author", "stage_squad"

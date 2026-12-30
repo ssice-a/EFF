@@ -1,5 +1,6 @@
 #pragma once
 #include "eiem_anim_types.h"
+#include "eiem_force_lod.h"
 #include "eiem_game_ui.h"
 #include "eiem_gpu_probe.h"
 #include "eiem_resource_directory.h"
@@ -169,6 +170,8 @@ public:
     fullVersion.fetch_add(1,std::memory_order_release);
     WakeUi();
   }
+  EiemForceLod::Channel forceLod;
+  void ForceLodUpdated() noexcept { PanelDataUpdated(); }
   std::atomic_bool miniHudEnabled{false};
   // 0 = Off (zero idle cost), 1 = Mini HUD (frame/buckets/VRAM), 2 = Detailed (Perf tab + Mod ledger)
   std::atomic<uint8_t> perfSampleLevel{0};
