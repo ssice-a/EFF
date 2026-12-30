@@ -1,3 +1,12 @@
+# EFF v2.0.47
+
+- **Distance detail ([PR #42](https://github.com/ssice-a/EFF/pull/42))**: Open **Ins > Settings > Engine Force LOD0 Lock**. Choose Off (default), Characters & NPCs, or All Scene. The character setting keeps the environment at native detail. All Scene can increase GPU load. Distant cloth and facial updates are optional for eligible, loaded characters.
+- **Native comparison**: F11 hides Mods and suspends EFF's LOD and distant-update overrides together. Press F11 again to reapply your settings. The performance panel uses the same comparison and reports LOD control time separately.
+- **Restoration**: Preserve Stage actors and their mirrors, track changes to the game's LOD requests and quality settings, and restore native character tags when overrides end.
+- **Ins panel**: Prefer the Windows system D3D11 library for the offscreen panel to avoid conflicts with local graphics wrappers. Thanks to @BakaMai for both contributions to PR #42.
+
+Download `EFF_v2.0.47_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.46
 
 - **Pointer interactions ([PR #41](https://github.com/ssice-a/EFF/pull/41))**: Skip expired or replaced renderers before reading their transforms. Thanks to @zhixhangPaperIM.
