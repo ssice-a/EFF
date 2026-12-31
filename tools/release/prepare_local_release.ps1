@@ -183,7 +183,15 @@ try {
     Invoke-BuiltSmoke 'tools\diagnostics\build_runtime_author_manifest_smoke.cmd' 'bin/runtime-author-manifest/runtime_author_manifest_smoke.exe'
     Invoke-BuiltSmoke 'tools\diagnostics\build_control_program_smoke.cmd' 'bin/control-program/smoke.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_runtime_author_catalog_smoke.cmd') 'Runtime author catalog regression build and run'
-    Invoke-Checked 'python' @('tools/Blender/test_author_format3.py') 'Logical Mesh route export and publication regressions'
+    # The standalone Blender test imports nativepack from this checkout, not a user installation.
+    $previousPythonPath = $env:PYTHONPATH
+    try {
+        $env:PYTHONPATH = Join-Path $repoRoot 'tools'
+        if ($previousPythonPath) { $env:PYTHONPATH += [IO.Path]::PathSeparator + $previousPythonPath }
+        Invoke-Checked 'python' @('tools/Blender/test_author_format3.py') 'Logical Mesh route export and publication regressions'
+    } finally {
+        $env:PYTHONPATH = $previousPythonPath
+    }
     Invoke-Checked 'python' @('tools/Blender/test_eiem_vmd_face.py') 'VMD facial lookup table and conversion regressions'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_demand_generation_diff_smoke.cmd') 'Demand generation diff regression build and run'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_demand_resource_regressions.cmd') 'Demand resource regression build'

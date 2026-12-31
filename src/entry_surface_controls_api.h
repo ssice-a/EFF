@@ -508,6 +508,7 @@ void Report();
 
 namespace EntryForceLod {
 void* ResolveForceSetLod(void* klass);
+void SetStageNpcLod(void* method, void* obj, bool acquire);
 void NpcStarting(void* avatar, void* crowd) noexcept;
 void ResetNpc(void* avatar, void* crowd, void* method, void (*original)(void*, void*));
 void InstallOptional(void** assemblies, size_t count) noexcept;

@@ -38,6 +38,7 @@ struct Ledger {
     Ref ref;
     int32_t requested = -1;  // native automatic selection unless a caller requested otherwise
     bool overridden = false;
+    unsigned stagePins = 0;  // Temporary takeover guards and committed slots share the same native baseline.
     bool started = false;  // NPCs can begin another lifetime without changing managed identity.
     void* peer = nullptr;  // Ledger key only; never dereference. Both weak identities must match.
   };
@@ -343,8 +344,8 @@ inline void Discover(Ledger& ledger, void* obj, FnForceSetLod fn, const void* mi
   try {
     if (!Live(obj, kind)) return;
     auto* item = ledger.Remember(obj);
-    if (!item || !Forcing()) return;
-    item->overridden = true;
+    if (!item || (!Forcing() && !item->stagePins)) return;
+    item->overridden = Forcing();
     fn(obj, 0, mi);
   } catch (...) {}
 }
@@ -355,7 +356,7 @@ inline void Forward(Ledger& ledger, void* obj, int32_t index, const void* mi, Fn
     if (auto* item = ledger.Remember(obj)) {
       item->requested = index;
       item->overridden = Forcing();
-      if (item->overridden) {
+      if (item->overridden || item->stagePins) {
         // A downstream callback derived from our zero is not a native request.
         InternalGuard guard;
         fn(obj, 0, mi);
@@ -364,6 +365,28 @@ inline void Forward(Ledger& ledger, void* obj, int32_t index, const void* mi, Fn
     }
   }
   fn(obj, index, mi);
+}
+
+// Stage's 0/-1 are ownership changes, never game requests. Keep the managed
+// invocation for compatibility even if the optional setter hook is unavailable.
+void SetStageNpcLod(void* method, void* obj, bool acquire) {
+  Ledger* ledger = nullptr;
+  if (CanObserve()) {
+    if (method == state.miNpcForceSetLod && state.origNpcForceSetLod) ledger = &state.avatars;
+    if (method == state.miCrowdCompForceSetLod && state.origCrowdCompForceSetLod) ledger = &state.crowds;
+  }
+  InternalGuard guard;
+  auto* item = ledger ? ledger->Remember(obj) : nullptr;
+  int32_t level = acquire ? 0 : -1;
+  if (item) {
+    // Release is final even if the managed instance is already being destroyed.
+    if (!acquire && item->stagePins) --item->stagePins;
+    item->overridden = Forcing();
+    if (!acquire) level = item->stagePins || item->overridden ? 0 : item->requested;
+  }
+  void* args[] = {&level};
+  UnityApi::Call(method, obj, args);
+  if (acquire && item) ++item->stagePins;
 }
 
 inline void Refresh(Ledger& ledger, FnForceSetLod fn, const void* mi, bool enable, Target kind) {
@@ -375,7 +398,7 @@ inline void Refresh(Ledger& ledger, FnForceSetLod fn, const void* mi, bool enabl
     try {
       void* obj = item.ref.Get();
       if (obj != pair.first || !Live(obj, kind)) continue;
-      const bool stage = !enable && kind == Target::Npc && RuntimeStage::OwnsNpcLod(obj);
+      const bool stage = !enable && kind == Target::Npc && (item.stagePins || RuntimeStage::OwnsNpcLod(obj));
       fn(obj, enable || stage ? 0 : item.requested, mi);
       item.overridden = enable;
     } catch (...) {}
@@ -429,7 +452,10 @@ void NpcStarting(void* avatar, void* crowd) noexcept {
     if (auto* item = ledger.Remember(obj)) {
       // Preserve pre-start requests on first sight. If Reset was missed, discard
       // the previous lifetime's request *before* the new StartNPC makes its own.
-      if (item->started) item->requested = -1;
+      if (item->started) {
+        item->requested = -1;
+        item->stagePins = 0;
+      }
       item->started = true;
       item->peer = peer;
     }

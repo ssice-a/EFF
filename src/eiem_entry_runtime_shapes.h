@@ -2246,19 +2246,42 @@ void ReconcileLodVisibility() {
     if (it == bound.end()) continue;
     auto& b = it->second;
     if (!b.tracksNativeEnabled || b.restoreNativeIntent || b.renderer.Get() != key || !Alive(key)) continue;
-    const auto* record = RendererCompositor::FindRecord(key);
-    if (!record || record->hw.suppressed || record->retiredIntentOnly) continue;
+    auto ownedRecord = [key](const auto& binding) {
+      auto* rec = RendererCompositor::FindRecord(key);
+      if (!rec || rec->retiring || rec->retiredIntentOnly || rec->helperInitDetached ||
+          rec->layer0.isOutgoingClone) return decltype(rec)(nullptr);
+      void* mesh = binding.mesh.Get();
+      void* tracked = rec->layer0.trackedMesh.Get();
+      return mesh && (!tracked || tracked == mesh) && OwnsMeshForCompositor(key, mesh) ? rec : nullptr;
+    };
+    auto* record = ownedRecord(b);
+    if (!record) continue;
+    if (record->hw.suppressed) {
+      // A culling refresh can turn hardware back on without set_enabled.
+      // Re-compose the existing intent, never adopt our own suppression as native.
+      if (RendererCompositor::ReadHardwareEnabled(key)) {
+        record->dirty |= EiemRender::DirtyVisibility;
+        RendererCompositor::FlushRecord(*record);
+      }
+      continue;
+    }
     const bool enabledNow = RendererCompositor::RefreshNativeEnabledFromHardware(key);
     if (b.nativeEnabled == enabledNow && !(enabledNow && deferredInactiveRenderers.count(key))) continue;
     b.visibilityRevision = ~uint64_t(0);
     if (b.materialSwitch) b.materialSwitch->revision = ~uint64_t(0);
     OnNativeEnabledChanged(key, enabledNow);
+    // The callback may have retired/rebound the renderer, or only changed intent.
+    auto live = bound.find(key);
+    if (live == bound.end() || live->second.renderer.Get() != key || !Alive(key) ||
+        live->second.restoreNativeIntent || !live->second.tracksNativeEnabled) continue;
+    record = ownedRecord(live->second);
+    if (!record) continue;
     if (enabledNow) {
-      auto live = bound.find(key);
-      if (live == bound.end() || live->second.renderer.Get() != key) continue;
       if (live->second.lazyMaterial) lazyActiveRenderers.insert(key);
       if (live->second.materialSwitch) switchActiveRenderers.insert(key);
     }
+    record->dirty |= EiemRender::DirtyVisibility;
+    RendererCompositor::FlushRecord(*record);
   }
 }
 
@@ -2336,7 +2359,7 @@ void Update() {
       if (auto current = uiPanel.forceLod.View()) wake.Observe(current->appliedMode);
       uiPanel.ForceLodUpdated();
     }
-    if (wake.Consume() && !uiPanel.stopping.load() && CurrentGeneration())
+    if (wake.remaining && !hiddenAfterCommit && !uiPanel.stopping.load() && CurrentGeneration() && wake.Consume())
       ReconcileLodVisibility();
   }
   const int64_t lodTicks = FramePerfState::Now() - lodStart;

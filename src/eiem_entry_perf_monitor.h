@@ -11,6 +11,7 @@ namespace Entry {
 #if !defined(EIEM_SPLIT_TU_BUILD)
 namespace DemandGenerationReload {
 bool IsReloadInFlight() noexcept;
+void RequestComparisonVisibility(bool hidden) noexcept;
 }
 #endif
 
@@ -653,7 +654,7 @@ inline void StartAbTest(MonitorState& st, ULONGLONG now, bool hidden, bool busy)
     st.ab.cancelReasonZh = zh;
     st.ab.cancelReasonEn = en;
   };
-  if (busy || !Entry::active.load() || RuntimeControls::panel.stopping.load())
+  if (busy || DemandGenerationReload::IsReloadInFlight() || !Entry::active.load() || RuntimeControls::panel.stopping.load())
     return reject(u8"请等场景和重载稳定后再开始对照。", "Wait for a stable scene before starting a comparison.");
   if (hidden)
     return reject(u8"请先按 F11 恢复 Mod。", "Restore Mods with F11 first.");
@@ -689,23 +690,13 @@ inline void CancelAbTest(MonitorState& st, const char* zh, const char* en,
   st.ab.progress01 = 0.f;
   st.ab.cancelReasonZh = zh ? zh : "";
   st.ab.cancelReasonEn = en ? en : "";
+  // Publish restoration before unlocking manual F11. A request still waiting
+  // in the queue is replaced; one already dequeued is followed by a no-op
+  // if it failed, or by a visible generation if it succeeded.
+  if (!preserveManualToggle && prevPhase != AbPhase::WaitingRestore &&
+      (prevPhase == AbPhase::WaitingHide || modsHiddenNow != st.ab.originalModsHidden))
+    DemandGenerationReload::RequestComparisonVisibility(st.ab.originalModsHidden);
   FinishAbTest(st);
-  if (preserveManualToggle) return;
-  // Parity-exact restoration:
-  // - WaitingHide: 1 hide toggle was already queued (odd parity); queue 1 compensating toggle
-  //   (if still unconsumed, 1+1=2 becomes a no-op; if already in-flight/hidden, it restores!).
-  // - WaitingRestore: restore toggle is ALREADY in flight (even parity); never double-toggle!
-  // - SamplingOn / SamplingOff: toggle only if current state differs from original.
-  if (prevPhase == AbPhase::WaitingHide) {
-    const bool pendingQueued = (Entry::toggleModsRequests.load(std::memory_order_acquire) & 1u) != 0u;
-    if (pendingQueued || DemandGenerationReload::IsReloadInFlight() || modsHiddenNow != st.ab.originalModsHidden) {
-      TriggerModsToggle();
-    }
-  } else if (prevPhase == AbPhase::WaitingRestore) {
-    // Restore is already queued/in-flight; do not send a second toggle.
-  } else if (modsHiddenNow != st.ab.originalModsHidden) {
-    TriggerModsToggle();
-  }
 }
 
 inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float effMs,
@@ -756,7 +747,7 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
         st.ab.phase = AbPhase::WaitingHide;
         st.abPhaseStartTick = nowTick;
         st.abSettledAtTick = 0;
-        TriggerModsToggle();
+        DemandGenerationReload::RequestComparisonVisibility(true);
       }
       break;
     }
@@ -804,7 +795,7 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
         st.ab.phase = AbPhase::WaitingRestore;
         st.abPhaseStartTick = nowTick;
         st.abSettledAtTick = 0;
-        TriggerModsToggle();
+        DemandGenerationReload::RequestComparisonVisibility(false);
       }
       break;
     }
@@ -1034,7 +1025,7 @@ void HandleCommand(EiemControlPanel::Action action) noexcept {
 
     switch (action) {
       case EiemControlPanel::Action::PerfAbStart: {
-        StartAbTest(st, nowTick, modsHidden, inLoading || videoCg || DemandGenerationReload::IsReloadInFlight());
+        StartAbTest(st, nowTick, modsHidden, inLoading || videoCg);
         break;
       }
       case EiemControlPanel::Action::PerfAbCancel: {

@@ -347,7 +347,7 @@ std::atomic<uint64_t> reloadClock{0};
 std::atomic<unsigned> generation{0};
 EiemEntrySettings settings;
 void CommitPendingReload();
-namespace DemandGenerationReload {void Prepare(bool,bool);void Frame();}
+namespace DemandGenerationReload {void Frame();}
 namespace ReloadObservation {
 uint64_t Clock();
 void Asset(void*,void*,void*,uint64_t);
@@ -1502,11 +1502,17 @@ namespace Entry {
 void ProcessReloadRequests() {
   DemandLoadingProbe::Watchdog();
   DemandGenerationReload::FlushAppearance();
-  const bool toggle=(toggleModsRequests.exchange(0)&1)!=0;
-  const bool readConfig=reload.exchange(false);
-  if(readConfig||toggle||DemandGenerationReload::HasAppearanceRequest()){
-    if(FullResourceReload::enabled&&DemandLoadingProbe::enabled.load())
-      DemandGenerationReload::Prepare(toggle,readConfig);
+  namespace G = DemandGenerationReload;
+  if (!toggleModsRequests.load() && !reload.load() &&
+      G::comparisonTarget.load() == G::ComparisonTarget::None && !G::HasAppearanceRequest()) return;
+  // Cover dequeue -> prepare -> candidate publication, including rejected requests.
+  G::PrepareScope preparing;
+  const bool toggle = (toggleModsRequests.exchange(0) & 1) != 0;
+  const bool readConfig = reload.exchange(false);
+  const auto target = G::comparisonTarget.exchange(G::ComparisonTarget::None);
+  if (readConfig || toggle || target != G::ComparisonTarget::None || G::HasAppearanceRequest()) {
+    if (FullResourceReload::enabled && DemandLoadingProbe::enabled.load())
+      G::Prepare(toggle, readConfig, target);
     else Log("[DEMAND-F10-REJECT] phase=trigger reason=format3DemandRuntimeUnavailable previousGenerationRetained=1");
   }
 }

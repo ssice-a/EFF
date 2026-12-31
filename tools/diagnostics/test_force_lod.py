@@ -12,6 +12,8 @@ def program():
     start = shapes.index("void ReconcileLodVisibility() {")
     reconcile = shapes[start:shapes.index("\n}\n", start) + 2]
     stage = (ROOT / "src/eiem_entry_stage.h").read_text(encoding="utf-8-sig")
+    release = stage[stage.index("  void ReleaseNpcLodLock()"):stage.index("  void ReleaseDisplay()", stage.index("  void ReleaseNpcLodLock()"))]
+    guard = stage[stage.index("struct NpcLodTakeoverGuard {"):stage.index("template <typename Fn>\nvoid ForEachSlotInstance(")]
     walk = stage[stage.index("template <typename Fn>\nvoid ForEachSlotInstance("):
                  stage.index("template <typename Fn>\nvoid ForEachSlotInstanceConst(")]
     start = stage.index("using NpcAvatarStartFn =")
@@ -195,6 +197,7 @@ void* owner = nullptr;
 bool OwnsNpcLod(void* p) noexcept { return owner == p; }
 }
 namespace UnityApi {
+void* Call(void* method, void* obj, void** args);
 struct Ref {
   std::shared_ptr<int> handle;
   void* ptr = nullptr;
@@ -312,6 +315,16 @@ static uint8_t GameCanUpdateFace(void*, const void*) { return g_nativeUpdates; }
 
 #include "eiem_entry_force_lod.h"
 
+void* Entry::UnityApi::Call(void* method, void* obj, void** args) {
+  auto index = *static_cast<int*>(args[0]);
+  if (method == EntryForceLod::state.miNpcForceSetLod)
+    EntryForceLod::HkNpcForceSetLod(obj, index, method);
+  else if (method == EntryForceLod::state.miCrowdCompForceSetLod)
+    EntryForceLod::HkCrowdCompForceSetLod(obj, index, method);
+  else throw std::runtime_error("unexpected Stage setter");
+  return nullptr;
+}
+
 // Exercise the actual Stage hook order, including main + mirror ownership.
 namespace Entry::RuntimeShapes {
 bool managedAlive = true;
@@ -320,7 +333,10 @@ bool Main() { return UnityApi::mainThread; }
 }
 namespace Entry::RuntimeStage {
 using UnityApi::Ref;
+using UnityApi::Call;
+struct { void *npcAvatarForceSetLod, *npcCrowdForceSetLod; } api;
 struct SlotInstance {
+  // SLOT_RELEASE
   Ref npcLodAvatar, npcLodCrowd;
   std::map<void*, std::unique_ptr<SlotInstance>> mirrorInstances;
 };
@@ -358,7 +374,7 @@ struct Ref {
 };
 struct Switch { uint64_t revision = 0; };
 struct Binding {
-  Ref renderer;
+  Ref renderer, mesh;
   bool tracksNativeEnabled = true, restoreNativeIntent = false, nativeEnabled = false;
   uint64_t visibilityRevision = 0;
   bool lazyMaterial = false;
@@ -368,14 +384,28 @@ std::vector<void*> boundKeys;
 std::map<void*, Binding> bound;
 std::set<void*> deferredInactiveRenderers, lazyActiveRenderers, switchActiveRenderers;
 bool Alive(void* key) { return static_cast<FakeManaged*>(key)->live; }
+namespace EiemRender { constexpr unsigned DirtyVisibility=1; }
+bool OwnsMeshForCompositor(void* key, void* mesh) { return key == mesh; }
 namespace RendererCompositor {
 struct Record {
+  Ref renderer;
+  struct { bool isOutgoingClone=false; Ref trackedMesh; } layer0;
+  bool helperInitDetached=false, retiring=false;
+  unsigned dirty=0, flushes=0;
   struct { bool suppressed=false; } hw;
   bool retiredIntentOnly=false, shown=false;
   unsigned reads=0;
 };
 std::map<void*,Record> records;
 Record* FindRecord(void* key) { return &records.at(key); }
+bool ReadHardwareEnabled(void* key) { return records.at(key).shown; }
+void FlushRecord(Record& rec) {
+  if (rec.dirty & EiemRender::DirtyVisibility) {
+    ++rec.flushes;
+    if (rec.hw.suppressed) rec.shown=false;
+    rec.dirty=0;
+  }
+}
 bool RefreshNativeEnabledFromHardware(void* key) {
   auto& rec=records.at(key);
   ++rec.reads;
@@ -390,12 +420,14 @@ void OnNativeEnabledChanged(void* key, bool shown) {
 }
 // INSERT_LOD_RECONCILE
 template<class Fn> void Exercise(Fn check) {
-  FakeManaged models[6]{};
+  FakeManaged models[8]{};
   Switch sw;
   for (auto& m:models) {
     boundKeys.push_back(&m);
-    bound[&m].renderer.ptr=&m;
-    RendererCompositor::records[&m].shown=true;
+    bound[&m].renderer.ptr=bound[&m].mesh.ptr=&m;
+    auto& rec=RendererCompositor::records[&m];
+    rec.shown=true;
+    rec.renderer.ptr=rec.layer0.trackedMesh.ptr=&m;
   }
   bound[models].materialSwitch=&sw;
   bound[models+1].lazyMaterial=true;
@@ -404,15 +436,24 @@ template<class Fn> void Exercise(Fn check) {
   RendererCompositor::records[models+3].retiredIntentOnly=true;
   models[4].live=false;
   bound[models+5].renderer.ptr=nullptr;
+  auto& stale=RendererCompositor::records[models+6];
+  stale.hw.suppressed=true;
+  stale.layer0.trackedMesh.ptr=models;
+  auto& clone=RendererCompositor::records[models+7];
+  clone.hw.suppressed=clone.layer0.isOutgoingClone=true;
   ReconcileLodVisibility();
   check(changed==2 && switchActiveRenderers.count(models) && sw.revision==~uint64_t(0) &&
         lazyActiveRenderers.count(models+1) && deferredInactiveRenderers.empty(),
         "LOD transition wakes lazy textures and invalidates material switch");
   check(!RendererCompositor::records[models+2].reads && !RendererCompositor::records[models+3].reads &&
         !RendererCompositor::records[models+4].reads && !RendererCompositor::records[models+5].reads,
-        "suppressed, retired, destroyed and recycled renderers remain untouched");
+        "never adopt suppressed or stale hardware as game intent");
+  auto& hidden=RendererCompositor::records[models+2];
+  check(!hidden.shown && hidden.flushes==1 && stale.shown && clone.shown,
+        "LOD wake reapplies suppression only to the owned mesh");
+  check(RendererCompositor::records[models].flushes==1, "native wake recomposes visibility");
   ReconcileLodVisibility();
-  check(changed==2,"stable visibility not reapplied");
+  check(changed==2 && hidden.flushes==1,"stable visibility not reapplied");
   RendererCompositor::records[models].shown=false;
   ReconcileLodVisibility();
   check(changed==3 && !bound[models].nativeEnabled,"native hide propagated after LOD restore");
@@ -862,6 +903,46 @@ int main(int argc, char** argv) {
     Stage::slots.clear();
   }
 
+  {
+    namespace S = Entry::RuntimeStage;
+    using Entry::UnityApi::Ref;
+    const auto k = reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel);
+    FakeManaged a{k}, c{k};
+    ++g_gen[&a]; ++g_gen[&c];
+    S::api = {Lod::state.miNpcForceSetLod, Lod::state.miCrowdCompForceSetLod};
+    S::liveWorldNpcRoots[&a] = {Ref::Make(&a,true),Ref::Make(&c,true)};
+    setMode(Mode::Off);
+    Lod::HkNpcForceSetLod(&a, 2, nullptr);
+    Lod::HkCrowdCompForceSetLod(&c, 1, nullptr);
+    S::NpcLodTakeoverGuard guard;
+    guard.Acquire(&a);
+    check(a.lastLod == 0 && c.lastLod == 0, "Stage acquires avatar and crowd");
+    guard.Rollback();
+    check(a.lastLod == 2 && c.lastLod == 1, "Stage rollback restores native requests, not automatic LOD");
+    guard.Acquire(&a);
+    S::SlotInstance slot;
+    guard.CommitTo(slot);
+    Lod::HkNpcForceSetLod(&a, 3, nullptr);
+    S::NpcLodTakeoverGuard mirror;
+    mirror.Acquire(&a);
+    mirror.Rollback();
+    check(a.lastLod == 0 && c.lastLod == 0, "mirror rollback keeps the primary Stage lock");
+    setMode(Mode::All);
+    Lod::HkCrowdCompForceSetLod(&c, 2, nullptr);
+    setMode(Mode::Off);
+    check(a.lastLod == 0 && c.lastLod == 0, "global unlock cannot drop a Stage lock");
+    setMode(Mode::All);
+    slot.ReleaseNpcLodLock();
+    check(a.lastLod == 0 && c.lastLod == 0, "Stage release waits for global unlock");
+    Lod::Tick(ch, false, true);
+    check(a.lastLod == 3 && c.lastLod == 2, "F11 restores latest game requests after Stage yields");
+    Lod::Tick(ch, false, false);
+    check(a.lastLod == 0 && c.lastLod == 0, "F11 reapplies preferred LOD");
+    setMode(Mode::Off);
+    S::liveWorldNpcRoots.erase(&a);
+    ++g_gen[&a]; ++g_gen[&c];
+  }
+
   FakeManaged owner{reinterpret_cast<uintptr_t>(&g_fakeKlassSentinel)};
   Lod::HkNpcForceSetLod(&owner, 0, nullptr);
   setMode(Mode::Character);
@@ -935,7 +1016,7 @@ int main(int argc, char** argv) {
 
   return failures ? 1 : 0;
 }
-'''.replace('// INSERT_LOD_RECONCILE', reconcile).replace('// NPC_CALLBACKS', walk + lifecycle)
+'''.replace('// INSERT_LOD_RECONCILE', reconcile).replace('// NPC_CALLBACKS', guard + walk + lifecycle).replace('// SLOT_RELEASE', release)
 
 
 def main():

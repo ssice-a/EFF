@@ -2433,6 +2433,11 @@ void ModAttributionChecks() {
   const auto saved = channel.Read();
   const auto published = channel.View();
   const auto requests = Entry::toggleModsRequests.exchange(0);
+  namespace G = Entry::DemandGenerationReload;
+  using Target = G::ComparisonTarget;
+  const auto savedTarget = G::comparisonTarget.exchange(Target::None);
+  auto dequeue = [] { return G::comparisonTarget.exchange(Target::None); };
+  auto idle = [] { return G::comparisonTarget.load()==Target::None && !Entry::toggleModsRequests.load(); };
   auto applied = [&](bool native = false) {
     auto status = std::make_shared<EiemForceLod::Status>();
     const auto effective = channel.Effective();
@@ -2449,12 +2454,12 @@ void ModAttributionChecks() {
     step(1100,false);
     Require(trial.abOn.frameMs.empty(), "counted the transition frame");
     for (unsigned i=0; i<=30; ++i) step(1450+i*100,false);
-    Require(trial.ab.phase==AbPhase::WaitingHide && Entry::toggleModsRequests.load()==1,
+    Require(trial.ab.phase==AbPhase::WaitingHide && G::comparisonTarget.load()==Target::Hidden,
             "on sample did not request one F11 hide");
   };
   auto sampleOff = [&](ULONGLONG start) {
     for (unsigned i=1; i<=30; ++i) step(start+i*100,true,false,16.f);
-    Require(trial.ab.phase==AbPhase::WaitingRestore && Entry::toggleModsRequests.load()==1,
+    Require(trial.ab.phase==AbPhase::WaitingRestore && G::comparisonTarget.load()==Target::Visible,
             "native sample did not request one F11 restore");
   };
 
@@ -2466,13 +2471,13 @@ void ModAttributionChecks() {
   Require(channel.Frozen() && trial.ab.lodMode == 0 && trial.ab.phase == AbPhase::SamplingOn,
           "F11 comparison required LOD0");
   R::CancelAbTest(trial, "cancel", "cancel", false);
-  Require(!channel.Frozen() && !Entry::toggleModsRequests.load(), "cancel before hiding toggled Mods");
+  Require(!channel.Frozen() && idle(), "cancel before hiding toggled Mods");
   R::StartAbTest(trial,1000,false,false);
   sampleOn();
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(4600,true);step(5050,true);
   sampleOff(5050);
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(8100,false);
   Require(trial.ab.phase==AbPhase::Done && channel.Read()==Opt{Mode::Off,true} && !channel.Frozen(),
           "native-to-native F11 comparison did not finish");
@@ -2493,7 +2498,7 @@ void ModAttributionChecks() {
   first();
   step(4600,false);
   Require(trial.ab.phase == AbPhase::WaitingHide, "off sample began before F11 acknowledgement");
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   // EndFrame can see a visibility change before Tick publishes the new LOD.
   step(4800,true);step(5300,true);
   Require(trial.ab.phase==AbPhase::WaitingHide && trial.abOff.frameMs.empty(),
@@ -2511,7 +2516,7 @@ void ModAttributionChecks() {
   sampleOff(6350);
   step(9400,true);
   Require(channel.Frozen(), "test completed before restoration");
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(9450,false);
   Require(trial.ab.phase==AbPhase::WaitingRestore && channel.Frozen(),
           "test completed before original LOD was restored");
@@ -2519,7 +2524,7 @@ void ModAttributionChecks() {
   step(9500,false);
   Require(trial.ab.phase==AbPhase::Done && !channel.Frozen() && !trial.ab.originalModsHidden &&
           trial.ab.onFrames==31 && trial.ab.offFrames==30 && trial.ab.fpsGainPct>50 &&
-          channel.revision.load()==revision && channel.Effective()==enabled && !Entry::toggleModsRequests.load(),
+          channel.revision.load()==revision && channel.Effective()==enabled && idle(),
           "F11 sample counts, restoration or frozen LOD wrong");
   PerfSnapshot result{};
   result.lodMode=2;result.lodClothFace=true;result.lodReady=true;result.abTest=trial.ab;
@@ -2537,32 +2542,45 @@ void ModAttributionChecks() {
   Require(result.verdict==VerdictKind::Mixed,"combined test blamed the base game");
   std::cout<<"PASS F11 native LOD handoff, continuous settling, restoration and reports\n";
 
+  ++Entry::toggleModsRequests;
+  R::StartAbTest(trial,1000,false,false);
+  Require(!channel.Frozen() && Entry::toggleModsRequests.exchange(0)==1, "A/B consumed a queued F11");
+  first();
+  {
+    G::PrepareScope preparing;
+    Require(dequeue()==Target::Hidden && G::IsReloadInFlight(), "lost a dequeued hide");
+    R::CancelAbTest(trial,"cancel","cancel",false);
+    Require(!channel.Frozen() && dequeue()==Target::Visible && idle(), "cancel missed the worker gap");
+    R::StartAbTest(trial,1000,false,false);
+    Require(!channel.Frozen(), "A/B restarted before candidate publication");
+  }
+  std::cout<<"PASS F11 manual queue, A/B dequeue gap and idempotent restore\n";
   first();
   R::CancelAbTest(trial,"cancel","cancel",false);
-  Require(!channel.Frozen() && Entry::toggleModsRequests.exchange(0)==2 && channel.Effective()==enabled,
+  Require(!channel.Frozen() && dequeue()==Target::Visible && channel.Effective()==enabled,
           "cancel did not compensate pending hide");
   first();
   step(15000,false);
-  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && Entry::toggleModsRequests.exchange(0)==2,
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && dequeue()==Target::Visible,
           "timeout did not compensate pending hide");
   first();
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(15000,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && Entry::toggleModsRequests.exchange(0)==1,
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && dequeue()==Target::Visible,
           "native LOD timeout did not restore hidden Mods");
   first();
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(4600,true,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && Entry::toggleModsRequests.exchange(0)==1,
+  Require(trial.ab.phase==AbPhase::Cancelled && dequeue()==Target::Visible,
           "loading did not restore hidden Mods");
   R::StartAbTest(trial,1000,false,false);
   applied(true);
   step(1100,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && !Entry::toggleModsRequests.load(),
+  Require(trial.ab.phase==AbPhase::Cancelled && idle(),
           "manual F11 was undone");
   auto hidden = [&] {
     first();
-    Entry::toggleModsRequests.store(0);
+    dequeue();
     applied(true);
     step(4600,true);step(5050,true);
     Require(trial.ab.phase==AbPhase::SamplingOff, "missing native sample");
@@ -2570,31 +2588,33 @@ void ModAttributionChecks() {
   hidden();
   applied();
   step(5100,false);
-  Require(trial.ab.phase==AbPhase::Cancelled && !Entry::toggleModsRequests.load(),
+  Require(trial.ab.phase==AbPhase::Cancelled && idle(),
           "manual restoration was undone");
   hidden();
   applied();
   step(5100,true);
-  Require(trial.ab.phase==AbPhase::Cancelled && Entry::toggleModsRequests.exchange(0)==1,
+  Require(trial.ab.phase==AbPhase::Cancelled && dequeue()==Target::Visible,
           "native sample accepted an unexpected LOD override");
   hidden();
   sampleOff(5050);
-  Entry::toggleModsRequests.store(0);
+  dequeue();
   step(19000,false);
-  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && !Entry::toggleModsRequests.load(),
+  Require(trial.ab.phase==AbPhase::Cancelled && !channel.Frozen() && idle(),
           "LOD restore timeout sent a second F11 toggle");
   hidden();
   sampleOff(5050);
   R::CancelAbTest(trial,"cancel","cancel",true);
-  Require(!channel.Frozen() && Entry::toggleModsRequests.exchange(0)==1 && channel.revision.load()==revision,
+  Require(!channel.Frozen() && dequeue()==Target::Visible && channel.revision.load()==revision,
           "cancel duplicated restore or changed LOD");
   first();
   channel.Write({Mode::Character,false},false);
   Require(channel.Effective()==enabled && !channel.TestUnchanged(), "config drift changed the sample");
   step(4600,false);
   Require(!channel.Frozen() && channel.Effective()==Opt{Mode::Character,false} &&
-          channel.revision.load()==revision+1 && Entry::toggleModsRequests.exchange(0)==2,
+          channel.revision.load()==revision+1 && dequeue()==Target::Visible,
           "ignored config after cancel or failed to compensate F11");
+  Require(idle(), "comparison leaked a manual F11 or comparison target");
+  G::comparisonTarget.store(savedTarget);
   Entry::toggleModsRequests.store(requests);
   channel.Write(saved,false);
   channel.Publish(published);

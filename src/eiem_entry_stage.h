@@ -946,13 +946,11 @@ struct SlotInstance {
 
   void ReleaseNpcLodLock() noexcept {
     if (RuntimeShapes::managedAlive) {
-      int resumeLod = -1;
-      void* lodArgs[] = {&resumeLod};
       if (auto av = npcLodAvatar.Get(); av && api.npcAvatarForceSetLod) {
-        try { Call(api.npcAvatarForceSetLod, av, lodArgs); } catch (...) {}
+        try { EntryForceLod::SetStageNpcLod(api.npcAvatarForceSetLod, av, false); } catch (...) {}
       }
       if (auto cr = npcLodCrowd.Get(); cr && api.npcCrowdForceSetLod) {
-        try { Call(api.npcCrowdForceSetLod, cr, lodArgs); } catch (...) {}
+        try { EntryForceLod::SetStageNpcLod(api.npcCrowdForceSetLod, cr, false); } catch (...) {}
       }
     }
     npcLodAvatar = {};
@@ -1106,18 +1104,16 @@ struct NpcLodTakeoverGuard {
     if (!rootGo) return;
     auto it = liveWorldNpcRoots.find(rootGo);
     if (it == liveWorldNpcRoots.end()) return;
-    int lod0 = 0;
-    void* lodArgs[] = {&lod0};
     if (auto av = it->second.npcAvatar.Get(); av && api.npcAvatarForceSetLod) {
       try {
-        Call(api.npcAvatarForceSetLod, av, lodArgs);
+        EntryForceLod::SetStageNpcLod(api.npcAvatarForceSetLod, av, true);
         avatar = it->second.npcAvatar;
         locked = true;
       } catch (...) {}
     }
     if (auto cr = it->second.npcCrowd.Get(); cr && api.npcCrowdForceSetLod) {
       try {
-        Call(api.npcCrowdForceSetLod, cr, lodArgs);
+        EntryForceLod::SetStageNpcLod(api.npcCrowdForceSetLod, cr, true);
         crowd = it->second.npcCrowd;
         locked = true;
       } catch (...) {}
@@ -1134,13 +1130,11 @@ struct NpcLodTakeoverGuard {
     if (!locked) return;
     locked = false;
     if (RuntimeShapes::managedAlive) {
-      int resumeLod = -1;
-      void* lodArgs[] = {&resumeLod};
       if (auto av = avatar.Get(); av && api.npcAvatarForceSetLod) {
-        try { Call(api.npcAvatarForceSetLod, av, lodArgs); } catch (...) {}
+        try { EntryForceLod::SetStageNpcLod(api.npcAvatarForceSetLod, av, false); } catch (...) {}
       }
       if (auto cr = crowd.Get(); cr && api.npcCrowdForceSetLod) {
-        try { Call(api.npcCrowdForceSetLod, cr, lodArgs); } catch (...) {}
+        try { EntryForceLod::SetStageNpcLod(api.npcCrowdForceSetLod, cr, false); } catch (...) {}
       }
     }
     avatar = {};

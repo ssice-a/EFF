@@ -276,7 +276,7 @@ EiemPerf::AuthorTelemetryStatus CollectAuthorTelemetry(
 namespace DemandGenerationReload {
 bool RequestAppearance(const std::string& character, const std::string& mod, bool automatic);
 bool RequestAllCharactersAppearance(bool disableAll);
-void Prepare(bool toggleMods, bool readConfig);
+void RequestComparisonVisibility(bool hidden) noexcept;
 void Frame();
 void FlushAppearance();
 bool HasAppearanceRequest();

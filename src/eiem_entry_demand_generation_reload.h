@@ -87,6 +87,19 @@ struct PathReload {
 };
 std::mutex mutex;
 std::atomic<bool> hasPendingCandidate{false};
+// Manual F11 stays a parity queue. A/B owns an absolute target so cancelling a
+// dequeued (or rejected) hide can never accidentally hide a visible generation.
+enum class ComparisonTarget { None, Hidden, Visible };
+std::atomic<ComparisonTarget> comparisonTarget{ComparisonTarget::None};
+std::atomic<bool> preparingReload{false};
+struct PrepareScope {
+  PrepareScope() { preparingReload.store(true); }
+  ~PrepareScope() { preparingReload.store(false); }
+};
+void RequestComparisonVisibility(bool hidden) noexcept {
+  comparisonTarget.store(hidden ? ComparisonTarget::Hidden : ComparisonTarget::Visible);
+  if (queueEvent) SetEvent(queueEvent);
+}
 std::shared_ptr<Prepared> pending;
 bool modsHidden=false;
 struct Committing {
@@ -121,7 +134,9 @@ ULONGLONG lastBlockedTick=0;
 std::unordered_set<uint64_t> sceneParkedHashes;
 
 bool IsReloadInFlight() noexcept {
-  return active || hasPendingCandidate.load(std::memory_order_acquire);
+  return active || (toggleModsRequests.load() & 1u) || reload.load() ||
+         comparisonTarget.load() != ComparisonTarget::None || preparingReload.load() ||
+         hasPendingCandidate.load(std::memory_order_acquire);
 }
 bool IsPathReloading(const std::string& path) noexcept {
   if (hasPendingCandidate.load(std::memory_order_acquire)) return true;
@@ -384,7 +399,7 @@ Owner MakeUIOwner(void* root,const FullResourceReload::LiveUIModel& live) {
   return owner;
 }
 
-void Prepare(bool toggle=false,bool readConfig=true) {
+void Prepare(bool toggle=false, bool readConfig=true, ComparisonTarget target=ComparisonTarget::None) {
   std::optional<AppearanceRequest> requested;
   try {
     auto candidate=std::make_shared<Prepared>();
@@ -392,15 +407,18 @@ void Prepare(bool toggle=false,bool readConfig=true) {
     bool useInstalledDeclarations=false;
     {std::lock_guard<std::mutex> lock(mutex);
       const bool current=committing?committing->modsHidden:modsHidden;
+      const bool previousHidden = pending ? pending->modsHidden : current;
+      candidate->modsHidden = target == ComparisonTarget::None ? previousHidden : target == ComparisonTarget::Hidden;
+      // A manual F11 after cancellation acts on the restored state.
+      if (toggle) candidate->modsHidden = !candidate->modsHidden;
+      if (!readConfig && !appearanceRequest && candidate->modsHidden == previousHidden) return;
       requested.swap(appearanceRequest);
-      candidate->modsHidden=pending?pending->modsHidden:current;
-      if(toggle)candidate->modsHidden=!candidate->modsHidden;
       candidate->reloadConfig=readConfig||(pending&&pending->reloadConfig);
       candidate->saveAppearance=bool(requested)||(pending&&pending->saveAppearance);
       useInstalledDeclarations=requested&&!candidate->reloadConfig&&!candidate->modsHidden&&!pending&&!committing&&!modsHidden;
       if(!candidate->modsHidden&&pending&&pending->saveAppearance)previous=pending->generation;
       else if(committing)previous=committing->generation;
-      if(toggle&&!candidate->reloadConfig&&!candidate->saveAppearance&&candidate->modsHidden==current){
+      if((toggle || target != ComparisonTarget::None) && !candidate->reloadConfig && !candidate->saveAppearance && candidate->modsHidden==current){
         pending.reset();
         hasPendingCandidate.store(false,std::memory_order_release);
         return;

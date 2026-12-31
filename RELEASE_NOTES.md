@@ -1,3 +1,11 @@
+# EFF v2.0.48
+
+- **Character LOD ([PR #44](https://github.com/ssice-a/EFF/pull/44))**: Correct the distance multiplier for Characters & NPCs. This addresses premature detail loss affecting some EFMI parts and character shadows. Thanks to @BakaMai for the fix. All Scene and the default Off setting are unchanged.
+- **Stage and F11**: Keep the game's requested LOD separate from Stage locks, including mirrors. When all overrides are released, restore the latest game request. Recheck hidden parts on LOD transitions without waking retired renderers.
+- **Performance comparison**: Cancelling the A/B test while a visibility change is being prepared no longer risks leaving Mods hidden or undoing a later manual F11 press.
+
+Download `EFF_v2.0.48_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods when upgrading.
+
 # EFF v2.0.47
 
 - **Distance detail ([PR #42](https://github.com/ssice-a/EFF/pull/42))**: Open **Ins > Settings > Engine Force LOD0 Lock**. Choose Off (default), Characters & NPCs, or All Scene. The character setting keeps the environment at native detail. All Scene can increase GPU load. Distant cloth and facial updates are optional for eligible, loaded characters.
