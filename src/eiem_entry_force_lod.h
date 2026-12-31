@@ -17,7 +17,9 @@ using UnityApi::Ref;
 // Published by the frame context in the same runtime TU. Unknown is unsafe.
 bool CanAssistNpcUpdates() noexcept;
 
-constexpr float kForceLod0DistanceBias = 100000.0f;
+// HGCullingSystem.SetArtTagLODBias takes a distance multiplier (effectiveDistance = dist * bias),
+// matching HGRenderPipeline.EnableForceLOD0's 1e-7f constant (unlike Unity's QualitySettings.lodBias).
+constexpr float kForceLod0DistanceBias = 1.0e-7f;
 
 using FnStaticGetObj = void* (*)(const void* mi);
 using FnStaticSetFloat = void (*)(float value, const void* mi);
