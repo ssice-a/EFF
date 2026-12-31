@@ -14,6 +14,7 @@ struct EiemGlobalConfig {
   EiemKeyChord toggleMods{VK_F11, 0};
   bool disableCameraFade = true;
   bool allowModCamera = true;
+  bool disableOutline = false;
   bool detailedDiagnostics = false;
   unsigned modTextureMaxSize = 0;
   EiemForceLod::Mode forceLodMode = EiemForceLod::Mode::Off;
@@ -45,6 +46,8 @@ static constexpr const char *kEiemDefaultGlobalConfig =
     "disable_camera_fade=true\n"
     "; Allow Mod-authored camera animations.\n"
     "allow_mod_camera=true\n"
+    "; Zero-clone all-slot outline pass removal (CharacterOutline/DepthOnlyOutline).\n"
+    "disable_outline=false\n"
     "; Mod DDS longest side. 0 keeps full resolution.\n"
     "; With a cap, use existing lower mips or the declared game texture if no mip fits.\n"
     "mod_texture_max_size=0\n"
@@ -160,6 +163,12 @@ static bool EiemParseGlobalConfig(std::istream &input, EiemGlobalConfig *out,
         if (!_stricmp(value.c_str(), "true")) next.allowModCamera = true;
         else if (!_stricmp(value.c_str(), "false")) next.allowModCamera = false;
         else return fail("allow_mod_camera expects true or false");
+        continue;
+      }
+      if (key == "disable_outline") {
+        if (!_stricmp(value.c_str(), "true")) next.disableOutline = true;
+        else if (!_stricmp(value.c_str(), "false")) next.disableOutline = false;
+        else return fail("disable_outline expects true or false");
         continue;
       }
       if (key == "mod_texture_max_size") {

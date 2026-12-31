@@ -251,6 +251,15 @@ inline void* matGetColor = nullptr;
 inline void* matEnableKeyword = nullptr;
 inline void* matDisableKeyword = nullptr;
 inline void* matIsKeywordEnabled = nullptr;
+inline void* matPassCount = nullptr;
+inline void* matGetPassName = nullptr;
+inline void* matFindPass = nullptr;
+inline void* matGetPassEnabled = nullptr;
+inline void* matSetPassEnabled = nullptr;
+inline int (*matPassCountIcall)(void*) = nullptr;
+inline void* (*matGetPassNameIcall)(void*, int) = nullptr;
+inline bool (*matGetPassEnabledIcall)(void*, void*) = nullptr;
+inline void (*matSetPassEnabledIcall)(void*, void*, bool) = nullptr;
 inline void* localKwIndex = nullptr;
 inline void* localKwCount = nullptr;
 
@@ -903,6 +912,15 @@ inline void Bind(void** assemblies, size_t count) noexcept {
       matEnableKeyword     = Exact(materialClass, "EnableKeyword", {"System.String"}, "System.Void", false);
       matDisableKeyword    = Exact(materialClass, "DisableKeyword", {"System.String"}, "System.Void", false);
       matIsKeywordEnabled  = Exact(materialClass, "IsKeywordEnabled", {"System.String"}, "System.Boolean", false);
+      matPassCount         = Exact(materialClass, "get_passCount", {}, "System.Int32", false);
+      matGetPassName       = Exact(materialClass, "GetPassName", {"System.Int32"}, "System.String", false);
+      matFindPass          = Exact(materialClass, "FindPass", {"System.String"}, "System.Int32", false);
+      matGetPassEnabled    = Exact(materialClass, "GetShaderPassEnabled", {"System.String"}, "System.Boolean", false);
+      matSetPassEnabled    = Exact(materialClass, "SetShaderPassEnabled", {"System.String", "System.Boolean"}, "System.Void", false);
+      matPassCountIcall      = ResolveIcall<decltype(matPassCountIcall)>("UnityEngine.Material::get_passCount()", "UnityEngine.Material::get_passCount");
+      matGetPassNameIcall    = ResolveIcall<decltype(matGetPassNameIcall)>("UnityEngine.Material::GetPassName(System.Int32)", "UnityEngine.Material::GetPassName");
+      matGetPassEnabledIcall = ResolveIcall<decltype(matGetPassEnabledIcall)>("UnityEngine.Material::GetShaderPassEnabled(System.String)", "UnityEngine.Material::GetShaderPassEnabled");
+      matSetPassEnabledIcall = ResolveIcall<decltype(matSetPassEnabledIcall)>("UnityEngine.Material::SetShaderPassEnabled(System.String,System.Boolean)", "UnityEngine.Material::SetShaderPassEnabled");
 
       matHasPropertyIdIcall    = ResolveIcall<decltype(matHasPropertyIdIcall)>("UnityEngine.Material::HasProperty(System.Int32)");
       matGetFloatIcall         = ResolveIcall<decltype(matGetFloatIcall)>("UnityEngine.Material::GetFloatImpl(System.Int32)", "UnityEngine.Material::GetFloatImpl");

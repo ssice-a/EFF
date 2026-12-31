@@ -2420,7 +2420,335 @@ void MaintainAuthoredPhysics(bool enabled) noexcept {
   }catch(...){}
 }
 
+struct TrackedOutlineMat {
+  Ref ref;
+  std::vector<std::pair<std::string, bool>> origPasses;
+};
+std::unordered_map<void*, TrackedOutlineMat> trackedOutlineMats;
+std::unordered_map<void*, Ref> scannedOutlineRootsCache;
+int nextOutlineScanFrame = -1;
+int nextOutlinePruneFrame = -1;
+std::unordered_map<std::string, std::vector<std::string>> outlinePassCache;
+bool lastDisableOutline = false;
+uint64_t seenOutOwnerRev = ~uint64_t(0);
+uint64_t seenOutCloneRev = ~uint64_t(0);
+uint64_t seenOutTimelineRev = ~uint64_t(0);
+uint64_t seenOutStageRev = ~uint64_t(0);
+uint64_t seenOutControlsRev = ~uint64_t(0);
+uint64_t seenOutSceneRev = ~uint64_t(0);
+
+bool SetMatPassEnabledSafe(void* mat, const std::string& passName, bool enabled) noexcept {
+  if (!Alive(mat) || passName.empty()) return false;
+  try {
+    void* passStr = UnityApi::InternString(passName);
+    if (!passStr) return false;
+    if (UnityApi::matSetPassEnabledIcall) {
+      UnityApi::matSetPassEnabledIcall(mat, passStr, enabled);
+      return true;
+    }
+    if (UnityApi::matSetPassEnabled) {
+      unsigned char en = enabled ? 1 : 0;
+      void* args[] = {passStr, &en};
+      Call(UnityApi::matSetPassEnabled, mat, args);
+      return true;
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool GetMatPassEnabledSafe(void* mat, const std::string& passName, bool fallback) noexcept {
+  if (!Alive(mat) || passName.empty()) return fallback;
+  try {
+    void* passStr = UnityApi::InternString(passName);
+    if (!passStr) return fallback;
+    if (UnityApi::matGetPassEnabledIcall) {
+      return UnityApi::matGetPassEnabledIcall(mat, passStr);
+    }
+    if (UnityApi::matGetPassEnabled) {
+      void* args[] = {passStr};
+      return Scalar<unsigned char>(UnityApi::matGetPassEnabled, mat, args) != 0;
+    }
+    return fallback;
+  } catch (...) {
+    return fallback;
+  }
+}
+
+int GetMatPassCountSafe(void* mat) noexcept {
+  if (!Alive(mat)) return 0;
+  try {
+    if (UnityApi::matPassCountIcall) return UnityApi::matPassCountIcall(mat);
+    if (UnityApi::matPassCount) return Scalar<int>(UnityApi::matPassCount, mat);
+  } catch (...) {}
+  return 0;
+}
+
+std::string GetMatPassNameSafe(void* mat, int index) noexcept {
+  if (!Alive(mat)) return {};
+  try {
+    if (UnityApi::matGetPassNameIcall) {
+      void* s = UnityApi::matGetPassNameIcall(mat, index);
+      return s ? String(s) : std::string{};
+    }
+    if (UnityApi::matGetPassName) {
+      void* args[] = {&index};
+      return String(Call(UnityApi::matGetPassName, mat, args));
+    }
+  } catch (...) {}
+  return {};
+}
+
+int FindMatPassSafe(void* mat, const std::string& passName) noexcept {
+  if (!Alive(mat) || !UnityApi::matFindPass || passName.empty()) return -1;
+  try {
+    void* passStr = UnityApi::InternString(passName);
+    if (!passStr) return -1;
+    void* args[] = {passStr};
+    return Scalar<int>(UnityApi::matFindPass, mat, args);
+  } catch (...) {}
+  return -1;
+}
+
+void RestoreOutlineMat(const TrackedOutlineMat& entry) noexcept {
+  void* mat = entry.ref.Get();
+  if (!Alive(mat)) return;
+  for (const auto& [passName, origEn] : entry.origPasses) {
+    SetMatPassEnabledSafe(mat, passName, origEn);
+  }
+}
+
+const std::vector<std::string>& DiscoverOutlinePasses(void* mat, const std::string& shaderName) noexcept {
+  auto it = outlinePassCache.find(shaderName);
+  if (it != outlinePassCache.end()) return it->second;
+  // Verified Endfield HGRP/CharacterNPR* outline passes: skip enumeration overhead on known shaders.
+  if (shaderName == "HGRP/CharacterNPR" || shaderName == "HGRP/CharacterNPR_Skin" ||
+      shaderName == "HGRP/CharacterNPR_Hair") {
+    static const std::vector<std::string> kKnown = {"CharacterOutline", "DepthOnlyOutline"};
+    auto [ins, _] = outlinePassCache.emplace(shaderName, kKnown);
+    return ins->second;
+  }
+  if (shaderName == "HGRP/CharacterNPR_Eye" || shaderName == "HGRP/CharacterNPR_OverlayShadow") {
+    auto [ins, _] = outlinePassCache.emplace(shaderName, std::vector<std::string>{});
+    return ins->second;
+  }
+  std::vector<std::string> found;
+  std::string allList;
+  std::string hitList;
+  const bool canEnum = (UnityApi::matPassCount || UnityApi::matPassCountIcall) &&
+                       (UnityApi::matGetPassName || UnityApi::matGetPassNameIcall);
+  if (canEnum) {
+    int count = GetMatPassCountSafe(mat);
+    if (count > 0 && count <= 64) {
+      for (int i = 0; i < count; ++i) {
+        std::string pn = GetMatPassNameSafe(mat, i);
+        if (!allList.empty()) allList += ',';
+        allList += pn;
+        std::string low = pn;
+        for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (low.find("outline") != std::string::npos) {
+          found.push_back(pn);
+          if (!hitList.empty()) hitList += ',';
+          hitList += pn;
+        }
+      }
+    }
+  } else {
+    static const char* const kCandidates[] = {
+        "CharacterOutline", "DepthOnlyOutline", "Outline", "CharacterNPROutline",
+        "ForwardOutline", "OUTLINE", "OutlinePass", "OutlineForward"
+    };
+    for (const char* cname : kCandidates) {
+      if (FindMatPassSafe(mat, cname) >= 0) {
+        found.emplace_back(cname);
+        if (!hitList.empty()) hitList += ',';
+        hitList += cname;
+      }
+    }
+  }
+  Log("[DISABLE-OUTLINE-PASSES] shader=%s enum=%d passes=[%s] outline=[%s]",
+      shaderName.c_str(), int(canEnum), allList.c_str(), hitList.c_str());
+  auto [ins, _] = outlinePassCache.emplace(shaderName, std::move(found));
+  return ins->second;
+}
+
+void MaintainDisableOutline(bool modsActive) noexcept {
+  const bool wantOff = modsActive && Entry::settings.DisableOutline();
+  if (!wantOff && trackedOutlineMats.empty()) {
+    lastDisableOutline = false;
+    return;
+  }
+  const bool canSetPass = (UnityApi::matSetPassEnabled != nullptr) || (UnityApi::matSetPassEnabledIcall != nullptr);
+  const bool canEnum = (UnityApi::matPassCount || UnityApi::matPassCountIcall) &&
+                       (UnityApi::matGetPassName || UnityApi::matGetPassNameIcall);
+  if (!canSetPass || (!canEnum && !UnityApi::matFindPass) ||
+      !UnityApi::rendererSharedMaterials || !UnityApi::goGetComponentsInChildren ||
+      !UnityApi::rendererType.Get()) {
+    return;
+  }
+  if (RuntimeControls::nativeSceneLoading) return;
+  try {
+    if (!wantOff) {
+      size_t restored = 0;
+      for (auto& [ptr, entry] : trackedOutlineMats) {
+        if (Alive(entry.ref.Get())) {
+          RestoreOutlineMat(entry);
+          ++restored;
+        }
+      }
+      trackedOutlineMats.clear();
+      scannedOutlineRootsCache.clear();
+      nextOutlineScanFrame = -1;
+      nextOutlinePruneFrame = -1;
+      seenOutOwnerRev = seenOutCloneRev = seenOutTimelineRev =
+          seenOutStageRev = seenOutControlsRev = seenOutSceneRev = ~uint64_t(0);
+      lastDisableOutline = false;
+      if (restored) Log("[DISABLE-OUTLINE] restored=%zu", restored);
+      return;
+    }
+
+    const int curFrame = RuntimeShapes::lastFrame;
+    const uint64_t stageRev = RuntimeStage::spawnRevision;
+    const uint64_t sceneRev = RuntimeStage::SceneTransitionRevision();
+    const bool sceneOrMode = !lastDisableOutline || (seenOutSceneRev != sceneRev);
+    const bool revChanged =
+        sceneOrMode ||
+        seenOutOwnerRev != Models::ownerRevision ||
+        seenOutCloneRev != Models::materialCloneRevision ||
+        seenOutTimelineRev != timelineRevision ||
+        seenOutStageRev != stageRev ||
+        seenOutControlsRev != RuntimeControls::revision;
+    if (!revChanged) return;
+    if (!sceneOrMode && curFrame < nextOutlineScanFrame) return;
+    nextOutlineScanFrame = curFrame + 60; // Throttle open-world owner churn to ~1 Hz
+
+    seenOutOwnerRev = Models::ownerRevision;
+    seenOutCloneRev = Models::materialCloneRevision;
+    seenOutTimelineRev = timelineRevision;
+    seenOutStageRev = stageRev;
+    seenOutControlsRev = RuntimeControls::revision;
+    seenOutSceneRev = sceneRev;
+    const bool modeChanged = !lastDisableOutline;
+    lastDisableOutline = true;
+
+    static std::unordered_set<void*> scannedRoots;
+    static std::unordered_set<void*> seenMats;
+    scannedRoots.clear();
+    seenMats.clear();
+    size_t newlyApplied = 0;
+    auto processMat = [&](void* mat) {
+      if (!Alive(mat) || !seenMats.insert(mat).second) return;
+      auto it = trackedOutlineMats.find(mat);
+      if (it != trackedOutlineMats.end() && it->second.ref.Get() == mat && !modeChanged) return;
+      try {
+        void* sh = UnityApi::matShaderGet ? Call(UnityApi::matShaderGet, mat) : nullptr;
+        if (!Alive(sh) || !UnityApi::objectName) return;
+        const std::string sn = UnityApi::Name(sh);
+        if (sn.rfind("HGRP/CharacterNPR", 0) != 0 || sn.find("VFX") != std::string::npos) return;
+        const auto& outlinePasses = DiscoverOutlinePasses(mat, sn);
+        if (outlinePasses.empty()) return;
+        TrackedOutlineMat entry;
+        entry.ref = Ref::Make(mat, true);
+        for (const auto& passName : outlinePasses) {
+          const bool origEn = GetMatPassEnabledSafe(mat, passName, true);
+          if (SetMatPassEnabledSafe(mat, passName, false)) {
+            entry.origPasses.emplace_back(passName, origEn);
+          }
+        }
+        if (!entry.origPasses.empty()) {
+          trackedOutlineMats.insert_or_assign(mat, std::move(entry));
+          ++newlyApplied;
+        }
+      } catch (...) {}
+    };
+
+    auto scanRoot = [&](const Ref& rootRef) {
+      void* rootGo = rootRef.Get();
+      if (!rootGo || !scannedRoots.insert(rootGo).second) return;
+      if (!modeChanged) {
+        auto cit = scannedOutlineRootsCache.find(rootGo);
+        if (cit != scannedOutlineRootsCache.end() && cit->second.Get() == rootGo) return;
+      }
+      if (!Alive(rootGo)) return;
+      scannedOutlineRootsCache.insert_or_assign(rootGo, Ref::Make(rootGo, true));
+      UnityApi::ForEachRenderer(rootGo, [&](void* r) {
+        if (!Alive(r)) return;
+        Ref matsArr;
+        try {
+          matsArr = Ref::Make(Call(UnityApi::rendererSharedMaterials, r), false);
+        } catch (...) {
+          return;
+        }
+        size_t count = 0;
+        if (!matsArr.Get() || !ArrayLength(matsArr.Get(), &count)) return;
+        for (size_t i = 0; i < count; ++i) {
+          void* m = nullptr;
+          if (CopyRaw(reinterpret_cast<const char*>(matsArr.Get()) + 32 + i * sizeof(void*), &m, sizeof(m))) {
+            processMat(m);
+          }
+        }
+      });
+    };
+
+    for (const auto& [k, ui] : Models::liveUIModels)
+      if (ui.loader.Get()) scanRoot(ui.root);
+    for (const auto& [k, tlAnim] : timelineActors) {
+      void* a = tlAnim.Get();
+      if (!Alive(a) || !Models::api.componentGo) continue;
+      void* go = Call(Models::api.componentGo, a);
+      if (Alive(go)) scanRoot(Ref::Make(go, true));
+    }
+    for (const auto& [k, perf] : performance)
+      if (perf.root.Get()) scanRoot(perf.root);
+    {
+      struct OutStageCtx { decltype(scanRoot)& fn; } ctx{scanRoot};
+      RuntimeStage::ForEachSpawnedSlotClothSource([](void* p, const Ref& root, const Ref&, const std::string&) {
+        static_cast<OutStageCtx*>(p)->fn(root);
+      }, &ctx);
+    }
+    for (const auto& [k, part] : Models::liveParts)
+      if (part.part.Get()) scanRoot(part.root);
+    for (const auto& [k, clone] : Models::liveControlledClones)
+      if (clone.root.Get()) scanRoot(clone.root);
+    for (const auto& [k, clone] : Models::liveMaterialClones)
+      if (clone.root.Get()) scanRoot(clone.root);
+    for (const auto& [k, hlp] : Models::liveHelperModels) {
+      if (hlp.helper.Get() && hlp.root.Get() &&
+          RuntimeCharacterSurface::IsAllowedCharacterOrNpcHelper(hlp.helper.Get())) {
+        scanRoot(hlp.root);
+      }
+    }
+
+    if (sceneOrMode || curFrame >= nextOutlinePruneFrame) {
+      nextOutlinePruneFrame = curFrame + 300;
+      for (auto it = scannedOutlineRootsCache.begin(); it != scannedOutlineRootsCache.end();) {
+        void* go = it->second.Get();
+        if (!Alive(go) || !scannedRoots.count(go)) it = scannedOutlineRootsCache.erase(it);
+        else ++it;
+      }
+      for (auto it = trackedOutlineMats.begin(); it != trackedOutlineMats.end();) {
+        if (!Alive(it->second.ref.Get())) it = trackedOutlineMats.erase(it);
+        else ++it;
+      }
+    }
+    if (modeChanged || newlyApplied > 0) {
+      Log("[DISABLE-OUTLINE] tracked=%zu newlyApplied=%zu", trackedOutlineMats.size(), newlyApplied);
+    }
+  } catch (...) {}
+}
+
 void Frame() noexcept {
+  const bool modsActiveNow=active.load(std::memory_order_relaxed)&&
+      !RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping;
+  if(RuntimeShapes::enabled&&RuntimeShapes::Main()){
+    static int lastOutlineFrame=-1;
+    const auto outFrame=RuntimeShapes::lastFrame;
+    if(lastOutlineFrame!=outFrame){
+      lastOutlineFrame=outFrame;
+      MaintainDisableOutline(modsActiveNow);
+    }
+  }
   const bool hasAuthoredModPhys=PhysicsRuntime::hasModPhysicsGroups.load(std::memory_order_acquire);
   if(!api.gameObject||(bindings.empty()&&RuntimeControls::globalCloths.empty()&&
      !hasAuthoredModPhys&&trackedAuthoredCloths.empty()))return;
