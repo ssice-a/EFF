@@ -566,8 +566,8 @@ int main(int argc, char** argv) {
   check(modelA.lastLod == 0 && partA.lastLod == 0 && npcA.lastLod == 0, "live models/parts/NPCs locked to LOD0");
   check(g_signedWrites == (legacy ? 9 : 0) && g_unsignedWrites == (legacy ? 0 : 9),
         "each tag uses the matching typed setter exactly once");
-  check(g_artTagBiases.size() == 9 && g_artTagBiases[9] == 100000.0f &&
-        g_artTagBiases[127] == 100000.0f && g_artTagBiases.count(2) == 0,
+  check(g_artTagBiases.size() == 9 && g_artTagBiases[9] == 1.0e-7f &&
+        g_artTagBiases[127] == 1.0e-7f && g_artTagBiases.count(2) == 0,
         "Character mode biases only character ArtTags (leaves Terrain native)");
   check(g_enableAllCalls == 0 && g_qualityLodBias == 1.25f && g_qualityMaxLod == 1,
         "Character mode preserves QualitySettings");
@@ -621,7 +621,7 @@ int main(int argc, char** argv) {
 
   // Game re-registers ArtTag biases -> hook re-applies our bias automatically
   Entry::EntryForceLod::HkRegisterArtTagLODBias(&g_pipeline, nullptr);
-  check(g_artTagBiases.size() == 9 && g_artTagBiases[12] == 100000.0f,
+  check(g_artTagBiases.size() == 9 && g_artTagBiases[12] == 1.0e-7f,
         "RegisterArtTagLODBias re-applies Character bias");
 
   // 3. Switch to All Scene mode -> calls EnableForceLOD0 + saves/overrides QualitySettings
