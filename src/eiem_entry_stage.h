@@ -2234,6 +2234,17 @@ void ResetModeBindings(const std::string& pkgId) noexcept {
   PumpPendingLeaseDisposals();
 }
 
+// A stalled/paused clock does not trigger AdvanceStageSessions' scalar invalidation.
+void StageScalarGateChanged(const std::string& package) noexcept {
+  try {
+    const auto player = RuntimeControls::animations.find(package);
+    if (player != RuntimeControls::animations.end() && !player->second.trackOwners.empty())
+      RuntimeControls::Changed(package);
+  } catch (...) {
+    // Story/scene cleanup must not unwind through a noexcept boundary.
+  }
+}
+
 void ClearPendingPlacementOnSurvivingSessions() noexcept {
   auto& eng = RuntimeControls::stageEngine;
   eng.global.gizmoTarget.reset();
@@ -2241,6 +2252,7 @@ void ClearPendingPlacementOnSurvivingSessions() noexcept {
     if (s.stage && s.stage->pendingPlacement) {
       s.stage->pendingPlacement = false;
       s.clock.paused = false;
+      if (!s.stage->waitingForLead) StageScalarGateChanged(s.package);
     }
   }
 }
@@ -2602,7 +2614,11 @@ void YieldToGame() noexcept {
   slotChoicesRevision.clear();
   eng.global.gizmoTarget.reset();
   for (auto& [sid, s] : eng.sessions) {
-    if (s.stage) { s.stage->waitingForLead = false; s.stage->pendingPlacement = false; }
+    if (s.stage && (s.stage->waitingForLead || s.stage->pendingPlacement)) {
+      s.stage->waitingForLead = false;
+      s.stage->pendingPlacement = false;
+      StageScalarGateChanged(s.package);
+    }
   }
   // Never clear always-on scene/camera transition monitor fields (sceneTransitionActive,
   // wasInLoadingTransition, wasUiActive, lastActiveSceneHandle, hasActiveSceneHandle,
@@ -3530,6 +3546,7 @@ void SyncSlotsAndProfiles() noexcept {
     const auto storyPolicy = stage.EffectiveInStory(gReplace);
     const auto missingLeadPolicy = stage.EffectiveMissingLead(gReplace);
 
+    const bool wasWaitingForLead = session.stage->waitingForLead;
     bool sessionAllowed = true;
     if (storyActive && storyPolicy == EiemControlProgram::Program::Stage::StoryPolicy::Yield) {
       sessionAllowed = false;
@@ -3595,6 +3612,8 @@ void SyncSlotsAndProfiles() noexcept {
       publish = true;
     }
 
+    if (wasWaitingForLead != session.stage->waitingForLead && !session.stage->pendingPlacement)
+      StageScalarGateChanged(session.package);
     if (!sessionAllowed) {
       stageAnchors.erase(sid);
       stageEffectiveAnchors.erase(sid);

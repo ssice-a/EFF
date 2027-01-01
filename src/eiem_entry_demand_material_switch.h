@@ -457,6 +457,7 @@ void MaterialSwitchFrame() noexcept {
     lastSwitchPurge=purgeIdle;
     return;
   }
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::MaterialSwitch);
   lastSwitchReleaseRev=curReleaseRev;
   lastSwitchSceneRev=curSceneRev;
   lastSwitchManifestSerial=latestSerial;

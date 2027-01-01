@@ -11,7 +11,9 @@
 #include "eiem_native_standalone_input.h"
 #include "eiem_physics_input_builder.h"
 #include "eiem_author_bone_animation.h"
+#include "eiem_cloth_layers.h"
 #include <unordered_set>
+#include <exception>
 
 // Immutable authored inputs. Opening a catalog reads its small declaration;
 // native assets are opened on the first actual demand and held by that
@@ -372,6 +374,67 @@ inline std::shared_ptr<Material> OpenMaterial(const std::filesystem::path& root,
   for(const auto& binding:declaration.textures)result->authored.textures.emplace(binding.first,binding.second);
   file->VerifyStable();result->metadataReadBytes=bytes.size();return result;
 }
+// A batch belongs to ONE matched carrier. Only the independent file reads and
+// CPU decode run on the pool. No catalog lock, Unity API, proxy, target reader
+// or publisher is ever accessed by the worker. The requester walks forward,
+// the helper walks backward; call_once lets the requester take any unstarted
+// item itself, even if the pool is busy.
+class Catalog;
+class MeshReadBatch {
+  struct Item {
+    std::filesystem::path root;
+    D::MeshAsset declaration;
+    std::optional<MeshSnapshot> snapshot;
+    std::once_flag once;
+    std::shared_ptr<const Mesh> mesh;
+    std::exception_ptr failure;
+    void Read(){
+      std::call_once(once,[this]{
+        try{mesh=OpenMesh(root,declaration,snapshot?&*snapshot:nullptr);}
+        catch(...){failure=std::current_exception();}
+      });
+    }
+  };
+  std::map<const Catalog*,std::map<std::string,Item>> items_;
+  std::vector<Item*> order_;
+  std::atomic<bool> cancel_{false};
+  PTP_WORK work_=nullptr;
+  static void CALLBACK Run(PTP_CALLBACK_INSTANCE,void* context,PTP_WORK) noexcept {
+    auto& batch=*static_cast<MeshReadBatch*>(context);
+    // Leave the first item to the caller. Cancel unstarted reads on error.
+    try{
+      for(size_t i=batch.order_.size();i>1&&!batch.cancel_.load();--i)
+        batch.order_[i-1]->Read();
+    }catch(...){/* call_once can still be retried by the requesting thread */}
+  }
+  friend class Catalog;
+  std::shared_ptr<const Mesh> Take(const Catalog* catalog,const std::string& file){
+    if(!work_)return {};
+    auto list=items_.find(catalog);if(list==items_.end())return {};
+    auto it=list->second.find(file);if(it==list->second.end())return {};
+    auto& item=it->second;item.Read();
+    if(item.failure)std::rethrow_exception(item.failure);
+    return item.mesh;
+  }
+public:
+  MeshReadBatch()=default;
+  MeshReadBatch(const MeshReadBatch&)=delete;
+  MeshReadBatch& operator=(const MeshReadBatch&)=delete;
+  bool Full()const{return order_.size()>=32;}
+  size_t Size()const{return order_.size();}
+  bool Start(){
+    if(work_||order_.size()<2)return false;
+    work_=CreateThreadpoolWork(&Run,this,nullptr);
+    if(!work_)return false; // original synchronous path is still authoritative
+    SubmitThreadpoolWork(work_);return true;
+  }
+  ~MeshReadBatch(){
+    if(!work_)return;
+    cancel_=true;
+    WaitForThreadpoolWorkCallbacks(work_,TRUE);
+    CloseThreadpoolWork(work_);
+  }
+};
 class Catalog {
   std::filesystem::path root_;
   EiemRuntimeAuthorManifest::Manifest manifest_;
@@ -391,6 +454,7 @@ class Catalog {
   std::map<std::string,size_t> materialIds_;
   std::map<std::string,size_t> skeletonIds_;
   std::map<std::string,std::string> effectPaths_;
+  std::map<std::string,std::string> clothLayerPaths_;
   mutable std::mutex mutex_;
   mutable std::map<std::string,std::string> fileStamps_;
   mutable std::set<std::string> verifiedDirs_;
@@ -404,12 +468,30 @@ class Catalog {
   std::map<std::string,std::string> textureAliases_;
   std::map<std::string,std::shared_ptr<const Material>> materials_;
   std::map<std::string,std::shared_ptr<const EiemAuthorBoneAnimation::Skeleton>> skeletons_;
+  std::map<std::string,std::shared_ptr<const EiemClothLayers::Document>> clothLayers_;
   std::map<std::string,std::shared_ptr<const Physics>> physics_;
-  std::shared_ptr<const Mesh> GetMeshResourceLocked(const std::string& id){
+  // A consumer may outlive the carrier input. Keep only the metadata of a
+  // successfully validated file, never a file/lease, geometry or native view.
+  // This cache belongs to the immutable catalog (and hence its generation).
+  std::map<std::string,std::shared_ptr<const D::MeshAsset>> stagedMetadata_;
+  size_t stagedBytes_=0;
+  void RememberMetadata(const D::MeshAsset& d){
+    constexpr size_t budget=1024*1024;
+    if(stagedMetadata_.size()>=128||stagedMetadata_.count(d.file))return;
+    size_t n=sizeof(d)+d.file.size()*2+d.path.size()+d.part.size()+d.material.size()+d.marker.size()+
+      d.skeleton.size()+d.hash.size()+d.authorHash.size()+d.binding.hashes.size()*sizeof(uint32_t)+
+      d.binding.boneBounds.size()*sizeof(EiemMeshBindingMetadata::Bounds);
+    for(auto list:{&d.bones,&d.shapes,&d.fields})for(const auto& value:*list)n+=sizeof(value)+value.size();
+    if(n>budget-stagedBytes_)return;
+    stagedMetadata_.emplace(d.file,std::make_shared<const D::MeshAsset>(d));stagedBytes_+=n;
+  }
+  std::shared_ptr<const Mesh> GetMeshResourceLocked(const std::string& id,MeshReadBatch* batch=nullptr){
     auto declared=meshResources_.find(id);Require(declared!=meshResources_.end(),"author Mesh resource is absent: "+id);
     const auto& declaration=declared->second;auto prior=meshInputs_.find(declaration.file);if(prior!=meshInputs_.end())return prior->second;
+    auto asset=batch?batch->Take(this,declaration.file):nullptr;
     CheckAssetFile(declaration.file);auto snapshot=meshSnapshots_.find(declaration.file);
-    auto asset=OpenMesh(root_,declaration,snapshot==meshSnapshots_.end()?nullptr:&snapshot->second);
+    if(!asset)asset=OpenMesh(root_,declaration,snapshot==meshSnapshots_.end()?nullptr:&snapshot->second);
+    RememberMetadata(asset->declaration);
     if(asset){
       observedMeshMeta_[declaration.file]={
           uint32_t(asset->declaration.vertices),
@@ -467,6 +549,10 @@ public:
         Require(declaration.kind==11,"format 3 Audio kind differs");
       }else if(declaration.type=="actor-prefab"){
         Require(declaration.kind==12,"format 3 ActorPrefab bundle kind differs");
+      }else if(declaration.type=="cloth-layers"){
+        Require(declaration.kind==13,"format 3 ClothLayers kind differs");
+        Require(clothLayerPaths_.emplace(declaration.skeleton,declaration.path).second,
+                "duplicate cloth layers for one skeleton");
       }else if(declaration.type=="shape-animation"){
         Require(declaration.kind==6,"format 3 ShapeAnimation kind differs");
         declaredShapeAnimations.insert(row.first.substr(strlen("ShapeAnimation")));
@@ -711,8 +797,8 @@ public:
     std::set<std::string> result;
     if(!manifest_.customGui.script.empty())result.insert(manifest_.customGui.script);
     for(const auto& [id,resource]:manifest_.resources){
-      // Runtime-streamed animation/audio/actor-prefab resources are never baked into game prefabs.
-      if((resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12)&&!resource.path.empty())
+      // Runtime-streamed animation/audio/actor-prefab/cloth-layers resources are never baked into game prefabs.
+      if((resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12||resource.kind==13)&&!resource.path.empty())
         result.insert(resource.path);
     }
     return result;
@@ -747,10 +833,10 @@ public:
     }
     size_t bakedResourceCount=0;
     for(const auto& [id,resource]:manifest_.resources)
-      if(resource.kind!=9&&resource.kind!=10&&resource.kind!=11&&resource.kind!=12)++bakedResourceCount;
+      if(resource.kind!=9&&resource.kind!=10&&resource.kind!=11&&resource.kind!=12&&resource.kind!=13)++bakedResourceCount;
     normalized.N(bakedResourceCount);
     for(const auto& [id,resource]:manifest_.resources){
-      if(resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12)continue;
+      if(resource.kind==9||resource.kind==10||resource.kind==11||resource.kind==12||resource.kind==13)continue;
       normalized.S(id);normalized.N(resource.kind);
       if(resource.kind==3){
         const auto& sampler=resource.textureSettings;
@@ -775,7 +861,7 @@ public:
       if(manifest_.parts.count(id)||Begins(id,"SourceSlots")||targets.count({id,0}))continue;
       const auto resource=manifest_.resources.find(id);
       if(resource!=manifest_.resources.end()&&
-         (resource->second.kind==9||resource->second.kind==10||resource->second.kind==11||resource->second.kind==12))continue;
+         (resource->second.kind==9||resource->second.kind==10||resource->second.kind==11||resource->second.kind==12||resource->second.kind==13))continue;
       result+="["+id+"]\n";for(const auto& field:section->values){if(id=="Mod"&&(field.first=="key_switch_enabled"||field.first=="controls"||field.first=="script_version"||field.first=="assembly_version"||field.first=="name"||field.first=="label"||field.first=="author"||field.first=="category"||field.first=="description"||field.first=="version"||EiemCustomGui::Declaration::Field(field.first)))continue;
         if(resource!=manifest_.resources.end()&&resource->second.kind==3&&
             (field.first=="linear"||field.first=="filter"||field.first=="wrap"||field.first=="aniso"||field.first=="mip_bias"))continue;
@@ -831,10 +917,32 @@ public:
       }row.second.native=std::move(manifest);
     }
   }
-  std::shared_ptr<const Mesh> GetMesh(const std::string& part) {
+  void PlanMeshRead(const std::string& part,MeshReadBatch& batch){
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(batch.work_||batch.Full()||meshes_.count(part))return;
+    const auto& d=meshResources_.at(manifest_.parts.at(part).mesh);
+    if(meshInputs_.count(d.file))return;
+    auto [it,added]=batch.items_[this].try_emplace(d.file);if(!added)return;
+    // Bind to the current generation before dispatch and revalidate before
+    // publishing. An overwritten file still requires F10.
+    CheckAssetFile(d.file);
+    auto& item=it->second;item.root=root_;item.declaration=d;
+    auto snapshot=meshSnapshots_.find(d.file);
+    if(snapshot!=meshSnapshots_.end())item.snapshot=snapshot->second;
+    batch.order_.push_back(&item);
+  }
+  std::shared_ptr<const D::MeshAsset> StagedMetadata(const std::string& part)const{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto& file=directory_.meshes.at(parts_.at(part)).file;
+    auto it=stagedMetadata_.find(file);
+    if(it==stagedMetadata_.end())return {};
+    if(!meshInputs_.count(file))CheckAssetFile(file);
+    return it->second;
+  }
+  std::shared_ptr<const Mesh> GetMesh(const std::string& part,MeshReadBatch* batch=nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);auto found=meshes_.find(part);if(found!=meshes_.end())return found->second;
     const auto& declaration=directory_.meshes.at(parts_.at(part));
-    const auto& id=manifest_.parts.at(part).mesh;auto source=GetMeshResourceLocked(id);
+    const auto& id=manifest_.parts.at(part).mesh;auto source=GetMeshResourceLocked(id,batch);
     auto asset=std::make_shared<Mesh>(*source);asset->resourceOwner=source;
     asset->declaration.part=declaration.part;asset->declaration.material=declaration.material;
     asset->declaration.materialSlot=declaration.materialSlot;asset->declaration.skeleton=declaration.skeleton;
@@ -1027,6 +1135,28 @@ public:
       if(row.second.type=="physics"||row.second.type=="actor-prefab")return true;
     return false;
   }
+  bool HasClothLayers(const std::string& skeletonId)const{
+    if(clothLayerPaths_.empty())return false;
+    return clothLayerPaths_.count(skeletonId)!=0||clothLayerPaths_.count("")!=0;
+  }
+  std::shared_ptr<const EiemClothLayers::Document> GetClothLayers(const std::string& skeletonId){
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto pit=clothLayerPaths_.find(skeletonId);
+    if(pit==clothLayerPaths_.end())pit=clothLayerPaths_.find("");
+    if(pit==clothLayerPaths_.end())return nullptr;
+    const std::string& key=pit->first;
+    if(auto cached=clothLayers_.find(key);cached!=clothLayers_.end()){
+      Require(cached->second->skeletonId.empty()||cached->second->skeletonId==skeletonId,
+              "cloth layer skeleton mismatch");
+      return cached->second;
+    }
+    CheckAssetFile(pit->second);
+    const auto bytes=EiemDirectory::Read(AssetPath(root_,pit->second));
+    auto doc=std::make_shared<EiemClothLayers::Document>(EiemClothLayers::Decode(bytes.data(),bytes.size()));
+    Require(doc->skeletonId.empty()||doc->skeletonId==skeletonId,"cloth layer skeleton mismatch");
+    clothLayers_[key]=doc;
+    return doc;
+  }
   std::vector<std::shared_ptr<const Physics>> GetPhysics(const std::set<Identity>& targets) {
     std::vector<std::shared_ptr<const Physics>> result;std::lock_guard<std::mutex> lock(mutex_);
     for(const auto& row:manifest_.resources){const auto& declaration=row.second;if(declaration.type!="physics")continue;
@@ -1034,7 +1164,12 @@ public:
       for(const auto& target:manifest_.targets)if(std::find(declaration.targetRules.begin(),declaration.targetRules.end(),target.rule)!=declaration.targetRules.end()){
         declaredTargets.insert(target.source);relevant|=targets.count(target.source)!=0;}
       if(!relevant)continue;
-      CheckAssetFile(declaration.path);auto file=std::make_shared<R::File>(AssetPath(root_,declaration.path),0);auto layout=AuthorLayout(file,4);
+      CheckAssetFile(declaration.path);
+      if(auto cached=physics_.find(row.first);cached!=physics_.end()){
+        if(!cached->second->document.groups.empty())result.push_back(cached->second);
+        continue;
+      }
+      auto file=std::make_shared<R::File>(AssetPath(root_,declaration.path),0);auto layout=AuthorLayout(file,4);
       auto metadata=AuthorMetadata(file,layout);auto entry=EiemAuthorResourceMetadata::DecodeAuxiliary(metadata,4);
       D::Relative(entry.file);Require(entry.id==row.first&&!entry.file.empty()&&!entry.targets.empty()&&
         entry.bytes<=16*1024*1024&&entry.authorBytes>0&&AddSize(entry.bytes,entry.authorBytes)==layout.payloadBytes,
@@ -1065,6 +1200,6 @@ public:
     }
     counts.textures=trim(textures_);counts.physics=trim(physics_);trim(skeletons_);return counts;}
   CacheCounts ClearAssetCaches(){std::lock_guard<std::mutex> lock(mutex_);CacheCounts counts{meshes_.size(),textures_.size(),materials_.size(),physics_.size()};
-    meshes_.clear();meshInputs_.clear();textures_.clear();materials_.clear();physics_.clear();return counts;}
+    meshes_.clear();meshInputs_.clear();stagedMetadata_.clear();stagedBytes_=0;textures_.clear();materials_.clear();physics_.clear();return counts;}
 };
 } // namespace EiemDemandAuthorResources

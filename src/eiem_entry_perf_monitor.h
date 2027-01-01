@@ -214,6 +214,9 @@ struct MonitorState {
   AbAccumulator abOn{}, abOff{};
   ULONGLONG abPhaseStartTick = 0;
   ULONGLONG abSettledAtTick = 0;
+  ULONGLONG abRetryAtTick = 0;
+  unsigned abRestoreRetries = 0;
+  bool abSawRestoredVisibility = false;
 
   // Report export feedback
   std::string lastExportPath;
@@ -648,6 +651,9 @@ inline void FinishAbTest(MonitorState& st) noexcept {
 inline void StartAbTest(MonitorState& st, ULONGLONG now, bool hidden, bool busy) {
   if (st.abRunning.load(std::memory_order_relaxed)) return;
   st.ab = AbTestState{};
+  st.abRestoreRetries = 0;
+  st.abRetryAtTick = 0;
+  st.abSawRestoredVisibility = false;
   st.lastPublishTick = 0;
   auto reject = [&](const char* zh, const char* en) {
     st.ab.phase = AbPhase::Cancelled;
@@ -682,6 +688,18 @@ inline void StartAbTest(MonitorState& st, ULONGLONG now, bool hidden, bool busy)
   st.abRunning.store(true, std::memory_order_release);
 }
 
+// Request an absolute target, never an F11 edge. An idle queue with the
+// old visibility still present is the observable result of a rejected restore.
+inline void RetryAbRestore(MonitorState& st, ULONGLONG nowTick, bool hidden, bool cancelling) noexcept {
+  if (hidden == st.ab.originalModsHidden || st.abSawRestoredVisibility ||
+      st.abRestoreRetries >= 2 || (!cancelling && nowTick < st.abRetryAtTick) ||
+      (Entry::toggleModsRequests.load() & 1u) || DemandGenerationReload::IsReloadInFlight() ||
+      RuntimeControls::panel.stopping.load()) return;
+  ++st.abRestoreRetries;
+  st.abRetryAtTick = nowTick + 1500ULL;
+  DemandGenerationReload::RequestComparisonVisibility(st.ab.originalModsHidden);
+}
+
 inline void CancelAbTest(MonitorState& st, const char* zh, const char* en,
                          bool modsHiddenNow, bool preserveManualToggle = false) noexcept {
   const AbPhase prevPhase = st.ab.phase;
@@ -693,9 +711,12 @@ inline void CancelAbTest(MonitorState& st, const char* zh, const char* en,
   // Publish restoration before unlocking manual F11. A request still waiting
   // in the queue is replaced; one already dequeued is followed by a no-op
   // if it failed, or by a visible generation if it succeeded.
-  if (!preserveManualToggle && prevPhase != AbPhase::WaitingRestore &&
-      (prevPhase == AbPhase::WaitingHide || modsHiddenNow != st.ab.originalModsHidden))
-    DemandGenerationReload::RequestComparisonVisibility(st.ab.originalModsHidden);
+  if (!preserveManualToggle && !(Entry::toggleModsRequests.load() & 1u)) {
+    if (prevPhase == AbPhase::WaitingRestore)
+      RetryAbRestore(st, GetTickCount64(), modsHiddenNow, true);
+    else if (prevPhase == AbPhase::WaitingHide || modsHiddenNow != st.ab.originalModsHidden)
+      DemandGenerationReload::RequestComparisonVisibility(st.ab.originalModsHidden);
+  }
   FinishAbTest(st);
 }
 
@@ -704,6 +725,12 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
   if (!st.abRunning.load(std::memory_order_relaxed)) return;
   auto& ch = RuntimeControls::panel.forceLod;
   const bool reloadBusy = DemandGenerationReload::IsReloadInFlight();
+  if ((Entry::toggleModsRequests.load() & 1u) ||
+      (st.ab.phase == AbPhase::WaitingRestore && st.abSawRestoredVisibility &&
+       modsHiddenNow != st.ab.originalModsHidden)) {
+    CancelAbTest(st, u8"手动切换了 F11，对照已取消。", "Manual F11 override; comparison cancelled.", modsHiddenNow, true);
+    return;
+  }
   if (inLoading || videoCg || !Entry::active.load() || RuntimeControls::panel.stopping.load() ||
       !ch.TestUnchanged()) {
     CancelAbTest(st, u8"场景、配置或运行状态变化，对照已取消。",
@@ -794,6 +821,7 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
         st.ab.vramSavedMb = st.ab.onVramMb - st.ab.offVramMb;
         st.ab.phase = AbPhase::WaitingRestore;
         st.abPhaseStartTick = nowTick;
+        st.abRetryAtTick = nowTick + 750ULL;
         st.abSettledAtTick = 0;
         DemandGenerationReload::RequestComparisonVisibility(false);
       }
@@ -801,12 +829,15 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
     }
     case AbPhase::WaitingRestore: {
       st.ab.progress01 = 0.96f;
+      if (modsHiddenNow == st.ab.originalModsHidden) st.abSawRestoredVisibility = true;
       if (modsHiddenNow == st.ab.originalModsHidden && originalLod && !reloadBusy) {
         st.ab.phase = AbPhase::Done;
         st.ab.progress01 = 1.f;
         FinishAbTest(st);
       } else if (nowTick - st.abPhaseStartTick >= kTransitionTimeoutMs) {
         CancelAbTest(st, u8"恢复超时，请检查 F11 状态。", "Restore timed out; check F11.", modsHiddenNow);
+      } else {
+        RetryAbRestore(st, nowTick, modsHiddenNow, false);
       }
       break;
     }
@@ -821,9 +852,16 @@ inline void StepAbTest(MonitorState& st, ULONGLONG nowTick, float dtMs, float ef
 void OnGenerationGap(bool hidden) noexcept {
   auto& st = State();
   if (!st.abRunning.load(std::memory_order_acquire)) return;
+  const ULONGLONG now = GetTickCount64();
   if (Entry::active.load() &&
       (st.ab.phase == AbPhase::WaitingHide || st.ab.phase == AbPhase::WaitingRestore) &&
-      GetTickCount64() - st.abPhaseStartTick < 10000ULL) return;
+      now - st.abPhaseStartTick < 10000ULL) {
+    if (st.ab.phase == AbPhase::WaitingRestore) {
+      if (hidden == st.ab.originalModsHidden) st.abSawRestoredVisibility = true;
+      RetryAbRestore(st, now, hidden, false);
+    }
+    return;
+  }
   CancelAbTest(st, u8"资源代次变化，对照已取消。", "Comparison cancelled: resources changed.", hidden);
 }
 
@@ -930,6 +968,12 @@ inline std::shared_ptr<PerfSnapshot> BuildSnapshot(MonitorState& st, SampleLevel
   return snap;
 }
 
+// Preserve real stalls in history. A known suspension is not a render sample:
+// discard it rather than inventing a rolling-average frame.
+inline bool SuspendedInterval(float elapsedMs, bool loading, bool video, bool focused) noexcept {
+  return elapsedMs >= 5000.f && (loading || video || !focused);
+}
+
 void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool videoCg) noexcept {
   auto& st = State();
   if (!st.frameActive) return;
@@ -944,8 +988,19 @@ void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool v
     dtMs = float(double(nowQpc - st.prevFrameQpc) * toMs);
   }
   st.prevFrameQpc = nowQpc;
-  if (!(dtMs > 0.05f && dtMs < 5000.f)) dtMs = st.rollingAvgFrameMs;
-  st.rollingAvgFrameMs = st.rollingAvgFrameMs * 0.96f + dtMs * 0.04f;
+  if (dtMs >= 5000.f) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (SuspendedInterval(dtMs, inLoading, videoCg, pid == GetCurrentProcessId())) {
+      st.pendingMainDemandMicros.exchange(0, std::memory_order_relaxed);
+      st.pendingAsyncDemandMicros.exchange(0, std::memory_order_relaxed);
+      if (st.abRunning.load(std::memory_order_relaxed))
+        CancelAbTest(st, u8"采样暂停，对照已取消。", "Sampling interrupted; comparison cancelled.", modsHidden);
+      return;
+    }
+  }
+  if (!(dtMs > 0.05f)) dtMs = st.rollingAvgFrameMs;
+  st.rollingAvgFrameMs = st.rollingAvgFrameMs * 0.96f + (std::min)(dtMs, 100.f) * 0.04f;
 
   // Fold any Mod-hit demand-load time recorded since last frame:
   // main-thread synchronous demand load contributes to both DemandIo and effMs;
@@ -990,9 +1045,8 @@ void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool v
       rec.inLoading = inLoading;
       rec.modsHidden = modsHidden;
       rec.demandSpike = demandMs >= 15.f;
-      if (rec.topBucket != Bucket::ForceLod && !st.cachedMods.empty() && st.cachedMods.front().activeInScene) {
-        rec.topMod = st.cachedMods.front().label;
-      }
+      // The ledger ranks estimated resource pressure, not work on this frame.
+      // Leave topMod empty unless per-frame attribution is available.
       st.hitches.push_front(std::move(rec));
       while (st.hitches.size() > kMaxHitches) st.hitches.pop_back();
     } catch (...) {}

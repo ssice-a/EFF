@@ -179,8 +179,8 @@ inline void DrawPerfDashboard(const EiemPerf::PerfSnapshot* snap, const Palette&
         }
         if (ImGui::IsItemHovered()) {
           ShowWrappedTooltip(L(
-              u8"导出性能概览、A/B 对照、子系统耗时、Mod 排行和卡顿快照到 plugin 目录的 .txt 和 .json 文件。",
-              "Exports summary, A/B results, subsystem timings, Mod ledger and hitch log to .txt and .json in the plugin directory."));
+              u8"导出性能概览、A/B 对照、Mod 排行及卡顿快照到 plugin 目录（.txt / .json），最近 4096 个帧间隔及分项耗时另存为 _frames.csv。",
+              "Exports the summary, A/B results, Mod ledger and hitches to .txt and .json, plus up to 4096 frame intervals and stage timings to _frames.csv in the plugin directory."));
         }
       } else {
         using Phase = EiemPerf::AbPhase;

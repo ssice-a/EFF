@@ -27,6 +27,13 @@ inline void Check(bool ok, const char* message) {
 template <typename V> inline void Finite(const std::vector<V>& data) {
   for (const auto& v : data) for (auto x : v) Check(std::isfinite(x), "nonfinite shape vector");
 }
+inline void ValidateFrame(size_t count, const Frame& frame) {
+  Check(frame.positions.size() == count && frame.normals.size() == count && frame.tangents.size() == count,
+        "shape delta channel sizes");
+  Finite(frame.positions); Finite(frame.normals); Finite(frame.tangents);
+  if (frame.weight == 0) for (const auto* data : {&frame.positions, &frame.normals, &frame.tangents})
+    for (const auto& v : *data) for (auto x : v) Check(x == 0, "nonzero delta at zero frame weight");
+}
 inline void Validate(const Geometry& base, const std::vector<Channel>& channels) {
   const auto count = base.positions.size();
   Check(count && count <= 1000000 && base.normals.size() == count && base.tangents.size() == count,
@@ -42,24 +49,23 @@ inline void Validate(const Geometry& base, const std::vector<Channel>& channels)
     for (const auto& frame : channel.frames) {
       Check(std::isfinite(frame.weight) && frame.weight > last, "shape frame weights must increase");
       last = frame.weight;
-      Check(frame.positions.size() == count && frame.normals.size() == count && frame.tangents.size() == count,
-            "shape delta channel sizes");
-      Finite(frame.positions); Finite(frame.normals); Finite(frame.tangents);
-      if (frame.weight == 0) for (const auto* data : {&frame.positions, &frame.normals, &frame.tangents})
-        for (const auto& v : *data) for (auto x : v) Check(x == 0, "nonzero delta at zero frame weight");
+      ValidateFrame(count,frame);
     }
   }
 }
-inline Geometry Evaluate(const Geometry& base, const std::vector<Channel>& channels,
-                         const std::map<std::string, float>& weights) {
-  Validate(base, channels);
+// The runtime can defer dense delta reads until interpolation actually
+// selects a frame. The lookup must leave channel order and frame weights intact.
+template<class Fetch>
+inline Geometry EvaluateFrames(const Geometry& base, const std::vector<Channel>& channels,
+                               const std::map<std::string, float>& weights, Fetch&& fetch) {
   Geometry result = base; // Never modify a source or an older capture.
   for (const auto& value : weights) {
     Check(std::isfinite(value.second), "nonfinite shape weight");
     Check(std::find_if(channels.begin(),channels.end(),[&](const auto& c) { return c.name == value.first; }) != channels.end(),
           "unresolved shape weight channel");
   }
-  for (const auto& channel : channels) {
+  for (size_t ci=0; ci<channels.size(); ++ci) {
+    const auto& channel = channels[ci];
     auto found = weights.find(channel.name);
     if (found == weights.end() || found->second == 0) continue;
     // The undeformed zero frame is implicit, including for negative frames.
@@ -76,7 +82,7 @@ inline Geometry Evaluate(const Geometry& base, const std::vector<Channel>& chann
     float alpha = (found->second-points[low].first)/(points[high].first-points[low].first);
     for (auto weighted : {std::make_pair(points[low].second,1-alpha),std::make_pair(points[high].second,alpha)}) {
       if (!weighted.first || weighted.second == 0) continue;
-      const auto& frame = *weighted.first;
+      const auto& frame = fetch(ci,size_t(weighted.first-channel.frames.data()));
       for (size_t i=0;i<result.positions.size();++i) for (size_t axis=0;axis<3;++axis) {
         result.positions[i][axis] += frame.positions[i][axis]*weighted.second;
         result.normals[i][axis] += frame.normals[i][axis]*weighted.second;
@@ -86,6 +92,17 @@ inline Geometry Evaluate(const Geometry& base, const std::vector<Channel>& chann
   }
   Finite(result.positions); Finite(result.normals); Finite(result.tangents);
   return result;
+}
+inline Geometry EvaluateValidated(const Geometry& base, const std::vector<Channel>& channels,
+                                  const std::map<std::string, float>& weights) {
+  return EvaluateFrames(base,channels,weights,[&](size_t c,size_t f)->const Frame& {
+    return channels[c].frames[f];
+  });
+}
+inline Geometry Evaluate(const Geometry& base, const std::vector<Channel>& channels,
+                         const std::map<std::string, float>& weights) {
+  Validate(base, channels);
+  return EvaluateValidated(base,channels,weights);
 }
 inline double Advance(double value, double target, double speed, double elapsed) {
   Check(std::isfinite(value) && std::isfinite(target) && std::isfinite(speed) && speed > 0 &&

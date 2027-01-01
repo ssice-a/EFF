@@ -108,7 +108,7 @@ static int SmokeStagedMeshMetadata(const std::filesystem::path& root){
     const auto& parts=rules.at(target->second).parts;
     part=*std::find_if(parts.begin(),parts.end(),hasMesh);
   }
-  const auto carrierMesh=carrier->GetMesh(part);
+  auto carrierMesh=carrier->GetMesh(part);
   EiemNativeInput::BuiltMeshPart staged;
   staged.target=target->first;staged.rule=target->second;staged.part=part;
   const auto resource=carrier->package.meshes.at(part).resource;
@@ -128,6 +128,15 @@ static int SmokeStagedMeshMetadata(const std::filesystem::path& root){
   Require(consumer->bindings.count(resource)&&consumer->markers.at(part)==carrierMesh->declaration.marker&&
     catalog->OpenMeshes()==1,
     "consumer request did not restore only the staged Mesh metadata from the shared catalog");
+  const auto marker=carrierMesh->declaration.marker;
+  const auto hashes=carrierMesh->declaration.binding.hashes;
+  carrierMesh.reset();catalog->TrimUnusedAssetCaches();
+  Require(!catalog->OpenMeshes(),"carrier lease was not released");
+  auto later=Native::Author::Compose({source});
+  Native::EnsureStagedMeshMetadata(*later,{staged},matches);
+  Require(!catalog->OpenMeshes()&&later->markers.at(part)==marker&&
+    later->bindings.at(resource).hashes==hashes,
+    "trimmed metadata did not reproduce the carrier binding");
   std::cout<<"PASS staged Mesh metadata restored across request compositions mod="<<directory.mod
     <<" part="<<part<<" openMeshResources="<<catalog->OpenMeshes()<<"\n";
   return 0;
@@ -545,7 +554,84 @@ static void OperatorNameChecks() {
           "operator refresh changed a different label category");
   std::cout<<"PASS CharacterTable names: delayed translations, new IDs, rename, ambiguity, cache and fallback\n";
 }
+static int SmokeMeshPreparation(const std::filesystem::path& root){
+  using Clock=std::chrono::steady_clock;
+  const auto catalog=std::make_shared<A::Catalog>(root);
+  std::vector<std::string> parts;
+  std::set<std::string> seen;
+  for(const auto& mesh:catalog->Directory().meshes){
+    if(seen.emplace(mesh.file).second)parts.push_back(mesh.part);
+    if(parts.size()==24)break;
+  }
+  Require(parts.size()>=2,"need two distinct meshes");
+  Require(!catalog->OpenMeshes()&&!catalog->StagedMetadata(parts.front()),"metadata was speculated");
+  {
+    A::MeshReadBatch single;
+    catalog->PlanMeshRead(parts.front(),single);
+    catalog->PlanMeshRead(parts.front(),single);
+    Require(single.Size()==1&&!single.Start()&&!catalog->OpenMeshes(),"single/duplicate opened a payload");
+  }
+  std::vector<std::shared_ptr<const A::Mesh>> expected;
+  auto reference=std::make_shared<A::Catalog>(root);
+  for(const auto& p:parts)expected.push_back(reference->GetMesh(p));
+  {
+    A::MeshReadBatch batch;
+    for(const auto& p:parts)catalog->PlanMeshRead(p,batch);
+    Require(batch.Size()==parts.size()&&batch.Start(),"cold batch was not scheduled");
+    for(size_t i=0;i<parts.size();++i){
+      const auto mesh=catalog->GetMesh(parts[i],&batch);
+      Require(mesh->declaration.marker==expected[i]->declaration.marker&&
+        mesh->declaration.bones==expected[i]->declaration.bones&&
+        mesh->declaration.shapes==expected[i]->declaration.shapes&&
+        mesh->declaration.binding.hashes==expected[i]->declaration.binding.hashes&&
+        mesh->declaration.binding.boneBounds==expected[i]->declaration.binding.boneBounds&&
+        EiemInputSpanView::SameBytes(*mesh->input,*expected[i]->input),"parallel input differs from serial");
+    }
+    A::MeshReadBatch warm;
+    for(const auto& p:parts)catalog->PlanMeshRead(p,warm);
+    Require(!warm.Size()&&!warm.Start(),"warm cache scheduled redundant work");
+  }
+  std::cout<<"PASS parallel vs serial bytes, bindings, names, duplicate and warm paths; meshes="<<parts.size()<<"\n";
+  auto selected=catalog->GetMesh(parts.front());
+  std::weak_ptr<const A::Mesh> released=selected;
+  selected.reset();catalog->TrimUnusedAssetCaches();
+  Require(catalog->OpenMeshes()==0&&released.expired(),"metadata cache retained payload");
+  auto meta=catalog->StagedMetadata(parts.front());
+  Require(meta&&meta->marker==expected.front()->declaration.marker&&
+    meta->binding.hashes==expected.front()->declaration.binding.hashes&&!catalog->OpenMeshes(),"staged metadata required a payload");
+  catalog->ClearAssetCaches();
+  Require(!catalog->StagedMetadata(parts.front()),"cache survived explicit clear");
+  {
+    A::MeshReadBatch abandoned;
+    for(const auto& p:parts)catalog->PlanMeshRead(p,abandoned);
+    Require(abandoned.Start(),"unable to test cancellation");
+  }
+  Require(!catalog->OpenMeshes()&&!catalog->StagedMetadata(parts.front()),"cancelled job published inputs");
+  std::cout<<"PASS metadata survives trim without mesh lease, explicit clear, cancel without publication\n";
+  expected.clear();reference.reset();
+  std::vector<double> serial,parallel;
+  for(int i=0;i<12;++i){
+    catalog->ClearAssetCaches();
+    const bool async=(i%4==1||i%4==2);
+    const auto begin=Clock::now();
+    {
+      A::MeshReadBatch batch;
+      if(async){for(const auto& p:parts)catalog->PlanMeshRead(p,batch);batch.Start();}
+      for(const auto& p:parts)catalog->GetMesh(p,async?&batch:nullptr);
+    }
+    const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+    (async?parallel:serial).push_back(ms);
+  }
+  auto median=[](std::vector<double> times){
+    std::sort(times.begin(),times.end());return (times[2]+times[3])/2;
+  };
+  std::cout<<"BENCH meshes="<<parts.size()<<" serialMs="<<median(serial)<<" parallelMs="<<median(parallel)<<"\n";
+  return 0;
+}
 int main(int argc,char** argv){
+  if(argc==3&&std::string(argv[1])=="--mesh-preparation"){
+    try{return SmokeMeshPreparation(std::filesystem::u8path(argv[2]));}
+    catch(const std::exception& error){std::cerr<<"FAIL mesh preparation: "<<error.what()<<'\n';return 1;}}
   if(argc==3&&std::string(argv[1])=="--effect-resources"){
     try{return SmokeUnifiedEffectResources(std::filesystem::u8path(argv[2]));}
     catch(const std::exception& error){std::cerr<<"FAIL unified effect resources: "<<error.what()<<'\n';return 1;}}

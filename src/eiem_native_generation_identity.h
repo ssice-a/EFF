@@ -155,17 +155,9 @@ inline View Isolate(const View& input,const PathNames& names,const std::string& 
       if(type.nodes.at(0).align&&(output&3)){auto padding=std::make_shared<const Bytes>(4-(output&3),static_cast<unsigned char>(0));payload.pieces.push_back({0,padding->size(),padding,{}});}
       changed.emplace(id,std::move(payload));
     }
-    auto plan=P::BuildRanges(reader,mi,layout,changed);
-    // External PPtrs keep their FileID/PathID and original GUID/type records.
-    // Only their native archive path changes; opaque payloads are never searched.
-    auto prefix=changed.empty()?reader.ReadAt(member.offset,layout.dataOffset,reader.limits.metadataBytes):*plan.rewrite.pieces.at(0).bytes;
-    auto current=ParseSerialized(prefix,plan.size);EiemNativeInput::Reader external(prefix,current.tableEnd,false,48+current.metadataSize);
-    auto scripts=external.Count();external.Skip(MultiplySize(scripts,12));auto count=external.Count();
-    for(size_t i=0;i<count;++i){external.Z();external.Skip(20);auto at=external.p;auto before=external.Z();auto after=Path(before,names);
-      Require(before.size()==after.size(),"native generation external path width differs");std::copy(after.begin(),after.end(),prefix.begin()+at);}
-    auto literal=std::make_shared<const Bytes>(std::move(prefix));
-    if(changed.empty())plan.rewrite.pieces={{0,literal->size(),literal,{}},{layout.dataOffset,member.size-layout.dataOffset,{},{}}};
-    else plan.rewrite.pieces.at(0)={0,literal->size(),literal,{}};
+    // Edit only native external paths before the validated prefix becomes immutable.
+    auto plan=P::BuildRangesWithExternalPaths(reader,mi,layout,changed,
+      [&names](std::string path){return Path(std::move(path),names);});
     rewrites.push_back(std::move(plan.rewrite));
   }
   Require(!rewrites.empty(),"native generation has no SerializedFile member");

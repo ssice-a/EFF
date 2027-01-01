@@ -382,13 +382,14 @@ enum SwitchApi : uintptr_t {
   SwitchObject=0xB20,SwitchActive,SwitchSetActive,SwitchShader,SwitchName,SwitchKeyword,
   SwitchIndex,SwitchKeywordCount,SwitchHas,SwitchProperty,SwitchEmpty,SwitchClone,SwitchAssign,
   SwitchMaterials,SwitchDestroy,SwitchReadSlot,SwitchReadGlobal,SwitchCopyBlock,SwitchNoop,
-  SwitchGetColor,SwitchSetColor,SwitchGetBlockVector,SwitchSetBlockColor
+  SwitchGetColor,SwitchSetColor,SwitchGetBlockVector,SwitchSetBlockColor,SwitchGetScalar,SwitchSetScalar,SwitchArrayWrite
 };
 std::map<void*,unsigned char> switchActive;
 std::map<void*,float> switchBlocks, switchGlobalBlocks;
 std::set<void*> switchCopies;
 unsigned switchObjects=0;
-std::map<void*,float> materialAlpha;
+std::map<void*,float> materialAlpha, materialRed, materialScalar;
+unsigned silentColorWrites=0;
 float blockAlpha=0;
 void* foreignShaderMaterial=nullptr;
 void ClearSwitchArray(void* renderer,void*,int count){
@@ -405,13 +406,26 @@ void* InvokeSwitch(void* method,void* self,void** args,void** exception){
   static int property=8;
   static RendererArray materials;
   switch(uintptr_t(method)){
+  case SwitchArrayWrite:
+    Require(*static_cast<int*>(args[1])==0,"only material slot zero may be repaired");
+    static_cast<RendererArray*>(self)->values[0]=args[0];return nullptr;
   case SwitchObject:return self;
   case SwitchActive:return &switchActive.at(self);
   case SwitchSetActive:switchActive.at(self)=*static_cast<unsigned char*>(args[0]);return nullptr;
   case SwitchShader:return self==foreignShaderMaterial?(void*)0xB82:(void*)0xB80;
-  case SwitchGetColor:{static std::array<float,4> color{1,1,1,1};return &color;}
+  case SwitchGetColor:{
+    static std::array<float,4> color;
+    color={materialRed.count(self)?materialRed.at(self):1.f,1.f,1.f,
+           materialAlpha.count(self)?materialAlpha.at(self):1.f};
+    return &color;
+  }
+  case SwitchGetScalar:return &materialScalar[self];
+  case SwitchSetScalar:materialScalar[self]=*static_cast<float*>(args[1]);return nullptr;
   case SwitchGetBlockVector:{static std::array<float,4> zero{};return &zero;}
-  case SwitchSetColor:materialAlpha[self]=static_cast<float*>(args[1])[3];return nullptr;
+  case SwitchSetColor:
+    ++silentColorWrites;
+    materialRed[self]=static_cast<float*>(args[1])[0];
+    materialAlpha[self]=static_cast<float*>(args[1])[3];return nullptr;
   case SwitchSetBlockColor:blockAlpha=static_cast<float*>(args[1])[3];return nullptr;
   case SwitchName:return motionNames.at(self).data();
   case SwitchKeyword:return &no;
@@ -674,6 +688,8 @@ void MaterialLifecycleRegression(){
   namespace M=RuntimeMaterials;
   namespace C=RuntimeControls;
   using UnityApi::Ref;
+  UnityApi::matGetFloat=(void*)SwitchGetScalar;
+  UnityApi::matSetFloat=(void*)SwitchSetScalar;
   UnityApi::matGetColor=(void*)SwitchGetColor;
   UnityApi::matSetColor=(void*)SwitchSetColor;
   UnityApi::mpbGetVector=(void*)SwitchGetBlockVector;
@@ -711,6 +727,64 @@ void MaterialLifecycleRegression(){
   R::RetireRenderer(s,false,false);
   check(!renderMaterials[s],"retiring a switch does not end a game vanish");
 
+  // #26: release/rebind on a retained renderer, choose a late material,
+  // dash, then let selection overwrite both of the game's restore arrays.
+  // This models material events, not a live camera session or DDS decoding.
+  {
+    const auto savedCtrl=R::gameMatCtrl;
+    const auto savedGetter=il2cpp_field_get_value;
+    const auto savedSetter=UnityApi::arraySetValue;
+    struct RestoreSources {void* owner;RendererArray source{},persistent{};} info{s};
+    R::gameMatCtrl.bound=true;
+    R::gameMatCtrl.infoRendererField=(void*)1;
+    R::gameMatCtrl.infoSourceMatsField=(void*)2;
+    R::gameMatCtrl.infoSourceMatsPersistentField=(void*)3;
+    il2cpp_field_get_value=[](void* self,void* field,void* out){
+      auto& slots=*static_cast<RestoreSources*>(self);
+      *static_cast<void**>(out) = field==(void*)1 ? slots.owner :
+                                   field==(void*)2 ? &slots.source : &slots.persistent;
+    };
+    UnityApi::arraySetValue=(void*)SwitchArrayWrite;
+    R::gameRendererInfos[s]=Ref::Make(&info,true);
+    auto reset=[&](void* first){
+      for(auto* arr:{&info.source,&info.persistent}) {
+        arr->values[0]=first;
+        arr->values[1]=choice;
+      }
+    };
+    auto restored=[&](void* first){
+      return info.source.values[0]==first&&info.persistent.values[0]==first&&
+             info.source.values[1]==choice&&info.persistent.values[1]==choice;
+    };
+    renderMaterials[s]=base;
+    reset(base);
+    R::SetSwitchMaterial(s,Ref::Make(base,false),Ref::Make(choice,false));
+    R::RetireRenderer(s,false,false);
+    check(restored(base)&&renderMaterials[s]==base&&R::ResolveGameRendererInfo(s)==&info,
+          "reload preserves renderer info and returns original source slots");
+    R::SetSwitchMaterial(s,Ref::Make(base,false),Ref::Make(next,false));
+    check(restored(next)&&renderMaterials[s]==next,"post-reload late selection updates both source arrays");
+    R::HookSetMaterial(s,vfx);
+    check(R::IsGameReplacingSlot0(s)&&renderMaterials[s]==vfx,"late selection yields slot to dash");
+    renderMaterials[s]=base;
+    R::CheckPendingMaterialRestores(24);
+    check(renderMaterials[s]==next&&restored(next),"silent dash return keeps late selection");
+    R::HookSetMaterial(s,foreign);
+    reset(base);
+    R::CheckPendingMaterialRestores(32);
+    check(renderMaterials[s]==foreign&&restored(base),"selection overlay retains native ownership");
+    R::HookSetMaterial(s,next);
+    check(restored(next)&&renderMaterials[s]==next,"deselection repairs both restore arrays");
+    info.persistent.values[0]=base;
+    R::HookSetMaterial(s,next);
+    check(restored(next),"unchanged slot replay still repairs a stale persistent source");
+    R::RetireRenderer(s,false,false);
+    R::gameRendererInfos.erase(s);
+    R::gameMatCtrl=savedCtrl;
+    il2cpp_field_get_value=savedGetter;
+    UnityApi::arraySetValue=savedSetter;
+  }
+
   Package p;p.id="material-lifecycle";
   auto& track=p.materialTracks["$alpha"];
   track.material="Cloth";track.property="_BaseColor";track.kind="COLOR";track.component=3;
@@ -731,11 +805,35 @@ void MaterialLifecycleRegression(){
   };
   bind();
   Require(materialAlpha.at(renderMaterials[r])==.25f,"initial alpha");
+  materialAlpha[vfx]=.8125f;materialRed[vfx]=.375f;materialScalar[vfx]=.125f;
   R::HookSetMaterial(r,vfx);
   slider(.75);
   check(R::IsGameReplacingSlot0(r)&&materialAlpha[vfx]==.75f,"direct alpha before reuse");
+  // Overlapping animation and slider tracks can stop at different times.
+  auto layer=R::FindRecord(r)->layer2;
+  auto& color=layer.animVecs.at(0).second;
+  color.mask=color.colorMask=9; color.values[0]=.625f;
+  layer.animFloats={{17,.5f}};
+  R::SetMaterialAnimLayer(r,layer);
+  check(materialRed[vfx]==.625f&&materialAlpha[vfx]==.75f&&materialScalar[vfx]==.5f,
+        "VFX receives active RGB, alpha and scalar overrides");
+  color.mask=color.colorMask=1;
+  layer.animFloats.clear();
+  R::SetMaterialAnimLayer(r,layer);
+  check(materialRed[vfx]==.625f&&materialAlpha[vfx]==.8125f&&materialScalar[vfx]==.125f,
+        "dropping alpha and scalar restores only their live VFX baselines");
+  R::ClearMaterialAnimLayer(r);
+  check(materialRed[vfx]==.375f&&materialAlpha[vfx]==.8125f&&renderMaterials[r]==vfx,
+        "last track releases direct properties without replacing the game clone");
+  slider(.5);
+  materialAlpha[vfx]=.375f; // Native VFX wrote after EFF. It owns this new value.
+  R::ClearMaterialAnimLayer(r);
+  check(materialAlpha[vfx]==.375f,"stop preserves a newer game write");
   slider(.25);
+  materialAlpha[vfx]=.5625f;
+  slider(.75);
   retire();
+  check(materialAlpha[vfx]==.5625f,"retire restores latest game baseline after another slider update");
   Require(renderMaterials[r]==vfx&&!R::FindRecord(r),"fixture must retain only the live game clone");
   bind();
   slider(.75);
@@ -746,6 +844,36 @@ void MaterialLifecycleRegression(){
         "same renderer rebound during VFX: direct and block alpha agree");
   check(M::bound.at(r).sourceMaterial.Get()==base&&R::IsGameReplacingSlot0(r)&&
         R::pendingMaterialRestores.count(r),"rebound VFX retains real base and schedules restore");
+  // #19 / #37: the game may replace one private VFX instance with a second
+  // instance without a SetMaterial event or any parameter revision.
+  void* vfxB=(void*)0xE0A;
+  MotionNode(vfxB,nullptr,L"Cloth_VFXInstance");
+  materialAlpha[vfxB]=.125f;
+  const auto revBefore=C::stateRevisions.at(p.id);
+  const auto writesBefore=silentColorWrites;
+  renderMaterials[r]=vfxB;
+  auto advance=[&](int first,int last){
+    for(int frame=first;frame<=last;++frame){
+      RuntimeShapes::lastFrame=frame;
+      R::CheckPendingMaterialRestores(frame);
+      M::Frame();
+    }
+  };
+  advance(81,88);
+  check(silentColorWrites-writesBefore==2,"silent A-B writes exactly one release and one override");
+  check(C::stateRevisions.at(p.id)==revBefore&&R::IsGameReplacingSlot0(r)&&renderMaterials[r]==vfxB,
+        "silent A-B preserves current renderer and revision");
+  check(materialAlpha[vfx]==.5625f,"silent A-B releases VFX A baseline");
+  check(materialAlpha[vfxB]==.75f&&blockAlpha==.75f,"silent A-B starts VFX B and matches property block");
+  const auto stableWrites=silentColorWrites;
+  advance(89,160);
+  check(silentColorWrites==stableWrites,"unchanged B avoids direct writes over 72 frames");
+  check(materialAlpha[vfx]==.5625f&&materialAlpha[vfxB]==.75f,"silent A-B stays synchronized for 80 frames");
+  renderMaterials[r]=base;
+  advance(161,168);
+  check(materialAlpha[vfxB]==.125f&&materialAlpha[vfx]==.5625f&&materialAlpha[renderMaterials[r]]==.75f,
+        "silent B-base releases both and reapplies alpha");
+  R::HookSetMaterial(r,vfx);
   M::Suspend(r);
   R::RetireRenderer(r,true,false);
   bind();
@@ -754,7 +882,8 @@ void MaterialLifecycleRegression(){
         "suspend and resume reuse the verified source");
   slider(.75);
   renderMaterials[r]=base;
-  R::CheckPendingMaterialRestores(88);
+  advance(169,176);
+  check(materialAlpha[vfx]==.5625f,"silent VFX exit releases only the borrowed clone");
   check(!R::pendingMaterialRestores.count(r)&&renderMaterials[r]!=base&&
         materialAlpha[renderMaterials[r]]==.75f,"silent VFX exit reapplies latest alpha without slider change");
   R::HookSetMaterial(r,foreign);
@@ -790,7 +919,7 @@ void MaterialLifecycleRegression(){
   check(renderMaterials[r]==foreign&&!materialAlpha.count(foreign)&&!M::bound.at(r).installed,
         "unverified replacement waits without writes");
   renderMaterials[r]=base;
-  RuntimeShapes::lastFrame=96;
+  RuntimeShapes::lastFrame=184;
   M::Frame();
   check(renderMaterials[r]!=base&&materialAlpha[renderMaterials[r]]==.375f,
         "cold binding recovers on silent return of the base");

@@ -567,13 +567,28 @@ const EiemVariables& EffectiveValues(const std::string& package){
       auto values=variables.at(p.id);auto player=animations.find(p.id);
       if(player!=animations.end()){
         for(const auto& v:player->second.output)values[v.first]=v.second;
-        stageEngine.EvaluateStageScalars(p,player->second,values);
+        stageEngine.OverlayStageScalars(p,player->second,values);
       }
       if(p.program)values=EiemControlProgram::Evaluate(*p.program,std::move(values),RuntimePointer::LookupCallback,nullptr);effectiveValues[p.id]=std::move(values);effectiveErrors.erase(p.id);
     }catch(const std::exception& e){if(!effectiveValues.count(p.id))effectiveValues[p.id]=variables.at(p.id);if(effectiveErrors[p.id]!=e.what())Log("[CONTROL-PROGRAM-GAP] mod=%s reason=%s",p.id.c_str(),e.what());effectiveErrors[p.id]=e.what();}
     effectiveRevisions[package]=current;
   }
   auto found=effectiveValues.find(package);return found==effectiveValues.end()?variables.at(package):found->second;
+}
+std::optional<double> AnimationScalarSample(const std::string& package,const std::string& variable){
+  const auto player=animations.find(package);
+  if(player==animations.end())return std::nullopt;
+  if(!stageEngine.sessions.empty()&&controlOwners.count(package)){
+    (void)EffectiveValues(package);
+    const auto active=stageEngine.stageScalarSamples.find(package);
+    if(active!=stageEngine.stageScalarSamples.end()){
+      const auto sample=active->second.find(variable);
+      if(sample!=active->second.end())return sample->second;
+    }
+  }
+  const auto sample=player->second.output.find(variable);
+  if(sample!=player->second.output.end())return sample->second;
+  return std::nullopt;
 }
 #ifndef EIEM_RUNTIME_CONTROLS_TYPES_DEFINED
 struct State {
@@ -815,7 +830,7 @@ void PreparePanel(State& state) {
     auto& row=state.panelSnapshot->playback[p.id];
     auto values=state.variables.at(p.id);
     for(const auto& v:state.animations.at(p.id).output)values[v.first]=v.second;
-    state.stageEngine.EvaluateStageScalars(p,state.animations.at(p.id),values);
+    state.stageEngine.OverlayStageScalars(p,state.animations.at(p.id),values);
     if(p.program)try{
       values=EiemControlProgram::Evaluate(*p.program,std::move(values),RuntimePointer::LookupCallback,nullptr);
     }catch(const std::exception& e){
@@ -2952,7 +2967,7 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       if(const auto* req=std::get_if<EiemAnim::CmdStageSessionToggle>(&command.payload)){
         if(auto* s=stageEngine.FindSession(req->session);s&&s->audioEnabled!=req->flag){
           s->audioEnabled=req->flag;
-          if(req->flag)stageEngine.TouchActivation(req->session);
+          if(req->flag){stageEngine.TouchActivation(req->session);Changed(s->package);}
           publish=true;
         }
       }
@@ -2986,14 +3001,14 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
       if(const auto* req=std::get_if<EiemAnim::CmdStageSessionToggle>(&command.payload)){
         const auto* s=stageEngine.FindSession(req->session);
         if(!req->flag&&s&&s->stage&&s->stage->pendingPlacement){
-          if(ConfirmStagePlacement(req->session))publish=true;
+          if(ConfirmStagePlacement(req->session)){Changed(s->package);publish=true;}
           continue;
         }
         const std::optional<EiemAnim::AnimSessionId> nextTarget=
             (req->flag&&s&&StageAllowTransform(*s))?std::optional<EiemAnim::AnimSessionId>{req->session}:std::nullopt;
         if(stageEngine.global.gizmoTarget!=nextTarget){
           stageEngine.global.gizmoTarget=nextTarget;
-          if(nextTarget)stageEngine.TouchActivation(*nextTarget);
+          if(nextTarget){stageEngine.TouchActivation(*nextTarget);Changed(s->package);}
           publish=true;
         }
       }
@@ -3001,7 +3016,7 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
     }
     if(command.action==Action::StagePlacementConfirm){
       if(const auto* req=std::get_if<EiemAnim::CmdStageSessionToggle>(&command.payload)){
-        if(ConfirmStagePlacement(req->session))publish=true;
+        if(ConfirmStagePlacement(req->session)){Changed(stageEngine.sessions.at(req->session).package);publish=true;}
       }
       continue;
     }
@@ -3467,7 +3482,7 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   }
   if(controlGraph)for(auto& binding:animationKeys){
     const auto& p=controlGraph->at(binding.package);
-    const bool physical=!reserved(binding.chord)&&sampleFast(binding.chord);
+    const bool physical=!reserved(binding.chord)&&AnimationKeyDown(binding.chord,sample);
     if(dedupChords)EiemShortcutInput::vkFrame.NotePhysical(binding.chord.vk,physical,binding.held);
     const bool latchedTap=dedupChords&&!reserved(binding.chord)&&!physical&&!binding.held&&
                           EiemShortcutInput::vkFrame.LatchedChord(binding.chord,true);

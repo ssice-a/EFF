@@ -18,6 +18,15 @@ namespace RuntimeGlobalCloth {
 void CompleteMasterJob() noexcept;
 }
 
+namespace RuntimeClothLayers {
+void Register(void* renderer, const RuntimeControls::Spec& spec,
+              const EiemAuthorBoneAnimation::Skeleton* skeleton,
+              const std::vector<std::string>& palette,
+              const std::shared_ptr<const EiemClothLayers::Document>& doc);
+void Forget(void* renderer) noexcept;
+void RefreshControls() noexcept;
+}
+
 namespace RuntimeBones {
 using RuntimeShapes::Call;
 using RuntimeShapes::Ref;
@@ -374,6 +383,7 @@ Ref ResolveSource(void* anchor, const EiemAuthorBoneAnimation::LocalBoneRoute& r
 }
 
 void Forget(void* renderer) noexcept {
+  RuntimeClothLayers::Forget(renderer);
   RuntimeGameBones::Forget(renderer);
   auto found=renderers.find(renderer);
   if(found==renderers.end())return;
@@ -584,9 +594,16 @@ void Register(void* renderer,const RuntimeControls::Spec& spec) {
         return player->second.gameShapeVariables.count(shape.second)!=0;
       });};
     const bool gameShapes=hasGameShapes(spec.controls)||hasGameShapes(spec.sourceShapes);
+    const bool hasClothLayers=catalog.HasClothLayers(spec.skeleton);
     if(paths->empty()&&gamePaths->empty()&&!face&&!gameShapes&&spec.gameSkeleton.empty()&&
-       (!skeleton||skeleton->retargets.empty()))return;
+       !hasClothLayers&&(!skeleton||skeleton->retargets.empty()))return;
     const auto palette=skeleton?catalog.BonePalette(spec.part):std::vector<std::string>{};
+    if(hasClothLayers)try {
+      auto clothDoc=catalog.GetClothLayers(spec.skeleton);
+      RuntimeClothLayers::Register(renderer,spec,skeleton.get(),palette,clothDoc);
+    } catch(const std::exception& error) {
+      Log("[CLOTH-LAYERS-LOAD-GAP] package=%s part=%s reason=%s",spec.package.c_str(),spec.part.c_str(),error.what());
+    }
     if(!gamePaths->empty()||face||gameShapes||!spec.gameSkeleton.empty())try {
       RuntimeGameBones::Register(renderer,spec,skeleton?*skeleton:emptySkeleton,palette,*gamePaths,face);
     } catch(const std::exception& error) {
@@ -605,6 +622,8 @@ void Register(void* renderer,const RuntimeControls::Spec& spec) {
 }
 
 void RefreshControls(const std::set<std::string>& packages) {
+  PhysicsRuntime::ClearStalePackageWeightPolicies(packages);
+  RuntimeClothLayers::RefreshControls();
   // Always forget renderers whose package was removed or disabled by appearance toggle,
   // and re-register surviving renderers whose package changed on F10!
   std::vector<void*> deadRenderers;

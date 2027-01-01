@@ -505,16 +505,19 @@ void Frame(){
    catch(const std::exception& e){g.phase=Native::Phase::Rejected;g.retryRequested=false;g.failure=e.what();b.failed=true;Log("[EFFECT-ATTACHMENT-GAP] prepare=%s previousInstanceRetained=1",e.what());}}
   if(!b.failed&&g.phase==Native::Phase::Ready&&(b.changed||!b.instance||b.instance->generation!=b.generation)&&
      (!b.recoverCooldownUntil||frameNow>=b.recoverCooldownUntil))try{
-   const bool firstStart=!b.instance;
-   if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;Stop(b,false);++b.generation->externalPins;b.instance=std::move(next);b.instanceBornAt=frameNow;if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;b.recoverCooldownUntil=0;
-   if((firstStart&&!b.attachment.audioSpawn.empty())||!b.attachment.audioLoop.empty()){
-    std::array<float,3> pos{};
-    const bool hasPos=TryGetEffectWorldPos(b,pos);
-    if(firstStart&&!b.attachment.audioSpawn.empty())
-     RuntimeAudio::TriggerAudio(b.package,b.attachment.audioSpawn,1.f,1.f,hasPos?&pos:nullptr);
-    if(!b.attachment.audioLoop.empty()){
-     b.audioLoopKey=nextEffectAudioKey++;
-     RuntimeAudio::StartEffectLoop(b.audioLoopKey,b.package,b.attachment.audioLoop,hasPos?&pos:nullptr);
+   {
+    EiemFrameTrace::Span trace(EiemFrameTrace::Kind::EffectPlay);
+    const bool firstStart=!b.instance;
+    if(b.mount||(b.anchor&&b.anchor->basis))SyncBindingDisplayParent(b);auto directParent=EffectiveBoneParent(b);auto parent=b.mount?b.mount->nodes.at(b.attachment.node).Get():b.anchor&&b.anchor->basis?b.anchor->basis->tip.Get():(directParent?directParent:b.parent.Get());auto next=Native::CreateInstance(b.generation,b.owner.Get(),parent,&b.attachment,layerSourceGo,FullResourceReload::liveUIModels.count(b.owner.Get())!=0);next->anchorOwner=b.anchor;Stop(b,false);++b.generation->externalPins;b.instance=std::move(next);b.instanceBornAt=frameNow;if(!b.mount&&!(b.anchor&&b.anchor->basis)&&RuntimeShapes::Alive(parent))b.activeParent=Ref::Make(parent,true);b.changed=false;b.recoverCooldownUntil=0;
+    if((firstStart&&!b.attachment.audioSpawn.empty())||!b.attachment.audioLoop.empty()){
+     std::array<float,3> pos{};
+     const bool hasPos=TryGetEffectWorldPos(b,pos);
+     if(firstStart&&!b.attachment.audioSpawn.empty())
+      RuntimeAudio::TriggerAudio(b.package,b.attachment.audioSpawn,1.f,1.f,hasPos?&pos:nullptr);
+     if(!b.attachment.audioLoop.empty()){
+      b.audioLoopKey=nextEffectAudioKey++;
+      RuntimeAudio::StartEffectLoop(b.audioLoopKey,b.package,b.attachment.audioLoop,hasPos?&pos:nullptr);
+     }
     }
    }
    Log("[EFFECT-ATTACHMENT-PLAY] package=%s effect=%s owner=%p layer=%d particles=%zu readyToPlayMs=%.3f modelRebuilds=0",b.package.c_str(),b.id.c_str(),b.owner.Get(),b.instance->layer,b.instance->particles.size(),NativeBundle::Ms(clock));

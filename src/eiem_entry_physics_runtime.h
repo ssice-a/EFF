@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "eiem_physics_component_identity.h"
+#include "eiem_cloth_layers.h"
 namespace Entry {
 
 namespace PhysicsRuntime {
@@ -15,6 +16,10 @@ struct Component {
   RuntimeShapes::Ref weakObject;
   bool authored = false;
   float serializedWeight = 1.f;
+  std::string name;
+  EiemClothLayers::WeightPolicyMode weightMode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+  float weightFloor = 0.35f;
+  uint64_t policyRev = 0;
 };
 
 struct StageWeightLock {
@@ -57,6 +62,9 @@ std::atomic<bool> hasStageLocks{false};
 std::atomic<bool> hasModPhysicsGroups{false};
 std::atomic<bool> hasRegisteredAuthored{false};
 std::atomic<bool> hasRegisteredGlobalCloth{false};
+std::atomic<bool> hasWeightPolicies{false};
+std::atomic<uint64_t> weightPolicyRevision{1};
+std::unordered_map<std::string, std::vector<EiemClothLayers::WeightPolicy>> packageWeightPolicies;
 std::mutex componentsMutex;
 std::atomic<bool> classificationGapReported{false};
 constexpr size_t MaximumTrackedComponents = 4096;
@@ -202,6 +210,59 @@ void SetHasModPhysicsGroups(bool value) noexcept {
   hasModPhysicsGroups.store(value, std::memory_order_release);
 }
 
+void RegisterPackageWeightPolicies(const std::string& package,
+                                   const std::vector<EiemClothLayers::WeightPolicy>& policies) noexcept {
+  try {
+    std::lock_guard<std::mutex> lock(componentsMutex);
+    if (policies.empty()) packageWeightPolicies.erase(package);
+    else packageWeightPolicies[package] = policies;
+    hasWeightPolicies.store(!packageWeightPolicies.empty(), std::memory_order_release);
+    weightPolicyRevision.fetch_add(1, std::memory_order_release);
+  } catch (...) {}
+}
+
+void ClearStalePackageWeightPolicies(const std::set<std::string>& removedOrReloaded) noexcept {
+  if (!hasWeightPolicies.load(std::memory_order_acquire)) return;
+  try {
+    std::lock_guard<std::mutex> lock(componentsMutex);
+    bool changed = false;
+    for (const auto& pkg : removedOrReloaded) {
+      if (packageWeightPolicies.erase(pkg)) changed = true;
+    }
+    if (changed) {
+      hasWeightPolicies.store(!packageWeightPolicies.empty(), std::memory_order_release);
+      weightPolicyRevision.fetch_add(1, std::memory_order_release);
+    }
+  } catch (...) {}
+}
+
+void MatchPolicyLocked(const std::string& compName,
+                       EiemClothLayers::WeightPolicyMode& outMode,
+                       float& outFloor) noexcept {
+  outMode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+  outFloor = 0.35f;
+  if (packageWeightPolicies.empty() || compName.empty()) return;
+  for (const auto& [pkg, list] : packageWeightPolicies) {
+    const std::string prefix = "__EFF_" + pkg + "_";
+    if (compName.compare(0, prefix.size(), prefix) != 0) continue;
+    const std::string tail = compName.substr(prefix.size());
+    const EiemClothLayers::WeightPolicy* wildcard = nullptr;
+    for (const auto& pol : list) {
+      if (pol.groupKey.empty()) { wildcard = &pol; continue; }
+      if (tail == pol.groupKey || compName.find(pol.groupKey) != std::string::npos) {
+        outMode = pol.mode;
+        outFloor = pol.floorWeight;
+        return;
+      }
+    }
+    if (wildcard) {
+      outMode = wildcard->mode;
+      outFloor = wildcard->floorWeight;
+      return;
+    }
+  }
+}
+
 void RegisterAuthoredComponent(void* component) noexcept {
   if (!component) return;
   registeredAuthoredBloom.Add(component);
@@ -274,23 +335,39 @@ bool IsRegisteredGlobalCloth(void* self, float* blend = nullptr) noexcept {
 
 ULONGLONG lastPruneTick = 0;
 
-bool IsAuthoredGroupImpl(void* self, float incomingValue, float* outWeight, bool skipGlobalCheck) noexcept {
+bool IsAuthoredGroupImpl(void* self, float incomingValue, float* outWeight, bool skipGlobalCheck,
+                         EiemClothLayers::WeightPolicyMode* outMode = nullptr,
+                         float* outFloor = nullptr) noexcept {
+  if (outMode) *outMode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+  if (outFloor) *outFloor = 0.35f;
   if (!self || !enabled.load(std::memory_order_acquire)) return false;
   if (!skipGlobalCheck && IsRegisteredGlobalCloth(self)) return false;
   const bool regActive = hasRegisteredAuthored.load(std::memory_order_acquire);
   const bool modPhys = hasModPhysicsGroups.load(std::memory_order_acquire);
   if (!regActive && !modPhys) return false;
+  auto syncPolicy = [&](Component& comp) {
+    // Under componentsMutex, even removal of the last policy invalidates live components.
+    const uint64_t curPolicyRev = weightPolicyRevision.load(std::memory_order_acquire);
+    if (comp.policyRev == curPolicyRev) return;
+    if (!packageWeightPolicies.empty() && comp.name.empty() && getName) {
+      try { comp.name = String(RuntimeShapes::Call(getName, self)); } catch (...) {}
+    }
+    MatchPolicyLocked(comp.name, comp.weightMode, comp.weightFloor);
+    comp.policyRev = curPolicyRev;
+  };
   if (regActive && registeredAuthoredBloom.MayContain(self)) {
     std::lock_guard<std::mutex> lock(componentsMutex);
     auto it = registeredAuthored.find(self);
     if (it != registeredAuthored.end()) {
       if (it->second.Get() == self) {
-        if (outWeight) {
-          auto cf = components.find(self);
-          if (cf != components.end() && cf->second.weakObject.Get() == self &&
-              std::isfinite(cf->second.serializedWeight) && cf->second.serializedWeight >= 0.f) {
+        auto cf = components.find(self);
+        if (cf != components.end() && cf->second.weakObject.Get() == self) {
+          syncPolicy(cf->second);
+          if (outWeight && std::isfinite(cf->second.serializedWeight) && cf->second.serializedWeight >= 0.f) {
             *outWeight = cf->second.serializedWeight;
           }
+          if (outMode) *outMode = cf->second.weightMode;
+          if (outFloor) *outFloor = cf->second.weightFloor;
         }
         return true;
       }
@@ -306,9 +383,14 @@ bool IsAuthoredGroupImpl(void* self, float incomingValue, float* outWeight, bool
       auto found = components.find(self);
       if (found != components.end()) {
         if (found->second.weakObject.Get() == self) {
+          if (found->second.authored) syncPolicy(found->second);
           if (outWeight && found->second.authored &&
               std::isfinite(found->second.serializedWeight) && found->second.serializedWeight >= 0.f) {
             *outWeight = found->second.serializedWeight;
+          }
+          if (found->second.authored) {
+            if (outMode) *outMode = found->second.weightMode;
+            if (outFloor) *outFloor = found->second.weightFloor;
           }
           return found->second.authored;
         }
@@ -358,7 +440,14 @@ bool IsAuthoredGroupImpl(void* self, float incomingValue, float* outWeight, bool
         }
       }
       if (components.size() >= MaximumTrackedComponents) return authored;
-      components.insert_or_assign(self, Component{RuntimeShapes::Ref::Make(self, true), authored, initialWeight});
+      Component entry{RuntimeShapes::Ref::Make(self, true), authored, initialWeight, name};
+      if (authored && hasWeightPolicies.load(std::memory_order_acquire)) {
+        MatchPolicyLocked(entry.name, entry.weightMode, entry.weightFloor);
+        entry.policyRev = weightPolicyRevision.load(std::memory_order_acquire);
+        if (outMode) *outMode = entry.weightMode;
+        if (outFloor) *outFloor = entry.weightFloor;
+      }
+      components.insert_or_assign(self, std::move(entry));
     }
     if (authored) {
       if (std::isfinite(incomingValue))
@@ -413,14 +502,30 @@ float AuthoredSerializedWeight(void* self) noexcept {
 void SetWeight(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
   if (IsRegisteredGlobalCloth(self)) return;
-  if (IsAuthoredGroupImpl(self, value, nullptr, true)) return;
+  float serWeight = 1.f;
+  auto mode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+  float floorW = 0.35f;
+  if (IsAuthoredGroupImpl(self, value, &serWeight, true, &mode, &floorW)) {
+    if (mode == EiemClothLayers::WeightPolicyMode::KeepAuthored) return;
+    const float resolved = EiemClothLayers::ResolvePhysicsWeight(mode, serWeight, value, floorW);
+    if (originalSetWeight) originalSetWeight(self, resolved, methodInfo);
+    return;
+  }
   if (originalSetWeight) originalSetWeight(self, value, methodInfo);
 }
 
 void SetWeightIgnorePlaying(void* self, float value, void* methodInfo) {
   if (InterceptStageWeight(self, value)) return;
   if (IsRegisteredGlobalCloth(self)) return;
-  if (IsAuthoredGroupImpl(self, value, nullptr, true)) return;
+  float serWeight = 1.f;
+  auto mode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+  float floorW = 0.35f;
+  if (IsAuthoredGroupImpl(self, value, &serWeight, true, &mode, &floorW)) {
+    if (mode == EiemClothLayers::WeightPolicyMode::KeepAuthored) return;
+    const float resolved = EiemClothLayers::ResolvePhysicsWeight(mode, serWeight, value, floorW);
+    if (originalSetWeightIgnorePlaying) originalSetWeightIgnorePlaying(self, resolved, methodInfo);
+    return;
+  }
   if (originalSetWeightIgnorePlaying) originalSetWeightIgnorePlaying(self, value, methodInfo);
 }
 
@@ -477,9 +582,16 @@ void OnDidApplyAnimationPropertiesHook(void* self, void* methodInfo) {
       if (abilityLodField) { int32_t hi = kGlobalLod; il2cpp_field_set_value(self, abilityLodField, &hi); }
     } else if (!locked && il2cpp_field_set_value) {
       float targetWeight = std::numeric_limits<float>::quiet_NaN();
-      if (IsAuthoredGroupImpl(self, std::numeric_limits<float>::quiet_NaN(), &targetWeight, true)) {
+      auto mode = EiemClothLayers::WeightPolicyMode::KeepAuthored;
+      float floorW = 0.35f;
+      if (IsAuthoredGroupImpl(self, std::numeric_limits<float>::quiet_NaN(), &targetWeight, true, &mode, &floorW)) {
         constexpr int32_t kAuthoredLod = 999;
         if (!std::isfinite(targetWeight)) targetWeight = AuthoredSerializedWeight(self);
+        if (mode != EiemClothLayers::WeightPolicyMode::KeepAuthored && simField && il2cpp_field_get_value) {
+          float animSim = 1.f;
+          il2cpp_field_get_value(self, simField, &animSim);
+          targetWeight = EiemClothLayers::ResolvePhysicsWeight(mode, targetWeight, animSim, floorW);
+        }
         if (simField) il2cpp_field_set_value(self, simField, &targetWeight);
         if (lodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, lodField, &hi); }
         if (abilityLodField) { int32_t hi = kAuthoredLod; il2cpp_field_set_value(self, abilityLodField, &hi); }

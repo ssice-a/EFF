@@ -177,7 +177,7 @@ std::map<void*,Renderer> renderers;
 struct AnchorBinding {Ref renderer,mesh;std::map<std::string,Ref> anchors;};
 std::map<void*,AnchorBinding> anchorBindings;
 std::map<void*,void*> solverOwners;
-std::map<void*,std::set<const Rig*>> shapeOwners;
+std::map<void*,std::set<Rig*>> shapeOwners;
 std::map<void*,Rig*> skinOwners;
 size_t skinPlans=0;
 size_t faceRigs=0;
@@ -544,6 +544,42 @@ bool OwnsShape(void* renderer,int index,bool sourceOnly) {
     if(target.renderer.Get()==renderer&&channel!=target.channels.end()&&
        ((!sourceOnly&&channel->second.written)||(protectSource&&channel->second.sourceConsumers)))return true;
   }
+  return false;
+}
+
+// The animation clock advances before ApplyOutputs, but the rig plan is
+// rebuilt in Tail. A stopped/replaced clip must not block the new control
+// value for a frame or restore the old "before" after a same-value edit.
+bool RetainsShapeControl(void* renderer,void* mesh,int index,const std::string& package,const std::string& variable) {
+  auto owners=shapeOwners.find(renderer);
+  if(owners==shapeOwners.end())return false;
+  const bool protectedSource=RuntimeControls::SuspendForVideoCg();
+  Shape* previous=nullptr;
+  for(auto rig:owners->second){
+    auto& target=rig->shapes.at(renderer);
+    if(target.renderer.Get()!=renderer)continue;
+    auto channel=target.channels.find(index);
+    if(channel==target.channels.end())continue;
+    auto& shape=channel->second;
+    if(protectedSource&&shape.sourceConsumers)return true;
+    if(!shape.written)continue;
+    // Never take over a native, ambiguous or rebound channel.
+    if(previous||shape.sourceConsumers||target.mesh.Get()!=mesh||
+       rig->package!=package||shape.variable!=variable)return true;
+    previous=&shape;
+  }
+  if(!previous)return false;
+  const auto player=RuntimeControls::animations.find(package);
+  if(player==RuntimeControls::animations.end())return true;
+  const auto& id=player->second.gameClip;
+  if(!id.empty()){
+    const auto owner=RuntimeControls::controlOwners.find(package);
+    if(owner==RuntimeControls::controlOwners.end()||!owner->second)return true;
+    const auto& clips=owner->second->shapeAnimations;
+    const auto next=clips.find(id);
+    if(next!=clips.end()&&next->second.tracks.count(variable)&&next->second.SamplesActive())return true;
+  }
+  previous->written=false;
   return false;
 }
 
@@ -3399,7 +3435,7 @@ void UpdateMagicaCloth(void* self,void* info) {
   if(magicaProjection)return originalMagicaCloth(self,info);
   ReportNativeUiCloth();
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
-     RuntimeBones::poseBones.empty()){
+     RuntimeBones::poseBones.empty()&&!RuntimeClothLayers::HasActive()){
     if(!RuntimeControls::globalBonePoses.empty()&&!projection&&!magicaProjection&&OnMainThread()){
       RuntimeGlobalBonePoses::Apply(RuntimeShapes::CurrentFrame(), false, true);
     }
@@ -3412,7 +3448,7 @@ void UpdateMagicaCloth(void* self,void* info) {
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
   if(!projection&&!magicaProjection&&OnMainThread()&&
-     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty())){
+     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty()||RuntimeClothLayers::HasActive())){
     const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
     if(RuntimeBones::liveCount)try {
       RuntimeBones::FrameRetargets(false);
@@ -3420,6 +3456,7 @@ void UpdateMagicaCloth(void* self,void* info) {
     if(!RuntimeBones::poseBones.empty())try {
       RuntimeBones::ApplyBonePoses(poseFrame, false);
     }catch(const std::exception& error){Log("[BONE-POSE-FRAME-GAP] reason=%s",error.what());}
+    if(RuntimeClothLayers::HasActive())RuntimeClothLayers::ApplyPreCloth(poseFrame);
     if(!RuntimeControls::globalBonePoses.empty())
       RuntimeGlobalBonePoses::Apply(poseFrame, false, true);
   }
@@ -3443,7 +3480,7 @@ void UpdateCloth(void* self,void* info) {
 #endif
   using namespace GameAnimationCloth;
   if(rigs.empty()&&!RuntimeStage::HasActiveClothSlots()&&!RuntimeBones::liveCount&&
-     RuntimeBones::poseBones.empty()){
+     RuntimeBones::poseBones.empty()&&!RuntimeClothLayers::HasActive()){
     if(!RuntimeControls::globalBonePoses.empty()&&!projection&&!magicaProjection&&OnMainThread()){
       RuntimeGlobalBonePoses::Apply(RuntimeShapes::CurrentFrame(), false);
     }
@@ -3457,7 +3494,7 @@ void UpdateCloth(void* self,void* info) {
   std::optional<bool> project;
   const auto frame=PrepareClothFrame(next,project);
   if(!projection&&!magicaProjection&&OnMainThread()&&
-     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty())){
+     (RuntimeBones::liveCount||!RuntimeBones::poseBones.empty()||!RuntimeControls::globalBonePoses.empty()||RuntimeClothLayers::HasActive())){
     const int poseFrame=frame>=0?frame:RuntimeShapes::CurrentFrame();
     if(RuntimeBones::liveCount)try {
       RuntimeBones::FrameRetargets(false);
@@ -3465,6 +3502,7 @@ void UpdateCloth(void* self,void* info) {
     if(!RuntimeBones::poseBones.empty())try {
       RuntimeBones::ApplyBonePoses(poseFrame, false);
     }catch(const std::exception& error){Log("[BONE-POSE-FRAME-GAP] reason=%s",error.what());}
+    if(RuntimeClothLayers::HasActive())RuntimeClothLayers::ApplyPreCloth(poseFrame);
     RuntimeGlobalBonePoses::Apply(poseFrame, false);
   }
   if(projection)originalCloth(self,info);
@@ -4144,6 +4182,7 @@ void Install(void** assemblies,size_t count) {
     DisplayPose::Install(assemblies,count);
     PreviewAnimationEffects::Install(assemblies,count);
     NativeSpecialIdle::Install(assemblies,count);
+    RuntimeClothLayers::Bind(assemblies,count);
     auto face=klass("Beyond.Gameplay.Core","SkeletalMorphCore");
     if(GameFaceAnimation::Bind(assemblies,count,face)){
       PreviewFace::Install(assemblies,count);

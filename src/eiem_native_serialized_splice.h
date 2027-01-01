@@ -18,8 +18,9 @@ struct Plan {
   S::Rewrite rewrite;
   size_t size=0,retainedBytes=0,changedBytes=0,metadataBytes=0;
 };
-inline Plan BuildRanges(EiemNativeRandomAccess::Reader& reader,size_t memberIndex,const SerializedLayout& layout,
-    const std::map<int64_t,RangePayload>& replacements,const std::vector<AddedRanges>& added={},
+inline Plan BuildRangesWithExternalPaths(EiemNativeRandomAccess::Reader& reader,size_t memberIndex,const SerializedLayout& layout,
+    const std::map<int64_t,RangePayload>& replacements,const std::function<std::string(std::string)>& mapExternal,
+    const std::vector<AddedRanges>& added={},
     const std::set<int64_t>& removed={},const std::vector<Bytes>& addedTypes={},const std::vector<Bytes>& addedScripts={}) {
   const auto& member=reader.directory.members.at(memberIndex);
   Require(layout.dataOffset<=member.size,"native object plan metadata exceeds member");
@@ -37,7 +38,30 @@ inline Plan BuildRanges(EiemNativeRandomAccess::Reader& reader,size_t memberInde
   for(auto id:removed)Require(layout.objects.count(id),"native object plan removed object absent");
   Plan result;result.rewrite.member=memberIndex;
   bool unchanged=replacements.empty()&&added.empty()&&removed.empty()&&addedTypes.empty()&&addedScripts.empty()&&native.externals==layout.externals;
-  if(unchanged){result.size=member.size;result.retainedBytes=member.size;result.rewrite.pieces.push_back({0,member.size,{}});return result;}
+  // Remap only fixed-width external paths in the validated, still-private prefix.
+  // No reader, callback or mutable alias escapes into the published rewrite.
+  auto publishPrefix=[&](Bytes&& bytes,const SerializedLayout& checked){
+    if(mapExternal&&!checked.externals.empty()){
+      EiemNativeInput::Reader external(bytes,checked.tableEnd,false,AddSize(48,checked.metadataSize));
+      auto scripts=external.Count();external.Skip(MultiplySize(scripts,12));auto count=external.Count();
+      for(size_t i=0;i<count;++i){
+        external.Z();external.Skip(20);auto at=external.p;auto path=external.Z();auto width=path.size();
+        auto after=mapExternal(std::move(path));
+        Require(after.size()==width&&after.find(char(0))==after.npos,"native generation external path width differs");
+        std::copy(after.begin(),after.end(),bytes.begin()+at);
+      }
+    }
+    auto owned=std::make_shared<const Bytes>(std::move(bytes));
+    result.rewrite.pieces.insert(result.rewrite.pieces.begin(),{0,owned->size(),owned});
+  };
+  if(unchanged){
+    result.size=member.size;
+    if(!mapExternal){result.retainedBytes=member.size;result.rewrite.pieces.push_back({0,member.size,{}});return result;}
+    result.metadataBytes=prefix.size();result.retainedBytes=member.size-prefix.size();
+    publishPrefix(std::move(prefix),native);
+    result.rewrite.pieces.push_back({layout.dataOffset,result.retainedBytes,{}});
+    return result;
+  }
   auto count=AddSize(layout.order.size()-removed.size(),added.size());
   auto metadata=BuildSerializedMetadata(prefix,layout,count,addedTypes,addedScripts);
   result.size=metadata.dataOffset;result.metadataBytes=metadata.prefix.size();
@@ -74,7 +98,13 @@ inline Plan BuildRanges(EiemNativeRandomAccess::Reader& reader,size_t memberInde
   auto checked=ParseSerialized(metadata.prefix,result.size);
   Require(checked.order.size()==count&&checked.externals==layout.externals&&checked.types.size()==layout.types.size()&&std::is_sorted(checked.order.begin(),checked.order.end()),"native object plan metadata validation failed");
   for(const auto& object:objects){const auto& actual=checked.objects.at(object.first);Require(actual.offset==object.second.offset&&actual.size==object.second.size&&actual.type==object.second.type,"native object plan object table validation failed");}
-  auto owned=std::make_shared<const Bytes>(std::move(metadata.prefix));result.rewrite.pieces.insert(result.rewrite.pieces.begin(),{0,owned->size(),owned});return result;
+  publishPrefix(std::move(metadata.prefix),checked);
+  return result;
+}
+inline Plan BuildRanges(EiemNativeRandomAccess::Reader& reader,size_t memberIndex,const SerializedLayout& layout,
+    const std::map<int64_t,RangePayload>& replacements,const std::vector<AddedRanges>& added={},
+    const std::set<int64_t>& removed={},const std::vector<Bytes>& addedTypes={},const std::vector<Bytes>& addedScripts={}) {
+  return BuildRangesWithExternalPaths(reader,memberIndex,layout,replacements,{},added,removed,addedTypes,addedScripts);
 }
 inline Plan Build(EiemNativeRandomAccess::Reader& reader,size_t memberIndex,const SerializedLayout& layout,
     const std::map<int64_t,Payload>& replacements,const std::vector<Added>& added={},

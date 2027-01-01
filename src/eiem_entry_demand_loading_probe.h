@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_frame_trace.h"
 #include <deque>
 #include <fstream>
 #include <list>
@@ -572,6 +573,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
     void (*phaseObserver)(void*,const char*)=nullptr,void* phaseContext=nullptr,std::set<std::string>* usedMods=nullptr,
     EiemDemandTargetLookup::Inspection* inspection=nullptr,const M::MatchMaterial& matchMaterial={},PreparationComposition* groupComposition=nullptr,
     const N::MaterialSwitchNeedsOutgoing& materialSwitchNeedsOutgoing={}){
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::NativePrepare,token);
   auto phase=[&](const char* value){if(phaseOut)*phaseOut=value;if(phaseObserver)phaseObserver(phaseContext,value);};phase("initialize-rewrite");
   auto publish=[&](std::shared_ptr<const EiemInputSpanView::View> view){if(publisher)(*publisher)(token,std::move(view),false);else PublishPrepared(token,std::move(view));};
   phase("lock-mod-generation");
@@ -586,7 +588,9 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
   for(size_t mi=0;mi<reader.directory.members.size();++mi){const auto& member=reader.directory.members[mi];if(!(member.flags&4))continue;phase("read-native-member-layout");
     // The transaction owns the parsed source. Matching reads its immutable
     // baseline instead of retaining another full copy of every type tree.
+    EiemFrameTrace::Span layoutTrace(EiemFrameTrace::Kind::PrepLayout,token);
     EiemNativeEditTransaction::Member transaction(reader,mi,inspection?inspection->TakeLayout(reader,member):reader.Layout(member));
+    layoutTrace.Stop();
     const auto& layout=transaction.SourceLayout();bool touched=false;
     if(record.candidate==Q::Candidate::Target){
       phase("match-target-meshes");
@@ -628,6 +632,7 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
         }
       }
     }
+    EiemFrameTrace::Span composeTrace(EiemFrameTrace::Kind::PrepCompose,token);
     phase("compose-author-set");std::vector<std::shared_ptr<N::Author>> authorPackages;AssetIndex combinedTargets;
     for(const auto& row:staged)if(!row.second.targets.empty()){
       authorPackages.push_back(row.second.author);
@@ -640,8 +645,10 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       // All inputs in the group share the same declarations and appearance.
       // Mesh metadata filled by one carrier is valid for its other consumers.
       phase("compose-authors");auto* combined=&(groupComposition?*groupComposition:localComposition).Get(authorPackages,manifest->catalog->appearance);
+      composeTrace.Stop();
       phase("stage-mesh-carrier");
-      auto carrier=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCarrier);return N::StageCarrier(transaction,reader,mi,*combined,combinedTargets);}();++carriers;carrierParts+=carrier.parts.size();
+      auto carrier=[&]{EiemFrameTrace::Span stage(EiemFrameTrace::Kind::PrepCarrier,token);
+        EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandCarrier);return N::StageCarrier(transaction,reader,mi,*combined,combinedTargets);}();++carriers;carrierParts+=carrier.parts.size();
       for(const auto& part:carrier.parts)carrierPartIds.insert(part.part);
       touched|=!carrier.parts.empty();
       if(record.candidate==Q::Candidate::Target){std::set<Identity> refreshed;
@@ -656,7 +663,8 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       phase("collect-renderer-material-uses");RendererTargetMatches matches;
       EiemMaterialSwitch::Consumers switches;
       std::set<RendererMaterialKey> lazyParts;
-      auto uses=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterialUses);
+      auto uses=[&]{EiemFrameTrace::Span stage(EiemFrameTrace::Kind::PrepMatch,token);
+        EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandMaterialUses);
         matches=N::MatchConsumers(transaction,*combined,combinedTargets);
         N::EnsureStagedMeshMetadata(*combined,stagedParts,matches);
         if(CanSwitchMaterials()&&materialSwitchNeedsOutgoing)
@@ -668,12 +676,14 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
           });}();
       M::Shared materials;
       if(!uses.empty()){
+        EiemFrameTrace::Span materialTrace(EiemFrameTrace::Kind::PrepMaterials,token);
         phase("prepare-shared-materials");
         Require(materialPrepare,"matched native Renderer reached input before its shared dependency group was prepared");
         materials=(*materialPrepare)(*combined,uses);Require(materials.references.size()==uses.size(),"native Renderer Material donor group is incomplete");
       }
       phase("stage-renderer-consumer");
-      auto consumer=[&]{EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandConsumer);return N::StageConsumer(transaction,*combined,combinedTargets,stagedParts,
+      auto consumer=[&]{EiemFrameTrace::Span stage(EiemFrameTrace::Kind::PrepConsumer,token);
+        EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandConsumer);return N::StageConsumer(transaction,*combined,combinedTargets,stagedParts,
         &materials.references,&materials.closures,&matches,&switches,scope,{},&lazyParts);}();
 #ifdef EIEM_LOAD_PERF
       if(consumer.result.matches)Log("[DEBUG-loadperf] prefabAssembly=1 token=%llu bundle=%s matchedSourceRenderers=%zu addedRenderers=%zu addedSkinnedRenderers=%zu mergedSourceRenderers=%zu outgoingRenderers=%zu authoredMaterialInputs=%zu authoredTextureInputs=%zu",
@@ -702,21 +712,27 @@ void PrepareReplacement(uint64_t token,uint64_t scope,R::Reader& reader,const st
       }
       consumerMatches+=consumer.result.matches;touched|=consumer.result.matches!=0;
     }
-    if(touched||transaction.ChangedObjects()||transaction.AddedObjects()){phase("commit-member-rewrite");EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandEditCommit);rewrites.push_back(transaction.Commit().rewrite);}
+    composeTrace.Stop();
+    if(touched||transaction.ChangedObjects()||transaction.AddedObjects()){
+      EiemFrameTrace::Span commitTrace(EiemFrameTrace::Kind::PrepCommit,token);
+      phase("commit-member-rewrite");EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandEditCommit);rewrites.push_back(transaction.Commit().rewrite);}
   }
   auto commitScope=[&](){std::lock_guard<std::mutex> lock(mutex);authors[scope]=std::move(staged);scopeParts[scope]=std::move(stagedParts);};
   if(rewrites.empty()){
     std::shared_ptr<const EiemInputSpanView::View> identityView;
     if(record.candidate==Q::Candidate::Target||record.candidate==Q::Candidate::Yes){
       EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandView);
+      EiemFrameTrace::Span viewTrace(EiemFrameTrace::Kind::PrepView,token);
       auto passthrough=EiemNativeSpliceView::BuildRanges(reader,{});
       identityView=passthrough.Bind([file](size_t at,unsigned char* out,size_t n){file->ReadAt(at,out,n);});
     }
     file->VerifyStable();commitScope();publish(std::move(identityView));return;
   }
+  EiemFrameTrace::Span viewTrace(EiemFrameTrace::Kind::PrepView,token);
   phase("encode-native-input-view");
   EiemLoadPerformance::Scope viewPerformance(EiemLoadPerformance::DemandView);
   auto prepared=EiemNativeSpliceView::BuildRanges(reader,rewrites,32*1024*1024);file->VerifyStable();auto view=prepared.Bind([file](size_t at,unsigned char* out,size_t n){file->ReadAt(at,out,n);});
+  viewTrace.Stop();
   std::string modIds,partIds;
   for(const auto& mod:matchedModIds){if(!modIds.empty())modIds+=',';modIds+=mod;}
   if(carrierPartIds.size()<=32)for(const auto& part:carrierPartIds){if(!partIds.empty())partIds+=',';partIds+=part;}
@@ -797,6 +813,7 @@ void VerifyAsset(uint64_t token,void* object){
 void PruneSharedLocked();
 void PruneNativeDependencyBindings();
 void PruneLocked() {
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Reclaim,0);
 #if defined(EIEM_DEMAND_NATIVE_ACCEPTANCE)
   PruneNativeDependencyBindings();
   PruneSharedLocked();
@@ -1306,6 +1323,7 @@ uint64_t BeforeFile(void* path,uint64_t offset,bool asynchronous) noexcept {
       preparedInputs.emplace(record.token,std::make_shared<PreparedInput>());
 #endif
     }
+    EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Prepare,record.bundle);
     ++candidateFiles;auto begin=std::chrono::steady_clock::now();auto sourceFile=std::make_shared<R::File>(std::filesystem::u8path(physical),offset);R::Limits limits;limits.blockBytes=8*1024*1024;limits.metadataBytes=8*1024*1024;limits.fieldBytes=4*1024*1024;limits.cacheBytes=1024*1024;limits.readBytes=8*1024*1024;
     R::Reader reader(sourceFile->Size(),[sourceFile](size_t at,unsigned char* out,size_t n){sourceFile->ReadAt(at,out,n);},limits);
     size_t bindings=0,refs=0,hits=0;std::vector<std::pair<std::string,int64_t>> references;std::set<std::pair<std::string,int64_t>> bound;

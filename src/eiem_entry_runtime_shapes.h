@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_frame_trace.h"
 #include "eiem_shape_snapshot.h"
 #include "eiem_runtime_shape_identity.h"
 #include "eiem_entry_controls.h"
@@ -25,7 +26,9 @@ using HelperInitScope = RendererCompositor::HelperInitScope;
 }
 #if !defined(EIEM_SPLIT_TU_BUILD)
 namespace RuntimeBones {void Register(void*,const RuntimeControls::Spec&);void Forget(void*) noexcept;void FrameRetargets(bool postPass=false);void ApplyBonePoses(int,bool postPass=false) noexcept;}
-namespace RuntimeGameBones {void Tail() noexcept;bool HasAnyRigs() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
+namespace RuntimeGameBones {void Tail() noexcept;bool HasAnyRigs() noexcept;bool OwnsShape(void*,int,bool sourceOnly=false);
+bool RetainsShapeControl(void*,void*,int,const std::string&,const std::string&);
+void RegisterSkin(void*) noexcept;void RegisterAnchors(void*,void*);}
 namespace RuntimeStage {void PinStagePlacement() noexcept;void OwnerReleasing(void* rootGo, bool skipSlots = false) noexcept;bool UpdateSceneTransitionState() noexcept;}
 namespace RuntimeAttachments {void ModelReady(void*);void QueueOwnerReady(void*);bool NeedsAllHelpers() noexcept;void OwnerReleasing(void*) noexcept;void Frame();}
 namespace RuntimeAnimations {void Frame(double,int,bool);}
@@ -155,8 +158,12 @@ RequestSwitchMaterial requestSwitchMaterial=nullptr;
 IsSwitchMaterialWarmFn isSwitchMaterialWarm=nullptr;
 struct Cached {
   Ref mesh;
+  unsigned generation = 0;
   Geometry base;
   std::vector<Channel> channels;
+  // FIFO of materialized frames. Eviction releases only CPU deltas, never a live ghost.
+  std::deque<std::pair<size_t,size_t>> residentFrames;
+  static constexpr size_t MaxBytes=128ull*1024ull*1024ull;
   size_t approxBytes = 0;
   int lastUsedFrame = 0;
 };
@@ -226,7 +233,7 @@ struct CachedSnapshotEntry {
   void* sourceKey = nullptr;
   Ref source;
   Ref mesh;
-  std::vector<int32_t> weightKey;
+  std::vector<float> weightKey;
   uint32_t vertices = 0;
   unsigned generation = 0;
   size_t activeHolders = 0;
@@ -645,6 +652,7 @@ void PruneSnapshotPool(bool evictAllUnheld = false) {
 }
 void RetireAllRenderers() {
   while(!bound.empty())RetireRenderer(bound.begin()->first);
+  cached.clear();
   try { PruneSnapshotPool(true); } catch (...) {}
 }
 void TelemetryCounts(size_t& outCached, size_t& outGroups, size_t& outLiveSnapshots) noexcept {
@@ -660,7 +668,7 @@ void PruneCached(void* protectMesh){
   // Cached source geometry is consulted only by capture/model events. Enforce both
   // dead-ref cleanup and a bounded LRU budget so shaped outfits cannot bloat CPU RAM.
   constexpr size_t kMaxCachedEntries=16;
-  constexpr size_t kMaxCachedBytes=128ull*1024ull*1024ull;
+  constexpr size_t kMaxCachedBytes=Cached::MaxBytes;
   size_t totalBytes=0;
   for(auto it=cached.begin();it!=cached.end();){
     if(it->first!=protectMesh&&!Alive(it->second.mesh.Get()))it=cached.erase(it);
@@ -926,41 +934,76 @@ void Bind(void* renderer, void* mesh, const Spec& spec,uint64_t materialScope=0,
 }
 Cached& Read(void* mesh, const Spec& spec) {
   auto existing = cached.find(mesh);
-  if (existing != cached.end() && existing->second.mesh.Get() == mesh) {
+  if (existing != cached.end() && existing->second.generation == packageGeneration &&
+      existing->second.mesh.Get() == mesh) {
+    Require(existing->second.base.positions.size()==spec.vertices &&
+            existing->second.channels.size()==spec.channels.size(),"runtime shape cached layout");
     existing->second.lastUsedFrame = lastFrame;
     return existing->second;
   }
   Require(Scalar<unsigned char>(api.readable,mesh), "runtime shape source not readable/cache limit");
-  Cached c; c.mesh = Ref::Make(mesh,true); c.lastUsedFrame = lastFrame;
+  Cached c; c.mesh = Ref::Make(mesh,true); c.generation = packageGeneration; c.lastUsedFrame = lastFrame;
   c.base.positions = Array<Vec3>(Call(api.vertices,mesh),spec.vertices);
   c.base.normals = Array<Vec3>(Call(api.normals,mesh),spec.vertices);
   c.base.tangents = Array<Vec4>(Call(api.tangents,mesh),spec.vertices);
   c.approxBytes = c.base.positions.size()*sizeof(Vec3) + c.base.normals.size()*sizeof(Vec3) + c.base.tangents.size()*sizeof(Vec4);
-  for (size_t channelIndex=0;channelIndex<spec.channels.size();++channelIndex) {
-    int index=int(channelIndex); void* indexArgs[] = {&index};
-    int frames = Scalar<int>(api.frameCount,mesh,indexArgs);
-    Require(frames > 0, "runtime shape native frame count");
-    Channel channel{spec.channels[channelIndex],{}};
-    for (int f=0;f<frames;++f) {
-      void* weightArgs[] = {&index,&f};
-      Frame frame; frame.weight = Scalar<float>(api.frameWeight,mesh,weightArgs);
-      // Strong handles cover the whole managed call/readback sequence.
-      auto positions = Ref::Make(VectorArray(spec.vertices),false);
-      auto normals = Ref::Make(VectorArray(spec.vertices),false);
-      auto tangents = Ref::Make(VectorArray(spec.vertices),false);
-      void* args[] = {&index,&f,positions.Get(),normals.Get(),tangents.Get()};
-      Call(api.frameVertices,mesh,args);
-      frame.positions = Array<Vec3>(positions.Get(),spec.vertices);
-      frame.normals = Array<Vec3>(normals.Get(),spec.vertices);
-      frame.tangents = Array<Vec3>(tangents.Get(),spec.vertices);
-      c.approxBytes += (frame.positions.size()+frame.normals.size()+frame.tangents.size())*sizeof(Vec3);
-      channel.frames.push_back(std::move(frame));
-    }
-    c.channels.push_back(std::move(channel));
-  }
-  Validate(c.base,c.channels);
+  Validate(c.base,{});
+  c.channels.reserve(spec.channels.size());
+  for (const auto& name:spec.channels) c.channels.push_back({name,{}});
   auto& slot = (cached[mesh] = std::move(c));
   PruneCached(mesh);
+  return slot;
+}
+// Keep only the frame weights until a channel is active. The interpolation
+// routine can then ask for one or two contributing deltas, in native order.
+void ReadChannelWeights(void* mesh,Channel& channel,int index) {
+  if (!channel.frames.empty()) return;
+  void* args[]={&index};
+  const int count=Scalar<int>(api.frameCount,mesh,args);
+  Require(count>0 && count<=256,"runtime shape native frame count");
+  std::vector<Frame> frames(count);
+  float last=-INFINITY;
+  for (int f=0;f<count;++f) {
+    void* weightArgs[]={&index,&f};
+    float w=Scalar<float>(api.frameWeight,mesh,weightArgs);
+    Require(std::isfinite(w) && w>last,"shape frame weights must increase");
+    frames[f].weight=last=w;
+  }
+  channel.frames=std::move(frames);
+}
+const Frame& ReadSnapshotFrame(void* mesh,Cached& c,size_t ci,size_t fi) {
+  auto& slot=c.channels[ci].frames[fi];
+  if (!slot.positions.empty()) return slot;
+  const size_t vertices=c.base.positions.size();
+  const size_t bytes=vertices*3*sizeof(Vec3);
+  // A single source can exceed the LRU budget. Release old delta arrays
+  // without invalidating the descriptors used by the current interpolation.
+  while (c.approxBytes+bytes>Cached::MaxBytes && !c.residentFrames.empty()) {
+    const auto oldest=c.residentFrames.front();
+    c.residentFrames.pop_front();
+    auto& old=c.channels[oldest.first].frames[oldest.second];
+    const float weight=old.weight;
+    old=Frame{};
+    old.weight=weight;
+    c.approxBytes-=bytes;
+  }
+  // Validate caps the base at 1M vertices: base plus one frame always fits.
+  Require(c.approxBytes+bytes<=Cached::MaxBytes,"runtime shape snapshot cache budget");
+  int index=int(ci),f=int(fi);
+  auto positions=Ref::Make(VectorArray(vertices),false);
+  auto normals=Ref::Make(VectorArray(vertices),false);
+  auto tangents=Ref::Make(VectorArray(vertices),false);
+  void* args[]={&index,&f,positions.Get(),normals.Get(),tangents.Get()};
+  Call(api.frameVertices,mesh,args);
+  Frame frame;
+  frame.weight=slot.weight;
+  frame.positions=Array<Vec3>(positions.Get(),vertices);
+  frame.normals=Array<Vec3>(normals.Get(),vertices);
+  frame.tangents=Array<Vec3>(tangents.Get(),vertices);
+  ValidateFrame(vertices,frame);
+  c.residentFrames.emplace_back(ci,fi);
+  slot=std::move(frame);
+  c.approxBytes+=bytes;
   return slot;
 }
 void SetChannel(void* mesh, int channel, int dimension, const void* values, int length) {
@@ -1025,7 +1068,13 @@ void SetFilterMesh(void* filter,void* mesh) {
 }
 #endif
 bool RequestMatrices(void* renderer,void* pointer,int size) {
-  const bool nativeResult=originalMatrixRequest(renderer,pointer,size);
+  // Time the original request only while the game is taking a snapshot.
+  // A refused request can log a native error before EFF supplies its palette.
+  const bool nativeResult = [&] {
+    if (!scope) return originalMatrixRequest(renderer,pointer,size);
+    EiemFrameTrace::Span native(EiemFrameTrace::Kind::NativeMatrices);
+    return originalMatrixRequest(renderer,pointer,size);
+  }();
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::CaptureMatrices);
   bool result=nativeResult;
   if (!scope || !enabled || building || observing || !scope->supplied.count(renderer)) return result;
@@ -1036,6 +1085,7 @@ bool RequestMatrices(void* renderer,void* pointer,int size) {
   auto palette=scope->capturePalettes.find(renderer);
   auto ready=scope->ready.find(renderer);
   if (!nativeResult && palette!=scope->capturePalettes.end() && ready!=scope->ready.end() && ready->second) {
+    EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Matrices);
     result=EiemCaptureSkin::Deliver(palette->second,pointer,size);
     performance.hit=result;
     Log("[SHAPE-CAPTURE-MATRICES] renderer=%p bytes=%d matrices=%zu nativeAccepted=0 delivered=%d synchronous=1 callerBufferOnly=1",
@@ -1061,6 +1111,8 @@ bool RequestMatrices(void* renderer,void* pointer,int size) {
   return result;
 }
 EiemCaptureSkin::Palette CapturePaletteFor(void* renderer,void* mesh) {
+  // Matrix work includes building the palette even when the mesh is pooled.
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Matrices);
   Require(Main(),"capture skin palette must be read on Unity thread");
   auto bonesArray=Ref::Make(Call(api.bones,renderer),false);
   size_t count=0;
@@ -1118,22 +1170,25 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
   Require(ready != scope->ready.end() && ready->second, "runtime shape native skin matrices not finished");
   auto duplicate = scope->supplied.find(renderer);
   if (duplicate != scope->supplied.end()) return duplicate->second;
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Snapshot);
   performance.hit=true;
   Bind(renderer,source,spec);
   Require(bound.at(renderer).shapeCompatible,"runtime shape provenance/layout mismatch");
-  std::map<std::string,float> weights;
-  std::vector<int32_t> weightKey;
+  // Key by native channel order, not rounded weights: tiny nonzero
+  // deformations must never reuse an undeformed snapshot (or vice versa).
   const auto& indices = bound.at(renderer).indices;
+  Require(spec.vertices && spec.vertices<=1000000 && indices.size()==spec.channels.size(),
+          "runtime shape snapshot layout");
+  std::vector<float> weightKey;
   weightKey.reserve(indices.size());
-  for (const auto& item : indices) {
-    const float w = ReadBlendShapeWeight(renderer, item.second);
-    weights[item.first] = w;
-    if (!std::isfinite(w)) {
-      weightKey.push_back(INT32_MIN);
-    } else {
-      const double scaled = std::clamp(double(w) * 1000.0, double(INT32_MIN + 1), double(INT32_MAX));
-      weightKey.push_back(int32_t(std::llround(scaled)));
-    }
+  bool baseOnly = true;
+  for (size_t i=0; i<spec.channels.size(); ++i) {
+    auto index = indices.find(spec.channels[i]);
+    Require(!spec.channels[i].empty() && index!=indices.end() && index->second==int(i),"runtime shape snapshot channel order");
+    const float w = ReadBlendShapeWeight(renderer,int(i));
+    Require(std::isfinite(w),"nonfinite shape weight");
+    weightKey.push_back(w);
+    if (w!=0.0f) baseOnly = false;
   }
   if (snapshotPoolGeneration != packageGeneration) {
     PruneSnapshotPool(true);
@@ -1158,8 +1213,29 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
     scope->supplied.emplace(renderer, cachedMesh);
     return cachedMesh;
   }
-  auto& data = Read(source,spec);
-  auto geometry = Evaluate(data.base,data.channels,weights);
+  Geometry geometry;
+  if (baseOnly) {
+    Require(Scalar<unsigned char>(api.readable,source),"runtime shape source not readable/cache limit");
+  } else {
+    std::map<std::string,float> weights;
+    auto& data = Read(source,spec);
+    for (size_t i=0; i<weightKey.size(); ++i) {
+      if (weightKey[i]==0.0f) continue;
+      auto& channel=data.channels[i];
+      Require(channel.name==spec.channels[i],"runtime shape cached channel order");
+      ReadChannelWeights(source,channel,int(i));
+      weights.emplace(channel.name,weightKey[i]);
+    }
+    const auto priorBytes=data.approxBytes;
+    geometry = EvaluateFrames(data.base,data.channels,weights,[&](size_t ci,size_t fi)->const Frame& {
+      return ReadSnapshotFrame(source,data,ci,fi);
+    });
+    if (data.approxBytes>priorBytes) PruneCached(source);
+  }
+#if defined(EIEM_DIAGNOSTICS)
+  const auto& data = Read(source,spec);
+  const auto& expected = baseOnly ? data.base : geometry;
+#endif
   auto palette=CapturePaletteFor(renderer,source);
 #if defined(EIEM_DIAGNOSTICS)
   ObserveLayout(source,"source");
@@ -1177,19 +1253,23 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
 #if defined(EIEM_DIAGNOSTICS)
   ObserveLayout(mesh,"clear");
 #endif
-  SetChannel(mesh,0,3,geometry.positions.data(),int(spec.vertices));
-  SetChannel(mesh,1,3,geometry.normals.data(),int(spec.vertices));
-  SetChannel(mesh,2,4,geometry.tangents.data(),int(spec.vertices));
-#if defined(EIEM_DIAGNOSTICS)
-  ObserveLayout(mesh,"channels");
-#endif
-  Call(api.recalculateBounds,mesh);
-#if defined(EIEM_DIAGNOSTICS)
+  // Instantiate already copied the undeformed streams, skin, indices and
+  // authored bounds. ClearBlendShapes only strips the clone's morph data.
   Require(Scalar<int>(api.shapeCount,mesh) == 0 && Scalar<int>(api.vertexCount,mesh) == int(spec.vertices),
           "runtime shape snapshot native channel contract");
-  Require(Array<Vec3>(Call(api.vertices,mesh),spec.vertices) == geometry.positions &&
-          Array<Vec3>(Call(api.normals,mesh),spec.vertices) == geometry.normals &&
-          Array<Vec4>(Call(api.tangents,mesh),spec.vertices) == geometry.tangents,
+  if (!baseOnly) {
+    SetChannel(mesh,0,3,geometry.positions.data(),int(spec.vertices));
+    SetChannel(mesh,1,3,geometry.normals.data(),int(spec.vertices));
+    SetChannel(mesh,2,4,geometry.tangents.data(),int(spec.vertices));
+#if defined(EIEM_DIAGNOSTICS)
+    ObserveLayout(mesh,"channels");
+#endif
+    Call(api.recalculateBounds,mesh);
+  }
+#if defined(EIEM_DIAGNOSTICS)
+  Require(Array<Vec3>(Call(api.vertices,mesh),spec.vertices) == expected.positions &&
+          Array<Vec3>(Call(api.normals,mesh),spec.vertices) == expected.normals &&
+          Array<Vec4>(Call(api.tangents,mesh),spec.vertices) == expected.tangents,
           "runtime shape snapshot vertex readback mismatch");
   // Public vertex setters must not disturb skinning or triangle connectivity.
   int submesh=0; unsigned char applyBase=1; void* indexArgs[]={&submesh,&applyBase};
@@ -1222,9 +1302,11 @@ void* SnapshotFor(void* renderer, void* source, const Spec& spec) {
   PruneSnapshotPool(false);
   scope->capturePalettes.emplace(renderer,std::move(palette));
   scope->supplied.emplace(renderer,mesh);
-  Log("[SHAPE-CAPTURE-SNAPSHOT] seq=%u renderer=%p source=%p snapshot=%p vertices=%u sourceShapes=%zu snapshotShapes=0 localSpace=1 immutable=1 pooled=1 live=%zu",
-      ++snapshotSequence,renderer,source,mesh,spec.vertices,data.channels.size(),liveSnapshots);
-  for (const auto& w : weights) Log("[SHAPE-CAPTURE-WEIGHT] seq=%u channel=%s weight=%.6g",snapshotSequence,w.first.c_str(),w.second);
+  Log("[SHAPE-CAPTURE-SNAPSHOT] seq=%u renderer=%p source=%p snapshot=%p vertices=%u sourceShapes=%zu snapshotShapes=0 localSpace=1 immutable=1 pooled=1 live=%zu baseOnly=%d",
+      ++snapshotSequence,renderer,source,mesh,spec.vertices,spec.channels.size(),liveSnapshots,int(baseOnly));
+  const auto& captured = scope->snapshots.back().cached->weightKey;
+  for (size_t i=0; i<captured.size(); ++i)
+    Log("[SHAPE-CAPTURE-WEIGHT] seq=%u channel=%s weight=%.6g",snapshotSequence,spec.channels[i].c_str(),captured[i]);
   return mesh;
 }
 void* GetMesh(void* renderer) {
@@ -1253,6 +1335,8 @@ void* Capture(void* self, void* root, int mask, void* info) {
   bool main=false;
   try { main=Main(); } catch(const std::exception& e) { Log("[SHAPE-CAPTURE-GAP] thread-check=%s",e.what()); }
   if (!main) return originalCapture(self,root,mask,info);
+  // Outer timing includes the game callback and CaptureScope cleanup.
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Capture);
   CaptureScope capture;
   auto result = originalCapture(self,root,mask,info);
   if (result && !capture.snapshots.empty()) {
@@ -1288,6 +1372,8 @@ bool PassRendererMask(void* self, void* renderer, int mask, void* info) {
   }
 }
 void Release(void* self, void* entity, void* info) {
+  // Include native release as well as EFF snapshot retirement.
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Release);
   originalRelease(self,entity,info);
   try {
   if (!enabled || !Main()) return;
@@ -1420,7 +1506,14 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
     return;
   }
   auto* material=target?target->object.Get():nullptr;
-  if(target&&!Alive(material)){state.requested.reset();state.revision=~uint64_t(0);state.profiles.reset();return;}
+  if(target&&!Alive(material)){
+    // Keep the displayed lease. Arm the outer retry set even if no other
+    // control revision changes, without issuing another request this frame.
+    state.requested.reset();
+    state.failedAt=(std::max)(ULONGLONG(1),GetTickCount64());
+    state.profiles.reset();
+    return;
+  }
   const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
   auto previous=state.displayed?state.displayed->object.Get():nullptr;
   // A native slot override supersedes the selected outfit until the game
@@ -1820,6 +1913,13 @@ void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfC
 void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
   if (registrationPaused) return;
   mesh=BindingMesh(renderer,mesh);
+  // An empty marker must not enter Bind or count a previous mesh as ready.
+  if (!Alive(renderer)) return;
+  if (!mesh || !Alive(mesh)) {
+    if (bound.count(renderer)) RetireRenderer(renderer);
+    if (RendererCompositor::HasRetiredIntent(renderer)) RestoreReusedVisibility(renderer,nullptr);
+    return;
+  }
   // Fast-path: on repeated EntityRenderHelper.InitAll calls, skip Match() (3x il2cpp_runtime_invoke + string allocs)
   // when this Renderer is already bound to the exact same Mesh at the current controls revision and readiness!
   if(mesh){
@@ -2154,7 +2254,14 @@ struct FramePerfState {
   double shapesTicks = 0.0;
   double surfaceTicks = 0.0;
   double postAnimTicks = 0.0;
+  static constexpr size_t maxSamples = 32768; // > 1000 FPS for a 30 s window
   std::vector<float> frameDtMs;
+  float peakMs = 0.f;
+  void Sample(float ms) {
+    if (!(ms > 0.f)) return;
+    peakMs = (std::max)(peakMs, ms);
+    if (frameDtMs.size() < maxSamples) frameDtMs.push_back(ms);
+  }
 
   static int64_t Now() noexcept {
     LARGE_INTEGER v{};
@@ -2166,27 +2273,26 @@ struct FramePerfState {
     LARGE_INTEGER f{};
     QueryPerformanceFrequency(&f);
     freq = f.QuadPart > 0 ? f.QuadPart : 10000000;
-    frameDtMs.reserve(4096);
+    frameDtMs.reserve(maxSamples);
   }
-  void Flush(int frame, bool modsHiddenVal) noexcept {
+  void Flush(int frame, bool modsHiddenVal, int64_t now) noexcept {
+    const float maxMs = std::exchange(peakMs, 0.f);
     if (frames < 10 || freq <= 0) {
       frames = 0;
       reloadTicks = lodTicks = inputTicks = animTicks = shapesTicks = surfaceTicks = postAnimTicks = 0.0;
       frameDtMs.clear();
-      windowStartQpc = Now();
+      windowStartQpc = now;
       lastModsHidden = int(modsHiddenVal);
       return;
     }
-    const int64_t now = Now();
     const double wallSec = (std::max)(1e-3, double(now - windowStartQpc) / double(freq));
     const double avgFps = double(frames) / wallSec;
-    float p95 = 0.f, p99 = 0.f, maxMs = 0.f;
+    float p95 = 0.f, p99 = 0.f;
     if (!frameDtMs.empty()) {
       std::sort(frameDtMs.begin(), frameDtMs.end());
       const size_t n = frameDtMs.size();
       p95 = frameDtMs[(std::min)(n - 1, (n * 95) / 100)];
       p99 = frameDtMs[(std::min)(n - 1, (n * 99) / 100)];
-      maxMs = frameDtMs.back();
     }
     const double toMs = 1000.0 / (double(freq) * double(frames));
     const double rMs = reloadTicks * toMs, lodMs = lodTicks * toMs;
@@ -2302,27 +2408,22 @@ void Update() {
   framePerf.EnsureInit();
   const int64_t t0 = FramePerfState::Now();
   const bool modsHiddenNow = RuntimeControls::panel.modsHidden;
+  const bool loading = RuntimeStage::IsInLoadingOrTransition();
+  EiemFrameTrace::Boundary(frame,t0,framePerf.freq,GetTickCount64(),modsHiddenNow,loading,
+                           RuntimeControls::videoCgActive,::Log);
+  EiemFrameTrace::Span frameWork(EiemFrameTrace::Kind::Runtime);
   const bool perfSampling = RuntimePerf::IsSampling();
   if (perfSampling) {
-    RuntimePerf::EndFrame(frame - 1, t0, modsHiddenNow, RuntimeStage::IsInLoadingOrTransition(),
+    RuntimePerf::EndFrame(frame - 1, t0, modsHiddenNow, loading,
                           RuntimeControls::videoCgActive);
     RuntimePerf::BeginFrame(frame, t0, framePerf.freq);
   } else {
     RuntimePerf::ResetIfActive();
   }
-  if (framePerf.lastModsHidden >= 0 && framePerf.lastModsHidden != int(modsHiddenNow)) {
-    framePerf.Flush(frame, modsHiddenNow);
-  }
-  if (framePerf.windowStartQpc == 0) {
-    framePerf.windowStartQpc = t0;
-    framePerf.lastModsHidden = int(modsHiddenNow);
-  }
-  if (framePerf.lastFrameQpc > 0) {
-    const float dtWallMs = float(double(t0 - framePerf.lastFrameQpc) * 1000.0 / double(framePerf.freq));
-    if (dtWallMs > 0.f && dtWallMs < 10000.f && framePerf.frameDtMs.size() < 4096) {
-      framePerf.frameDtMs.push_back(dtWallMs);
-    }
-  }
+  // Close the previous frame, including post-animation time and its final
+  // wall interval, before switching windows or recording this frame's work.
+  if (framePerf.lastFrameQpc > 0)
+    framePerf.Sample(float(double(t0 - framePerf.lastFrameQpc) * 1000.0 / double(framePerf.freq)));
   framePerf.lastFrameQpc = t0;
   EiemLoadPerformance::MainFrame(unsigned(frame));
 #if defined(EIEM_MESH_TARGET_PROBE)
@@ -2344,10 +2445,15 @@ void Update() {
     uiPanel.PanelDataUpdated();
   // Only a committed F11 toggle changes visibility. Stage releases its NPC
   // locks during this commit, before the global LOD override is reconciled.
-  CommitPendingReload();
+  {
+    EiemFrameTrace::Span commit(EiemFrameTrace::Kind::Commit);
+    CommitPendingReload();
+  }
   const bool hiddenAfterCommit = uiPanel.modsHidden.load(std::memory_order_acquire);
+  EiemFrameTrace::Committed(hiddenAfterCommit, RuntimeStage::IsInLoadingOrTransition());
   const int64_t lodStart = FramePerfState::Now();
   {
+    EiemFrameTrace::Span lod(EiemFrameTrace::Kind::Lod);
     static uint64_t seededForceLodRev=0;
     const uint64_t sRev=settings.Revision();
     if(sRev!=seededForceLodRev){
@@ -2369,6 +2475,15 @@ void Update() {
   }
   const int64_t t1 = FramePerfState::Now();
   const int64_t reloadTicks = (t1 - t0) - lodTicks;
+  // The committed state owns the entire new frame, including the reload.
+  if (framePerf.windowStartQpc == 0) {
+    framePerf.windowStartQpc = t0;
+    framePerf.lastModsHidden = int(hiddenAfterCommit);
+  } else if (framePerf.lastModsHidden != int(hiddenAfterCommit) ||
+             double(t0 - framePerf.windowStartQpc) >= double(framePerf.freq) * 30.0) {
+    framePerf.Flush(frame, hiddenAfterCommit, t0);
+  }
+  ++framePerf.frames;
   framePerf.reloadTicks += double(reloadTicks);
   framePerf.lodTicks += double(lodTicks);
   if (perfSampling) {
@@ -2385,6 +2500,7 @@ void Update() {
     RuntimeCharacterSurface::RestoreAllOutputs();
     return;
   }
+  EiemFrameTrace::Span inputWork(EiemFrameTrace::Kind::Input);
   PollGpuCapture();
   // Poll once per Unity frame, independent of the number of model instances.
   double elapsed = api.elapsedIcall ? double(api.elapsedIcall()) : double(Scalar<float>(api.elapsed));
@@ -2392,6 +2508,7 @@ void Update() {
   EiemLoadPerformance::Frame(elapsed);
   auto window = GetForegroundWindow(); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
   bool focused = active.load() && pid == GetCurrentProcessId();
+  EiemFrameTrace::Focused(focused);
   {EiemLoadPerformance::Scope input(EiemLoadPerformance::ControlInput);partTransitions.clear();EiemShortcutInput::wheelFrame.Capture(focused);EiemShortcutInput::vkFrame.Capture(focused,RuntimeControls::panel.editingText.load());PanelCommands(focused);
     if(RuntimeControls::anyPointerConsumer&&!RuntimeControls::panel.modsHidden&&!RuntimeControls::panel.stopping&&!RuntimeControls::SuspendForVideoCg()){
       static std::vector<RuntimePointer::FiredEvent> firedInteractEvents;
@@ -2404,21 +2521,24 @@ void Update() {
       RuntimeControls::StepPointerAndSprings(elapsed);
     }
     PollControls(focused,elapsed);}
+  inputWork.Stop();
   const int64_t t2 = FramePerfState::Now();
   framePerf.inputTicks += double(t2 - t1);
   if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::InputInteract, t2 - t1);
-  RuntimeAnimations::Frame(elapsed,frame,focused);
+  {
+    EiemFrameTrace::Span animation(EiemFrameTrace::Kind::Animation);
+    RuntimeAnimations::Frame(elapsed,frame,focused);
+  }
   const int64_t t3 = FramePerfState::Now();
   framePerf.animTicks += double(t3 - t2);
-  RuntimeControls::RefreshCharacterSurface();
-  RuntimeCharacterSurface::Frame(frame, elapsed);
+  {
+    EiemFrameTrace::Span surface(EiemFrameTrace::Kind::Surface);
+    RuntimeControls::RefreshCharacterSurface();
+    RuntimeCharacterSurface::Frame(frame, elapsed);
+  }
   const int64_t t4 = FramePerfState::Now();
   framePerf.surfaceTicks += double(t4 - t3);
   if (perfSampling) RuntimePerf::AddBucketTicks(EiemPerf::Bucket::SurfaceMaterial, t4 - t3);
-  ++framePerf.frames;
-  if (double(t4 - framePerf.windowStartQpc) >= double(framePerf.freq) * 30.0) {
-    framePerf.Flush(frame, modsHiddenNow);
-  }
 }
 void ApplyOutputs(int frame) {
   if (RuntimeControls::panel.modsHidden && RuntimeControls::specs.empty() && bound.empty() && (unsigned(frame) % 64u) != 0u) {
@@ -2439,6 +2559,7 @@ void ApplyOutputs(int frame) {
 #endif
   EiemLoadPerformance::Scope bindings(EiemLoadPerformance::ControlBindings);
   RendererCompositor::CheckPendingMaterialRestores(frame);
+  RendererCompositor::RecheckSuppressedVisibility();
   const uint64_t curCtrlRev = RuntimeControls::revision;
   const uint64_t curValRev = RuntimeControls::shapeValueRevision;
   const uint64_t curBoundRev = boundRevision.load(std::memory_order_acquire);
@@ -2547,7 +2668,6 @@ void ApplyOutputs(int frame) {
         auto channel = it->second.indices.find(control.first);
         if (channel == it->second.indices.end()) continue;
         int index = channel->second;
-        if (RuntimeGameBones::OwnsShape(renderer, index)) continue;
         auto vIt = pkgVals.find(control.second);
         if (vIt == pkgVals.end()) continue;
         const auto weight = vIt->second;
@@ -2556,6 +2676,7 @@ void ApplyOutputs(int frame) {
 #if defined(EIEM_SHAPE_DRAW_PROBE)
         target = ShapeDrawProbe::Weight(renderer, mesh, index, target);
 #endif
+        if (RuntimeGameBones::RetainsShapeControl(renderer,mesh,index,spec->package,control.second)) continue;
         float before = ReadBlendShapeWeight(renderer, index);
         if (before != target) {
           WriteBlendShapeWeight(renderer, index, target);
@@ -2784,12 +2905,16 @@ void FrameTick(void* self,void* info) {
   // Independent compute only: no camera, graph buffers or scene dependencies.
   // Poll every LateUpdate even during transitions, without skipping F10 frames.
   auto& panel=RuntimeControls::panel;
-  if(panel.gpuProbe.Pending()&&UnityApi::OnMainThreadFast()&&
-     RuntimeGpuProbe::service.Tick(panel.gpuProbe,GetTickCount64(),
-        RuntimeStage::IsInLoadingOrTransition(),panel.stopping.load()||!Entry::active.load()))
-    panel.PanelDataUpdated();
+  if (panel.gpuProbe.Pending()) {
+    EiemFrameTrace::Span gpu(EiemFrameTrace::Kind::GpuProbe);
+    if(panel.gpuProbe.Pending()&&UnityApi::OnMainThreadFast()&&
+       RuntimeGpuProbe::service.Tick(panel.gpuProbe,GetTickCount64(),
+          RuntimeStage::IsInLoadingOrTransition(),panel.stopping.load()||!Entry::active.load()))
+      panel.PanelDataUpdated();
+  }
   try {
     Update();
+    EiemFrameTrace::Span post(EiemFrameTrace::Kind::Post);
     const int64_t postT0 = FramePerfState::Now();
     const bool perfSampling = RuntimePerf::IsSampling();
     RuntimeGameBones::Tail();
@@ -2802,7 +2927,10 @@ void FrameTick(void* self,void* info) {
     }
     RuntimeBones::FrameRetargets(true);
     const int64_t postT3 = perfSampling ? FramePerfState::Now() : postT0;
-    RuntimeGlobalCloth::Frame();
+    {
+      EiemFrameTrace::Span cloth(EiemFrameTrace::Kind::Cloth);
+      RuntimeGlobalCloth::Frame();
+    }
     const int64_t postT4 = FramePerfState::Now();
     framePerf.postAnimTicks += double(postT4 - postT0);
     if (perfSampling) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_frame_trace.h"
 namespace Entry {
 // Included inside namespace Entry right after eiem_entry_unity_api.h and before
 // eiem_entry_runtime_shapes.h / eiem_entry_material_animation.h / eiem_entry_character_surface.h.
@@ -176,6 +177,19 @@ struct PooledCloneEntry {
   uint32_t refCount = 0;
 };
 
+// While the game owns a private VFX material its controller can read the
+// Material directly, not just the property block. Track only components
+// actually borrowed by EFF; never copy an entire base material over the VFX.
+struct VfxWrites {
+  enum class Kind { Scalar, Color, Vector };
+  struct Property {
+    UnityApi::Vec4Aligned before{}, applied{}, desired{};
+    uint8_t owned=0, requested=0;
+  };
+  Ref material, shader;
+  std::map<std::pair<int,Kind>,Property> properties;
+};
+
 // Single applied hardware mirror (enables exact diffing, max 1 clone + 1 workBlock per renderer)
 struct AppliedHardwareState {
   bool enabledWritten = false;
@@ -198,6 +212,7 @@ struct AppliedHardwareState {
   std::vector<int> appliedDirectFloatIds;
   std::vector<int> appliedDirectVecIds;
   int appliedDirectTexId = 0;
+  std::unique_ptr<VfxWrites> vfx;
 
   Ref workBlock;                     // SINGLE working MaterialPropertyBlock (allocated lazily)
   bool blockInstalled = false;
@@ -257,6 +272,8 @@ inline std::unordered_map<void*, RendererRecord> records;
 // surface rule or animation. Unity can restore it without a setter callback.
 inline std::unordered_set<void*> pendingMaterialRestores;
 inline std::map<PooledCloneKey, std::shared_ptr<PooledCloneEntry>> pooledClones;
+inline std::vector<void*> suppressedKeys;
+inline std::unordered_map<void*, size_t> suppressedIndex;
 inline std::vector<void*> perDrawKeys;
 inline std::unordered_map<void*, size_t> perDrawKeyIndex;
 inline Ref scratchProbeBlock;
@@ -328,26 +345,37 @@ inline void SyncCounter(bool& flag, bool want, std::atomic<uint32_t>& counter) n
   else counter.fetch_sub(1, std::memory_order_relaxed);
 }
 
-inline void SyncPerDrawKey(void* r, bool want) noexcept {
+inline void SyncIndexedKey(std::vector<void*>& keys, std::unordered_map<void*, size_t>& index,
+                           void* r, bool want) noexcept {
   if (!r) return;
-  auto it = perDrawKeyIndex.find(r);
+  auto it = index.find(r);
   if (want) {
-    if (it != perDrawKeyIndex.end()) return;
-    perDrawKeyIndex.emplace(r, perDrawKeys.size());
-    perDrawKeys.push_back(r);
+    if (it != index.end()) return;
+    index.emplace(r, keys.size());
+    keys.push_back(r);
   } else {
-    if (it == perDrawKeyIndex.end()) return;
+    if (it == index.end()) return;
     const size_t idx = it->second;
-    const size_t last = perDrawKeys.size() - 1;
+    const size_t last = keys.size() - 1;
     if (idx != last) {
-      void* moved = perDrawKeys[last];
-      perDrawKeys[idx] = moved;
-      perDrawKeyIndex[moved] = idx;
+      void* moved = keys[last];
+      keys[idx] = moved;
+      index[moved] = idx;
     }
-    perDrawKeys.pop_back();
-    perDrawKeyIndex.erase(it);
+    keys.pop_back();
+    index.erase(it);
   }
 }
+
+inline void SyncPerDrawKey(void* r, bool want) noexcept {
+  SyncIndexedKey(perDrawKeys, perDrawKeyIndex, r, want);
+}
+
+inline void SyncSuppressedKey(void* r, bool want) noexcept {
+  if (want || !suppressedKeys.empty()) SyncIndexedKey(suppressedKeys, suppressedIndex, r, want);
+}
+
+inline bool WatchesHiddenOutput(const RendererRecord& rec) noexcept;
 
 inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
   const bool wantVis = (rec.layer0.active && (rec.layer0.tracksVisibility || rec.layer0.isOutgoingClone)) ||
@@ -376,6 +404,7 @@ inline void UpdateRecordCounters(RendererRecord& rec) noexcept {
   SyncCounter(rec.countedBlock, wantBlock, activeBlockCount);
   SyncCounter(rec.countedPerDraw, wantPerDraw, activePerDrawCount);
   SyncPerDrawKey(rec.rawPtr, wantPerDraw);
+  SyncSuppressedKey(rec.rawPtr, wantVis && WatchesHiddenOutput(rec));
   if (!wasDetachable && (wantMat || wantBlock)) {
     UnityApi::MarkDetachableHelperComponent(rec.rawPtr);
   }
@@ -388,6 +417,7 @@ inline void ClearRecordCounters(RendererRecord& rec) noexcept {
   SyncCounter(rec.countedBlock, false, activeBlockCount);
   SyncCounter(rec.countedPerDraw, false, activePerDrawCount);
   SyncPerDrawKey(rec.rawPtr, false);
+  SyncSuppressedKey(rec.rawPtr, false);
 }
 
 inline bool RecordCanErase(const RendererRecord& rec) noexcept {
@@ -959,6 +989,111 @@ inline void WriteVecOverrideToMaterial(void* clonedMat, void* baseMat, int propI
   if (vecMask) writePass(vecMask, false, colMask ? clonedMat : baseMat);
 }
 
+inline bool ReadVfxValue(void* mat,int id,VfxWrites::Kind kind,UnityApi::Vec4Aligned& out) {
+  void* args[]={&id};
+  if (kind==VfxWrites::Kind::Scalar) {
+    if (UnityApi::matGetFloatIcall) out.v[0]=UnityApi::matGetFloatIcall(mat,id);
+    else if (UnityApi::matGetFloat) out.v[0]=Scalar<float>(UnityApi::matGetFloat,mat,args);
+    else return false;
+  } else {
+    const bool color=kind==VfxWrites::Kind::Color;
+    const auto fast=color?UnityApi::matGetColorIcall:UnityApi::matGetVectorIcall;
+    if (fast) fast(mat,id,&out);
+    else {
+      auto getter=color?UnityApi::matGetColor:UnityApi::matGetVector;
+      if (!getter) return false;
+      auto raw=Scalar<std::array<float,4>>(getter,mat,args);
+      std::memcpy(out.v,raw.data(),sizeof(out.v));
+    }
+  }
+  return true;
+}
+
+inline void WriteVfxValue(void* mat,int id,VfxWrites::Kind kind,UnityApi::Vec4Aligned& value) {
+  if (kind==VfxWrites::Kind::Scalar) UnityApi::SetMatFloat(mat,id,value.v[0]);
+  else if (kind==VfxWrites::Kind::Color) {
+    void* args[]={&id,value.v};
+    Call(UnityApi::matSetColor,mat,args);
+  } else UnityApi::SetMatVector(mat,id,value);
+  EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
+}
+
+// Drop missing components before applying live ones, including a COLOR -> VECTOR
+// rebinding on the same property. A later game write always wins on release.
+inline void ReconcileVfxWrites(VfxWrites& writes,void* mat,const MaterialAnimLayer* layer) {
+  using Kind=VfxWrites::Kind;
+  for (auto& row:writes.properties) row.second.requested=0;
+  if (layer) {
+    for (const auto& [id,value]:layer->animFloats) {
+      auto& p=writes.properties[{id,Kind::Scalar}];
+      p.requested=1;
+      p.desired.v[0]=value;
+    }
+    for (const auto& [id,ov]:layer->animVecs) {
+      for (int c=0;c<4;++c) if (ov.mask & (1u<<c)) {
+        auto& p=writes.properties[{id,(ov.colorMask & (1u<<c))?Kind::Color:Kind::Vector}];
+        p.requested|=uint8_t(1u<<c);
+        p.desired.v[c]=ov.values[c];
+      }
+    }
+  }
+  for (auto it=writes.properties.begin();it!=writes.properties.end();) {
+    auto& p=it->second;
+    const auto [id,kind]=it->first;
+    const uint8_t release=uint8_t(p.owned & ~p.requested);
+    UnityApi::Vec4Aligned live{};
+    if (release && ReadVfxValue(mat,id,kind,live)) {
+      bool changed=false;
+      for (int c=0;c<4;++c) if ((release & (1u<<c)) && live.v[c]==p.applied.v[c]) {
+        live.v[c]=p.before.v[c];
+        changed=true;
+      }
+      if (changed) WriteVfxValue(mat,id,kind,live);
+    }
+    p.owned &= p.requested;
+    if (!p.requested) it=writes.properties.erase(it); else ++it;
+  }
+  for (auto& [key,p]:writes.properties) {
+    const auto [id,kind]=key;
+    UnityApi::Vec4Aligned live{};
+    // Without a reliable baseline, leave this property to Stage C's block.
+    if (!ReadVfxValue(mat,id,kind,live)) continue;
+    for (int c=0;c<4;++c) if (p.requested & (1u<<c)) {
+      if (!(p.owned & (1u<<c)) || live.v[c]!=p.applied.v[c]) p.before.v[c]=live.v[c];
+      live.v[c]=p.desired.v[c];
+    }
+    WriteVfxValue(mat,id,kind,live);
+    p.applied=live;
+    p.owned=p.requested;
+    // Use the value Unity actually exposes after its color-space conversion.
+    if (kind==Kind::Color && (p.owned & 7)) ReadVfxValue(mat,id,kind,p.applied);
+  }
+}
+
+inline void ReleaseVfxWrites(AppliedHardwareState& hw) noexcept {
+  auto writes=std::move(hw.vfx);
+  if (!writes) return;
+  try {
+    void* mat=writes->material.Get();
+    if (SameMaterialShader(mat,writes->shader.Get(),nullptr))
+      ReconcileVfxWrites(*writes,mat,nullptr);
+  } catch (const std::exception& e) {
+    Log("[RENDERER-COMPOSITOR-GAP] releaseVfx=%s",e.what());
+  }
+}
+
+inline void ApplyVfxWrites(RendererRecord& rec,void* mat) {
+  auto& hw=rec.hw;
+  if (hw.vfx && hw.vfx->material.Get()!=mat) ReleaseVfxWrites(hw);
+  if (!hw.vfx) {
+    auto writes=std::make_unique<VfxWrites>();
+    writes->material=Ref::Make(mat,false);
+    writes->shader=Ref::Make(Call(UnityApi::matShaderGet,mat),false);
+    hw.vfx=std::move(writes);
+  }
+  ReconcileVfxWrites(*hw.vfx,mat,&rec.layer2);
+}
+
 inline void ApplyKeywordsDiff(RendererRecord& rec, void* clonedMat, void* baseMat,
                               const EiemRender::KeywordList& desired) {
   if (!UnityApi::matEnableKeyword || !UnityApi::matDisableKeyword) return;
@@ -1016,6 +1151,16 @@ inline EiemRender::VisibilityInputs BuildVisInputs(const RendererRecord& rec, bo
   return vi;
 }
 
+// A native-disabled renderer is not suppressed yet. Still observe it when
+// the author rules would hide it if native culling were to enable it.
+inline bool WatchesHiddenOutput(const RendererRecord& rec) noexcept {
+  if (rec.layer0.isOutgoingClone || rec.retiredIntentOnly) return false;
+  if (rec.hw.suppressed) return true;
+  auto inputs = BuildVisInputs(rec, true);
+  inputs.nativeEnabled = true;
+  return !EiemRender::ComposeVisibility(inputs);
+}
+
 inline void ReleasePooledClone(RendererRecord& rec) noexcept {
   if (!rec.hw.usingPooledClone) return;
   auto entry = std::move(rec.hw.pooledEntry);
@@ -1041,6 +1186,7 @@ inline void ReleasePooledClone(RendererRecord& rec) noexcept {
 }
 
 inline void ReleaseRecordClone(RendererRecord& rec, bool deferInRelease) noexcept {
+  ReleaseVfxWrites(rec.hw);
   if (rec.hw.usingPooledClone) {
     ReleasePooledClone(rec);
     return;
@@ -1176,7 +1322,7 @@ inline void FlushRecord(RendererRecord& rec) {
   // Stage B: Base Material + Single Cloned Material
   if (rec.dirty & (EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone)) {
     rec.dirty &= ~(EiemRender::DirtyBaseMaterial | EiemRender::DirtyMaterialClone);
-    const bool touchesMat = rec.layer0.switchMaterial.Get() != nullptr ||
+    const bool touchesMat = bool(rec.hw.vfx) || rec.layer0.switchMaterial.Get() != nullptr ||
                             rec.layer0.hasSwitchCapability ||
                             rec.layer1.HasCloneNeed() ||
                             rec.layer2.active ||
@@ -1233,6 +1379,7 @@ inline void FlushRecord(RendererRecord& rec) {
       mi.dissolveJustEnded = rec.hw.dissolveJustEnded;
 
       const auto intent = EiemRender::ComposeMaterialIntent(mi);
+      if (rec.hw.vfx && !intent.writeDirectToCurrentSlot0) ReleaseVfxWrites(rec.hw);
       rec.hw.layer2PropSetShrank = false;
       rec.hw.dissolveJustEnded = false;
 
@@ -1254,20 +1401,9 @@ inline void FlushRecord(RendererRecord& rec) {
           if (intent.writeDirectToCurrentSlot0 && UnityApi::Alive(curSlot0) &&
               curSlot0 != oldClonePtr && curSlot0 != baseMatPtr &&
               curSlot0 != switchMat && curSlot0 != rec.layer0.originalMaterial.Get()) {
-            EiemRender::PropOverrideTier tAnim;
-            tAnim.floats = rec.layer2.animFloats;
-            tAnim.vecs = rec.layer2.animVecs;
-            const auto direct = EiemRender::ComposePropertyOverrides({}, tAnim, {});
-            // A partial override inherits untouched channels from the live VFX.
-            void* readBase = curSlot0;
-            for (const auto& [id, val] : direct.floats) {
-              UnityApi::SetMatFloat(curSlot0, id, val);
-              EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
-            }
-            for (const auto& [id, ov] : direct.vecs) {
-              WriteVecOverrideToMaterial(curSlot0, readBase, id, ov);
-              EiemLoadPerformance::Add(EiemLoadPerformance::Operation::MaterialValueWrite);
-            }
+            ApplyVfxWrites(rec,curSlot0);
+          } else {
+            ReleaseVfxWrites(rec.hw);
           }
           if (UnityApi::Alive(baseMatPtr)) {
             rec.hw.baseMaterial = (baseMatPtr == switchMat) ? rec.layer0.switchMaterial : rec.native.slot0Material;
@@ -1833,7 +1969,10 @@ inline bool SyncExternalOverrideIfRestored(void* r) noexcept {
         rec->native.lastRejectedExternalL2Mat == l2Mat &&
         rec->native.lastRejectedExternalL2 == rec->layer2.active;
     const bool isGameRepl = CompatibleGameClone(*rec, r, cur);
-    if (isGameRepl && rec->native.gameReplacingSlot0) return false;
+    // A dash can silently replace VFX A with a second compatible clone B.
+    // Reuse the fast path only if our direct writes still belong to this instance.
+    if (isGameRepl && rec->native.gameReplacingSlot0 &&
+        (!rec->hw.vfx || rec->hw.vfx->material.Get() == cur)) return false;
     if (!isGameRepl && cachedFamilyRejected) return false;
 
     const bool isSwitchFamily = UnityApi::Alive(switchMat) &&
@@ -1906,6 +2045,42 @@ inline void CheckPendingMaterialRestores(int frame) {
     }
     if (SyncExternalOverrideIfRestored(r))
       RuntimeShapes::OnExternalSlotChanged(r);
+  }
+}
+
+// Culling can bypass set_enabled several frames after a LOD transition.
+// Visit only held or explicitly hidden records, including stand-alone rules.
+// Reacquire each key: flushing can compact either registry.
+inline void RecheckSuppressedVisibility() {
+  static size_t cursor = 0;
+  const size_t count = (std::min)(size_t(8), suppressedKeys.size());
+  for (size_t i = 0; i < count && !suppressedKeys.empty(); ++i) {
+    if (cursor >= suppressedKeys.size()) cursor = 0;
+    void* key = suppressedKeys[cursor++];
+    auto* rec = FindRecord(key);
+    if (!rec || !UnityApi::Alive(key)) {
+      SyncSuppressedKey(key, false);
+      continue;
+    }
+    if (rec->retiring || rec->retiredIntentOnly || rec->helperInitDetached ||
+        rec->layer0.isOutgoingClone || !ReadHardwareEnabled(key)) continue;
+    if (rec->layer0.active && rec->layer0.trackedMesh.handle) {
+      void* mesh = rec->layer0.trackedMesh.Get();
+      if (!mesh || !RuntimeShapes::OwnsMeshForCompositor(key, mesh)) continue;
+    }
+    if (!rec->hw.suppressed) {
+      if (!WatchesHiddenOutput(*rec)) { SyncSuppressedKey(key, false); continue; }
+      // The hardware just turned on. Preserve that request for rule removal.
+      rec->native.enabledCaptured = rec->native.enabled = true;
+      if (rec->layer0.active) {
+        RuntimeShapes::OnNativeEnabledChanged(key, true);
+        rec = FindRecord(key);
+        if (!rec || rec->retiring || rec->retiredIntentOnly || rec->helperInitDetached ||
+            rec->layer0.isOutgoingClone) continue;
+      }
+    }
+    rec->dirty |= EiemRender::DirtyVisibility;
+    FlushRecord(*rec);
   }
 }
 
@@ -1993,8 +2168,13 @@ inline void SetSurfaceLayer(void* r, const SurfaceLayer& layer) {
                           (rec.layer1.keywords != layer.keywords) ||
                           (rec.layer1.shaderName != layer.shaderName) ||
                           (rec.layer1.dynamicProps != layer.dynamicProps);
+  // On a compatible game VFX clone Stage C accepts only block-only
+  // surface rules. A keyword/shader transition can change that eligibility
+  // without changing a single property value.
   const bool blkChanged = (rec.layer1.floats != layer.floats) ||
-                          (rec.layer1.vecs != layer.vecs);
+                          (rec.layer1.vecs != layer.vecs) ||
+                          (rec.native.gameReplacingSlot0 && layer.HasBlockNeed() &&
+                           rec.layer1.HasCloneNeed() != layer.HasCloneNeed());
   const bool pdChanged  = (rec.layer1.perDraw != layer.perDraw);
   const bool firstActive = !rec.layer1.active;
   if (!firstActive && !visChanged && !matChanged && !blkChanged && !pdChanged) return;
@@ -2302,8 +2482,9 @@ inline bool TakeRetiredIntent(void* r, void* mesh, bool& outNativeEnabled, bool&
   rec->hw.suppressed = false;
   rec->layer0.retiredCompanionHold = false;
   rec->layer0.trackedMesh = {};
-  if (!match) return false;
-  return true;
+  // A different, unsuppressed mesh owns its own native enabled value.
+  if (!match) rec->native.enabledCaptured = false;
+  return match;
 }
 
 inline bool ReadNativePerDraw(void* src, std::array<uint32_t, 4>& outNative) noexcept {
@@ -2547,6 +2728,7 @@ inline void RetireRenderer(void* r, bool suspendOnly, bool keepRetiredVisIntent 
   if (it == records.end()) return;
   auto& rec = it->second;
   const bool alive = (rec.renderer.Get() == r) && UnityApi::Alive(r);
+  ReleaseVfxWrites(rec.hw);
   const bool wasTracksVis = rec.layer0.tracksVisibility || rec.retiredIntentOnly;
   const bool wasAnimComp = rec.layer0.animationCompanion || rec.layer0.retiredCompanionHold;
   const bool wasSuppressed = rec.hw.suppressed;
@@ -2867,6 +3049,8 @@ inline void HandleSetMaterialsImpl(void* r, CallOriginal&& callOriginal) {
     if (watch) RuntimeCharacterSurface::OnMaterialsChanged(r);
     return;
   }
+  // Only a tracked, external material write. Includes the native setter.
+  EiemFrameTrace::Span materialTrace(EiemFrameTrace::Kind::MaterialSlot);
   if (rec->hw.blockInstalled && originalSetSlot) {
     try {
       WriteSlot0BlockRaw(r, rec->native.blockEmpty ? nullptr : rec->native.block.Get());

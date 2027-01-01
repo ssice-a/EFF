@@ -272,6 +272,7 @@ bool HasAnyCustomAnimated() noexcept;
 void RegisterSkin(void* renderer) noexcept;
 void RegisterAnchors(void* renderer, void* mesh);
 bool OwnsShape(void* renderer, int index, bool sourceOnly = false);
+bool RetainsShapeControl(void* renderer,void* mesh,int index,const std::string& package,const std::string& variable);
 void SyncRigProfiles() noexcept;
 void OnControlsSwapped() noexcept;
 void Tail() noexcept;

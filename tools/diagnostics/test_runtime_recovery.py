@@ -546,20 +546,34 @@ struct Vec4Aligned { float v[4]; };
 bool Alive(void* a){return a!=nullptr;}
 void get(void* p,int,Vec4Aligned* dst){*dst=*static_cast<Vec4Aligned*>(p);}
 auto matGetColorIcall=get, matGetVectorIcall=get;
+float (*matGetFloatIcall)(void*,int)=nullptr;
+void* matGetFloat=nullptr;
+void SetMatFloat(void*,int,float){throw std::runtime_error("unexpected scalar");}
 void *matGetColor=nullptr,*matGetVector=nullptr,*matSetColor=nullptr;
 void SetMatVector(void* p,int,Vec4Aligned value){*static_cast<Vec4Aligned*>(p)=value;}
 }
 template<class T>T Scalar(void*,void*,void**){throw std::runtime_error("unexpected fallback");}
 void Call(void*,void* p,void** args){std::memcpy(p,args[1],sizeof(UnityApi::Vec4Aligned));}
 
-''' + span(renderer,'inline void WriteVecOverrideToMaterial(','inline void ApplyKeywordsDiff(') + r'''
+using RuntimeShapes::Ref;
+namespace EiemLoadPerformance {
+enum class Operation { MaterialValueWrite };
+void Add(Operation){}
+}
+''' + span(renderer,'struct MaterialAnimLayer {', 'struct PooledCloneKey {') + r'''
+''' + span(renderer,'struct VfxWrites {', 'struct AppliedHardwareState {') + r'''
+''' + span(renderer,'inline bool ReadVfxValue(', 'inline void ReleaseVfxWrites(') + r'''
 bool alpha(){
-    UnityApi::Vec4Aligned base{{.1f,.2f,.3f,1.f}},live{{.7f,.8f,.9f,1.f}};
-    void *curSlot0=&live,*baseMatPtr=&base;
+    UnityApi::Vec4Aligned live{{.7f,.8f,.9f,1.f}};
     VecPropOverride ov{};ov.mask=8;ov.colorMask=8;ov.values[3]=.4f;
-    ''' + span(renderer,'void* readBase = ','for (const auto& [id, val] : direct.floats)') + r'''
-    WriteVecOverrideToMaterial(curSlot0,readBase,1,ov);
-    return live.v[0]==.7f&&live.v[1]==.8f&&live.v[2]==.9f&&live.v[3]==.4f&&base.v[3]==1;
+    VfxWrites state;
+    MaterialAnimLayer layer;
+    layer.animVecs.emplace_back(1,ov);
+    ReconcileVfxWrites(state,&live,&layer);
+    if(live.v[0]!=.7f||live.v[1]!=.8f||live.v[2]!=.9f||live.v[3]!=.4f)return false;
+    live.v[1]=.2f;
+    ReconcileVfxWrites(state,&live,nullptr);
+    return live.v[0]==.7f&&live.v[1]==.2f&&live.v[2]==.9f&&live.v[3]==1&&state.properties.empty();
 }
 }
 namespace SlotTest {
@@ -585,7 +599,10 @@ struct Record {
     struct { bool active=false;Ref expectedSourceMaterial,expectedSourceShader;std::string expectedSourceBaseName;
         std::optional<bool> dissolveVisible;
     } layer2;
-    struct { Ref clonedMaterial;bool suppressed=false,blockInstalled=false,usingPooledClone=false;PerDrawPatch appliedPerDraw; } hw;
+    struct { Ref clonedMaterial;bool suppressed=false,blockInstalled=false,usingPooledClone=false;PerDrawPatch appliedPerDraw;
+        struct BorrowedVfx { Ref material; };
+        std::unique_ptr<BorrowedVfx> vfx;
+    } hw;
     void* rawPtr=nullptr;
     bool countedVis=false,countedMat=false,countedBlock=false,countedPerDraw=false,retiredIntentOnly=false;
     uint32_t dirty=0;
@@ -615,13 +632,15 @@ namespace RuntimeShapes {int notified=0;void OnExternalSlotChanged(void*){++noti
 using RendererRecord=Record;
 std::atomic<uint32_t> activeVisCount{},activeMatCount{},activeBlockCount{},activePerDrawCount{};
 void SyncPerDrawKey(void*,bool){}
+void SyncSuppressedKey(void*,bool){}
+bool WatchesHiddenOutput(const Record& r){return r.hw.suppressed;}
 namespace UnityApi {void MarkDetachableHelperComponent(void*){}}
-''' + span(renderer,'inline void SyncCounter(', 'inline void SyncPerDrawKey(') + span(renderer,'inline void UpdateRecordCounters(', 'inline void ClearRecordCounters(') + r'''
+''' + span(renderer,'inline void SyncCounter(', 'inline void SyncIndexedKey(') + span(renderer,'inline void UpdateRecordCounters(', 'inline void ClearRecordCounters(') + r'''
 void FlushRecord(Record& rec){++flushes;UpdateRecordCounters(rec);rec.dirty=0;}
 Record& GetOrCreateRecord(void* r){record.rawPtr=r;return record;}
 void MaybeEraseRecord(void*){}
 ''' + span(renderer,'inline void SetSurfaceLayer(', 'inline void ClearSurfaceLayer(') + r'''
-''' + span(renderer,'inline bool CompatibleGameClone(', 'inline void CaptureNativeSlot0(') + span(renderer,'inline bool SyncExternalOverrideIfRestored(', 'inline bool HasInstalledBlock(') + r'''
+''' + span(renderer,'inline bool CompatibleGameClone(', 'inline void CaptureNativeSlot0(') + span(renderer,'inline bool SyncExternalOverrideIfRestored(', 'inline void RecheckSuppressedVisibility(') + r'''
 }
 namespace ClothRebuildModeTest {
 using RuntimeShapes::Ref;

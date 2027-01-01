@@ -1378,6 +1378,7 @@ namespace Entry {
 #include "eiem_entry_effect_attachments.h"
 #if !defined(EIEM_SPLIT_TU_BUILD)
 #include "eiem_entry_bone_animation.h"
+#include "eiem_entry_cloth_layers.h"
 #include "eiem_entry_game_animation_cloth.h"
 #include "eiem_entry_game_face_animation.h"
 #include "eiem_entry_game_bone_animation.h"
@@ -1974,6 +1975,7 @@ DWORD StartImpl() {
   managed.Detach();
   if(!RuntimeControls::panel.Read()) RuntimeControls::PublishPanel();
   RuntimeControls::panel.guiSettingsPath=gameDirectory/"plugin"/"eff_ui.ini";
+  EiemForceLod::LoadSavedOptions(RuntimeControls::panel.guiSettingsPath,RuntimeControls::panel.forceLod);
   RuntimeControls::panel.logDirectory=logPath.parent_path().u8string();
   RuntimeControls::panel.requestAppearance=DemandGenerationReload::RequestAppearance;
   RuntimeControls::panel.requestAllCharactersAppearance=DemandGenerationReload::RequestAllCharactersAppearance;

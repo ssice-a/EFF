@@ -2595,6 +2595,56 @@ void ModAttributionChecks() {
   step(5100,true);
   Require(trial.ab.phase==AbPhase::Cancelled && dequeue()==Target::Visible,
           "native sample accepted an unexpected LOD override");
+  // A worker can consume the visible request and reject its candidate.
+  hidden();
+  sampleOff(5050);
+  Require(dequeue()==Target::Visible, "missing initial visibility target");
+  step(8799,true);
+  Require(idle(), "restore retried before backoff");
+  step(8800,true);
+  Require(dequeue()==Target::Visible && channel.Frozen(), "rejected restore was not retried");
+  step(10299,true);
+  Require(idle(), "restore retry was unbounded");
+  step(10300,true);
+  Require(dequeue()==Target::Visible, "second rejected restore was not retried");
+  step(11900,true);step(18051,true);
+  Require(idle() && !channel.Frozen() && trial.ab.phase==AbPhase::Cancelled, "restore exceeded retry limit");
+
+  hidden();
+  sampleOff(5050);
+  dequeue();
+  G::hasDeferredRetries=true;
+  step(9000,true);
+  Require(idle() && channel.Frozen(), "restore duplicated a deferred request");
+  applied();
+  step(9200,false);
+  Require(trial.ab.phase==AbPhase::WaitingRestore && channel.Frozen(), "deferred restore reported success");
+  G::hasDeferredRetries=false;
+  step(9300,false);
+  Require(trial.ab.phase==AbPhase::Done && idle() && !channel.Frozen(), "restored deferred request never settled");
+
+  hidden();
+  sampleOff(5050);
+  dequeue();
+  ++Entry::toggleModsRequests;
+  step(8950,true);
+  Require(Entry::toggleModsRequests.exchange(0)==1 && idle() && trial.ab.phase==AbPhase::Cancelled && !channel.Frozen(),
+          "retry overwrote a queued manual F11");
+  hidden();
+  sampleOff(5050);
+  dequeue();
+  step(8200,false);
+  step(8950,true);
+  Require(idle() && trial.ab.phase==AbPhase::Cancelled && !channel.Frozen(), "retry undid a later manual F11");
+  hidden();
+  sampleOff(5050);
+  dequeue();
+  step(19000,true);
+  Require(dequeue()==Target::Visible && idle() && !channel.Frozen(), "timeout did not compensate a lost restore");
+  Require(!R::SuspendedInterval(5105.1f,false,false,true) && R::SuspendedInterval(5105.1f,false,false,false) &&
+          R::SuspendedInterval(5105.1f,true,false,true) && R::SuspendedInterval(5105.1f,false,true,true) &&
+          !R::SuspendedInterval(120.f,false,false,false), "long-frame and suspension classification");
+  std::cout<<"PASS F11 bounded restore retries, deferred work, manual priority and suspension classification\n";
   hidden();
   sampleOff(5050);
   dequeue();

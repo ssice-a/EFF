@@ -1,3 +1,12 @@
+# EFF v2.0.49
+
+- **Materials and transparency** ([#19](https://github.com/ssice-a/EFF/issues/19), [#26](https://github.com/ssice-a/EFF/issues/26), [#37](https://github.com/ssice-a/EFF/issues/37)): Restore the previous effect material and carry the selected color and opacity to its replacement. Sliders regain control when a dissolve, animation or temporary override ends. Silent swaps are detected on the next scheduled check, not necessarily in the same frame.
+- **Story characters and physics** ([#30](https://github.com/ssice-a/EFF/issues/30)): Retire only the renderers actually replaced or hidden by a partial overlay. Keep unrelated parts and additive sources bound. After F10 removes the last weight rule, retained physics components use their authored weights again.
+- **Animation and loading**: Preserve the current shape when playback stops or changes tracks, including afterimages. Reuse model inputs and type metadata, reduce duplicate snapshot work and record frame timings for investigating stalls. These changes do not eliminate game-side loading pauses.
+- **Visibility and controls**: Apply saved LOD preferences at startup, keep F11 comparisons reversible and preserve appearance choices across reloads. Animation shortcuts now respect modifiers on both tap and hold.
+
+Download `EFF_v2.0.49_dll.zip` for Windows x64. Keep your existing `plugin/eff.ini` and Mods. Photo-mode and intermittent character visibility fixes still need in-game confirmation.
+
 # EFF v2.0.48
 
 - **Character LOD ([PR #44](https://github.com/ssice-a/EFF/pull/44))**: Correct the distance multiplier for Characters & NPCs. This addresses premature detail loss affecting some EFMI parts and character shadows. Thanks to @BakaMai for the fix. All Scene and the default Off setting are unchanged.

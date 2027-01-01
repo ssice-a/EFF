@@ -131,6 +131,7 @@ std::unordered_set<void*> interactRenderers;
 std::unordered_map<std::string, std::unordered_set<void*>> renderersByRuleOwner;
 std::unordered_set<std::string> whereParamOwnerPackages;
 std::unordered_set<std::string> globalWhereParamOwnerPackages;
+std::unordered_set<std::string> globalWhenParamOwnerPackages;
 std::unordered_set<void*> materialsDirty;
 std::unordered_set<void*> pendingShaderRenderers;
 uint16_t activeGameStateMask = 0;
@@ -901,6 +902,44 @@ EiemRendererQuery::EvalContext MakeEvalContext(EvalUserData& u, const EiemVariab
 
 void UnregisterRendererRuleOwners(void* renderer, RendererMeta& meta) noexcept;
 
+void ForgetSurfaceRenderer(void* r) noexcept {
+  dynamicRenderers.erase(r);
+  gameStateRenderers.erase(r);
+  mouseRenderers.erase(r);
+  interactRenderers.erase(r);
+  materialsDirty.erase(r);
+  pendingShaderRenderers.erase(r);
+  if (auto it = rendererMetas.find(r); it != rendererMetas.end()) {
+    UnregisterRendererRuleOwners(r, it->second);
+    rendererMetas.erase(it);
+  }
+  candidates.erase(r);
+  if (activeLayer1Renderers.erase(r)) RendererCompositor::ClearSurfaceLayer(r);
+}
+
+// A live NPC overlay changes selected renderers, not the lifetime of its root.
+// Remove every cached occurrence (including fallback and helper roots) so a later
+// root release cannot evict a newly rebound renderer via a stale membership.
+void OverlayRenderersReleasing(const std::unordered_set<void*>& renderers) noexcept {
+  if (renderers.empty() || !UnityApi::Main()) return;
+  auto detach = [&](auto& index, auto get) {
+    for (auto it = index.begin(); it != index.end();) {
+      auto& list = it->second.renderers;
+      const auto end = std::remove_if(list.begin(), list.end(), [&](const auto& item) {
+        return renderers.count(get(item)) != 0;
+      });
+      if (end != list.end()) {
+        list.erase(end, list.end());
+        if (list.empty()) { it = index.erase(it); continue; }
+      }
+      ++it;
+    }
+  };
+  detach(rootMetas, [](void* renderer) { return renderer; });
+  detach(roots, [](const Ref& ref) { return ref.Get(); });
+  for (void* renderer : renderers) ForgetSurfaceRenderer(renderer);
+}
+
 void OwnerReleasing(void* root) noexcept {
   if (!root || !UnityApi::Main()) return;
   if (rootMetas.empty() && rendererMetas.empty() && activeLayer1Renderers.empty() && roots.empty() && candidates.empty()) return;
@@ -939,22 +978,7 @@ void OwnerReleasing(void* root) noexcept {
       it = roots.erase(it);
     } else ++it;
   }
-  for (void* r : toClean) {
-    dynamicRenderers.erase(r);
-    gameStateRenderers.erase(r);
-    mouseRenderers.erase(r);
-    interactRenderers.erase(r);
-    materialsDirty.erase(r);
-    pendingShaderRenderers.erase(r);
-    if (auto mIt = rendererMetas.find(r); mIt != rendererMetas.end()) {
-      UnregisterRendererRuleOwners(r, mIt->second);
-      rendererMetas.erase(mIt);
-    }
-    candidates.erase(r);
-    if (activeLayer1Renderers.erase(r)) {
-      RendererCompositor::ClearSurfaceLayer(r);
-    }
-  }
+  for (void* r : toClean) ForgetSurfaceRenderer(r);
 }
 
 void RestoreAllOutputs() noexcept {
@@ -1313,22 +1337,32 @@ void EvaluateSingleRenderer(void* renderer, RendererMeta& meta, const RootMeta& 
   ApplyDesiredToRenderer(renderer, meta.ref, desired);
 }
 
-bool AnyGlobalRulePotentiallyActive() noexcept {
-  if (!RuntimeControls::renderRules.hasGlobalRendererRules) return false;
+bool CanGateGlobalScan(const EiemRendererQuery::Expr& when) noexcept {
   constexpr uint16_t kPerFrameMask =
       (1u << int(EiemRendererQuery::GameStateKind::Frame)) |
       (1u << int(EiemRendererQuery::GameStateKind::DeltaTime));
-  std::vector<const EiemVariables*> hoisted;
-  HoistRuleOwnerVars(hoisted);
-  const auto& rules = RuntimeControls::renderRules.rendererRules;
-  for (size_t i = 0; i < rules.size(); ++i) {
-    const auto& [owner, rule] = rules[i];
+  return !when.usesTarget && !when.usesLiveTarget && !when.usesPointer &&
+         (when.gameStateMask & kPerFrameMask) == 0;
+}
+
+bool GlobalWhenPackageDirty() noexcept {
+  const auto& rules = RuntimeControls::renderRules;
+  if (appliedDirtyPkgRevision == rules.dirtyRuleValuePkgRevision ||
+      globalWhenParamOwnerPackages.empty()) return false;
+  for (const auto& id : rules.dirtyRuleValuePackages) {
+    if (globalWhenParamOwnerPackages.count(id)) return true;
+  }
+  return false;
+}
+
+bool AnyGlobalRulePotentiallyActive() noexcept {
+  if (!RuntimeControls::renderRules.hasGlobalRendererRules) return false;
+  // Short-circuit without hoisting unrelated mod-local variables on every spring tick.
+  for (const auto& [owner, rule] : RuntimeControls::renderRules.rendererRules) {
     if (!owner || !rule || !rule->global) continue;
-    const EiemVariables* vars = (i < hoisted.size()) ? hoisted[i] : nullptr;
-    if (!vars) continue;
-    if (rule->whenExpr && !rule->whenExpr->usesTarget && !rule->whenExpr->usesLiveTarget &&
-        !rule->whenExpr->usesPointer &&
-        (rule->whenExpr->gameStateMask & kPerFrameMask) == 0) {
+    const EiemVariables* vars = nullptr;
+    try { vars = &RuntimeControls::EffectiveValues(owner->id); } catch (...) { continue; }
+    if (rule->whenExpr && CanGateGlobalScan(*rule->whenExpr)) {
       EiemRendererQuery::EvalContext ctx;
       ctx.vars = vars;
       ctx.readGameState = CbReadGameState;
@@ -1339,6 +1373,30 @@ bool AnyGlobalRulePotentiallyActive() noexcept {
     return true;
   }
   return false;
+}
+
+// Structural updates first: a local where= can newly match an unindexed renderer.
+// A package may own both local where= rules and global value-only actions.
+template<class Packages, class Visit>
+void VisitDirtyRuleTargets(const Packages& dirtyPkgs, Visit&& visit) {
+  for (const auto& id : dirtyPkgs) {
+    if (!globalWhereParamOwnerPackages.count(id)) continue;
+    for (const auto& [r, meta] : rendererMetas) visit(r, true);
+    return;
+  }
+  for (const auto& id : dirtyPkgs) {
+    if (!whereParamOwnerPackages.count(id)) continue;
+    for (const auto& [r, meta] : rendererMetas) {
+      if (meta.modPackage == id) visit(r, true);
+    }
+  }
+  for (const auto& id : dirtyPkgs) {
+    auto it = renderersByRuleOwner.find(id);
+    if (it == renderersByRuleOwner.end()) continue;
+    // Evaluation can change the rule-owner index. Never retain its iterators across it.
+    std::vector<void*> targets(it->second.begin(), it->second.end());
+    for (void* r : targets) visit(r, false);
+  }
 }
 
 // ---------- Owner & Renderer Reconciliation (Unified Path) ----------
@@ -1599,6 +1657,9 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
   aliveRenderers.reserve(rendererMetas.size() + 64);
   std::unordered_set<void*> changedRenderers;
   const bool needFullEval = structuralRulesChanged || ruleValuesChanged;
+  // A global slider event re-evaluates values, but does not necessarily rebuild
+  // cached matches. Retain identity changes even on those full-value frames.
+  const bool rebuildAll = structuralRulesChanged || (ruleValuesChanged && anyWhereHasParams);
 
   for (void* root : orderedOwnerRoots) {
     auto ownerIt = nextOwners.find(root);
@@ -1667,7 +1728,7 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
         }
         if (RuntimeControls::renderRules.hasModLocalRendererRules && PopulateRendererModIdentity(r, mIt->second))
           touched = true;
-        if (touched && !needFullEval) changedRenderers.insert(r);
+        if (touched && !rebuildAll) changedRenderers.insert(r);
       }
       continue;
     }
@@ -1687,7 +1748,7 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
               existingRm->second.entityType = rm.entityType;
               upgraded = true;
             }
-            if (upgraded && !needFullEval) changedRenderers.insert(r);
+            if (upgraded && !rebuildAll) changedRenderers.insert(r);
           }
         }
         return;
@@ -1697,7 +1758,7 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       auto mIt = rendererMetas.find(r);
       if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r) {
         PopulateRendererMeta(r, root, rm, rendererMetas[r]);
-        if (!needFullEval) changedRenderers.insert(r);
+        if (!rebuildAll) changedRenderers.insert(r);
       } else {
         mIt->second.root = root;
         bool touched = rootMetaChanged;
@@ -1726,7 +1787,7 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
         }
         if (RuntimeControls::renderRules.hasModLocalRendererRules && PopulateRendererModIdentity(r, mIt->second))
           touched = true;
-        if (touched && !needFullEval) changedRenderers.insert(r);
+        if (touched && !rebuildAll) changedRenderers.insert(r);
       }
     });
   }
@@ -1758,18 +1819,18 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       }
       if (auto mIt = rendererMetas.find(r); mIt == rendererMetas.end() || mIt->second.ref.Get() != r) {
         PopulateRendererMeta(r, r, rm, rendererMetas[r]);
-        if (!needFullEval) changedRenderers.insert(r);
+        if (!rebuildAll) changedRenderers.insert(r);
       } else {
         if (mIt->second.root != r) {
           mIt->second.root = r;
-          if (!needFullEval) changedRenderers.insert(r);
+          if (!rebuildAll) changedRenderers.insert(r);
         }
-        if (PopulateRendererModIdentity(r, mIt->second) && !needFullEval) changedRenderers.insert(r);
+        if (PopulateRendererModIdentity(r, mIt->second) && !rebuildAll) changedRenderers.insert(r);
         if (materialsDirty.count(r) &&
             !RendererCompositor::HasExternalMaterialOverride(r) &&
             !RendererCompositor::IsGameReplacingSlot0(r)) {
           RefreshRendererMaterials(r, mIt->second);
-          if (!needFullEval) changedRenderers.insert(r);
+          if (!rebuildAll) changedRenderers.insert(r);
         }
       }
       aliveRenderers.insert(r);
@@ -1791,6 +1852,7 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
       mouseRenderers.erase(it->first);
       interactRenderers.erase(it->first);
       UnregisterRendererRuleOwners(it->first, it->second);
+      pendingShaderRenderers.erase(it->first);
       it = rendererMetas.erase(it);
     } else ++it;
   }
@@ -1801,26 +1863,44 @@ void ReconcileUnified(bool forceRescanExistingRoots, bool structuralRulesChanged
   }
   materialsDirty.clear();
 
+  // A spawn can coincide with a spring tick, game-state edge or pointer event.
+  // Merge indexed value targets with changed owners before consuming their revisions.
+  std::unordered_set<void*> valueTargets;
+  if (!needFullEval) {
+    auto include = [&](const auto& targets) { valueTargets.insert(targets.begin(), targets.end()); };
+    if (appliedGameStateRevision != gameStateRevision) include(gameStateRenderers);
+    if (appliedMouseRevision != RuntimePointer::MouseRevision()) include(mouseRenderers);
+    if (appliedInteractRevision != RuntimePointer::InteractRevision()) include(interactRenderers);
+    include(dynamicRenderers);
+    const auto& rules = RuntimeControls::renderRules;
+    if (appliedDirtyPkgRevision != rules.dirtyRuleValuePkgRevision) {
+      VisitDirtyRuleTargets(rules.dirtyRuleValuePackages, [&](void* r, bool rebuild) {
+        (rebuild ? changedRenderers : valueTargets).insert(r);
+      });
+    }
+  }
+
   // Evaluate rules: full pass only on structural/value rule changes; incremental pass on spawns!
   std::vector<const EiemVariables*> hoistedVars;
   if (needFullEval) {
     HoistRuleOwnerVars(hoistedVars);
-    const bool rebuildAll = structuralRulesChanged || (ruleValuesChanged && anyWhereHasParams);
     for (auto& [r, meta] : rendererMetas) {
       if (meta.ref.Get() != r || !RuntimeShapes::Alive(r)) continue;
       auto rIt = rootMetas.find(meta.root);
       if (rIt == rootMetas.end()) continue;
-      EvaluateSingleRenderer(r, meta, rIt->second, &hoistedVars, rebuildAll);
+      EvaluateSingleRenderer(r, meta, rIt->second, &hoistedVars, rebuildAll || changedRenderers.count(r));
     }
-  } else if (!changedRenderers.empty()) {
+  } else if (!changedRenderers.empty() || !valueTargets.empty()) {
     HoistRuleOwnerVars(hoistedVars);
-    for (void* r : changedRenderers) {
+    auto evaluate = [&](void* r, bool rebuild) {
       auto mIt = rendererMetas.find(r);
-      if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r || !RuntimeShapes::Alive(r)) continue;
+      if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r || !RuntimeShapes::Alive(r)) return;
       auto rIt = rootMetas.find(mIt->second.root);
-      if (rIt == rootMetas.end()) continue;
-      EvaluateSingleRenderer(r, mIt->second, rIt->second, &hoistedVars, true);
-    }
+      if (rIt == rootMetas.end()) return;
+      EvaluateSingleRenderer(r, mIt->second, rIt->second, &hoistedVars, rebuild);
+    };
+    for (void* r : changedRenderers) evaluate(r, true);
+    for (void* r : valueTargets) if (!changedRenderers.count(r)) evaluate(r, false);
   }
 }
 
@@ -1966,8 +2046,11 @@ void Frame(int frame, double dt) noexcept {
     const bool structuralRulesChanged = appliedRuleRevision != RuntimeControls::rendererRulesRevision || layerNeedActivated;
     const bool ruleValuesChanged = appliedRuleValuesRevision != RuntimeControls::rendererRuleValuesRevision;
     const bool gameStateChanged = appliedGameStateRevision != gameStateRevision;
+    // A disabled global rule has no renderer index yet. Spring/derived values only
+    // bump the package revision, so recheck eligible global gates before owner discovery.
     const bool wantGlobalScan =
-        (!unifiedActive || structuralRulesChanged || ruleValuesChanged || gameStateChanged)
+        (!unifiedActive || structuralRulesChanged || ruleValuesChanged || gameStateChanged ||
+         GlobalWhenPackageDirty())
             ? AnyGlobalRulePotentiallyActive()
             : globalScanActive;
     const bool globalScanChanged = (wantGlobalScan != globalScanActive);
@@ -1993,7 +2076,12 @@ void Frame(int frame, double dt) noexcept {
       anyWhereHasParams = false;
       whereParamOwnerPackages.clear();
       globalWhereParamOwnerPackages.clear();
+      globalWhenParamOwnerPackages.clear();
       for (const auto& [owner, rule] : RuntimeControls::renderRules.rendererRules) {
+        if (owner && rule && rule->global && rule->whenExpr && !rule->whenExpr->params.empty() &&
+            CanGateGlobalScan(*rule->whenExpr)) {
+          globalWhenParamOwnerPackages.insert(owner->id);
+        }
         if (owner && rule && rule->whereExpr && !rule->whereExpr->usesDynamic && !rule->whereExpr->params.empty()) {
           anyWhereHasParams = true;
           whereParamOwnerPackages.insert(owner->id);
@@ -2011,11 +2099,10 @@ void Frame(int frame, double dt) noexcept {
       npcOverlayRevision = curNpcOverlayRev;
       appliedRuleRevision = RuntimeControls::rendererRulesRevision;
       appliedRuleValuesRevision = RuntimeControls::rendererRuleValuesRevision;
-      appliedGameStateRevision = gameStateRevision;
-      appliedMouseRevision = RuntimePointer::MouseRevision();
-      appliedInteractRevision = RuntimePointer::InteractRevision();
-      RuntimeControls::renderRules.dirtyRuleValuePackages.clear();
-      appliedDirtyPkgRevision = RuntimeControls::renderRules.dirtyRuleValuePkgRevision;
+      const auto pendingGameState = gameStateRevision;
+      const auto pendingMouse = RuntimePointer::MouseRevision();
+      const auto pendingInteract = RuntimePointer::InteractRevision();
+      const auto pendingDirty = RuntimeControls::renderRules.dirtyRuleValuePkgRevision;
       appliedBoundRevision = curBoundRev;
       unifiedActive = true;
       globalScanActive = wantGlobalScan;
@@ -2023,7 +2110,16 @@ void Frame(int frame, double dt) noexcept {
       try {
         // Never force-rescan all 33+ existing roots on unrelated spawns; new roots always scan,
         // and any existing root with dead/replaced renderers auto-rescans in canReuseRenderers!
-        ReconcileUnified(firstUnified || npcOverlayChanged, structuralRulesChanged, ruleValuesChanged, wantGlobalScan);
+        // Existing mod-local targets can change source or stay bound across a gate
+        // transition. Rebuild their matches once alongside newly discovered targets.
+        ReconcileUnified(firstUnified || npcOverlayChanged, structuralRulesChanged || globalScanChanged,
+                         ruleValuesChanged, wantGlobalScan);
+        appliedGameStateRevision = pendingGameState;
+        appliedMouseRevision = pendingMouse;
+        appliedInteractRevision = pendingInteract;
+        appliedDirtyPkgRevision = pendingDirty;
+        if (pendingDirty == RuntimeControls::renderRules.dirtyRuleValuePkgRevision)
+          RuntimeControls::renderRules.dirtyRuleValuePackages.clear();
         RendererCompositor::watchMaterialChanges.store(!rendererMetas.empty(), std::memory_order_relaxed);
         if (structuralRulesChanged) {
           Log("[RENDER-RULES] rules=%zu tracked=%zu activeLayer1=%zu dynPerFrame=%zu dynGameState=%zu perDraw=%u mat=%u vis=%u",
@@ -2153,39 +2249,16 @@ void Frame(int frame, double dt) noexcept {
                                            RuntimeControls::renderRules.dirtyRuleValuePackages.end());
         RuntimeControls::renderRules.dirtyRuleValuePackages.clear();
         ensureHoisted();
-        bool needGlobalRebuild = false;
-        for (const auto& pkgId : dirtyPkgs) {
-          if (globalWhereParamOwnerPackages.count(pkgId)) { needGlobalRebuild = true; break; }
-        }
-        if (needGlobalRebuild) {
-          for (auto& [r, meta] : rendererMetas) {
-            if (meta.ref.Get() != r || !UnityApi::Alive(r)) continue;
-            auto rIt = rootMetas.find(meta.root);
-            if (rIt != rootMetas.end()) EvaluateSingleRenderer(r, meta, rIt->second, &frameHoistedVars, true);
-          }
-        } else {
-          static thread_local std::unordered_set<void*> visited;
-          visited.clear();
-          for (const auto& pkgId : dirtyPkgs) {
-            if (whereParamOwnerPackages.count(pkgId)) {
-              for (auto& [r, meta] : rendererMetas) {
-                if (meta.modPackage != pkgId || !visited.insert(r).second) continue;
-                if (meta.ref.Get() != r || !UnityApi::Alive(r)) continue;
-                auto rIt = rootMetas.find(meta.root);
-                if (rIt != rootMetas.end()) EvaluateSingleRenderer(r, meta, rIt->second, &frameHoistedVars, true);
-              }
-            } else if (auto oIt = renderersByRuleOwner.find(pkgId); oIt != renderersByRuleOwner.end()) {
-              std::vector<void*> targets(oIt->second.begin(), oIt->second.end());
-              for (void* r : targets) {
-                if (!visited.insert(r).second) continue;
-                auto mIt = rendererMetas.find(r);
-                if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r || !UnityApi::Alive(r)) continue;
-                auto rIt = rootMetas.find(mIt->second.root);
-                if (rIt != rootMetas.end()) EvaluateSingleRenderer(r, mIt->second, rIt->second, &frameHoistedVars, false);
-              }
-            }
-          }
-        }
+        static thread_local std::unordered_set<void*> visited;
+        visited.clear();
+        VisitDirtyRuleTargets(dirtyPkgs, [&](void* r, bool rebuild) {
+          if (!visited.insert(r).second) return;
+          auto mIt = rendererMetas.find(r);
+          if (mIt == rendererMetas.end() || mIt->second.ref.Get() != r || !UnityApi::Alive(r)) return;
+          auto rIt = rootMetas.find(mIt->second.root);
+          if (rIt != rootMetas.end())
+            EvaluateSingleRenderer(r, mIt->second, rIt->second, &frameHoistedVars, rebuild);
+        });
       }
     }
 
@@ -2287,7 +2360,9 @@ void Frame(int frame, double dt) noexcept {
                          ? RuntimeControls::characterSurface.load(std::memory_order_relaxed)
                          : 0;
   if (!value && !applied && activeLayer1Renderers.empty()) return;
-  const bool ownersChanged = ownerRevision != FullResourceReload::ownerRevision ||
+  const auto curNpcOverlayRev = RuntimeStage::NpcOverlayRevision();
+  const bool ownersChanged = npcOverlayRevision != curNpcOverlayRev ||
+                             ownerRevision != FullResourceReload::ownerRevision ||
                              cloneRevision != FullResourceReload::materialCloneRevision ||
                              stageSpawnRevision != RuntimeStage::spawnRevision;
   if (value == applied && !ownersChanged) {
@@ -2305,6 +2380,7 @@ void Frame(int frame, double dt) noexcept {
   ownerRevision = FullResourceReload::ownerRevision;
   cloneRevision = FullResourceReload::materialCloneRevision;
   stageSpawnRevision = RuntimeStage::spawnRevision;
+  npcOverlayRevision = curNpcOverlayRev;
   try {
     const auto patch = Decode(value);
     if (value && (!applied || ownersChanged)) ReconcileLegacy(patch);

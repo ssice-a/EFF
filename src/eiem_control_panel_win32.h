@@ -1,4 +1,5 @@
 #pragma once
+#include "eiem_frame_trace.h"
 #include "eiem_control_panel.h"
 #include "eiem_gui_images.h"
 #include "eiem_panel_theme.h"
@@ -222,13 +223,11 @@ class Window {
       if(sscanf(line,"MiniHudCorner=%d",&parsedCorner)==1&&parsedCorner>=0&&parsedCorner<=3){
         panel.miniHudCorner=parsedCorner;
       }
-      int parsedLodMode=0;
-      if(sscanf(line,"ForceLodMode=%d",&parsedLodMode)==1&&parsedLodMode>=0&&parsedLodMode<=2){
-        panel.savedForceLodMode=parsedLodMode;panel.hasSavedForceLodMode=true;
-      }
-      int parsedLodCloth=1;
-      if(sscanf(line,"ForceLodClothFace=%d",&parsedLodCloth)==1&&(parsedLodCloth==0||parsedLodCloth==1)){
-        panel.savedForceLodClothFace=(parsedLodCloth!=0);panel.hasSavedForceLodClothFace=true;
+      EiemForceLod::Options values{};
+      bool mode=false, cloth=false;
+      if(EiemForceLod::ReadPreference(line,values,mode,cloth)){
+        if(mode){panel.savedForceLodMode=int(values.mode);panel.hasSavedForceLodMode=true;}
+        if(cloth){panel.savedForceLodClothFace=values.keepFarClothFace;panel.hasSavedForceLodClothFace=true;}
       }
     };
     handler.ApplyAllFn=[](ImGuiContext*,ImGuiSettingsHandler* settings){
@@ -3627,6 +3626,9 @@ class Window {
       EiemFileIo::WriteTextAtomic(jsonPath,EiemPerf::FormatReportJson(snap,EIEM_VERSION));
       perfUi.lastExportPath=txtPath.u8string();
       perfUi.lastExportError.clear();
+      // The game thread only copies fixed-size records. CSV I/O stays here.
+      const auto csvPath=dir/(std::string(stamp)+"_frames.csv");
+      EiemFileIo::WriteTextAtomic(csvPath,EiemFrameTrace::Csv());
       store.Report("stage=perf-export txt="+perfUi.lastExportPath);
     }catch(const std::exception& e){
       perfUi.lastExportPath.clear();

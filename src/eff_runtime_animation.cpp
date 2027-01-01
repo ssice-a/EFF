@@ -10,6 +10,7 @@
 
 #include "eiem_entry_physics_runtime.h"
 #include "eiem_entry_bone_animation.h"
+#include "eiem_entry_cloth_layers.h"
 #include "eiem_entry_game_animation_cloth.h"
 #include "eiem_entry_game_face_animation.h"
 #include "eiem_entry_game_bone_animation.h"

@@ -90,16 +90,17 @@ struct Author {
     catalogInstances[catalog->Root()]=package.id;
   }
   void InstallInstance(){EiemComposedPackage::AssignInstalledIdentity(package);catalogInstances[catalog->Root()]=package.id;}
+private:
+  Author()=default;
+public:
   static std::shared_ptr<Author> Compose(const std::vector<std::shared_ptr<Author>>& authors,
                                          const EiemCharacterMods::Choices& appearance={}) {
-    Require(!authors.empty(),"native author composition is empty");auto result=std::make_shared<Author>(*authors.front());
+    Require(!authors.empty(),"native author composition is empty");auto result=std::shared_ptr<Author>(new Author());
     std::vector<Package> packages;packages.reserve(authors.size());for(const auto& author:authors)packages.push_back(author->package);
     // Material payloads are immutable native assets. Their content-addressed
     // CABs can be shared while each Renderer/Part keeps its explicit mapping.
-    result->package=EiemComposedPackage::Compose(packages,true,false,appearance);result->catalog=authors.front()->catalog;result->catalogs.clear();
-    result->appearance=appearance;
-    result->bindings.clear();result->markers.clear();result->meshSources.clear();result->materialSources.clear();result->catalogInstances.clear();
-    result->materialSwitches.clear();
+    result->package=EiemComposedPackage::Compose(packages,true,false,appearance);result->catalog=authors.front()->catalog;
+    result->appearance=appearance;result->catalogs.reserve(authors.size());
     for(const auto& author:authors){const auto& mod=author->package.id;const auto prefix=EiemComposedPackage::Prefix(mod);
       result->catalogs.push_back(author->catalog);
       result->catalogInstances.insert(author->catalogInstances.begin(),author->catalogInstances.end());
@@ -125,12 +126,15 @@ struct Author {
     }
     return result;
   }
-  std::shared_ptr<const A::Mesh> GetMesh(const std::string& part) {
-    const auto& source=meshSources.at(part);auto asset=source.first->GetMesh(source.second);
-    auto& declaration=package.meshes.at(part);declaration.vertices=asset->declaration.vertices;
-    declaration.indices=asset->declaration.indices;declaration.bones=asset->declaration.bones;
-    declaration.shapes=asset->declaration.shapes;bindings[declaration.resource]=asset->declaration.binding;
-    markers[part]=asset->declaration.marker;return asset;
+  void ApplyMeshMetadata(const std::string& part,const A::D::MeshAsset& data){
+    auto& declaration=package.meshes.at(part);declaration.vertices=data.vertices;
+    declaration.indices=data.indices;declaration.bones=data.bones;
+    declaration.shapes=data.shapes;bindings[declaration.resource]=data.binding;
+    markers[part]=data.marker;
+  }
+  std::shared_ptr<const A::Mesh> GetMesh(const std::string& part,A::MeshReadBatch* batch=nullptr) {
+    const auto& source=meshSources.at(part);auto asset=source.first->GetMesh(source.second,batch);
+    ApplyMeshMetadata(part,asset->declaration);return asset;
   }
   std::shared_ptr<const A::Material> GetMaterial(const std::string& material,const A::TextureResolver& resolve={})const {
     const auto& source=materialSources.at(material);return source.first->GetMaterial(source.second,resolve);
@@ -173,7 +177,9 @@ inline void EnsureStagedMeshMetadata(Author& author,const std::vector<BuiltMeshP
     if(!relevant.count(part.target)||!checked.insert(part.part).second)continue;
     const auto& declaration=author.package.meshes.at(author.package.parts.at(part.part).mesh);
     if(author.bindings.count(declaration.resource)&&author.markers.count(part.part))continue;
-    author.GetMesh(part.part);
+    const auto& source=author.meshSources.at(part.part);
+    if(auto data=source.first->StagedMetadata(source.second))author.ApplyMeshMetadata(part.part,*data);
+    else author.GetMesh(part.part);
   }
 }
 struct Carrier {
@@ -187,8 +193,33 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
   Require(member.name==transaction.Cab(),"native carrier transaction belongs to another member");
   std::map<int64_t,P::RangePayload> changed;std::vector<P::AddedRanges> added;
   NativePreloadExpansion expansion;
-  for(const auto& target:targets){auto selected=author.package.targetIndex.find(target.first);if(selected==author.package.targetIndex.end())continue;
-    const auto& asset=target.second;if(asset.cab!=member.name||!layout.objects.count(asset.pathId))continue;
+  // Only prefetch parts this matched member is actually about to consume.
+  // Do not use the dependency closure, disabled rules or unrelated Mods.
+  std::vector<const AssetIndex::value_type*> selectedTargets;
+  for(const auto& target:targets){
+    const auto& asset=target.second;
+    if(asset.cab==member.name&&layout.objects.count(asset.pathId)&&author.package.targetIndex.count(target.first))
+      selectedTargets.push_back(&target);
+  }
+  A::MeshReadBatch batch;
+  for(const auto* entry:selectedTargets){
+    if(batch.Full())break;
+    const auto& object=layout.objects.at(entry->second.pathId);
+    Require(layout.types.at(object.type).classId==43,"native carrier target class differs");
+    const auto& rule=author.package.rules.at(author.package.targetIndex.at(entry->first));
+    if(selectedTargets.size()==1&&rule.parts.size()<2)break;
+    for(const auto& part:rule.parts){
+      if(batch.Full())break;
+      if(author.package.parts.at(part).mesh.empty())continue;
+      const auto& source=author.meshSources.at(part);
+      source.first->PlanMeshRead(source.second,batch);
+    }
+  }
+  batch.Start();
+  for(const auto* selectedTarget:selectedTargets){
+    const auto& target=*selectedTarget;
+    const auto selected=author.package.targetIndex.find(target.first);
+    const auto& asset=target.second;
     const auto& object=layout.objects.at(asset.pathId);const auto& type=layout.types.at(object.type);Require(type.classId==43,"native carrier target class differs");
     const auto& rule=author.package.rules.at(selected->second);if(rule.parts.empty())continue;
     const auto hasMesh=[&](const auto& part){return !author.package.parts.at(part).mesh.empty();};
@@ -212,7 +243,7 @@ inline Carrier StageCarrier(EiemNativeEditTransaction::Member& transaction,R::Re
     std::map<std::string,int64_t> meshIds;
     for(const auto& part:rule.parts){
       if(!hasMesh(part))continue;
-      auto mesh=author.GetMesh(part);
+      auto mesh=author.GetMesh(part,&batch);
       auto [entry,inserted]=meshIds.try_emplace(resourceOf(part),0);
       auto& id=entry->second;
       if(inserted){

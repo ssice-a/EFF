@@ -27,6 +27,7 @@ class AnimTimelineEngine {
   std::map<StageKey, uint32_t> nextDisplayIndex;
   uint64_t nextActivationOrder = 0;
   uint64_t visibilityRevision = 0;
+  std::map<std::string, EiemVariables> stageScalarSamples;
 
   static bool IsValidStageSlotSource(const EiemControlProgram::Program::ActorSlot& slot,
                                      const std::string& rawSource,
@@ -498,6 +499,7 @@ class AnimTimelineEngine {
   }
 
   void StopAllStageSessions() noexcept {
+    stageScalarSamples.clear();
     std::vector<AnimSessionId> victims;
     for (const auto& [id, s] : sessions)
       if (s.kind == SessionKind::StageGroup) victims.push_back(id);
@@ -782,6 +784,28 @@ class AnimTimelineEngine {
     return anySampled;
   }
 
+  // Only keyed tracks, before defaults/program evaluation. Updated with EffectiveValues,
+  // never by re-sampling a timeline per material or renderer.
+  void OverlayStageScalars(const EiemDirectory::Package& pkg, EiemShapeAnimation::Player& player,
+                           EiemVariables& values) {
+    if (sessions.empty() || !pkg.program || player.trackOwners.empty()) {
+      if (!stageScalarSamples.empty()) stageScalarSamples.erase(pkg.id);
+      return;
+    }
+    EiemVariables samples;
+    try {
+      if (!EvaluateStageScalars(pkg, player, samples)) {
+        stageScalarSamples.erase(pkg.id);
+        return;
+      }
+      for (const auto& [key, value] : samples) values[key] = value;
+      stageScalarSamples.insert_or_assign(pkg.id, std::move(samples));
+    } catch (...) {
+      stageScalarSamples.erase(pkg.id);
+      throw;
+    }
+  }
+
   void FillClockSnapshot(std::map<AnimSessionId, SessionClockSnapshot>& out) const {
     out.clear();
     for (const auto& [id, s] : sessions) {
@@ -794,6 +818,7 @@ class AnimTimelineEngine {
   // ── F10 Hot-Reload Live Retention ──
   void MergeLive(const std::vector<EiemDirectory::Package>& nextGraph,
                  const std::map<std::string, const EiemDirectory::Package*>& prevById) {
+    stageScalarSamples.clear();
     std::map<std::string, const EiemDirectory::Package*> nextById;
     for (const auto& p : nextGraph) nextById.emplace(p.id, &p);
 

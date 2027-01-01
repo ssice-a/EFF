@@ -347,9 +347,9 @@ inline Manifest Read(const std::filesystem::path& root,
     } else if (Begins(section.id, "Resource")) {
       Keys(section, {"type", "path"}, {"targets", "skeleton"});
       const auto& type = values.at("type");
-      Require(type == "physics" || type == "effect" || type == "controls" || type == "effect-author" || type == "animation-samples" || type == "animation-clip" || (scriptVersion >= 3 && (type == "audio" || type == "actor-prefab")),
+      Require(type == "physics" || type == "effect" || type == "controls" || type == "effect-author" || type == "animation-samples" || type == "animation-clip" || type == "cloth-layers" || (scriptVersion >= 3 && (type == "audio" || type == "actor-prefab")),
               "unknown format 3 resource type");
-      resource.kind = type == "physics" ? 4 : type == "effect" ? 5 : type == "effect-author" ? 7 : type == "animation-samples" ? 9 : type == "animation-clip" ? 10 : type == "audio" ? 11 : type == "actor-prefab" ? 12 : 6;
+      resource.kind = type == "physics" ? 4 : type == "effect" ? 5 : type == "effect-author" ? 7 : type == "animation-samples" ? 9 : type == "animation-clip" ? 10 : type == "audio" ? 11 : type == "actor-prefab" ? 12 : type == "cloth-layers" ? 13 : 6;
       resource.type = type;
       resource.path = values.at("path");
       if (type == "controls") {
@@ -359,7 +359,7 @@ inline Manifest Read(const std::filesystem::path& root,
       }
       if (values.count("targets")) resource.targetRules = Split(values.at("targets"));
       if (auto skeleton=values.find("skeleton");skeleton!=values.end()){
-        Require(type=="physics"&&Identifier(skeleton->second),"animation Physics Skeleton id differs");
+        Require((type=="physics"||type=="cloth-layers")&&Identifier(skeleton->second),"Resource Skeleton id differs");
         resource.skeleton=skeleton->second;
       }
       std::set<std::string> bindings;
@@ -551,6 +551,9 @@ inline Manifest Read(const std::filesystem::path& root,
   for (const auto& target : result.targets)
     for (const auto& part : target.partIds)
       Require(result.parts.count(part), "Replace target Part is unresolved: " + target.rule);
+  for(const auto& [id,resource]:result.resources)if(resource.type=="cloth-layers"&&!resource.skeleton.empty()){
+    Require(skeletonIds.count(resource.skeleton),"ClothLayers Skeleton is unresolved: "+id);
+  }
   for(const auto& [id,resource]:result.resources)if(resource.type=="physics"&&!resource.skeleton.empty()){
     Require(skeletonIds.count(resource.skeleton)&&!resource.targetRules.empty(),
             "animation Physics requires a declared Skeleton and target rules: "+id);

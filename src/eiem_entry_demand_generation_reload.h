@@ -134,7 +134,7 @@ ULONGLONG lastBlockedTick=0;
 std::unordered_set<uint64_t> sceneParkedHashes;
 
 bool IsReloadInFlight() noexcept {
-  return active || (toggleModsRequests.load() & 1u) || reload.load() ||
+  return active || hasDeferredRetries || (toggleModsRequests.load() & 1u) || reload.load() ||
          comparisonTarget.load() != ComparisonTarget::None || preparingReload.load() ||
          hasPendingCandidate.load(std::memory_order_acquire);
 }
@@ -416,7 +416,14 @@ void Prepare(bool toggle=false, bool readConfig=true, ComparisonTarget target=Co
       candidate->reloadConfig=readConfig||(pending&&pending->reloadConfig);
       candidate->saveAppearance=bool(requested)||(pending&&pending->saveAppearance);
       useInstalledDeclarations=requested&&!candidate->reloadConfig&&!candidate->modsHidden&&!pending&&!committing&&!modsHidden;
-      if(!candidate->modsHidden&&pending&&pending->saveAppearance)previous=pending->generation;
+      if(!candidate->modsHidden&&pending&&pending->saveAppearance){
+        previous=pending->generation;
+        // A coalesced F10 must carry both halves of the uncommitted change.
+        if(pending->updateSavedAllCharacterChoices){
+          candidate->updateSavedAllCharacterChoices=true;
+          candidate->nextSavedAllCharacterChoices=pending->nextSavedAllCharacterChoices;
+        }
+      }
       else if(committing)previous=committing->generation;
       if((toggle || target != ComparisonTarget::None) && !candidate->reloadConfig && !candidate->saveAppearance && candidate->modsHidden==current){
         pending.reset();
@@ -436,6 +443,7 @@ void Prepare(bool toggle=false, bool readConfig=true, ComparisonTarget target=Co
       auto applyAllCharacters=[&](const std::vector<Package>& pkgs,EiemCharacterMods::Choices& ch){
         const auto groups=EiemCharacterMods::Build(pkgs);
         auto stagedSaved=[&]{
+          if(candidate->updateSavedAllCharacterChoices)return candidate->nextSavedAllCharacterChoices;
           std::lock_guard<std::mutex> lock(mutex);
           return savedAllCharacterChoices;
         }();

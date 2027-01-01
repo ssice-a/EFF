@@ -946,6 +946,7 @@ void SharedUnloadDependencies(void* manager,void* proxy,void* info){
       if(auto binding=NativeDependencySelection(proxy,hash)){
         if(!RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,proxy))return;
         if(!ClaimNativeDependencyRelease(proxy,binding))return;
+        EiemFrameTrace::Span trace(EiemFrameTrace::Kind::DependencyRelease,hash);
         // Native builds may inline the manifest lookup in the unload loop.
         // Resolve the retained keys and use the same release API as that loop.
         for(auto key:binding->direct)try{
@@ -966,6 +967,7 @@ void SharedUnloadDependencies(void* manager,void* proxy,void* info){
   // Synthetic keys never enter that table, so the query hook cannot release
   // their references. Preserve the same unloaded guard and native release API.
   if(!RuntimeShapes::Scalar<uint8_t>(StartupDependencies::api.proxyIsUnloaded,proxy))return;
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::DependencyRelease,hash);
   const auto graphKey=input.key;
   std::vector<SharedScope::RetainedDependency> dependencies;
   {
@@ -1770,6 +1772,9 @@ void ReportShared(int frame){
 }
 void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const uint64_t* hashes,size_t count,
     bool proxyRetired,bool queued) {
+  // Empty drains are common on preparation exits. A batch key identifies its first request.
+  if(!count)return;
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Reclaim,hashes[0]);
   struct RetireGuard {
     std::shared_ptr<SharedScope> s;
     explicit RetireGuard(const std::shared_ptr<SharedScope>& v):s(v){s->activeRetires.fetch_add(1,std::memory_order_acq_rel);}
@@ -1816,6 +1821,7 @@ void RetireSharedRootsLocked(const std::shared_ptr<SharedScope>& shared,const ui
   const auto nativeRoots=roots.size();
   for(size_t i=0;i<nativeRoots;++i){uint64_t alias=0;if(shared->bundleNamespace.Alias(roots[i],alias))roots.push_back(alias);}
   auto evicted=shared->graph.RetireUnreachable(roots);
+  EiemFrameTrace::Reclaimed(evicted.inputs,evicted.viewBytes);
   shared->generationNames=std::move(evicted.liveGenerationNames);
   // Reusing a prepared carrier skips assembly. Its target and Part records
   // are still required when another Prefab is built against that carrier.
@@ -1911,8 +1917,10 @@ struct SharedPreparation {
   uint64_t requestedSource;
   explicit SharedPreparation(std::shared_ptr<SharedScope> value,uint64_t source=0,bool wait=true)
     :shared(std::move(value)),lock(shared->preparation,std::defer_lock),requestedSource(source){
-    if(wait)lock.lock();
-    else (void)lock.try_lock();
+    if(wait) {
+      EiemFrameTrace::Span waitSpan(EiemFrameTrace::Kind::PrepareWait,source);
+      lock.lock();
+    } else (void)lock.try_lock();
   }
   ~SharedPreparation(){if(lock.owns_lock())DrainPendingSharedRetiresLocked(shared,requestedSource);}
   void unlock(){DrainPendingSharedRetiresLocked(shared,requestedSource);lock.unlock();}
@@ -2699,6 +2707,7 @@ struct DependencyGroup {
   }
 };
 void CommitDependencyInputs(DependencyGroup& group){
+  EiemFrameTrace::Span isolateTrace(EiemFrameTrace::Kind::PrepIsolate,group.root);
   EiemLoadPerformance::Scope performance(EiemLoadPerformance::DemandIsolate);
   auto shared=group.shared;auto manifest=group.manifest;
     group.Stage("isolate-native-generation-identities");
@@ -2898,6 +2907,7 @@ struct EffectResourceLease {
  bool released=false;
  bool Release(bool wait=true){
   if(released)return true;Require(RuntimeShapes::Main(),"effect resource retirement requires game main thread");
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::DependencyRelease,roots.empty()?0:roots.back());
   for(auto& proxy:proxies)if(proxy.Get()){void* args[]={proxy.Get()};Call(sharedApi.proxyReleaseBundleRef,proxy.Get(),args);proxy={};}
   if(shared){
    SharedPreparation preparation(shared,0,wait);
@@ -2917,6 +2927,7 @@ namespace Entry { namespace DemandLoadingProbe {
 EffectLease PrepareEffectResources(const EiemEffectNative::Manifest& effect,
     const std::vector<std::shared_ptr<const EiemInputSpanView::View>>& sourceViews,const std::string& contextPath={}){
  Require((effect.unifiedResources||!effect.authorResources.empty())&&sourceViews.size()==effect.bundles.size(),"effect author resource preparation is incomplete");
+ EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Prepare,0);
  auto state=CurrentEffectManifest();auto shared=SharedFor(state);SharedPreparation transaction(shared);
  auto author=std::find_if(state->catalog->authors.begin(),state->catalog->authors.end(),[&](const auto& row){return row.second->catalog->Root().u8string()==effect.authorRoot;});
  Require(author!=state->catalog->authors.end(),"effect author Catalog does not belong to the installed generation");
@@ -3107,6 +3118,8 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
       }
     }catch(...){hasPrefetchedNative=false;prefetchedComplete=false;prefetchedNative.clear();}
   }
+  // Skip hot cache hits and unrelated requests, but include contention with other preparations.
+  EiemFrameTrace::Span trace(EiemFrameTrace::Kind::Prepare,hash);
   EiemLoadPerformance::Scope sharedWait(EiemLoadPerformance::DemandSharedWait);
   // This request may be reusing a proxy before the frame pump has processed
   // its previous unload. Let the actual game lookup confirm reuse.
@@ -3127,6 +3140,7 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     group.native.emplace(hash,std::move(prefetchedNative));
   }
   sample.Outcome("failed");
+  EiemFrameTrace::Span discoveryTrace(EiemFrameTrace::Kind::PrepDiscovery,hash);
   EiemLoadPerformance::Scope discovery(EiemLoadPerformance::DemandDiscovery);
   const bool canDiscover=manifest->HasUnresolvedTargets();
   std::vector<uint64_t> native;
@@ -3314,9 +3328,12 @@ bool PrepareDependencyGroup(const std::shared_ptr<Manifest>& manifest,uint64_t h
     Log("[DEMAND-PREFAB-HIT-PREFLIGHT] bundle=%016llX candidateMeshes=%zu matchedCarriers=%zu matchedRenderers=%zu authorPayloadsBeforeMatch=0",
       hash,candidates.size(),matchedCarriers.size(),matchedRenderers);
   discovery.Pause();
+  discoveryTrace.Stop();
+  EiemFrameTrace::Span scopeWaitTrace(EiemFrameTrace::Kind::PrepareWait,hash);
   EiemLoadPerformance::Scope scopeWait(EiemLoadPerformance::DemandScopeWait);
   performance.hit=true;auto scopeMutex=ScopePreparationLock(manifest->serial);std::unique_lock<std::mutex> scopeTransaction(*scopeMutex);group.scopeTransaction=&scopeTransaction;
   scopeWait.Pause();
+  scopeWaitTrace.Stop();
   struct ScopeSnapshot {bool hadAuthors=false,hadParts=false;ScopeAuthors authors;std::vector<BuiltMeshPart> parts;} snapshot;
   {std::lock_guard<std::mutex> lock(mutex);auto priorAuthors=authors.find(manifest->serial);if(priorAuthors!=authors.end()){snapshot.hadAuthors=true;snapshot.authors=priorAuthors->second;}
     auto priorParts=scopeParts.find(manifest->serial);if(priorParts!=scopeParts.end()){snapshot.hadParts=true;snapshot.parts=priorParts->second;}}

@@ -86,9 +86,7 @@ void CancelDissolve(void* renderer) noexcept;
 bool Channel(const std::string& package, const std::string& variable, double& value) {
   auto channels = RuntimeControls::continuousChannels.find(package);
   bool continuous = channels != RuntimeControls::continuousChannels.end() && channels->second.count(variable);
-  auto player = RuntimeControls::animations.find(package);
-  if (player == RuntimeControls::animations.end()) return false;
-  if (!continuous && !player->second.output.count(variable)) return false;
+  if (!continuous && !RuntimeControls::AnimationScalarSample(package, variable)) return false;
   value = RuntimeControls::EffectiveValues(package).at(variable);
   return true;
 }
@@ -100,10 +98,9 @@ Samples Current(const Bound& b) {
       for (const auto& [component, channel] : property.channels) {
         double value = 0.0;
         if (channel.sampled) {
-          const auto& output = RuntimeControls::animations.at(b.package).output;
-          auto found = output.find(channel.input);
-          if (found == output.end()) continue;
-          value = found->second;
+          auto sampled = RuntimeControls::AnimationScalarSample(b.package, channel.input);
+          if (!sampled) continue;
+          value = *sampled;
         } else if (const auto tween = RuntimeControls::MaterialTweenValue(b.package, channel.driver)) {
           value = *tween;
         } else if (!Channel(b.package, channel.input, value)) {
@@ -118,15 +115,23 @@ Samples Current(const Bound& b) {
   return samples;
 }
 
+void InvalidateSampleCheck(Bound& b) {
+  b.lastCheckedStateRev = b.lastInactiveRev = ~uint64_t(0);
+  b.nextInactiveProbeFrame = -1;
+}
+
 void Stop(Bound& b) {
   void* r = b.renderer.Get();
   if (r) RendererCompositor::ClearMaterialAnimLayer(r);
   b.installed = false;
   b.lastValues.clear();
-  b.lastCheckedStateRev = ~uint64_t(0);
+  InvalidateSampleCheck(b);
 }
 
 void SubmitLayer2(Bound& b, Samples samples) {
+  // Dissolve setup, cancellation and mask completion also submit directly,
+  // without a control revision change. Only Frame can certify a steady sample.
+  InvalidateSampleCheck(b);
   void* r = b.renderer.Get();
   if (!r || !UnityApi::Alive(r)) {
     b.installed = false;
@@ -422,6 +427,10 @@ void Define(Bound& b, const Package& owner, std::vector<Property> properties) {
     }
   }
   if (properties.empty()) Stop(b);
+  // A control-only reload can map the same driver/value to another property
+  // or component. Keep the old layer until its replacement is submitted.
+  b.lastValues.clear();
+  InvalidateSampleCheck(b);
   b.properties = std::move(properties);
   b.sampleOwners = std::move(owners);
   b.definitionRevision = RuntimeControls::revision;
@@ -1017,14 +1026,18 @@ void Frame() {
         continue;
       // Throttle disabled LOD1/2/3 or inactive/off-field renderer probes to every 8 frames
       // when control state is unchanged, eliminating per-frame ActualEnabled/ActiveInHierarchy churn.
-      if (!b.dissolve && assigned) {
+      // Restore a transient layer once even on an inactive LOD. Otherwise
+      // it can appear with the last tween value on reactivation before the
+      // next inactive probe. Never skip the mesh or external-owner checks.
+      const bool restorePending = b.installed && !hasTween && b.lastCheckedStateRev == ~uint64_t(0);
+      if (!b.dissolve && assigned && !restorePending) {
         if (!hasTween && !extOverride && curStateRev == b.lastInactiveRev &&
             curFrame >= 0 && curFrame < b.nextInactiveProbeFrame)
           continue;
         if (!RuntimeShapes::ActualEnabled(renderer) ||
             (b.rendererGo.Get() && UnityApi::Alive(b.rendererGo.Get()) &&
              !RuntimeShapes::ActiveInHierarchy(b.rendererGo.Get()))) {
-          b.lastInactiveRev = curStateRev;
+          b.lastInactiveRev = hasTween ? ~uint64_t(0) : curStateRev;
           const int step = settings.DetailedDiagnostics() ? 8 : 16;
           b.nextInactiveProbeFrame = curFrame >= 0 ? curFrame + step : step;
           continue;
@@ -1042,7 +1055,8 @@ void Frame() {
         } else if (!assigned || !b.installed || samples != b.lastValues) {
           SubmitLayer2(b, std::move(samples));
         }
-        b.lastCheckedStateRev = curStateRev;
+        // Expiry and clear_material do not have to change StateRevision.
+        b.lastCheckedStateRev = (hasTween || b.dissolve) ? ~uint64_t(0) : curStateRev;
       }
       Observe(b); // The one-shot diagnostic must reflect this frame's submission, not the previous frame.
     } catch (const std::exception& e) { Failed(b, "frame", e); }

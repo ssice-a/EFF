@@ -187,6 +187,7 @@ extern std::set<std::string> disabledAppearanceMods;
 extern std::set<std::string> (*collectLiveCharacters)();
 
 const EiemVariables& EffectiveValues(const std::string& package);
+std::optional<double> AnimationScalarSample(const std::string& package,const std::string& variable);
 const Spec* FindPartSpec(const std::string& marker);
 uint64_t StateRevision(const std::string& package);
 void Changed(const std::string& package);
@@ -466,6 +467,7 @@ void Frame();
 namespace RuntimeCharacterSurface {
 void Install(void** assemblies, size_t count) noexcept;
 void OwnerReleasing(void* root) noexcept;
+void OverlayRenderersReleasing(const std::unordered_set<void*>& renderers) noexcept;
 void RestoreAllOutputs() noexcept;
 void* ResolveHelperEntity(void* hlp);
 bool IsAllowedCharacterOrNpcHelper(void* hlp) noexcept;

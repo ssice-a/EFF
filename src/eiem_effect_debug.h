@@ -174,6 +174,7 @@ void PublishReplacements(const std::vector<const Package*>& packages){
  Log("[EFFECT-PREFAB-ROUTES] targets=%zu conflicts=%zu matching=logical-path-only resourcesLoaded=0",replacementDefinitions.size(),replacementConflicts.size());
 }
 void* LoadReplacement(const ReplacementDefinition& definition){
+ EiemFrameTrace::Span trace(EiemFrameTrace::Kind::EffectPrefab);
  Require(RuntimeShapes::Main()&&NativeBundle::enabled&&enabled,"game Prefab replacement requires Unity main thread/native loader");
  const auto& manifest=definition.manifest;Require(manifest&&manifest->root<manifest->bundles.size()&&!manifest->bundles.empty(),"replacement native manifest incomplete");
  // A managed reference does not keep the native prefab alive. The game may
@@ -331,6 +332,7 @@ void Prepare(const Command& command){
 void OwnerReleasing(void*) noexcept {}
 #endif
 bool Step(Generation& g){
+ EiemFrameTrace::Span trace(EiemFrameTrace::Kind::EffectStep);
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectLoad);performance.hit=true;
  const auto& native=FullResourceReload::api;
  if(g.phase==Phase::Lease){
@@ -404,6 +406,7 @@ void ObserveUIRenderers(const Instance& instance) noexcept {
  }catch(const std::exception& error){Log("[EFFECT-UI-RENDER-GAP] reason=%s",error.what());}
 }
 std::shared_ptr<Instance> CreateInstance(const std::shared_ptr<Generation>& generation,void* owner,void* parent,const EffectAttachment* attachment=nullptr,void* layerSource=nullptr,bool uiOwner=false){
+ EiemFrameTrace::Span trace(EiemFrameTrace::Kind::EffectCreate);
  EiemLoadPerformance::Scope performance(EiemLoadPerformance::EffectCreate);performance.hit=true;EiemLoadPerformance::Add(EiemLoadPerformance::Operation::EffectCreate);
  Require(generation&&generation->phase==Phase::Ready,"effect has no prepared native prefab");auto instance=std::make_shared<Instance>();instance->generation=generation;instance->owner=Ref::Make(owner,false);instance->ownerId=FullResourceReload::Id(owner);instance->parent=Ref::Make(parent,false);
  UnityApi::MarkEngagedObject(owner);

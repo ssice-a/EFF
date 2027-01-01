@@ -402,6 +402,49 @@ inline bool SerializedMayContainMeshRoutes(const Bytes& b,size_t nativeFileSize)
   const auto scripts=r.Count((r.limit-r.p)/12);r.Skip(scripts*12);
   return r.Count()!=0||localMesh;
 }
+// Only cache a decoded TypeTree. The slot is a hint, never an identity:
+// equal type hashes with changed nodes, strings, or dependencies must miss.
+// A hit gives ParseSerialized its own value; no mutable layout, member,
+// source file, View or game reference crosses a preparation boundary.
+class TypeTreeReuse {
+  static constexpr size_t Slots=128, MaxBytes=64*1024;
+  std::array<std::shared_ptr<const Type>,Slots> entries_{};
+  std::mutex mutex_;
+  static size_t Slot(const Type& t,size_t bytes) noexcept {
+    size_t key=bytes ^ size_t(t.classId);
+    for(auto byte:t.hash)key=(key*16777619u)^byte;
+    return (key^(key>>8)^(key>>16))%Slots;
+  }
+public:
+  std::shared_ptr<const Type> Find(const Type& header,const unsigned char* record,size_t bytes) {
+    if(bytes>MaxBytes)return {};
+    std::shared_ptr<const Type> hit;
+    {
+      std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+      if(!lock)return {};
+      hit=entries_[Slot(header,bytes)];
+    }
+    if(!hit||hit->nativeRecord.size()!=bytes||
+       !std::equal(hit->nativeRecord.begin(),hit->nativeRecord.end(),record))return {};
+    return hit;
+  }
+  void Remember(const Type& t) {
+    // Bound the retained decoded data as well as its wire representation.
+    size_t size=sizeof(Type)+t.nativeRecord.capacity()+t.nodes.capacity()*sizeof(Node);
+    if(size>MaxBytes)return;
+    for(const auto& node:t.nodes){
+      size+=node.type.capacity()+node.name.capacity()+2+node.children.capacity()*sizeof(size_t);
+      if(size>MaxBytes)return;
+    }
+    auto entry=std::make_shared<const Type>(t);
+    std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+    if(lock)entries_[Slot(t,t.nativeRecord.size())].swap(entry);
+  }
+};
+inline TypeTreeReuse& SerializedTypeCache(){
+  static TypeTreeReuse cache;
+  return cache;
+}
 // A metadata prefix is sufficient to read the layout. Payload bounds are
 // checked against the independently observed native file extent.
 inline SerializedLayout ParseSerialized(const Bytes& b, size_t nativeFileSize = SIZE_MAX) {
@@ -425,6 +468,14 @@ inline SerializedLayout ParseSerialized(const Bytes& b, size_t nativeFileSize = 
     r.Skip(16);
     const auto [count,strings]=SerializedTypeTreeExtent(r);
     size_t start = r.p, stringBase = start + count * 32;
+    r.Skip(count * 32 + strings);
+    size_t deps = r.Count();t.dependencyOffset=r.p-recordStart;
+    r.Skip(deps * 4);
+    if(auto prior=SerializedTypeCache().Find(t,b.data()+recordStart,r.p-recordStart)){
+      types.push_back(*prior);
+      continue;
+    }
+    t.nodes.reserve(count);
     std::vector<size_t> stack;
     for (size_t j = 0; j < count; ++j) {
       Reader n(b, start + j * 32, false, start + (j + 1) * 32);
@@ -444,11 +495,9 @@ inline SerializedLayout ParseSerialized(const Bytes& b, size_t nativeFileSize = 
       if (level) t.nodes[stack.back()].children.push_back(j);
       stack.push_back(j);
     }
-    r.Skip(count * 32 + strings);
-    size_t deps = r.Count();t.dependencyOffset=r.p-recordStart;
-    r.Skip(deps * 4);
     t.nativeRecord.assign(b.begin()+recordStart,b.begin()+r.p);
     PrepareFixedWidths(t);
+    SerializedTypeCache().Remember(t);
     types.push_back(std::move(t));
   }
   layout.countOffset = r.p;

@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -173,5 +175,35 @@ class Channel {
     return std::atomic_load(&published);
   }
 };
+
+// Load preference keys before the first Unity frame, independently of lazy
+// ImGui creation. Missing keys must remain under eff.ini control on F10.
+inline bool ReadPreference(std::string_view line, Options& values, bool& mode, bool& cloth) noexcept {
+  if (line == "ForceLodMode=0" || line == "ForceLodMode=1" || line == "ForceLodMode=2") {
+    values.mode = ClampMode(line.back() - '0');
+    mode = true;
+  } else if (line == "ForceLodClothFace=0" || line == "ForceLodClothFace=1") {
+    values.keepFarClothFace = line.back() == '1';
+    cloth = true;
+  } else return false;
+  return true;
+}
+
+inline bool LoadSavedOptions(const std::filesystem::path& path, Channel& channel) noexcept {
+  try {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input || input.tellg() < 0 || input.tellg() > 1024 * 1024) return false;
+    input.seekg(0);
+    Options values{};
+    bool section = false, mode = false, cloth = false;
+    std::string line;
+    while (std::getline(input, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (!line.empty() && line.front() == '[') section = line == "[EFF][Ins]";
+      else if (section) ReadPreference(line, values, mode, cloth);
+    }
+    return input.eof() && !input.bad() && channel.WriteOverrides(values, mode, cloth, true);
+  } catch (...) { return false; }
+}
 
 }  // namespace EiemForceLod

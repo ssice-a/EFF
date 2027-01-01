@@ -282,6 +282,84 @@ inline Value AuthorField(const Type& type, const Value& source,
   return DecodeValue(type, Child(type, source, name).node, bytes);
 }
 struct MeshEnvelope {std::vector<Vector3> lower,upper;};
+inline void ExtendShapeEnvelope(const Type& type,const Value& shapes,MeshEnvelope& envelope) {
+  auto& lower=envelope.lower;
+  auto& upper=envelope.upper;
+  const auto vertices=lower.size();
+  const auto& shapeVertices = ConstArray(type, Child(type, shapes, "vertices"));
+  const auto& frames = ConstArray(type, Child(type, shapes, "shapes"));
+  const auto& weights = ConstArray(type, Child(type, shapes, "fullWeights"));
+  Require(weights.raw.size() == frames.count * 4, "shape bounds frame weights");
+  auto weightAt=[&](size_t f){float w;memcpy(&w,weights.raw.data()+f*4,4);return w;};
+  // Per-channel extrema add independently. Every real frame is a knot; zero
+  // is the undeformed mesh, including when all authored weights are negative.
+  for (const auto& channel : ConstArray(type, Child(type, shapes, "channels")).children) {
+    auto first = Integer(Child(type, channel, "frameIndex")), count = Integer(Child(type, channel, "frameCount"));
+    Require(count && first <= frames.count && count <= frames.count - first, "shape bounds channel range");
+    const size_t end=size_t(first+count);
+    float previous=0,last=-INFINITY;
+    for(size_t f=size_t(first);f<end;++f) {
+      const float weight=weightAt(f);
+      Require(std::isfinite(weight)&&weight>last,"shape bounds weights must increase");
+      if(f!=first)previous=last;
+      last=weight;
+    }
+    Require(count>1||last!=0,"shape bounds channel has no nonzero frame");
+    // Extrapolate to 100 only if the authored interval ends earlier. Mirror
+    // EiemShapeSnapshot::EvaluateValidated's final segment, not a line from
+    // zero through each knot. A sparse entry missing from either frame is zero.
+    float penultimateScale=0,lastScale=0;
+    if(last<100) {
+      const float lo=last<0?last:(last==0?previous:std::max(previous,0.f));
+      const float hi=last<0?0:last;
+      const float t=(100.f-lo)/(hi-lo);
+      Require(std::isfinite(t),"shape bounds extrapolation overflow");
+      if(last<0)lastScale=1-t;
+      else {if(lo!=0)penultimateScale=1-t;lastScale=t;}
+    }
+    const bool single=count==1;
+    std::vector<Vector3> low(single?0:vertices),high(single?0:vertices);
+    std::vector<Vector3> tip(!single&&last<100?vertices:0);
+    for (size_t f = (size_t)first; f < end; ++f) {
+      const auto& frame = frames.children[f];
+      auto start = Integer(Child(type, frame, "firstVertex")), length = Integer(Child(type, frame, "vertexCount"));
+      Require(start <= shapeVertices.count && length <= shapeVertices.count - start, "shape bounds vertex range");
+      const float scale=f+1==end?lastScale:(f+2==end?penultimateScale:0);
+      const bool zero=weightAt(f)==0;
+      std::set<size_t> visited;
+      for (size_t v = (size_t)start; v < start + length; ++v) {
+        const auto& item = shapeVertices.children[v];
+        auto index = Integer(Child(type, item, "index"));
+        Require(index < vertices && visited.insert((size_t)index).second, "shape bounds duplicate/out-of-range vertex");
+        const auto delta = ReadVector(type, Child(type, item, "vertex"));
+        if(zero) {
+          Require(delta==Vector3{},"shape bounds nonzero delta at zero frame weight");
+          for(const auto& field:item.children) {
+            const auto& name=type.nodes.at(field.node).name;
+            if(name=="normal"||name=="tangent")Require(ReadVector(type,field)==Vector3{},"shape bounds nonzero zero-frame direction");
+          }
+        }
+        for (size_t axis = 0; axis < 3; ++axis) {
+          const auto d=delta[axis];
+          if(single) {
+            // The common single-frame case touches only affected vertices.
+            lower[index][axis]+=std::min({0.,d,d*scale});
+            upper[index][axis]+=std::max({0.,d,d*scale});
+          } else {
+            low[index][axis]=std::min(low[index][axis],d);
+            high[index][axis]=std::max(high[index][axis],d);
+            if(scale!=0)tip[index][axis]+=d*scale;
+          }
+        }
+      }
+    }
+    if(!single)for(size_t i=0;i<vertices;++i)for(size_t axis=0;axis<3;++axis) {
+      const auto endpoint=tip.empty()?0.:tip[i][axis];
+      lower[i][axis]+=std::min(low[i][axis],endpoint);
+      upper[i][axis]+=std::max(high[i][axis],endpoint);
+    }
+  }
+}
 inline MeshEnvelope PartEnvelope(const Type& type,const Value& source,const Resource& resource,const Mesh& mesh) {
   auto vertex = AuthorField(type, source, resource, "m_VertexData");
   const auto& channels = ConstArray(type, Child(type, vertex, "m_Channels"));
@@ -306,38 +384,9 @@ inline MeshEnvelope PartEnvelope(const Type& type,const Value& source,const Reso
       lower[i][axis] = upper[i][axis] = number;
     }
   auto shapes = AuthorField(type, source, resource, "m_Shapes");
-  const auto& shapeVertices = ConstArray(type, Child(type, shapes, "vertices"));
-  const auto& frames = ConstArray(type, Child(type, shapes, "shapes"));
-  const auto& weights = ConstArray(type, Child(type, shapes, "fullWeights"));
-  Require(weights.raw.size() == frames.count * 4, "shape bounds frame weights");
-  // Add each channel's envelope so simultaneous shape weights remain inside it.
-  for (const auto& channel : ConstArray(type, Child(type, shapes, "channels")).children) {
-    auto first = Integer(Child(type, channel, "frameIndex")), count = Integer(Child(type, channel, "frameCount"));
-    Require(count && first <= frames.count && count <= frames.count - first, "shape bounds channel range");
-    std::vector<Vector3> low(mesh.vertices), high(mesh.vertices);
-    for (size_t f = (size_t)first; f < first + count; ++f) {
-      const auto& frame = frames.children[f];
-      auto start = Integer(Child(type, frame, "firstVertex")), length = Integer(Child(type, frame, "vertexCount"));
-      Require(start <= shapeVertices.count && length <= shapeVertices.count - start, "shape bounds vertex range");
-      float weight;
-      memcpy(&weight, weights.raw.data() + f * 4, 4);
-      Require(std::isfinite(weight) && weight > 0, "shape bounds positive frame weight required");
-      std::set<size_t> visited;
-      for (size_t v = (size_t)start; v < start + length; ++v) {
-        const auto& item = shapeVertices.children[v];
-        auto index = Integer(Child(type, item, "index"));
-        Require(index < mesh.vertices && visited.insert((size_t)index).second, "shape bounds duplicate/out-of-range vertex");
-        auto delta = ReadVector(type, Child(type, item, "vertex"));
-        for (size_t axis = 0; axis < 3; ++axis) {
-          low[(size_t)index][axis] = std::min(low[(size_t)index][axis], delta[axis] * (100. / weight));
-          high[(size_t)index][axis] = std::max(high[(size_t)index][axis], delta[axis] * (100. / weight));
-        }
-      }
-    }
-    for (size_t i = 0; i < mesh.vertices; ++i)
-      for (size_t axis = 0; axis < 3; ++axis) { lower[i][axis] += low[i][axis]; upper[i][axis] += high[i][axis]; }
-  }
-  return {std::move(lower),std::move(upper)};
+  MeshEnvelope envelope{std::move(lower),std::move(upper)};
+  ExtendShapeEnvelope(type,shapes,envelope);
+  return envelope;
 }
 inline std::pair<Vector3,Vector3> EnvelopeBounds(const MeshEnvelope& envelope,const AffineMatrix& matrix) {
   Require(!envelope.lower.empty()&&envelope.lower.size()==envelope.upper.size(),"Mesh bounds envelope count differs");
@@ -480,7 +529,7 @@ class RendererMemberBuilder {
   std::map<int64_t, AuthorByteSpans> objectOrigins;
   SerializedLayout layout;
   std::map<int64_t, Value> values;
-  std::map<int64_t, Value> hierarchyValues;
+  std::map<int64_t, Value> hierarchyValues, poseValues;
   std::map<int64_t, int64_t> transforms, parents, roots;
   std::map<int64_t, std::string> paths;
   std::map<int64_t, std::map<std::string, int64_t>> hierarchy;
@@ -524,9 +573,19 @@ class RendererMemberBuilder {
     auto found=hierarchyValues.find(id);
     if(found==hierarchyValues.end()){
       static const std::set<std::string> names{"m_Name"};
-      static const std::set<std::string> transformFields{"m_GameObject","m_Children","m_Father",
-        "m_LocalPosition","m_LocalRotation","m_LocalScale"};
+      static const std::set<std::string> transformFields{"m_GameObject","m_Children","m_Father"};
       found=hierarchyValues.emplace(id,FieldsOf(id,Schema(id).classId==1?names:transformFields)).first;
+    }
+    return found->second;
+  }
+  // Only an unweighted root needs local poses to reconstruct its relative bounds.
+  // Cache those ancestors for this builder, never across members or transactions.
+  const Value& InspectPose(int64_t id) {
+    auto edited=values.find(id);if(edited!=values.end())return edited->second;
+    auto found=poseValues.find(id);
+    if(found==poseValues.end()){
+      static const std::set<std::string> fields{"m_LocalPosition","m_LocalRotation","m_LocalScale"};
+      found=poseValues.emplace(id,FieldsOf(id,fields)).first;
     }
     return found->second;
   }
@@ -536,6 +595,17 @@ class RendererMemberBuilder {
     Require(layout.objects.count(reference.second)&&(!expected||Schema(reference.second).classId==expected||
             (expected==4&&IsTransformClass(Schema(reference.second).classId))),"Renderer local object absent/class mismatch");
     return reference.second;
+  }
+  // Each Part rebuilds its entire palette. Strip it only from the private
+  // template after validating every pointer, never from the source Renderer.
+  std::vector<int64_t> TakeTemplateBones(const Type& type,Value& rendererTemplate) {
+    auto& palette=ArrayValue(type,Child(type,rendererTemplate,"m_Bones"));
+    std::vector<int64_t> bones;
+    bones.reserve(palette.children.size());
+    for(const auto& bone:palette.children)bones.push_back(Local(type,bone,4));
+    palette.children.clear();
+    palette.count=0;
+    return bones;
   }
   int64_t Allocate(const char* kind, int64_t renderer, const std::string& part) {
     auto id = RendererObjectId(cab,package,kind,renderer,part);
@@ -789,7 +859,7 @@ public:
       const auto& ruleId = package.targetIndex.at(target);
       const auto& rule = package.rules.at(ruleId);
       const auto& type = Schema(rid);
-      const auto original = Tree(rid);
+      auto original = Tree(rid);
       ++result.matches;
       if (rule.skip) {
         SetInteger(type, Child(type, Tree(rid), "m_Enabled"), 0);
@@ -809,7 +879,8 @@ public:
         const auto& skinningRoot = Child(type, original, "m_SkinningRoot");
         if(NullableReference(type, skinningRoot, layout, cab).second)Local(type, skinningRoot, 4);
         Require(roots.at(rootBone) == roots.at(tid), "Renderer root bone belongs to another hierarchy");
-        for(const auto& bone:ConstArray(type,Child(type,original,"m_Bones")).children)nativeBones.push_back(Local(type,bone,4));}
+        nativeBones=TakeTemplateBones(type,original);
+      }
       std::optional<RendererBounds> nativeSourceBounds;
       if(skinned)nativeSourceBounds=NativeRendererBounds(type,original);
       size_t rendererComponents = 0, transformComponents = 0;
@@ -991,7 +1062,7 @@ public:
           materials.count=materials.children.size();
         }
         if(skinned){auto& palette = ArrayValue(type, Child(type, renderer, "m_Bones"));
-        palette.children.clear();
+        palette.children.reserve(bones.size());
         for (auto id : bones) {
           auto pointer = ArrayElement(type, palette); SetReference(type, pointer, {cab, id}, layout, cab);
           palette.children.push_back(std::move(pointer)); dependencies.insert({cab, id});
@@ -1140,7 +1211,7 @@ private:
   }
   AffineMatrix WorldMatrix(int64_t id){
     auto result=AffineIdentity();for(auto node=id;node;node=parents.at(node)){
-      const auto& type=Schema(node);const auto& tree=InspectHierarchy(node);auto p=ReadVector(type,Child(type,tree,"m_LocalPosition")),s=ReadVector(type,Child(type,tree,"m_LocalScale"));
+      const auto& type=Schema(node);const auto& tree=InspectPose(node);auto p=ReadVector(type,Child(type,tree,"m_LocalPosition")),s=ReadVector(type,Child(type,tree,"m_LocalScale"));
       const auto& rotation=Child(type,tree,"m_LocalRotation");double x=FloatValue(type,Child(type,rotation,"x")),y=FloatValue(type,Child(type,rotation,"y")),z=FloatValue(type,Child(type,rotation,"z")),w=FloatValue(type,Child(type,rotation,"w"));
       auto norm=x*x+y*y+z*z+w*w;Require(norm>0&&std::isfinite(norm),"Renderer bounds invalid Transform rotation");auto k=2/norm;
       AffineMatrix local{(1-k*(y*y+z*z))*s[0],k*(x*y-z*w)*s[1],k*(x*z+y*w)*s[2],p[0],

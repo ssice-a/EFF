@@ -29,11 +29,17 @@ void Frame(double elapsed,int frame,bool focused) {
   {EiemLoadPerformance::Scope animation(EiemLoadPerformance::ShapeAnimation);
     RuntimeControls::AdvanceAnimations(elapsed,RuntimeStage::IsInLoadingOrTransition());}
   const int64_t t4 = now();
-  RuntimeMaterials::DissolveFrame(elapsed);
-  RuntimeMaterials::Frame();
-  RuntimeControls::AdvanceMaterialTweens(elapsed);
+  {
+    EiemFrameTrace::Span material(EiemFrameTrace::Kind::Material);
+    RuntimeMaterials::DissolveFrame(elapsed);
+    RuntimeMaterials::Frame();
+    RuntimeControls::AdvanceMaterialTweens(elapsed);
+  }
   const int64_t t5 = now();
-  RuntimeShapes::ApplyOutputs(frame);
+  {
+    EiemFrameTrace::Span shapes(EiemFrameTrace::Kind::Shapes);
+    RuntimeShapes::ApplyOutputs(frame);
+  }
   const int64_t t6 = now();
   RuntimeBones::Frame();
   RuntimeAttachments::Frame();

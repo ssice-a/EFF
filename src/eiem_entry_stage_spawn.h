@@ -1,4 +1,9 @@
 #pragma once
+#if !defined(EIEM_SPLIT_TU_BUILD)
+namespace Entry { namespace RuntimeCharacterSurface {
+void OverlayRenderersReleasing(const std::unordered_set<void*>& renderers) noexcept;
+} }
+#endif
 namespace Entry { namespace RuntimeStage {
 // Sub-header of eiem_entry_stage.h (included inside namespace RuntimeStage): prefab spawning, solvers & choices.
 std::string ResolveGamePrefabPath(const EiemControlProgram::Program::ActorSlot& slot,
@@ -833,6 +838,8 @@ struct SavedVanillaSmr {
   std::string goName;
   bool enabled = true;
   bool forceOff = false;
+  bool wroteEnabled = false;
+  bool wroteForceOff = false;
 };
 
 struct NpcModOverlayEntry {
@@ -1237,15 +1244,10 @@ NpcNativeCoverage ClassifyNpcNativeCoverage(void* rootGo) noexcept {
   return out;
 }
 
-// Safely releases any active Stage Replace DisplayPose AND retires RuntimeShapes /
-// RendererCompositor / RuntimeCharacterSurface bindings on rootGo BEFORE NpcModOverlay
-// mutates origSmr meshes/bones/materials or destroys createdSiblings!
-// Fixes P0-6 (DisplayPose skinning explosion/crash on F10/F11) and P1-5 (externalMaterialOverride lockout).
-// Optional onlySmrs/skipSmrs filters keep natively-assembled SMRs untouched on mixed NPCs.
+// Safely releases any active Stage Replace DisplayPose before changing the
+// hierarchy. A live NPC is not a despawning owner: never retire its entire root.
 void ReleaseStageDisplayAndSurfaceForOverlay(
-    void* rootGo,
-    const std::unordered_set<void*>* onlySmrs = nullptr,
-    const std::unordered_set<void*>* skipSmrs = nullptr) noexcept {
+    void* rootGo, const std::unordered_set<void*>& overlaySmrs) noexcept {
   if (!rootGo) return;
   for (auto& [k, primary] : slots) {
     ForEachSlotInstance(primary, [&](SlotInstance& inst) {
@@ -1255,29 +1257,81 @@ void ReleaseStageDisplayAndSurfaceForOverlay(
     });
   }
   if (!RuntimeShapes::managedAlive || !Alive(rootGo)) return;
-  try { RuntimeCharacterSurface::OwnerReleasing(rootGo); } catch (...) {}
-  if (onlySmrs) {
-    for (void* smr : *onlySmrs) {
-      if (!Alive(smr)) continue;
-      if (skipSmrs && skipSmrs->count(smr)) continue;
-      try { RuntimeShapes::RetireRenderer(smr, false); } catch (...) {}
-      try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
-    }
-    return;
+  RuntimeCharacterSurface::OverlayRenderersReleasing(overlaySmrs);
+  for (void* smr : overlaySmrs) {
+    if (!Alive(smr)) continue;
+    try { RuntimeShapes::RetireRenderer(smr, false); } catch (...) {}
+    try { RuntimeMaterials::Forget(smr); } catch (...) {}
+    try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
   }
-  if (FullResourceReload::api.components && RuntimeGameBones::api.skinType.Get()) {
-    try {
-      unsigned char inactive = 1;
-      void* compArgs[] = {RuntimeGameBones::api.skinType.Get(), &inactive};
-      auto arr = Ref::Make(Call(FullResourceReload::api.components, rootGo, compArgs), false);
-      for (void* smr : FullResourceReload::ReferenceArray(arr.Get())) {
-        if (!Alive(smr)) continue;
-        if (skipSmrs && skipSmrs->count(smr)) continue;
-        try { RuntimeShapes::RetireRenderer(smr, false); } catch (...) {}
-        try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
+}
+
+void* ReadyNpcOverlayMesh(const NpcModPartLoad& part) {
+  if (part.failed || !part.meshBundle) return nullptr;
+  auto it = part.meshBundle->assets.find(part.meshAssetPath);
+  if (it == part.meshBundle->assets.end()) return nullptr;
+  void* mesh = it->second.object.Get();
+  return Alive(mesh) ? mesh : nullptr;
+}
+
+// Additive parts create siblings; their vanilla donor is read-only. Failed
+// replacement parts likewise do not transfer ownership of a vanilla renderer.
+bool CollectNpcOverlayTargets(const NpcModOverlayEntry& entry,
+                              const std::map<std::string, std::vector<void*>>& smrsByMesh,
+                              std::unordered_set<void*>& overlaySmrs) {
+  bool matched = false;
+  for (const auto& plan : entry.plans) {
+    auto it = smrsByMesh.find(EiemRigProfile::NormalizeKey(plan.target.asset));
+    if (it == smrsByMesh.end() || it->second.empty()) continue;
+    bool modifiesSource = plan.skip;
+    if (!plan.skip) {
+      for (const auto& part : plan.parts) {
+        if (!ReadyNpcOverlayMesh(part)) continue;
+        matched = true;
+        if (!part.additive) { modifiesSource = true; break; }
       }
-    } catch (...) {}
+    }
+    if (modifiesSource) {
+      matched = true;
+      overlaySmrs.insert(it->second.begin(), it->second.end());
+    }
   }
+  return matched;
+}
+
+void ApplyNpcSkip(void* smr, SavedVanillaSmr& saved) noexcept {
+  if (api.setRendererEnabled) {
+    unsigned char off = 0;
+    void* args[] = {&off};
+    try { Call(api.setRendererEnabled, smr, args); saved.wroteEnabled = true; } catch (...) {}
+  }
+  if (api.setForceRenderingOff) {
+    unsigned char on = 1;
+    void* args[] = {&on};
+    try { Call(api.setForceRenderingOff, smr, args); saved.wroteForceOff = true; } catch (...) {}
+  }
+}
+
+void RestoreNpcSkip(void* smr, const SavedVanillaSmr& saved) noexcept {
+  if (saved.wroteForceOff && api.setForceRenderingOff) {
+    unsigned char value = saved.forceOff ? 1 : 0;
+    void* args[] = {&value};
+    try { Call(api.setForceRenderingOff, smr, args); } catch (...) {}
+  }
+  if (saved.wroteEnabled && api.setRendererEnabled) {
+    unsigned char value = saved.enabled ? 1 : 0;
+    void* args[] = {&value};
+    try { Call(api.setRendererEnabled, smr, args); } catch (...) {}
+  }
+}
+
+size_t RefreshNpcOverlayBindings(void* rootGo, bool isStage) noexcept {
+  ++npcOverlayRevision;
+  if (!RuntimeShapes::managedAlive || !Alive(rootGo)) return 0;
+  size_t count = 0;
+  try { count = RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
+  if (isStage) InvalidateStageSlotWeatherCache(rootGo);
+  return count;
 }
 
 void RestoreNpcModOverlayEntry(NpcModOverlayEntry& entry) noexcept {
@@ -1303,7 +1357,7 @@ void RestoreNpcModOverlayEntry(NpcModOverlayEntry& entry) noexcept {
       }
     }
     if (!overlaySmrs.empty()) {
-      ReleaseStageDisplayAndSurfaceForOverlay(rootGo, &overlaySmrs, nullptr);
+      ReleaseStageDisplayAndSurfaceForOverlay(rootGo, overlaySmrs);
     }
     for (auto& sibRef : entry.createdSiblings) {
       if (void* sibGo = sibRef.Get(); Alive(sibGo)) {
@@ -1351,25 +1405,13 @@ void RestoreNpcModOverlayEntry(NpcModOverlayEntry& entry) noexcept {
           Call(api.setSkinMesh, smr, ma);
         }
         if (api.setSharedMaterials && sv.sharedMaterials.Get()) {
-          try { RendererCompositor::RetireRenderer(smr, false, false); } catch (...) {}
           void* mats[] = {sv.sharedMaterials.Get()};
           Call(api.setSharedMaterials, smr, mats);
         }
-        if (api.setForceRenderingOff) {
-          unsigned char foff = sv.forceOff ? 1 : 0;
-          void* fa[] = {&foff};
-          Call(api.setForceRenderingOff, smr, fa);
-        }
-        if (api.setRendererEnabled) {
-          unsigned char en = sv.enabled ? 1 : 0;
-          void* ea[] = {&en};
-          Call(api.setRendererEnabled, smr, ea);
-        }
       } catch (...) {}
+      RestoreNpcSkip(smr, sv);
     }
-    try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
-    if (entry.isStage) InvalidateStageSlotWeatherCache(rootGo);
-    ++npcOverlayRevision;
+    RefreshNpcOverlayBindings(rootGo, entry.isStage);
   }
   entry.createdSiblings.clear();
   entry.savedSmrs.clear();
@@ -1569,6 +1611,7 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
     return;
   }
 
+  bool released = false;
   try {
     // Classify native vs uncovered vanilla SMRs BEFORE retiring renderers or mutating anything,
     // so natively-assembled cutscene/NPC meshes (including single-part AddPartAnchor replacements
@@ -1580,18 +1623,10 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
         smrsByMesh[cand.normMeshName].push_back(cand.smr);
       }
     }
-    bool anyMatchingTarget = false;
-    for (const auto& plan : entry.plans) {
-      const auto normTarget = EiemRigProfile::NormalizeKey(plan.target.asset);
-      auto tIt = smrsByMesh.find(normTarget);
-      if (tIt != smrsByMesh.end() && !tIt->second.empty()) {
-        anyMatchingTarget = true;
-        break;
-      }
-    }
-    if (!anyMatchingTarget) {
+    std::unordered_set<void*> overlaySmrs;
+    if (!CollectNpcOverlayTargets(entry, smrsByMesh, overlaySmrs)) {
       entry.applied = true;
-      if (!coverage.nativeSmrs.empty()) {
+      if (entry.isStage || !coverage.nativeSmrs.empty()) {
         try { RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
       }
       Log("[NPC-MOD-OVERLAY-SKIP-NATIVE] scope=%s char=%s nativeSmrs=%zu",
@@ -1600,9 +1635,11 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
       return;
     }
 
-    // Release any live Stage Replace DisplayPose & retire surface/compositor layers ONLY on
-    // non-native renderers BEFORE reading vanilla materials or mutating origSmr meshes/bones!
-    ReleaseStageDisplayAndSurfaceForOverlay(rootGo, nullptr, &coverage.nativeSmrs);
+    // Seal against reentrant observation before the first native call that
+    // may change this actor. A partial failure still needs one re-registration.
+    entry.applied = true;
+    released = true;
+    ReleaseStageDisplayAndSurfaceForOverlay(rootGo, overlaySmrs);
     void* rootTr = FullResourceReload::api.goTransform ? Call(FullResourceReload::api.goTransform, rootGo) : nullptr;
 
     // Ensure open-world NPCs hit by a Format-3 NPC Mod have deoptimized bone transforms
@@ -1655,7 +1692,6 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
 
     auto assignRendererMaterial = [&](void* ren, void* matObj) -> bool {
       if (!Alive(ren) || !Alive(matObj)) return false;
-      try { RendererCompositor::RetireRenderer(ren, false, false); } catch (...) {}
       if (api.setSharedMaterials && api.materialClass && api.setArrayItem) {
         auto matArr = Ref::Make(il2cpp_array_new(api.materialClass, 1), false);
         if (matArr.Get()) {
@@ -1697,19 +1733,11 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
         }
         void* origRootBone = UnityApi::smrRootBoneGet ? Call(UnityApi::smrRootBoneGet, origSmr) : nullptr;
         void* origSkinRoot = UnityApi::smrSkinningRootGet ? Call(UnityApi::smrSkinningRootGet, origSmr) : nullptr;
-        saveVanillaSmr(origSmr, origGo, origGoName, origRootBone, origSkinRoot);
+        if (overlaySmrs.count(origSmr))
+          saveVanillaSmr(origSmr, origGo, origGoName, origRootBone, origSkinRoot);
 
         if (plan.skip) {
-          if (api.setRendererEnabled) {
-            unsigned char off = 0;
-            void* a[] = {&off};
-            try { Call(api.setRendererEnabled, origSmr, a); } catch (...) {}
-          }
-          if (api.setForceRenderingOff) {
-            unsigned char on = 1;
-            void* a[] = {&on};
-            try { Call(api.setForceRenderingOff, origSmr, a); } catch (...) {}
-          }
+          ApplyNpcSkip(origSmr, entry.savedSmrs.at(origSmr));
           ++skippedTargets;
           continue;
         }
@@ -1766,11 +1794,8 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
         bool usedOrigSmr = false;
         bool anyPartOnTarget = false;
         for (const auto& pl : plan.parts) {
-          if (pl.failed || !pl.meshBundle) continue;
-          auto aIt = pl.meshBundle->assets.find(pl.meshAssetPath);
-          if (aIt == pl.meshBundle->assets.end()) continue;
-          void* meshObj = aIt->second.object.Get();
-          if (!Alive(meshObj)) continue;
+          void* meshObj = ReadyNpcOverlayMesh(pl);
+          if (!meshObj) continue;
 
           void* targetSmr = nullptr;
           void* targetGo = nullptr;
@@ -1939,16 +1964,14 @@ void ApplyNpcModOverlayEntryIfReady(NpcModOverlayEntry& entry) noexcept {
       }
     }
 
-    size_t shapesBound = 0;
-    try { shapesBound = RuntimeShapes::RegisterModel(rootGo); } catch (...) {}
-    if (entry.isStage) InvalidateStageSlotWeatherCache(rootGo);
-    ++npcOverlayRevision;
-    entry.applied = true;
+    released = false;
+    const size_t shapesBound = RefreshNpcOverlayBindings(rootGo, entry.isStage);
     Log("[NPC-MOD-OVERLAY-APPLIED] scope=%s char=%s targets=%zu parts=%zu skips=%zu matchedBones=%zu/%zu matCustom=%zu matVanilla=%zu shapesBound=%zu",
         entry.isStage ? "stage" : "world", entry.charId.empty() ? "-" : entry.charId.c_str(),
         appliedTargets, appliedParts, skippedTargets, matchedBones, expectedBones, matCustom, matVanilla, shapesBound);
   } catch (const std::exception& error) {
     entry.applied = true;
+    if (released) RefreshNpcOverlayBindings(rootGo, entry.isStage);
     Log("[NPC-MOD-OVERLAY-GAP] scope=%s char=%s reason=%s",
         entry.isStage ? "stage" : "world", entry.charId.c_str(), error.what());
   }

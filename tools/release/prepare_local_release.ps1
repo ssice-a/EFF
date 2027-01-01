@@ -168,6 +168,8 @@ try {
 
     Invoke-Checked 'python' @('tools/diagnostics/verify_production_dll.py', 'bin/resource-directory-entry-format3/eff.dll') 'Production DLL isolation check'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_physics_runtime_policy_smoke.cmd') 'Native Physics component identity regression'
+    Invoke-Checked 'python' @('-B', 'tools/diagnostics/test_physics_policy_reload.py') 'Retained physics weights after control-only reload'
+    Invoke-Checked 'python' @('-B', 'tools/diagnostics/test_npc_retirement.py') 'Selective NPC overlay retirement and surface ownership'
     Invoke-BuiltSmoke 'tools\diagnostics\build_animation_player_smoke.cmd' 'bin/animation-runtime-20261019/current.exe'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_author_bone_animation_smoke.cmd') 'Author bone animation regression build and run'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_dds_texture_smoke.cmd') 'DDS mip regression build and run'
@@ -197,7 +199,7 @@ try {
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_demand_resource_regressions.cmd') 'Demand resource regression build'
     Invoke-Checked 'cmd.exe' @('/d', '/c', 'tools\diagnostics\build_native_random_access_smoke.cmd') 'Demand native stream and live author replacement regressions'
     Invoke-BuiltSmoke 'tools\diagnostics\build_runtime_shape_bridge_smoke.cmd' 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe'
-    Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--material-switch') 'Shared Renderer material switch regression'
+    Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--material-switch') 'Shared Renderer material switch and silent VFX handoff regression'
     Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--global-cloth') 'Global native cloth lifecycle regression'
     Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--bone-pose') 'Bone pose rule and multi-clip layering regression'
     Invoke-Checked 'bin/resource-directory-entry/runtime_shape_bridge_smoke.exe' @('--face-override') 'Visual-only facial expression override regression'

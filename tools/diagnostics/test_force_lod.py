@@ -1006,6 +1006,64 @@ int main(int argc, char** argv) {
         "native registration occurs once and character tags are reapplied");
   setMode(Mode::Off);
 
+  // Persisted options must apply before ImGui or MiniHUD starts.
+  {
+    EiemForceLod::Channel saved;
+    const auto ini = std::filesystem::path("test-startup-lod.ini");
+    auto load = [&](const char* text) {
+      std::ofstream(ini, std::ios::binary) << text;
+      return EiemForceLod::LoadSavedOptions(ini, saved);
+    };
+    check(!load("[Other]\nForceLodMode=2\n[EFF][Ins]\nForceLodMode=1x\nForceLodClothFace=2\n"),
+          "ignore invalid values and unrelated sections");
+    check(load("[EFF][Ins]\r\nMiniHud=0\r\nForceLodMode=1\r\n[Other]\r\nForceLodMode=2\r\n"),
+          "load saved mode without opening Ins");
+    saved.SeedFromConfig({Mode::All, false});
+    check(saved.Effective().mode==Mode::Character && !saved.Effective().keepFarClothFace,
+          "a partial UI override must not pin the cloth option");
+    load("[EFF][Ins]\nForceLodMode=0\nForceLodClothFace=1\n");
+    saved.SeedFromConfig({Mode::All, false});
+    check(saved.Effective().mode==Mode::Off && saved.Effective().keepFarClothFace,
+          "saved explicit Off and cloth survive config reload");
+    std::filesystem::remove(ini);
+  }
+  {
+    setMode(Mode::Character);
+    g_current=nullptr;
+    Lod::Tick(ch,false,true);
+    check(ch.View()->appliedMode==Mode::Character && !g_artTagBiases.empty(),
+          "missing pipeline does not acknowledge F11 release");
+    check(!Lod::Tick(ch,false,true),"no duplicate notifications while waiting for pipeline");
+    const int before=g_registerBiasCalls;
+    g_current=&g_pipeline;
+    Lod::HkCheckGlobalSetting(g_current,nullptr);
+    Lod::Tick(ch,false,true);
+    Lod::Tick(ch,false,true);
+    check(ch.View()->appliedMode==Mode::Off && g_artTagBiases.empty() && g_registerBiasCalls==before+1,
+          "same pipeline restores character tags once after F11");
+    g_qualityLodBias=2.75f;g_qualityMaxLod=2;g_resetOnDisable=true;
+    setMode(Mode::All);
+    const int oldDisable=g_disableAllCalls;
+    g_current=nullptr;
+    Lod::Tick(ch,false,true);
+    g_current=&g_pipeline;
+    Lod::Tick(ch,false,true);
+    Lod::Tick(ch,false,true);
+    check(g_disableAllCalls==oldDisable+1 && g_qualityLodBias==2.75f && g_qualityMaxLod==2 &&
+          ch.View()->appliedMode==Mode::Off,"deferred All release preserves quality even without callbacks");
+    g_resetOnDisable=false;
+    setMode(Mode::All);
+    g_current=nullptr;
+    Lod::Tick(ch,false,true);
+    g_current=&g_pipeline;
+    ++g_gen[g_current];
+    Lod::Tick(ch,false,true);
+    check(g_disableAllCalls==oldDisable+1 && ch.View()->appliedMode==Mode::Off,
+          "recycled address cannot inherit a pending pipeline release");
+    setMode(Mode::Off);
+    g_qualityLodBias=1.25f;g_qualityMaxLod=1;
+  }
+
   // 6. Shutdown restores active Force LOD0 cleanly
   ch.Write({EiemForceLod::Mode::All, true}, true);
   Entry::EntryForceLod::Tick(ch, false, false);

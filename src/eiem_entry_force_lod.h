@@ -115,6 +115,7 @@ struct RuntimeState {
   QualityValues appliedQuality;
   Ref pipeline;
   Mode pipelineMode = Mode::Off;
+  bool releasePending = false;
 
   Ledger models, parts, avatars, crowds, groups;
   void* avatarClass = nullptr;
@@ -235,7 +236,9 @@ inline void WriteQuality(const QualityValues& target) {
 // pipeline merely because a previous scene used the same mode.
 inline void Pipeline(void* current, Mode mode, bool registered = false) {
   if (!current || !Ref::weakHandle) {
-    if (mode == Mode::Off) {
+    // A missing current pipeline is not proof that the old one was disposed.
+    // Keep only its weak identity; never call it while it is not current.
+    if (mode == Mode::Off && !state.pipeline.Get()) {
       state.pipeline = {};
       state.pipelineMode = Mode::Off;
     }
@@ -275,7 +278,7 @@ inline void Pipeline(void* current, Mode mode, bool registered = false) {
 // those changes BEFORE Enable/DisableForceLOD0 can reset them, and read back
 // our effective values afterwards (the engine may clamp the requested bias).
 inline void ApplyPipeline(void* current, Mode mode, bool registered = false) noexcept {
-  if ((mode == Mode::All || state.savedQualityValid) &&
+  if ((mode == Mode::All || state.pipelineMode == Mode::All || state.savedQualityValid) &&
       state.fnQualityGetLodBias && state.fnQualityGetMaxLod &&
       state.fnQualitySetLodBias && state.fnQualitySetMaxLod) {
     try {
@@ -309,7 +312,8 @@ inline void ApplyPipeline(void* current, Mode mode, bool registered = false) noe
 }
 
 inline void PipelineEvent(void* self, bool registered) noexcept {
-  if (!CanObserve() || !Forcing() || !state.fnGetCurrentPipeline) return;
+  if (!CanObserve() || !(Forcing() || (state.releasePending && state.appliedMode == Mode::Off)) ||
+      !state.fnGetCurrentPipeline) return;
   InternalGuard guard;
   try {
     if (!registered && state.pipeline.Get() == self && state.pipelineMode == state.appliedMode) return;
@@ -407,14 +411,15 @@ inline void Refresh(Ledger& ledger, FnForceSetLod fn, const void* mi, bool enabl
 
 inline void Transition(Mode mode) {
   const Mode old = state.appliedMode;
-  if (mode == old) return;
+  if (mode == old && !(mode == Mode::Off && state.releasePending)) return;
   InternalGuard guard;
   state.appliedMode = mode;
   void* current = nullptr;
   try {
     if (state.fnGetCurrentPipeline) current = state.fnGetCurrentPipeline(state.miGetCurrentPipeline);
   } catch (...) {}
-  ApplyPipeline(current, mode);
+  if (old != mode || state.pipelineMode != Mode::Off) ApplyPipeline(current, mode);
+  state.releasePending = mode == Mode::Off && state.pipelineMode != Mode::Off;
   if ((old == Mode::Off) == (mode == Mode::Off)) return;
   const bool enable = mode != Mode::Off;
   // Release lower-level overrides first. Stage and native NPC requests win last.
@@ -607,7 +612,7 @@ inline void PublishStatus(EiemForceLod::Channel& channel) noexcept {
     s->ready = state.hooksArmed.load(std::memory_order_relaxed);
     s->skippedExternal = state.skippedExternal.load(std::memory_order_relaxed);
     s->hooksArmed = state.hooksCount.load(std::memory_order_relaxed);
-    s->appliedMode = state.appliedMode;
+    s->appliedMode = state.releasePending ? state.pipelineMode : state.appliedMode;
     s->appliedKeepFarClothFace = state.appliedClothFace;
     s->trackedModels = state.models.LiveCount();
     s->trackedParts = state.parts.LiveCount();
@@ -798,11 +803,13 @@ bool Tick(EiemForceLod::Channel& channel, bool stopping, bool modsHidden) noexce
   // Restoration must run even when the user never touched the settings channel.
   const bool suspended = modsHidden || !active.load(std::memory_order_acquire);
   const auto revision = channel.revision.load(std::memory_order_acquire);
-  if (!stopping && state.revision == revision && state.suspended == suspended) return false;
+  const bool unchanged = !stopping && state.revision == revision && state.suspended == suspended;
+  if (unchanged && !state.releasePending) return false;
   try {
     const auto opts = channel.Effective();
     const bool ready = state.hooksArmed.load(std::memory_order_acquire);
     Transition(ready && !suspended && !stopping ? opts.mode : Mode::Off);
+    if (unchanged && state.releasePending) return false;
     state.appliedClothFace = state.appliedMode != Mode::Off && opts.keepFarClothFace;
     state.suspended = suspended;
     state.revision = revision;
@@ -815,7 +822,7 @@ bool Tick(EiemForceLod::Channel& channel, bool stopping, bool modsHidden) noexce
       state.groups.entries.clear();
       state.pipeline = {};
     }
-    state.reportFlags.store(int(state.appliedMode) | (state.appliedClothFace ? 4 : 0),
+    state.reportFlags.store(int(state.releasePending ? state.pipelineMode : state.appliedMode) | (state.appliedClothFace ? 4 : 0),
                             std::memory_order_release);
     PublishStatus(channel);
     Report();
